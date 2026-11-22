@@ -794,3 +794,85 @@ async fn box_fails_immediately_on_client_error() {
     assert!(result.is_err());
     mock.assert_async().await;
 }
+
+// ─── Timeouts of the cloud clients (#3184) ────────────────────────────────────
+
+/// A chunk whose answer arrives later than the idle limit of the upload client must still be
+/// accepted: the chunk request carries its own deadline from the chunk length
+/// (`upload_timeout`), which replaces the client's default of the idle limit (1 s here).
+#[tokio::test]
+async fn graph_chunk_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::{Reply, serve};
+    let url = serve(Reply::After {
+        delay: std::time::Duration::from_secs(2),
+        status: 200,
+        body: "{}".to_string(),
+    })
+    .await;
+    let client = crate::infrastructure::http_client::cloud_upload_client_with(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(1),
+    );
+
+    let strategy = GraphApiChunkStrategy::new(client, format!("{url}/upload"), 1);
+    let result = strategy.upload_chunk(b"hello", 0, true, Some(5)).await;
+
+    assert!(
+        result.is_ok(),
+        "the slow reply should be waited for: {result:?}"
+    );
+}
+
+/// The Google Drive chunk request carries its own deadline too (see the Graph twin above).
+#[tokio::test]
+async fn google_drive_chunk_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::{Reply, serve};
+    let url = serve(Reply::After {
+        delay: std::time::Duration::from_secs(2),
+        status: 200,
+        body: "{}".to_string(),
+    })
+    .await;
+    let client = crate::infrastructure::http_client::cloud_upload_client_with(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(1),
+    );
+
+    let strategy = GoogleDriveChunkStrategy::new(client, format!("{url}/upload"), 1);
+    let result = strategy.upload_chunk(b"hello", 0, true, Some(5)).await;
+
+    assert!(
+        result.is_ok(),
+        "the slow reply should be waited for: {result:?}"
+    );
+}
+
+/// The Box part request carries its own deadline too.
+#[tokio::test]
+async fn box_chunk_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::{Reply, serve};
+    let url = serve(Reply::After {
+        delay: std::time::Duration::from_secs(2),
+        status: 200,
+        body: r#"{"part":{"part_id":"P1"}}"#.to_string(),
+    })
+    .await;
+    let client = crate::infrastructure::http_client::cloud_upload_client_with(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(1),
+    );
+
+    let strategy = BoxChunkStrategy::new(
+        client,
+        "dummy_token".to_string(),
+        format!("{url}/part"),
+        format!("{url}/commit"),
+        1,
+    );
+    let result = strategy.upload_chunk(b"hello", 0, false, Some(5)).await;
+
+    assert!(
+        result.is_ok(),
+        "the slow reply should be waited for: {result:?}"
+    );
+}

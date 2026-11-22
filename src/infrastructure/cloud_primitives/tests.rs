@@ -588,3 +588,163 @@ fn spawn_streaming_download_stops_downloading_when_reader_dropped() {
         ),
     }
 }
+
+// ─── The idle limit of the download loop and the stall watch (#3184) ──────────
+
+use crate::infrastructure::http_client::test_servers::Reply;
+use crate::infrastructure::http_client::{cloud_api_client_with, cloud_transfer_client_with};
+use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+use std::io::Read;
+
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(1);
+
+/// Starts a download of `url` with `client`, reads one byte, **stops reading for 2 s** (a consumer
+/// that blocks on a slow destination write), and then reads the rest. Returns the bytes read.
+fn read_with_a_pause(client: reqwest::Client, url: String) -> io::Result<usize> {
+    let (mut reader, _) = spawn_streaming_download_sized_with_idle(
+        client.get(url),
+        |r| std::future::ready(Ok::<_, AppError>(r)),
+        DOWNLOAD_IDLE,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first)?;
+    std::thread::sleep(Duration::from_secs(2));
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest)?;
+    Ok(1 + rest.len())
+}
+
+fn trickle() -> Reply {
+    Reply::Trickle {
+        len: 12,
+        every: Duration::from_millis(100),
+    }
+}
+
+/// A consumer that stops reading for longer than the idle limit must not fail a download that is
+/// still receiving: the idle clock of the download loop runs only while it waits for the network.
+#[test]
+fn streamed_download_survives_a_consumer_slower_than_the_idle_limit() {
+    let (_rt, url) = serve_blocking(trickle());
+    let (result, _) = finish_within_guard(move || {
+        read_with_a_pause(cloud_transfer_client_with(Duration::from_secs(5)), url)
+            .map_err(|e| e.to_string())
+    });
+    assert_eq!(result, Ok(12));
+}
+
+/// The reason the downloads have a client of their own: with the API client's `read_timeout`,
+/// reqwest counts the time until the consumer polls the next piece as silence, so the same
+/// download fails. If a reqwest upgrade fixes that, this turns red and the transfer client can go.
+#[test]
+fn read_timeout_counts_a_slow_consumer() {
+    let (_rt, url) = serve_blocking(trickle());
+    let (result, _) = finish_within_guard(move || {
+        read_with_a_pause(
+            cloud_api_client_with(Duration::from_secs(5), Duration::from_secs(1)),
+            url,
+        )
+        .map_err(|e| e.to_string())
+    });
+    assert!(
+        result.is_err(),
+        "the API client should have cut the download off: {result:?}"
+    );
+}
+
+/// Without a `read_timeout` on the client, a server that never sends the response headers must
+/// still end the download by the idle limit.
+#[test]
+fn streamed_download_fails_when_the_headers_never_come() {
+    let (_rt, url) = serve_blocking(Reply::Silent);
+    let (result, elapsed) = finish_within_guard(move || {
+        spawn_streaming_download_sized_with_idle(
+            cloud_transfer_client_with(Duration::from_secs(5)).get(url),
+            |r| std::future::ready(Ok::<_, AppError>(r)),
+            DOWNLOAD_IDLE,
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            AppError::Io(e) => e.kind(),
+            _ => io::ErrorKind::Other,
+        })
+    });
+    assert_eq!(result, Err(io::ErrorKind::TimedOut));
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+/// Likewise for a body that stops in the middle: the read ends with `TimedOut`.
+#[test]
+fn streamed_download_fails_when_the_body_stops() {
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 200 });
+    let (result, elapsed) = finish_within_guard(move || {
+        let (mut reader, _) = spawn_streaming_download_sized_with_idle(
+            cloud_transfer_client_with(Duration::from_secs(5)).get(url),
+            |r| std::future::ready(Ok::<_, AppError>(r)),
+            DOWNLOAD_IDLE,
+        )
+        .map_err(|_| io::ErrorKind::Other)?;
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).map_err(|e| e.kind())
+    });
+    assert_eq!(result, Err(io::ErrorKind::TimedOut));
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+/// An error response whose body stops after the headers still ends the download: the response
+/// check reads that body for the message (as the providers' checks do), and the read is bounded
+/// by the idle limit like every other wait on the network.
+#[test]
+fn streamed_download_fails_when_an_error_body_stops() {
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 500 });
+    let (result, elapsed) = finish_within_guard(move || {
+        spawn_streaming_download_sized_with_idle(
+            cloud_transfer_client_with(Duration::from_secs(5)).get(url),
+            |r| async move {
+                if r.status().is_success() {
+                    return Ok(r);
+                }
+                let message = r.text().await.unwrap_or_default();
+                Err(AppError::Io(io::Error::other(message)))
+            },
+            DOWNLOAD_IDLE,
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            AppError::Io(io) => io.kind(),
+            _ => io::ErrorKind::Other,
+        })
+    });
+    assert_eq!(result, Err(io::ErrorKind::TimedOut));
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+/// A future that never touches the clock is cut off after the idle limit.
+#[tokio::test]
+async fn fail_on_stall_cuts_off_a_future_that_makes_no_progress() {
+    let clock = ProgressClock::new();
+    let result = fail_on_stall(
+        std::future::pending::<()>(),
+        &clock,
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(result, Err(StallTimedOut));
+}
+
+/// A future that keeps touching the clock may run for longer than the idle limit.
+#[tokio::test]
+async fn fail_on_stall_lets_a_future_that_keeps_progressing_finish() {
+    let clock = ProgressClock::new();
+    let ticker = clock.clone();
+    let work = async move {
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ticker.touch();
+        }
+        "done"
+    };
+    let result = fail_on_stall(work, &clock, Duration::from_millis(600)).await;
+    assert_eq!(result, Ok("done"));
+}

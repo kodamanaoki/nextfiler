@@ -177,7 +177,7 @@ fn export(
         file_id,
         urlencoding::encode(mime_type)
     );
-    let request = http.client.get(&url).bearer_auth(http.token);
+    let request = http.transfer_client.get(&url).bearer_auth(http.token);
 
     spawn_streaming_download_sized(request, |r| async move {
         check_drive_response(r, "open_export").await
@@ -188,7 +188,7 @@ fn export(
 /// `open_read`.
 fn download(http: &CloudHttp<'_>, file_id: &str) -> Result<Box<dyn Read + Send>, AppError> {
     let url = format!("{}/files/{}?alt=media", http.base_url, file_id);
-    let request = http.client.get(&url).bearer_auth(http.token);
+    let request = http.transfer_client.get(&url).bearer_auth(http.token);
 
     spawn_streaming_download(request, |r| async move {
         check_drive_response(r, "open_read").await

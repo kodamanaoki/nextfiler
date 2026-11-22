@@ -252,6 +252,9 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                 .put(&self.upload_url)
                 .header("Content-Range", &range)
                 .header("Content-Length", chunk_len.to_string())
+                .timeout(crate::infrastructure::http_client::upload_timeout(
+                    chunk.len() as u64,
+                ))
                 .body(chunk.to_vec())
                 .send()
                 .await;
@@ -339,6 +342,9 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                 .put(&self.session_url)
                 .header("Content-Range", &range)
                 .header("Content-Length", chunk_len.to_string())
+                .timeout(crate::infrastructure::http_client::upload_timeout(
+                    chunk.len() as u64,
+                ))
                 .body(chunk.to_vec())
                 .send()
                 .await;
@@ -475,6 +481,9 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                 .header("Digest", &part_digest)
                 .header("Content-Range", &range)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .timeout(crate::infrastructure::http_client::upload_timeout(
+                    chunk.len() as u64,
+                ))
                 .body(chunk.to_vec())
                 .send()
                 .await;

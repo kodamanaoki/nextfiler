@@ -54,6 +54,8 @@ macro_rules! http {
     ($client:expr) => {
         CloudHttp {
             client: &$client,
+            upload_client: &$client,
+            transfer_client: &$client,
             base_url: "",
             token: "dummy_token",
         }
@@ -61,6 +63,8 @@ macro_rules! http {
     ($client:expr, $token:expr) => {
         CloudHttp {
             client: &$client,
+            upload_client: &$client,
+            transfer_client: &$client,
             base_url: "",
             token: $token,
         }
@@ -1966,4 +1970,142 @@ async fn move_conflict_without_new_name_keeps_a_name() {
         AppError::AlreadyExists(name) => assert!(!name.is_empty(), "the name is empty"),
         other => panic!("should be AlreadyExists: {other:?}"),
     }
+}
+
+// ─── Timeouts of the cloud clients (#3184) ────────────────────────────────────
+
+/// The streamed `PUT uploadfile` must wait for an answer that arrives later than the idle limit
+/// of the upload client: the request carries its own deadline from the body length
+/// (`upload_timeout`). It drives [`writer::open_write`] with an upload client, as
+/// `PCloudProvider::open_write` builds the target (`stat` comes first there, and one endpoint
+/// that answers every request slowly cannot serve it).
+#[test]
+fn pcloud_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::After {
+        delay: Duration::from_secs(2),
+        status: 200,
+        body: r#"{"result":0,"metadata":[{"id":"f1","name":"a.txt","isfolder":false}]}"#
+            .to_string(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let target = writer::UploadTarget {
+            client: crate::infrastructure::http_client::cloud_upload_client_with(
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            ),
+            token: "dummy_token".to_string(),
+            base: url,
+            parent_folder_id: 0,
+            name: "a.txt".to_string(),
+            subject: "pcloud://f1".to_string(),
+        };
+        let mut w = writer::open_write(target, None, None).map_err(|e| e.to_string())?;
+        w.write_all(b"hello").map_err(|e| e.to_string())?;
+        w.flush().map_err(|e| e.to_string())
+    });
+    result.expect("pCloud streamed PUT: the slow reply should be waited for");
+}
+
+/// The answer to `uploadfile` is read inside the stall watch: a server that sends the headers and
+/// the start of the JSON and then stops fails the upload by the idle limit, not by the overall cap
+/// (which is hours for a large file).
+#[test]
+fn pcloud_upload_fails_when_the_answer_body_stops() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 200 });
+    let (result, elapsed) = finish_within_guard(move || {
+        let target = writer::UploadTarget {
+            client: crate::infrastructure::http_client::cloud_upload_client_with(
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            ),
+            token: "dummy_token".to_string(),
+            base: url,
+            parent_folder_id: 0,
+            name: "a.txt".to_string(),
+            subject: "pcloud://f1".to_string(),
+        };
+        let mut spool = tempfile::tempfile().expect("a temporary file");
+        spool.write_all(b"hello").expect("write the spool");
+        std::io::Seek::rewind(&mut spool).expect("rewind the spool");
+        crate::infrastructure::async_utils::block_on_async(writer::upload(
+            target,
+            spool,
+            5,
+            None,
+            None,
+            Duration::from_secs(1),
+        ))
+        .expect("the runtime runs the upload")
+    });
+    match result {
+        Err(AppError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+        other => panic!("should fail with a timeout: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should fail by the idle limit, took {elapsed:?}"
+    );
+}
+
+/// Deleting a folder is worked on by the server for as long as it takes: it goes through the
+/// transfer client with its own overall deadline instead of the API client's idle limit.
+#[test]
+fn pcloud_delete_folder_recursive_survives_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::After {
+        delay: Duration::from_secs(2),
+        status: 200,
+        body: r#"{"result":0}"#.to_string(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(std::slice::from_ref(&url))
+            .with_http_timeouts(Duration::from_secs(5), Duration::from_secs(1));
+        let provider = provider_with_hosts(std::slice::from_ref(&url));
+        let token = fs.get_token().map_err(|e| e.to_string())?;
+        let http = fs.http(&token);
+        crate::infrastructure::async_utils::block_on_async(
+            provider.delete_one(&http, Path::new("pcloud://d5")),
+        )
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    });
+    result.expect("pCloud deletefolderrecursive: the slow reply should be waited for");
+}
+
+/// The wiring of the upload client through `PCloudProvider::open_write`: `stat` answers at once
+/// (the API client, idle limit 1 s), and `uploadfile` answers after 2 s, which only the upload
+/// client survives.
+#[test]
+fn pcloud_open_write_through_the_provider_survives_a_slow_upload_reply() {
+    use crate::infrastructure::http_client::test_servers::{Reply, Route};
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::Routes(vec![
+        Route {
+            prefix: "/stat",
+            delay: Duration::ZERO,
+            status: 200,
+            body: file_meta(22, 300, "memo.txt"),
+        },
+        Route {
+            prefix: "/uploadfile",
+            delay: Duration::from_secs(2),
+            status: 200,
+            body: upload_body(22, 300, "memo.txt"),
+        },
+    ]));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&[url])
+            .with_http_timeouts(Duration::from_secs(5), Duration::from_secs(1));
+        let mut writer = fs
+            .open_write(Path::new("pcloud://f22"), Some(5), None, None)
+            .map_err(|e| e.to_string())?;
+        writer.write_all(b"hello").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    });
+    result.expect("pCloud open_write: the slow upload reply should be waited for");
 }

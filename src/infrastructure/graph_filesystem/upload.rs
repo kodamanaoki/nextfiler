@@ -24,6 +24,9 @@ pub(crate) async fn do_simple_put(
         .put(url)
         .bearer_auth(token)
         .header(reqwest::header::CONTENT_LENGTH, len)
+        .timeout(crate::infrastructure::http_client::upload_timeout(
+            len as u64,
+        ))
         .body(bytes)
         .send()
         .await

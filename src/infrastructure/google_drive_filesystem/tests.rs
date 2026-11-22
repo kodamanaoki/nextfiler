@@ -30,6 +30,8 @@ macro_rules! http {
     ($client:expr, $url:expr) => {
         CloudHttp {
             client: &$client,
+            upload_client: &$client,
+            transfer_client: &$client,
             base_url: &$url,
             token: "dummy_token",
         }
@@ -4520,4 +4522,61 @@ async fn list_page_marks_google_native_items_with_their_subkind() {
 #[test]
 fn google_drive_declares_exclusive_create() {
     assert!(GoogleDriveProvider::create().supports_exclusive_create());
+}
+
+// ─── Timeouts of the cloud clients (#3184) ────────────────────────────────────
+
+use crate::infrastructure::http_client::test_servers::Reply;
+use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+
+/// A reply that arrives later than the shortened idle limit (1 s) of these tests.
+fn slow_reply(status: u16, body: &str) -> Reply {
+    Reply::After {
+        delay: std::time::Duration::from_secs(2),
+        status,
+        body: body.to_string(),
+    }
+}
+
+/// A listing on an endpoint that never answers must fail by the client's own idle limit (1 s
+/// here) instead of waiting forever. The call is guarded, so a client without a timeout fails
+/// the test by the guard rather than hanging it.
+#[test]
+fn rest_listing_on_a_silent_endpoint_fails_within_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(Reply::Silent);
+    let (result, elapsed) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        crate::domain::file_system::collect_directory(&fs, Path::new("gdrive://root")).is_err()
+    });
+    assert!(
+        result,
+        "Google Drive: a listing on a silent endpoint should fail"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "Google Drive: it should fail by the idle limit, took {elapsed:?}"
+    );
+}
+
+/// An upload whose answer arrives later than the idle limit must still succeed: the upload
+/// client has no `read_timeout`, and the request carries its own deadline from the body length.
+/// With the listing client (`read_timeout` 1 s) the reply at 2 s would be cut off.
+#[test]
+fn google_drive_upload_survives_a_reply_slower_than_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(slow_reply(200, r#"{}"#));
+    let (result, _) = finish_within_guard(move || {
+        let fs = create_test_fs(&url).with_http_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        );
+        let mut writer = fs
+            .open_write(Path::new("gdrive://F1"), Some(5), None, None)
+            .map_err(|e| e.to_string())?;
+        writer.write_all(b"hello").map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    });
+    result.expect("Google Drive simple PATCH: the slow reply should be waited for");
 }

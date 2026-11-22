@@ -460,6 +460,7 @@ async fn multipart_upload(
         .as_ref()
         .and_then(|a| a["name"].as_str())
         .map(str::to_string);
+    let bytes_len = bytes.len() as u64;
     let mut form = reqwest::multipart::Form::new();
     if let Some(attrs) = attributes {
         form = form.text("attributes", attrs.to_string());
@@ -469,9 +470,12 @@ async fn multipart_upload(
         reqwest::multipart::Part::bytes(bytes).file_name("file"),
     );
     let resp = http
-        .client
+        .upload_client
         .post(url)
         .bearer_auth(http.token)
+        .timeout(crate::infrastructure::http_client::upload_timeout(
+            bytes_len,
+        ))
         .multipart(form)
         .send()
         .await
@@ -904,9 +908,10 @@ impl CloudProvider for BoxProvider {
                 kind.delete_query(),
             );
             async move {
-                http.client
+                http.transfer_client
                     .delete(url)
                     .bearer_auth(http.token)
+                    .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
                     .send()
                     .await
                     .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
@@ -989,9 +994,10 @@ impl CloudProvider for BoxProvider {
         try_item_kinds(&KINDS_FILE_FIRST, &id, "copy_item", |kind| {
             let url = format!("{}/{}/{}/copy", http.base_url, kind.segment(), id);
             async move {
-                http.client
+                http.transfer_client
                     .post(url)
                     .bearer_auth(http.token)
+                    .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
                     .json(body)
                     .send()
                     .await

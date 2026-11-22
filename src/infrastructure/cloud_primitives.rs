@@ -10,7 +10,10 @@ use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::NameEquivalence;
 use std::future::Future;
 use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
@@ -138,6 +141,30 @@ where
     Fut: Future<Output = Result<reqwest::Response, E>>,
     E: Into<AppError>,
 {
+    spawn_streaming_download_sized_with_idle(
+        request,
+        check,
+        crate::infrastructure::http_client::CLOUD_IDLE_TIMEOUT,
+    )
+}
+
+/// [`spawn_streaming_download_sized`] with the idle limit given (tests shorten it) (#3184).
+///
+/// The limit is applied here, per wait on the network — for the response headers and for each
+/// piece of the body — rather than by the HTTP client's `read_timeout`. reqwest counts the time
+/// from handing out one piece to the next poll as silence, so a consumer that blocks (a slow
+/// destination write) for longer than the limit would fail a download that is still receiving.
+/// Here the clock runs only while this thread waits for the network.
+pub(crate) fn spawn_streaming_download_sized_with_idle<C, Fut, E>(
+    request: reqwest::RequestBuilder,
+    check: C,
+    idle: std::time::Duration,
+) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError>
+where
+    C: FnOnce(reqwest::Response) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<reqwest::Response, E>>,
+    E: Into<AppError>,
+{
     // Bounded channel: keep at most 4 chunks in flight, which holds down memory use while
     // keeping the downloader one step ahead of the writer.
     let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
@@ -167,16 +194,37 @@ where
         };
 
         rt.block_on(async move {
-            let mut response = match request.send().await {
-                Ok(r) => match check(r).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.into()));
-                        return;
-                    }
-                },
+            let sent = match tokio::time::timeout(idle, request.send()).await {
+                Ok(sent) => sent,
+                Err(_) => {
+                    // No response headers within the idle limit.
+                    let _ = ready_tx.send(Err(AppError::Io(
+                        ErrorDetail::key("error-detail-server-timeout")
+                            .into_io(io::ErrorKind::TimedOut),
+                    )));
+                    return;
+                }
+            };
+            // `check` may read the body (an error response's message), and the client has no
+            // read timeout, so that read is bounded here too.
+            let checked = match sent {
+                Ok(r) => tokio::time::timeout(idle, check(r)).await,
                 Err(e) => {
                     let _ = ready_tx.send(Err(AppError::Io(io::Error::other(e))));
+                    return;
+                }
+            };
+            let mut response = match checked {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(e.into()));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err(AppError::Io(
+                        ErrorDetail::key("error-detail-server-timeout")
+                            .into_io(io::ErrorKind::TimedOut),
+                    )));
                     return;
                 }
             };
@@ -190,7 +238,16 @@ where
             // Stream the response body in network-sized chunks. `chunk()` does not need
             // reqwest's `stream` feature.
             loop {
-                match response.chunk().await {
+                let chunk = match tokio::time::timeout(idle, response.chunk()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        // The body stopped arriving for the idle limit.
+                        let _ = tx.send(Err(ErrorDetail::key("error-detail-server-timeout")
+                            .into_io(io::ErrorKind::TimedOut)));
+                        break;
+                    }
+                };
+                match chunk {
                     Ok(Some(bytes)) => {
                         if tx.send(Ok(bytes.to_vec())).is_err() {
                             break; // The reader was dropped = early abort.
@@ -249,6 +306,68 @@ where
         return Err(AppError::Unauthorized);
     }
     Err(on_error(response, status).await)
+}
+
+/// A shared clock of "when did the transfer last make progress" (#3184).
+///
+/// An upload sent as one request has no per-piece answer from the server, so the only sign of a
+/// stalled connection is that the body stops being pulled. The body stream calls [`touch`]
+/// (Self::touch) whenever it hands out a piece, and [`fail_on_stall`] watches the clock.
+#[derive(Clone)]
+pub(crate) struct ProgressClock {
+    base: Instant,
+    /// Milliseconds since `base` of the last progress.
+    last_ms: Arc<AtomicU64>,
+}
+
+impl ProgressClock {
+    /// Starts the clock; the creation counts as progress.
+    pub(crate) fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            last_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Records that the transfer made progress just now.
+    pub(crate) fn touch(&self) {
+        self.last_ms
+            .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// The time since the last progress.
+    fn since_last(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        self.base.elapsed().saturating_sub(last)
+    }
+}
+
+/// [`fail_on_stall`] ran out of patience: the clock did not advance for the idle limit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StallTimedOut;
+
+/// Runs `fut`, failing with [`StallTimedOut`] once `clock` has not advanced for `idle`.
+///
+/// Unlike `tokio::time::timeout`, the deadline moves whenever the clock is touched, so a
+/// transfer that keeps making progress may run for any length of time (the caller keeps an
+/// overall cap of its own), while one that stops is cut off after `idle`. A wait on the
+/// server's answer after the last piece is counted by the same clock, from that last piece.
+pub(crate) async fn fail_on_stall<F: Future>(
+    fut: F,
+    clock: &ProgressClock,
+    idle: Duration,
+) -> Result<F::Output, StallTimedOut> {
+    tokio::pin!(fut);
+    loop {
+        let remaining = idle.saturating_sub(clock.since_last());
+        if remaining.is_zero() {
+            return Err(StallTimedOut);
+        }
+        tokio::select! {
+            out = &mut fut => return Ok(out),
+            _ = tokio::time::sleep(remaining) => {}
+        }
+    }
 }
 
 /// Returns the display name for the progress dialog. It uses `names[i]` if present, otherwise

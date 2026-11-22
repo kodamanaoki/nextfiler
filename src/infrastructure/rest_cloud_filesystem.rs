@@ -48,6 +48,10 @@ use std::time::SystemTime;
 /// content side are held by the provider itself).
 pub struct CloudHttp<'a> {
     pub client: &'a reqwest::Client,
+    /// The client of the requests that carry an upload body (#3184).
+    pub upload_client: &'a reqwest::Client,
+    /// The client of the downloads and the heavy synchronous operations (#3184).
+    pub transfer_client: &'a reqwest::Client,
     pub base_url: &'a str,
     pub token: &'a str,
 }
@@ -616,6 +620,10 @@ pub struct RestCloudFileSystem<P: CloudProvider> {
     provider: P,
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
+    /// The client of the requests that carry an upload body (no `read_timeout`, #3184).
+    upload_client: reqwest::Client,
+    /// The client of the downloads and the heavy operations (connect limit only, #3184).
+    transfer_client: reqwest::Client,
     base_url: String,
     /// The mapping from sharing-link URL → resolved canonical path (#1806).
     ///
@@ -633,7 +641,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         Self {
             provider,
             auth_service,
-            client: crate::infrastructure::http_client::new_client(),
+            client: crate::infrastructure::http_client::cloud_api_client(),
+            upload_client: crate::infrastructure::http_client::cloud_upload_client(),
+            transfer_client: crate::infrastructure::http_client::cloud_transfer_client(),
             base_url,
             sharing_url_cache: RwLock::new(HashMap::new()),
         }
@@ -644,6 +654,21 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     #[cfg(test)]
     pub(crate) fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
+        self
+    }
+
+    /// Rebuilds both clients with shortened timeouts for tests (#3184).
+    #[cfg(test)]
+    pub(crate) fn with_http_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> Self {
+        self.client = crate::infrastructure::http_client::cloud_api_client_with(connect, idle);
+        self.upload_client =
+            crate::infrastructure::http_client::cloud_upload_client_with(connect, idle);
+        self.transfer_client =
+            crate::infrastructure::http_client::cloud_transfer_client_with(connect);
         self
     }
 
@@ -675,6 +700,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     pub(crate) fn http<'a>(&'a self, token: &'a str) -> CloudHttp<'a> {
         CloudHttp {
             client: &self.client,
+            upload_client: &self.upload_client,
+            transfer_client: &self.transfer_client,
             base_url: &self.base_url,
             token,
         }

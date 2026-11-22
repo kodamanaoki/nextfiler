@@ -17,7 +17,7 @@ pub fn open_read(
     let arg = serde_json::json!({ "path": api_path });
     let url = format!("{}/files/download", provider.content_base_url);
     let request = http
-        .client
+        .transfer_client
         .post(&url)
         .bearer_auth(http.token)
         .header("Dropbox-API-Arg", super::header_safe_json(&arg))
