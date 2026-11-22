@@ -78,7 +78,14 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 /// connection lifecycle management (`Clone` is cheap and shares the inner client).
 #[derive(Clone)]
 pub struct WebDavClient {
+    /// For the short exchanges (listing, `PROPFIND`, `MKCOL`, ...): connect and idle limits.
     http: reqwest::Client,
+    /// For the streaming transfers (`GET` / `PUT` bodies): a connect limit only. Its stalls are
+    /// watched by the transfer itself (#3185).
+    transfer: reqwest::Client,
+    /// The idle limit given at construction (`read_timeout`). A transfer fails when it makes no
+    /// progress for this long.
+    idle: Duration,
     /// The origin in the form `https://host:port` (no trailing `/`). It is for requests, so **the
     /// port is always explicit** (the Digest `uri` must match the request-target on the wire, and
     /// making it vary depending on whether the port is omitted would make the computed value not
@@ -148,10 +155,21 @@ impl WebDavClient {
     ///
     /// # How the timeouts are given
     ///
-    /// **No** limit on the whole request (`timeout`) is set. Downloading / uploading a large file
-    /// normally takes a long time, so a limit on the whole would cut the transfer off. Instead,
-    /// limits are set on connection establishment (`connect_timeout`) and on the **idle time**
-    /// (`read_timeout`), preventing only a hang on an unresponsive server.
+    /// Two inner clients are built (#3185). reqwest's `read_timeout` is not an idle timer: before
+    /// the response headers it is one fixed deadline from the start of the send (it cuts an upload
+    /// that keeps sending), and in a body it counts a consumer that stops pulling as silence (it
+    /// cuts a download into a slow destination).
+    ///
+    /// - The **API client** (listing, `PROPFIND`, `MKCOL`, ...) carries `connect_timeout` and
+    ///   `read_timeout`.
+    /// - The **transfer client** (the `GET` / `PUT` bodies handed out by
+    ///   [`authorized_request`](Self::authorized_request)) carries `connect_timeout` only. The
+    ///   download watches its own idle time, and the upload watches whether its body is pulled (see
+    ///   `WebDavWriter`), with `read_timeout` as the
+    ///   idle limit ([`idle_timeout`](Self::idle_timeout)).
+    ///
+    /// **No** limit on the whole request is set on either, because a large file takes a long
+    /// time.
     // The identification of the destination (host/port/secure), the authentication
     // (user/password), the TLS verification (trusted_certs/cert_mode) and the two timeouts are
     // all independent concerns, so they are simply listed (the same policy as FTP's
@@ -171,11 +189,10 @@ impl WebDavClient {
         let scheme = if secure { "https" } else { "http" };
         let origin = format!("{scheme}://{host}:{port}");
 
-        let mut builder = http_client::builder()
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            // Prevents the method from dropping to GET on a redirect (see the module
-            // documentation).
+        // Prevents the method from dropping to GET on a redirect (see the module documentation).
+        let mut builder = http_client::cloud_api_builder(connect_timeout, read_timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        let mut transfer_builder = http_client::cloud_transfer_builder(connect_timeout)
             .redirect(reqwest::redirect::Policy::none());
         let mut captured = None;
         if secure {
@@ -192,12 +209,18 @@ impl WebDavClient {
             // Takes out the contents of the Arc<ClientConfig> (right after the TOFU construction
             // there is only one reference).
             let config = Arc::try_unwrap(tls_config).unwrap_or_else(|arc| (*arc).clone());
+            // Both clients share the verifier (an `Arc`), so the certificate they capture lands in
+            // the same cell.
+            transfer_builder = transfer_builder.use_preconfigured_tls(config.clone());
             builder = builder.use_preconfigured_tls(config);
             captured = Some(captured_cell);
         }
         let http = builder
             .build()
             .map_err(|e| map_reqwest_error(e, "build WebDAV HTTP client"))?;
+        let transfer = transfer_builder
+            .build()
+            .map_err(|e| map_reqwest_error(e, "build WebDAV transfer HTTP client"))?;
 
         let credentials = password.map(|pass| {
             let raw = format!("{user}:{pass}");
@@ -211,6 +234,8 @@ impl WebDavClient {
 
         Ok(Self {
             http,
+            transfer,
+            idle: read_timeout,
             origin,
             host: host.to_string(),
             port,
@@ -361,11 +386,22 @@ impl WebDavClient {
     /// does not compile. With a guard placed per method, a leak would recur every time an entry
     /// point is added (the same shape as #1274).
     fn request(&self, method: Method, url: &str) -> Result<RequestBuilder, AppError> {
+        self.request_on(&self.http, method, url)
+    }
+
+    /// [`request`](Self::request) on the given inner client. The invalidation check and the
+    /// authentication header live here, so that picking the client cannot bypass them.
+    fn request_on(
+        &self,
+        client: &reqwest::Client,
+        method: Method,
+        url: &str,
+    ) -> Result<RequestBuilder, AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(self.endpoint.clone()));
         }
         let value = self.authorization_value(&method, url);
-        let builder = self.http.request(method, url);
+        let builder = client.request(method, url);
         Ok(match value {
             Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
             None => builder,
@@ -490,7 +526,13 @@ impl WebDavClient {
         method: Method,
         url: &str,
     ) -> Result<RequestBuilder, AppError> {
-        self.request(method, url)
+        // The transfer client has no `read_timeout` (#3185); the stalls are watched by the caller.
+        self.request_on(&self.transfer, method, url)
+    }
+
+    /// The idle limit of a transfer: it fails when it makes no progress for this long (#3185).
+    pub(crate) fn idle_timeout(&self) -> Duration {
+        self.idle
     }
 
     /// Gets the authentication in order just before a streaming transfer (`GET` / `PUT`).

@@ -10,9 +10,18 @@
 //!   out of scope), so the whole body is sent in one `PUT`. To avoid holding the whole body in
 //!   memory, the synchronous `write` sends into a bounded channel, and the upload thread consumes
 //!   it as a [`reqwest::Body::wrap_stream`] stream.
+//!
+//! **Stalls are watched here, not by `read_timeout`** (#3185). reqwest's `read_timeout` is one
+//! fixed deadline before the response headers (it cuts an upload that is still sending), and in a
+//! body it counts a consumer that stops pulling as silence (it cuts a download into a slow
+//! destination). So the transfer client has none, and the upload fails when its body is not pulled
+//! for the idle limit ([`ProgressClock`]). The time the body stream spends waiting for the writer's
+//! data is not counted (a slow source is not a dead connection).
 
 use crate::domain::error::{AppError, ErrorDetail};
-use crate::infrastructure::cloud_primitives::spawn_streaming_download;
+use crate::infrastructure::cloud_primitives::{
+    ProgressClock, fail_on_stall, spawn_streaming_download,
+};
 use crate::infrastructure::webdav_filesystem::error::{location_header, status_to_io_error};
 use reqwest::RequestBuilder;
 use std::io::{self, Read, Write};
@@ -21,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 /// The number of chunks kept in flight per upload. It keeps the writer slightly ahead of the
 /// reader while holding memory use to about "chunk size × 4".
@@ -56,13 +66,22 @@ pub(crate) fn open_read(
 /// [`futures_core::Stream`].
 struct ChunkStream {
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    /// Marked as waiting while the writer has no data yet, and touched when a chunk (or the end)
+    /// is handed out.
+    clock: ProgressClock,
 }
 
 impl futures_core::Stream for ChunkStream {
     type Item = Result<Vec<u8>, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx).map(|chunk| chunk.map(Ok))
+        // Until data arrives, the body is waiting for the source, not for the network.
+        self.clock.wait_for_source();
+        let poll = self.rx.poll_recv(cx);
+        if poll.is_ready() {
+            self.clock.touch();
+        }
+        poll.map(|chunk| chunk.map(Ok))
     }
 }
 
@@ -83,6 +102,8 @@ pub(crate) struct WebDavWriter {
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancel: Option<Arc<AtomicBool>>,
     finalized: bool,
+    /// Shared with the body stream; touched when data is handed to the channel.
+    clock: ProgressClock,
 }
 
 impl WebDavWriter {
@@ -92,15 +113,21 @@ impl WebDavWriter {
     /// body is chunked transfer-encoding, but some WebDAV servers (some NAS devices, old IIS) do
     /// not accept it, so when the size is known the body is sent with a content-length to favor
     /// compatibility.
+    ///
+    /// `idle` is how long the body may go unpulled (or the answer unreceived) before the upload
+    /// fails.
     pub(crate) fn start(
         request: RequestBuilder,
         size_hint: Option<u64>,
+        idle: Duration,
         progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         cancel: Option<Arc<AtomicBool>>,
         context: String,
     ) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(UPLOAD_CHANNEL_CAPACITY);
         let (done_tx, done_rx) = mpsc::channel::<io::Result<()>>();
+        let clock = ProgressClock::new();
+        let stream_clock = clock.clone();
 
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -118,25 +145,39 @@ impl WebDavWriter {
                 }
             };
             rt.block_on(async move {
-                let body = reqwest::Body::wrap_stream(ChunkStream { rx });
+                let body = reqwest::Body::wrap_stream(ChunkStream {
+                    rx,
+                    clock: stream_clock.clone(),
+                });
                 let request = match size_hint {
+                    // No deadline derived from the length: the body is fed by the writer, so the
+                    // time the request takes includes the source's (a copy from a slow cloud). The
+                    // stall watch below is what ends a dead connection.
                     Some(len) => request.header(reqwest::header::CONTENT_LENGTH, len),
                     None => request,
                 };
-                let outcome = match request.body(body).send().await {
-                    Ok(response) => {
-                        let status = response.status();
-                        if status.is_success() {
-                            Ok(())
-                        } else {
-                            Err(status_to_io_error(
-                                status,
-                                location_header(&response),
-                                &context,
-                            ))
+                let exchange = async {
+                    match request.body(body).send().await {
+                        Ok(response) => {
+                            let status = response.status();
+                            if status.is_success() {
+                                Ok(())
+                            } else {
+                                Err(status_to_io_error(
+                                    status,
+                                    location_header(&response),
+                                    &context,
+                                ))
+                            }
                         }
+                        Err(e) => Err(io::Error::other(format!("{context}: {e}"))),
                     }
-                    Err(e) => Err(io::Error::other(format!("{context}: {e}"))),
+                };
+                let outcome = match fail_on_stall(exchange, &stream_clock, idle).await {
+                    Ok(outcome) => outcome,
+                    // The body was not pulled (or the answer did not come) for the idle limit.
+                    Err(_) => Err(ErrorDetail::key("error-detail-server-timeout")
+                        .into_io(io::ErrorKind::TimedOut)),
                 };
                 let _ = done_tx.send(outcome);
             });
@@ -149,6 +190,7 @@ impl WebDavWriter {
             progress,
             cancel,
             finalized: false,
+            clock,
         }
     }
 
@@ -206,6 +248,9 @@ impl Write for WebDavWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        // The data is ready from this moment, so the idle count starts here. If the network
+        // stops and the stream is no longer pulled, the upload fails `idle` after this point.
+        self.clock.touch();
         // If the bounded channel is full, block here and apply backpressure matching the upload
         // speed. The caller is a job worker thread, not on the runtime, so blocking_send is fine.
         if tx.blocking_send(buf.to_vec()).is_err() {
@@ -269,6 +314,7 @@ mod tests {
             progress: None,
             cancel: None,
             finalized: false,
+            clock: ProgressClock::new(),
         };
         (writer, rx, done_tx)
     }
@@ -398,6 +444,7 @@ mod tests {
                 .authorized_request(reqwest::Method::PUT, &url)
                 .unwrap(),
             Some(5),
+            Duration::from_secs(60),
             None,
             None,
             "PUT /dav/a.txt".to_string(),
@@ -411,5 +458,138 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
+    }
+
+    // ─── Timeouts of the transfers (#3185) ──────────────────────────────────
+    //
+    // Every client is built with connect = 5 s and idle (`read_timeout`) = 1 s against a loopback
+    // server.
+
+    use crate::infrastructure::cert_tofu::{CertMode, TrustedCertsStore};
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    use crate::infrastructure::webdav_filesystem::client::WebDavClient;
+
+    const IDLE: Duration = Duration::from_secs(1);
+
+    /// A plain-text client against the loopback endpoint at `base` (`http://host:port`).
+    fn timeout_client(base: &str) -> WebDavClient {
+        let url = url::Url::parse(base).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        WebDavClient::new(
+            url.host_str().unwrap(),
+            url.port().unwrap(),
+            false,
+            "alice",
+            Some("secret"),
+            Arc::new(TrustedCertsStore::with_path(
+                dir.path().join("trusted_certs.json"),
+            )),
+            Duration::from_secs(5),
+            IDLE,
+            CertMode::Strict,
+        )
+        .unwrap()
+    }
+
+    fn created() -> Reply {
+        Reply::After {
+            delay: Duration::ZERO,
+            status: 201,
+            body: String::new(),
+        }
+    }
+
+    fn timeout_writer(base: &str, len: u64) -> WebDavWriter {
+        let client = timeout_client(base);
+        let url = client.url_for("/a.txt", false);
+        WebDavWriter::start(
+            client
+                .authorized_request(reqwest::Method::PUT, &url)
+                .unwrap(),
+            Some(len),
+            client.idle_timeout(),
+            None,
+            None,
+            "PUT /a.txt".to_string(),
+        )
+    }
+
+    /// An upload that keeps sending for longer than the idle limit is not cut: before, the
+    /// client's `read_timeout` was a fixed deadline from the start of the send.
+    #[test]
+    fn webdav_upload_keeps_sending_past_the_idle_timeout() {
+        let (_rt, url) = serve_blocking(created());
+        let chunk = vec![7u8; 4096];
+        let (result, _) = finish_within_guard(move || {
+            let mut writer = timeout_writer(&url, 6 * 4096);
+            for _ in 0..6 {
+                writer.write_all(&chunk)?;
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            writer.flush()
+        });
+        result.expect("an upload that keeps sending should not be cut");
+    }
+
+    /// A source that pauses longer than the idle limit does not fail the upload: the wait for the
+    /// writer's data is not counted as a stall.
+    #[test]
+    fn webdav_upload_waits_for_a_slow_source() {
+        let (_rt, url) = serve_blocking(created());
+        let chunk = vec![7u8; 8192];
+        let (result, _) = finish_within_guard(move || {
+            let mut writer = timeout_writer(&url, 2 * 8192);
+            writer.write_all(&chunk)?;
+            std::thread::sleep(Duration::from_millis(1500));
+            writer.write_all(&chunk)?;
+            writer.flush()
+        });
+        result.expect("a slow source should be waited for");
+    }
+
+    /// A server that never answers fails the upload as `TimedOut` by the idle limit.
+    #[test]
+    fn webdav_upload_fails_when_the_server_stops_answering() {
+        let (_rt, url) = serve_blocking(Reply::Silent);
+        let (result, elapsed) = finish_within_guard(move || {
+            let mut writer = timeout_writer(&url, 5);
+            writer.write_all(b"hello")?;
+            writer.flush()
+        });
+        let err = result.expect_err("a silent server should fail the upload");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got {err}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "it should end by the idle limit, took {elapsed:?}"
+        );
+    }
+
+    /// A consumer that pauses longer than the idle limit does not cut the download: the transfer
+    /// client has no `read_timeout` (which counts the consumer's pause as silence).
+    #[test]
+    fn webdav_download_survives_a_slow_consumer() {
+        let (_rt, url) = serve_blocking(Reply::Trickle {
+            len: 20,
+            every: Duration::from_millis(20),
+        });
+        let (result, _) = finish_within_guard(move || {
+            let client = timeout_client(&url);
+            let target = client.url_for("/a.txt", false);
+            let mut reader = open_read(
+                client
+                    .authorized_request(reqwest::Method::GET, &target)
+                    .map_err(|e| e.to_string())?,
+                "GET /a.txt".to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut first = [0u8; 1];
+            reader.read_exact(&mut first).map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(1500));
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).map_err(|e| e.to_string())?;
+            Ok::<usize, String>(1 + rest.len())
+        });
+        assert_eq!(result.expect("the slow consumer should be waited for"), 20);
     }
 }

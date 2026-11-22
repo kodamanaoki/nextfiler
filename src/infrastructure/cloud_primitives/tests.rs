@@ -733,6 +733,31 @@ async fn fail_on_stall_cuts_off_a_future_that_makes_no_progress() {
     assert_eq!(result, Err(StallTimedOut));
 }
 
+/// A wait for the source's data is not a stall (#3185): the clock that was told to wait lets a
+/// future outlast the idle limit, while a clock that was merely touched does not.
+#[tokio::test]
+async fn fail_on_stall_does_not_count_a_wait_for_the_source() {
+    let waiting = ProgressClock::new();
+    waiting.wait_for_source();
+    let result = fail_on_stall(
+        tokio::time::sleep(Duration::from_millis(300)),
+        &waiting,
+        Duration::from_millis(100),
+    )
+    .await;
+    assert_eq!(result, Ok(()));
+
+    let touched = ProgressClock::new();
+    touched.touch();
+    let result = fail_on_stall(
+        tokio::time::sleep(Duration::from_millis(300)),
+        &touched,
+        Duration::from_millis(100),
+    )
+    .await;
+    assert_eq!(result, Err(StallTimedOut));
+}
+
 /// A future that keeps touching the clock may run for longer than the idle limit.
 #[tokio::test]
 async fn fail_on_stall_lets_a_future_that_keeps_progressing_finish() {

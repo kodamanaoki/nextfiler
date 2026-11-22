@@ -47,8 +47,9 @@ pub const SEAFILE_DEFAULT_PORT_HTTP: u16 = 80;
 
 /// The timeout for establishing a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// The timeout for no communication (waiting for a response). It is not an upper limit on the whole
-/// transfer (a large file is not cut off).
+/// The idle limit. The API client uses it as `read_timeout`; the transfers (upload / download
+/// links) watch their own stalls with it (#3185). It is not an upper limit on the whole transfer
+/// (a large file is not cut off).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A Seafile endpoint (the non-secret part of the connection identity).
@@ -149,7 +150,14 @@ pub struct SeafileDirent {
 
 /// The client of the Seafile Web API.
 pub struct SeafileClient {
+    /// For the APIs under the origin (short exchanges): connect and idle limits.
     http: reqwest::Client,
+    /// For the upload / download links (streaming bodies): a connect limit only. reqwest's
+    /// `read_timeout` would cut an upload that is still sending and a download whose consumer
+    /// pauses, so the transfers watch their own stalls (#3185).
+    transfer: reqwest::Client,
+    /// The idle limit handed to the transfers (`read_timeout` of the API client).
+    idle: Duration,
     endpoint: SeafileEndpoint,
     /// The API token. `None` before sign-in (the stage where `auth_token` is called).
     token: RwLock<Option<String>>,
@@ -161,26 +169,40 @@ pub struct SeafileClient {
 impl SeafileClient {
     /// Creates a client from the endpoint and the token (if any).
     pub fn new(endpoint: SeafileEndpoint, token: Option<String>) -> Result<Self, AppError> {
-        let http = http_client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            // Redirects are not followed. Following a POST through a 301/302 turns it into a GET
-            // and the operation is silently lost. A forward from http to https and the like is a
-            // configuration mistake of "the connection target is different", so it is shown as an
-            // error.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                AppError::Io(
-                    ErrorDetail::with_diagnostic(
-                        "error-detail-client-start-failed",
-                        format!("Seafile HTTP client: {e}"),
+        Self::with_timeouts(endpoint, token, CONNECT_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// [`Self::new`] with the timeouts given (shortened in tests).
+    pub(crate) fn with_timeouts(
+        endpoint: SeafileEndpoint,
+        token: Option<String>,
+        connect: Duration,
+        idle: Duration,
+    ) -> Result<Self, AppError> {
+        // Redirects are not followed. Following a POST through a 301/302 turns it into a GET and
+        // the operation is silently lost. A forward from http to https and the like is a
+        // configuration mistake of "the connection target is different", so it is shown as an
+        // error.
+        let finish = |builder: reqwest::ClientBuilder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| {
+                    AppError::Io(
+                        ErrorDetail::with_diagnostic(
+                            "error-detail-client-start-failed",
+                            format!("Seafile HTTP client: {e}"),
+                        )
+                        .into_io(std::io::ErrorKind::Other),
                     )
-                    .into_io(std::io::ErrorKind::Other),
-                )
-            })?;
+                })
+        };
+        let http = finish(http_client::cloud_api_builder(connect, idle))?;
+        let transfer = finish(http_client::cloud_transfer_builder(connect))?;
         Ok(Self {
             http,
+            transfer,
+            idle,
             endpoint,
             token: RwLock::new(token),
             retired: AtomicBool::new(false),
@@ -228,7 +250,12 @@ impl SeafileClient {
     /// token is in the URL of the link; there is no reason to hand over the API token).
     pub fn link_request(&self, method: Method, url: &str) -> Result<RequestBuilder, AppError> {
         self.check_not_retired()?;
-        Ok(self.http.request(method, url))
+        Ok(self.transfer.request(method, url))
+    }
+
+    /// The idle limit of a transfer: it fails when it makes no progress for this long (#3185).
+    pub(crate) fn idle_timeout(&self) -> Duration {
+        self.idle
     }
 
     /// Sends, and returns the body on success. A failure is mapped with [`map_error_response`].
