@@ -566,6 +566,42 @@ pub trait TokenStorage: Send + Sync {
         }
         Ok(holds)
     }
+
+    /// Clears the storage and runs `then` **before anything else can write it** (#3181 review):
+    /// a storage shared across processes runs `then` under the lock every save takes, so no
+    /// other instance's save lands between the clear and `then`. For the sign-out's clear, which
+    /// marks itself done in `then`: the exit reads the storage and then asks whether the clear
+    /// is done, and a token another instance stored after the clear must find it done.
+    ///
+    /// `then` runs only when the clear succeeded. The default clears and then runs it: a storage
+    /// that lives only in this process has no other writer.
+    fn clear_and_then(&self, then: &dyn Fn()) -> Result<(), AppError> {
+        self.clear()?;
+        then();
+        Ok(())
+    }
+
+    /// Records, **without waiting** for another instance that holds the storage, that the tokens
+    /// whose access tokens are `access_tokens` were signed out but not yet cleared (#3181
+    /// review), replacing any earlier record. For the exit, when sign-out clears are still
+    /// waiting for the storage: the restore at the next startup then leaves those tokens out
+    /// ([`is_signed_out`](Self::is_signed_out)).
+    ///
+    /// The default keeps nothing: a storage that only lives in this process goes with it.
+    fn mark_signed_out(&self, _access_tokens: &[String]) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    /// Whether `token` is one [`mark_signed_out`](Self::mark_signed_out) recorded. Every
+    /// sign-in and refresh issues a new access token, so a token another instance stored since
+    /// — its refresh, or a new sign-in — is not.
+    fn is_signed_out(&self, _token: &AuthToken) -> bool {
+        false
+    }
+
+    /// Drops the record of [`mark_signed_out`](Self::mark_signed_out), once the token it names is
+    /// cleared or has been replaced.
+    fn forget_sign_out(&self) {}
 }
 
 mod system_time_serde {

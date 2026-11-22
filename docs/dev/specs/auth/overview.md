@@ -227,10 +227,29 @@ that the UI thread reads (`is_authenticated` when a menu opens) is never held ac
 call, so a refresh waiting on the storage does not freeze the windows. The restore at startup does
 not wait either: a load leaves the legacy-format migration for a later load while another instance
 holds the lock, and the clear of a dead token (expired, no refresh token) is left for a later
-startup (`TokenStorage::clear_if_unlocked`). The sign-out and the change of OAuth credentials
-still wait for the lock on the UI thread (`AuthService::logout`): normally for one file write, and
-without end only while another process is suspended holding it — moving that storage work off the
-UI thread is #3181. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+startup (`TokenStorage::clear_if_unlocked`). The sign-out and the change of OAuth credentials do
+not wait for it either (#3181): `AuthService::logout` drops the in-memory session at once — every
+window reads the service as signed out from then on — and clears the storage on a worker, in the
+same order as every other change (`storage_writes`). The clear is skipped when a sign-in has
+landed meanwhile, since the storage then holds that sign-in; a sign-in that was already under way
+when the sign-out came (a credentials change in another window while it saves) gives up instead
+(`AppError::AuthenticationCancelled`), and the clear removes what it saved. The exit, after the
+last window has closed, waits up to two seconds for clears still running
+(`AuthServices::wait_for_sign_out_clears`): a clear normally takes milliseconds, and only one
+behind an instance that holds the lock without end is cut short. Then the exit records the
+signed-out session in `<key>.signed_out` next to the token file — the SHA-256 of the access tokens
+the sign-outs dropped and of the one the file holds then (what the stuck clear would have
+removed: a refresh updates memory before its save, and after a `Declined` refresh memory is empty
+while the file keeps the sign-in), written without the lock, for every service. A stored token of
+a session begun after the sign-out (a later sign-in or its refresh, noted before each save) is
+left out of it, and nothing is recorded when the clears given up on have finished by the time the
+file is read (it then holds what came after them, perhaps another instance's sign-in). A clear
+marks itself finished inside the lock, right after deleting the file
+(`TokenStorage::clear_and_then`), so while it is still unfinished no other instance can have
+saved since — and the restore at the next startup leaves a stored token named there
+out and clears it without waiting (`TokenStorage::is_signed_out`). A token another instance
+stored since (its refresh, or a new sign-in) carries another access token, so it is restored, and
+the stale record is dropped. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
 `unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
 works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
