@@ -136,7 +136,7 @@ Install cargo-deny (pinned version) on a windows-latest runner
     ↓
 packaging/package_release.ps1
   ├ Run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
-  ├ Run cargo build --release --locked: target/release/nextfiler.exe and gen_third_party_licenses.exe
+  ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
   ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
   ├ Pack as listed in packaging/contents.txt
@@ -169,7 +169,7 @@ The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the 
 
 | Bundled item (inside `nextfiler-<tag>-x64/`) | Source |
 | --- | --- |
-| `nextfiler.exe` | `target/release/nextfiler.exe` |
+| `nextfiler.exe` | The release build made by the packaging script (the path Cargo reports for it) |
 | `README.md` | [packaging/README.dist.md](../../../packaging/README.dist.md) |
 | `config.toml.example` | The repository root |
 | `docs/` | The contents of `docs/user/` |
@@ -294,8 +294,11 @@ do not build separately and do not upload an executable from another build.
 pwsh packaging/package_release.ps1 -Version v0.2.0
 ```
 
-On success you get `target\release\nextfiler.exe` and
-`target\release\package\nextfiler-v0.2.0-x64.zip`. If you omit `-Version`, it uses
+On success you get `target\release\package\nextfiler-v0.2.0-x64.zip` and
+`target\release\package\nextfiler.exe` (a copy of the exe from the same build). Upload only these
+two: the script takes the executable from the path Cargo reports for its own build, so it is
+correct even when `CARGO_TARGET_DIR` or `build.target-dir` moves Cargo's output, while
+`target\release\nextfiler.exe` may then be a leftover. If you omit `-Version`, it uses
 the version in `Cargo.toml` with `v` prepended.
 
 ### Step 2: Create the tag if it does not exist
@@ -314,7 +317,7 @@ If the tag has already been pushed (for example, when Actions failed partway), s
 ```bash
 gh release create v0.2.0 \
   target/release/package/nextfiler-v0.2.0-x64.zip \
-  target/release/nextfiler.exe \
+  target/release/package/nextfiler.exe \
   --title "v0.2.0" \
   --notes "Write the release notes here"
 ```
@@ -322,7 +325,7 @@ gh release create v0.2.0 \
 If the release has already been created and you only need to upload, use `upload`.
 
 ```bash
-gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/nextfiler.exe
+gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/package/nextfiler.exe
 ```
 
 ### Step 4: Check the artifacts

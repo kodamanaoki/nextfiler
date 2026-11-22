@@ -415,12 +415,15 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
         .expect("cannot read release.yml");
     let policy = fs::read_to_string(root.join("deny.toml")).expect("cannot read deny.toml");
 
-    // Only the invocation itself counts (a line starting with the call operator `&`): the same
-    // words in the help block or in a commented-out line must not pass.
+    // Only the invocation itself counts (a line that calls cargo with the call operator `&`,
+    // possibly capturing its output): the same words in the help block or in a commented-out
+    // line must not pass.
     let invocation = |needles: &[&str]| {
         script.lines().position(|line| {
             let line = line.trim_start();
-            line.starts_with('&') && needles.iter().all(|needle| line.contains(needle))
+            !line.starts_with('#')
+                && line.contains("& cargo")
+                && needles.iter().all(|needle| line.contains(needle))
         })
     };
     let gate = invocation(&["cargo deny", "check advisories bans sources"]).expect(
@@ -448,6 +451,18 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
     assert!(
         !script.contains("[string]$ExePath") && !script.contains("[string]$GeneratorPath"),
         "package_release.ps1 accepts an executable from outside its own build again"
+    );
+    // The artifact paths come from Cargo's report of that build: with CARGO_TARGET_DIR,
+    // build.target-dir or build.target the output is elsewhere, and a guessed target\release path
+    // would find the previous build's exe (second PR#3210 review).
+    assert!(
+        invocation(&["cargo build", "--message-format=json"]).is_some(),
+        "package_release.ps1 no longer reads the artifact paths from Cargo's build messages"
+    );
+    assert!(
+        !script.contains(r"target\release\nextfiler.exe")
+            && !script.contains(r"target\release\gen_third_party_licenses.exe"),
+        "package_release.ps1 guesses where Cargo put the executables again"
     );
     assert!(
         workflow.lines().any(|line| {
@@ -504,7 +519,7 @@ fn the_workflow_and_the_script_agree_on_the_zip_name() {
         "the name of the zip that package_release.ps1 makes has changed"
     );
     assert!(
-        workflow.contains("target/release/nextfiler.exe"),
+        workflow.contains("target/release/package/nextfiler.exe"),
         "release.yml has stopped attaching the exe alone. \
          Existing users operate by swapping the exe (docs/user/installation.md)"
     );

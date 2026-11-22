@@ -49,7 +49,7 @@ jobs:
         with:
           files: |
             target/release/package/nextfiler-${{ github.ref_name }}-x64.zip
-            target/release/nextfiler.exe
+            target/release/package/nextfiler.exe
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

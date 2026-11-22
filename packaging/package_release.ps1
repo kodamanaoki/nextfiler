@@ -69,17 +69,31 @@ Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passe
 # binary through: a dependency fix lands, the rebuild fails, and the old exe — built with the
 # vulnerable crate — is packed after a gate that passed on the fixed lock. `--locked` refuses a
 # build that would change Cargo.lock, and a failed build stops here before anything is packed.
-& cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked
+#
+# **The paths of the artifacts are the ones Cargo reports for this build**, not a guess at
+# target\release: CARGO_TARGET_DIR, build.target-dir or build.target move the output elsewhere,
+# and then a guessed path would find the previous build's exe still sitting there (PR#3210
+# review). Cargo prints a `compiler-artifact` message for every unit, fresh or rebuilt, so the
+# paths are there even when nothing had to be compiled.
+$buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --message-format=json-render-diagnostics
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
 }
-
-$ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe'
-$GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe'
-if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
-foreach ($built in @($ExePath, $GeneratorPath)) {
-    if (-not (Test-Path -LiteralPath $built)) { throw "the release build did not produce $built" }
+$executables = @{}
+foreach ($message in $buildMessages) {
+    if (-not $message.StartsWith('{')) { continue }
+    $parsed = $message | ConvertFrom-Json
+    if ($parsed.reason -eq 'compiler-artifact' -and $parsed.PSObject.Properties['executable'] -and $parsed.executable) {
+        $executables[$parsed.target.name] = $parsed.executable
+    }
 }
+foreach ($bin in @('nextfiler', 'gen_third_party_licenses')) {
+    if (-not $executables.ContainsKey($bin)) { throw "cargo build did not report the executable of $bin" }
+}
+$ExePath = $executables['nextfiler']
+$GeneratorPath = $executables['gen_third_party_licenses']
+Write-Host "packing the executable of this build: $ExePath"
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 
 # --- The C runtime must be statically linked (#2824) ----------------------------
 #
@@ -148,9 +162,13 @@ Write-Host "confirmed that the C runtime is statically linked (no CRT DLL among 
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"
+# The exe attached to the release on its own. It is written here, next to the zip, from the same
+# build, so whoever uploads takes both from $OutDir and never from a cargo output directory.
+$standaloneExe = Join-Path $OutDir 'nextfiler.exe'
 
 if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+if (Test-Path -LiteralPath $standaloneExe) { Remove-Item -LiteralPath $standaloneExe -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
 # --- Read the list of bundled items ---------------------------------------------
@@ -321,4 +339,7 @@ if ($docsInZip.Count -ne $userDocs.Count) {
 }
 
 Write-Host "the check of the bundled items passed ($($actual.Count) entries, of which $($docsInZip.Count) are under docs/)"
+
+Copy-Item -LiteralPath $ExePath -Destination $standaloneExe -Force
 Write-Host "Done: $zipPath"
+Write-Host "Done: $standaloneExe"

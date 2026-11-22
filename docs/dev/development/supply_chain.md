@@ -27,8 +27,11 @@ Decisions:
   so both routes are stopped by the same check. `release.yml` only installs the tool (with a pinned
   version).
 - **The script builds what it packs.** After the gate it runs `cargo build --release --locked`
-  itself and packs only that build's output. Packing an executable that was already in
-  `target\release` would let a binary built from an older `Cargo.lock` ship behind a gate that
+  itself and packs only that build's output, at the paths Cargo reports for it
+  (`--message-format=json`). The exe attached on its own is copied from the same build next to the
+  zip, and both are uploaded from there. Packing an executable that was already in
+  `target\release` — or looking there when `CARGO_TARGET_DIR` / `build.target-dir` sends the
+  output elsewhere — would let a binary built from an older `Cargo.lock` ship behind a gate that
   passed on the new one (PR#3210 review).
 - **It does not run in the per-PR CI.** An advisory is published on a day of its own; checking at
   every PR would turn unrelated PRs red that day. The release is where a known vulnerability must
