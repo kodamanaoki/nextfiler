@@ -52,6 +52,21 @@ if (-not $Version) {
 if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
     throw "a version that cannot be used in the name of the zip: $Version (only alphanumerics and . _ - are allowed)"
 }
+# --- Supply-chain gate (#3203) ---------------------------------------------------
+#
+# RustSec advisories, yanked crates and non-crates.io sources, with the policy in deny.toml. It is
+# here and not in the workflow so that the manual release (release.md §6) is stopped by the same
+# check: the gate travels with the script that makes the artifact. There is no switch to skip it —
+# an advisory that has to ship anyway is accepted in deny.toml with a reason, which is the record.
+if (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
+    throw 'cargo-deny is not installed (cargo install --locked cargo-deny); the release cannot be checked for advisories without it'
+}
+& cargo deny --manifest-path (Join-Path $repoRoot 'Cargo.toml') --locked check advisories bans sources
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo deny check failed (exit code $LASTEXITCODE): fix the advisory, or accept it in deny.toml with a reason (docs/dev/development/supply_chain.md)"
+}
+Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passed'
+
 if (-not $ExePath) { $ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 if (-not $GeneratorPath) { $GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe' }

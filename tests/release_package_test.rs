@@ -399,6 +399,53 @@ fn looks_like_a_path(span: &str) -> bool {
             .any(|extension| span.ends_with(extension))
 }
 
+/// The packaging script stops the release on a dependency advisory (#3203), and the workflow
+/// installs the tool it needs.
+///
+/// The gate lives in the script so that the manual release (release.md §6) runs it too. If it
+/// were dropped from the script, or if `deny.toml` were removed (cargo-deny would then fall back
+/// to its defaults, which accept unsound transitive crates), releases would ship known
+/// vulnerabilities without anything turning red.
+#[test]
+fn the_packaging_script_runs_the_supply_chain_gate() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("cannot read release.yml");
+    let policy = fs::read_to_string(root.join("deny.toml")).expect("cannot read deny.toml");
+
+    assert!(
+        script.contains("check advisories bans sources"),
+        "package_release.ps1 no longer runs `cargo deny check advisories bans sources`"
+    );
+    // The gate has to come before anything is packed; a check after `Compress-Archive` would
+    // leave the zip behind for whoever uploads it by hand.
+    let gate = script.find("check advisories bans sources").unwrap();
+    let pack = script
+        .find("Compress-Archive")
+        .expect("package_release.ps1 no longer packs with Compress-Archive");
+    assert!(
+        gate < pack,
+        "the supply-chain gate runs after the zip is made"
+    );
+    assert!(
+        workflow.contains("cargo install --locked cargo-deny --version"),
+        "release.yml does not install a pinned cargo-deny, so the packaging step cannot run"
+    );
+    for key in [
+        "unsound = \"all\"",
+        "unmaintained = \"all\"",
+        "yanked = \"deny\"",
+        "unknown-git = \"deny\"",
+    ] {
+        assert!(
+            policy.contains(key),
+            "deny.toml no longer sets `{key}`; the gate would let that class of problem through"
+        );
+    }
+}
+
 /// The workflow and the packaging script hold the name of the zip with the same spelling.
 ///
 /// If they disagree, the workflow looks for "the zip that should have been made" and fails — or,

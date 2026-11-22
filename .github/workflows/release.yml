@@ -29,6 +29,12 @@ jobs:
       - name: Build
         run: cargo build --verbose --release
 
+      # The packaging script runs the supply-chain gate (`cargo deny check`, #3203) before it
+      # assembles anything, so the tool has to be there. The version is pinned so that a new
+      # cargo-deny release cannot change what the gate accepts in the middle of a release.
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version 0.22.0
+
       # Assemble the zip, then list its contents and check them (#1513). The list of contents
       # is packaging/contents.txt, and if developer documentation or agent settings are mixed
       # in, this step fails.

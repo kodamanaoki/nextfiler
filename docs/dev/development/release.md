@@ -47,6 +47,17 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 Before releasing, run the four CI steps ([Developer Guide 3. CI workflow](guide.md#3-ci-workflow)) locally on an up-to-date `main` and confirm that they all pass. There is no CI workflow on GitHub to check (#2992).
 
+Also run the supply-chain gate that the packaging script runs (#3203):
+
+```powershell
+cargo deny check advisories bans sources
+```
+
+Running it here finds a new RustSec advisory before the version PR, not after the tag has been
+pushed. A failure is either fixed (usually a `cargo update -p <crate>` in its own Issue) or
+accepted in `deny.toml` with a reason — see [Supply-Chain Audit](supply_chain.md). The tool is
+installed with `cargo install --locked cargo-deny`.
+
 ### Step 2: Update the version in `Cargo.toml`
 
 Create a PR against the `main` branch and update the version in `Cargo.toml`.
@@ -106,7 +117,10 @@ Run cargo build --release on a windows-latest runner
 Produce target/release/nextfiler.exe and gen_third_party_licenses.exe
 (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
     ↓
+Install cargo-deny (pinned version)
+    ↓
 packaging/package_release.ps1
+  ├ Run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
   ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
@@ -243,7 +257,9 @@ As with a normal release, GitHub Actions starts automatically, and the zip and `
 
 If the automatic build fails because of GitHub Actions usage limits or the like, release from your local machine with the following steps.
 
-> **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete.
+> **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete, and
+> `cargo-deny` is installed (`cargo install --locked cargo-deny`) — the packaging script refuses
+> to run without it.
 
 ### Step 1: Run the release build and packaging locally
 
@@ -299,6 +315,7 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 
 ```
 [ ] The four CI steps pass locally on the main commit that is tagged
+[ ] cargo deny check advisories bans sources passes (or every failure is accepted in deny.toml with a reason)
 [ ] The version in Cargo.toml has been updated correctly
 [ ] Cargo.lock has been updated to match the change to Cargo.toml
 [ ] The CHANGELOG describes the changes in this release

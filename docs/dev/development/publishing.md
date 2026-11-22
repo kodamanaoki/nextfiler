@@ -16,6 +16,7 @@ when you add a dependency or cut a release.
 | License | `Cargo.toml` / `LICENSE` / `README.md` are consistent | `tests/publishing_test.rs` |
 | Bundled files | The notices for dependencies with their own terms are in [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) | ✕ (check by hand when you add a dependency) |
 | Bundled files | The copyright notice of each crate goes into the release zip | `tests/third_party_licenses_test.rs` |
+| Dependencies | No known vulnerability, unsound or unmaintained crate, yanked crate or non-crates.io source ships unless `deny.toml` accepts it with a reason ([Supply-Chain Audit](supply_chain.md)) | `cargo deny check` in `packaging/package_release.ps1` |
 | Distribution | Developer documents are not mixed into the zip | `tests/release_package_test.rs` and the listing at packaging time |
 | Settings file | A `config.toml` with real data is not tracked (already in `.gitignore`) | ✕ |
 
@@ -89,6 +90,8 @@ cargo metadata --format-version 1
 - **Check that the `license` field and the bundled files do not disagree.** `unrar_sys` declares `MIT OR Apache-2.0`,
   but the UnRAR source in `vendor/` carries its own terms.
   **The check above does not catch this disagreement** (it looks only at the declaration). Look at the bundled files by eye.
+- **A `-sys` crate that vendors C/C++ code** is not covered by RustSec. Read the upstream version
+  of the vendored tree and add it to the table in [Supply-Chain Audit §2](supply_chain.md#vendored-cc-code).
 - When more items need a notice, add them to [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md).
   The same test also reconciles the declared number of crates, so if you do not recount, it goes red.
 - **Do not add the copyright notice of each crate by hand.** At every release,
