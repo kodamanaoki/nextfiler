@@ -31,6 +31,7 @@
 
 use crate::domain::archive_provider::{ArchiveAddSource, ArchiveAddition, ArchiveEditPlan};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::spells_dot_segments;
 use crate::infrastructure::code_page::CP_UTF8;
 use crate::infrastructure::dos_time::system_time_to_dos_local;
 use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, SourceFailure};
@@ -314,6 +315,8 @@ impl<'a> Src<'a> {
         let cd_start = archive.central_directory_start();
 
         let mut entries = Vec::with_capacity(archive.len());
+        // Normalized path → whether its first entry spells `.` segments (#3193).
+        let mut dotted_by_path: HashMap<String, bool> = HashMap::with_capacity(archive.len());
         for i in 0..archive.len() {
             let (name_raw, utf8_flag, header_start, central_start) = {
                 let f = archive
@@ -361,9 +364,22 @@ impl<'a> Src<'a> {
 
             let decoded = zip_utils::decode_entry_name(&name_raw, utf8_flag, code_page);
             let is_dir = zip_utils::is_dir_entry_name(&decoded);
+            // `.` segments are dropped the same way the browsing side drops them (#3193), so a
+            // `./hello.txt` written by Windows' `tar.exe -a` is found as the `hello.txt` the
+            // listing shows. A bare `./` becomes the empty path (the root itself), which no plan
+            // can name, so it is only ever copied verbatim.
             let path = zip_utils::normalize_path(&decoded)
                 .trim_matches('/')
                 .to_string();
+            if let Some(dotted) = dotted_by_path.insert(path.clone(), spells_dot_segments(&decoded))
+                && (dotted || spells_dot_segments(&decoded))
+            {
+                // Two entries that differ only in `.` segments (`./a.txt` and `a.txt`) would both
+                // be the target of every edit of that path, and a rename would write two entries
+                // of the same name. Refuse it like the raw duplicates above (#3193); browsing
+                // still works, the plain spelling winning there.
+                return Err(corrupt("entries that differ only in `.` segments"));
+            }
             let dos = (u16_at(&central, 14), u16_at(&central, 12));
 
             entries.push(SrcEntry {

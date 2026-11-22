@@ -1211,3 +1211,78 @@ fn a_file_cannot_replace_a_folder_and_a_folder_cannot_land_on_a_file() {
     p.additions.push(empty_file("f"));
     apply(&path, CP_UTF8, &p, None).unwrap();
 }
+
+// ── `.` segments (#3193) ────────────────────────────────────────────────────
+
+/// The names Windows' `tar.exe -a -cf x.zip .` (bsdtar 3.8.9) writes, in its order.
+const TAR_DOT_ENTRIES: &[(&[u8], &[u8])] = &[
+    (b"./", b""),
+    (b"./folder/", b""),
+    (b"./hello.txt", b"hello"),
+    (b"./folder/inner.txt", b"inner"),
+];
+
+/// Renaming and deleting an entry of a `./`-prefixed zip finds it by the plain path the listing
+/// shows. Fails with `PathNotFound` if the editor keeps the `.` segments in its index.
+#[test]
+fn dot_prefixed_zip_rename_and_delete_find_the_entry() {
+    let dir = tmp();
+    let path = dir.path().join("dot.zip");
+    make_zip_with_raw_entry_names(&path, TAR_DOT_ENTRIES);
+
+    let mut p = plan();
+    p.renames.push(("folder".into(), "renamed".into()));
+    p.deletions.push("hello.txt".into());
+    apply(&path, CP_UTF8, &p, None).unwrap();
+
+    // The untouched `./` is carried over verbatim; the renamed entries get their new plain names.
+    assert_eq!(
+        names_sorted(&path),
+        vec!["./", "renamed/", "renamed/inner.txt"]
+    );
+    let provider = ZipArchiveProvider::default();
+    let root = provider.list_directory(&path, Path::new(""), None).unwrap();
+    assert_eq!(
+        root.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["renamed"]
+    );
+    assert_eq!(
+        provider
+            .read_entry(&path, Path::new("renamed/inner.txt"), None)
+            .unwrap(),
+        b"inner"
+    );
+
+    // The index the editor checks against holds the plain paths too.
+    let index = read_index(&path, CP_UTF8).unwrap();
+    let mut paths: Vec<&str> = index.iter().map(|e| e.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["", "renamed", "renamed/inner.txt"]);
+}
+
+/// A zip that stores both `./a.txt` and `a.txt` is refused for editing before anything is written:
+/// every edit of `a.txt` would hit both, and a rename would write two entries of the same name.
+/// Fails if the collision is let through (the rename then succeeds).
+#[test]
+fn entries_differing_only_in_dot_segments_are_refused_for_editing() {
+    let dir = tmp();
+    let path = dir.path().join("both.zip");
+    make_zip_with_raw_entry_names(&path, &[(b"./a.txt", b"dotted"), (b"a.txt", b"plain")]);
+    let before = std::fs::read(&path).unwrap();
+
+    let corrupt_key = |err: AppError| match err {
+        AppError::ArchiveError(ErrorDetail::Localized { key, .. }) => key,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    let mut p = plan();
+    p.renames.push(("a.txt".into(), "b.txt".into()));
+    assert_eq!(
+        corrupt_key(apply(&path, CP_UTF8, &p, None).unwrap_err()),
+        "error-detail-archive-write-corrupt"
+    );
+    assert_eq!(
+        corrupt_key(read_index(&path, CP_UTF8).unwrap_err()),
+        "error-detail-archive-write-corrupt"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
