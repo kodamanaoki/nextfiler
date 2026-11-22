@@ -829,6 +829,12 @@ impl RarArchiveProvider {
             };
             if replace {
                 picks.insert(name, (raw_name, dotted));
+                // Once every name has a plain pick nothing later can change the answer, so stop:
+                // a broken header further on must not fail a read that has its entry (PR #3195
+                // P3).
+                if picks.len() == names.len() && picks.values().all(|(_, dotted)| !dotted) {
+                    break;
+                }
             }
         }
         drop(unrar);
@@ -2574,6 +2580,49 @@ mod tests {
         // The batch read finds a dot-only entry through its second pass.
         let (got, _) = read_batch(&provider, &archive_path, &["hello.txt"], 1024, None);
         assert_eq!(got[0].as_ref().unwrap(), b"Hello World");
+    }
+
+    /// Deciding the spelling stops as soon as every requested name has a plain pick, so a broken
+    /// header further on does not fail a read whose entry was found (PR #3195 P3). Fails if
+    /// `resolve_spellings` walks to the end.
+    #[test]
+    fn resolving_the_spelling_stops_before_a_later_broken_header() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        push_rar4_file(&mut bytes, "./report.txt", b"dotted!", false);
+        push_rar4_file(&mut bytes, "report.txt", b"plain", false);
+        let broken = bytes.len();
+        push_rar4_file(&mut bytes, "later.txt", b"later", false);
+        bytes[broken] ^= 0xFF; // break the header CRC of `later.txt`
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("broken_tail.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+        let provider = RarArchiveProvider::default();
+
+        // Premise: a walk to the end fails on the broken header.
+        let listing = provider.list_entries(&archive_path, None);
+        assert!(
+            listing.is_err(),
+            "premise: the broken header should fail a full walk: {listing:?}"
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("report.txt"), None)
+                .expect("read_entry"),
+            b"plain"
+        );
+        let (got, _) = read_batch(&provider, &archive_path, &["report.txt"], 1024, None);
+        assert_eq!(got[0].as_ref().unwrap(), b"plain");
     }
 
     /// A dot spelling that is the only match and is over the limit is answered from its header,
