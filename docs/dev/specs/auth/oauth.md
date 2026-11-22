@@ -239,8 +239,24 @@ If the response has no `expires_in`, 3600 seconds is assumed (the authorization 
 
 > **pCloud does not refresh.** The token flow has no refresh token (`AuthToken.refresh_token = None`)
 > and the response has no expiry either, so the expiry at save time is a **provisional 1 year**
-> (`PCLOUD_TOKEN_LIFETIME`). The actual expiry is decided by the server, and an expired token
-> becomes 2094 → `AppError::Unauthorized`, which prompts the user to sign in again.
+> (`PCLOUD_TOKEN_LIFETIME`). The actual expiry is decided by the server. Nothing can renew the
+> token, so the session ends in one of two ways, and either way the user signs in again:
+>
+> - **The provisional expiry passes.** The 10-minute refresh margin does not apply to it:
+>   `get_access_token` hands it out until it actually expires, then drops it from memory and
+>   announces the lost session once through the session-lost listener (#3162); the background
+>   refresh keeps it until then too, then drops it and reports `error-detail-no-refresh-token`
+>   once (#3142). Whichever route drops it first is the only one that reports it. The stored token
+>   is left in place, and the restore at the next startup clears it (expired, no refresh token).
+>   See [overview.md §3](overview.md#3-authservice-token-acquisition-flow),
+>   [§4](overview.md#4-background-refresh-try_background_refresh) and
+>   [§5](overview.md#5-session-restore-at-startup-try_restore_session).
+> - **The server refuses it first** — `result: 2094` (invalid), `1000` (log in required), `2095`
+>   (the app's access revoked; measured 2026-11-22, not 2094) or a 401, all
+>   `AppError::Unauthorized`. The file system reports the token it sent to
+>   `AuthService::reject_unrenewable`, which drops it, clears the stored token while the storage
+>   still holds it, and announces the lost session once (#3187; see
+>   [overview.md §4](overview.md#4-background-refresh-try_background_refresh)).
 
 ---
 
