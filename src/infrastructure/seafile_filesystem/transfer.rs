@@ -215,13 +215,12 @@ impl SeafileWriter {
                 ChunkStream {
                     rx,
                     finished: stream_finished,
-                    clock: stream_clock.clone(),
+                    clock: stream_clock,
                 },
                 size_hint,
                 parent_dir,
                 file_name,
                 context,
-                stream_clock,
                 idle,
             ));
             let _ = done_tx.send(outcome);
@@ -283,9 +282,10 @@ async fn upload(
     parent_dir: String,
     file_name: String,
     context: String,
-    clock: ProgressClock,
     idle: Duration,
 ) -> io::Result<()> {
+    // The stall watch reads the clock the body stream touches.
+    let clock = stream.clock.clone();
     let body = reqwest::Body::wrap_stream(stream);
     let part = match size_hint {
         Some(len) => reqwest::multipart::Part::stream_with_length(body, len),
