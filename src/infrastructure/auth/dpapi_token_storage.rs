@@ -39,7 +39,8 @@ pub struct DpapiTokenStorage {
 /// review, #3187).
 ///
 /// The file is shared by every NextFiler instance (`%APPDATA%\nextfiler`). A refused refresh
-/// clears it only while it still holds the refused token ([`TokenStorage::clear_if`]); without a lock shared with every write, another
+/// clears it only while it still holds the refused token
+/// ([`TokenStorage::clear_if`]); without a lock shared with every write, another
 /// instance could store the token its own refresh just brought back between that check and the
 /// clear, and the clear would delete a working sign-in (with Box's single-use refresh tokens, that
 /// other refresh is what gets this one refused).

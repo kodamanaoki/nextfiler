@@ -169,8 +169,9 @@ impl AuthService {
     }
 
     /// Registers what to tell when an **on-demand** refresh ([`get_access_token`] or
-    /// [`force_refresh`]) fails and drops the session (#3151). Only the first registration
-    /// counts.
+    /// [`force_refresh`]) fails and drops the session (#3151), or when a file system reports a
+    /// server refusal of a token that cannot be renewed ([`reject_unrenewable`], #3187). Only the
+    /// first registration counts.
     ///
     /// The background refresh is left out on purpose: its caller already reports its own failure
     /// (`AppMessage::TokenRefreshFailed`), and telling this listener too would announce the same
@@ -179,13 +180,15 @@ impl AuthService {
     ///
     /// [`get_access_token`]: Self::get_access_token
     /// [`force_refresh`]: Self::force_refresh
+    /// [`reject_unrenewable`]: Self::reject_unrenewable
     pub fn set_session_lost_listener(&self, listener: SessionLostListener) {
         if self.session_lost_listener.set(listener).is_err() {
             log::warn!("A session-lost listener is already registered; the new one is ignored");
         }
     }
 
-    /// Tells the listener that an on-demand refresh dropped the session. Called **after** the
+    /// Tells the listener that an on-demand refresh, or a server refusal of a token that cannot be
+    /// renewed ([`reject_unrenewable`](Self::reject_unrenewable), #3187), dropped the session. Called **after** the
     /// token lock is released: the listener may read this service (`is_authenticated`).
     fn notify_session_lost(&self, cause: &AppError) {
         if let Some(listener) = self.session_lost_listener.get() {
@@ -393,6 +396,12 @@ impl AuthService {
     /// [`storage_writes`](Self::storage_writes) like every other change of them, and the loss is
     /// announced once, after both locks are released: an operation that hits the refusal after
     /// another one dropped the token finds it gone and announces nothing.
+    ///
+    /// Unlike [`serve_without_refresh_token`](Self::serve_without_refresh_token), which writes no
+    /// storage and so stays off `storage_writes`, this one waits for it and for the storage's own
+    /// lock: clearing the dead token cannot be done without them. The wait is on the file
+    /// operation that was refused — already failing — and lasts only while another instance holds
+    /// the storage, as the clear of a refused refresh ([`drop_refused`](Self::drop_refused)) does.
     pub fn reject_unrenewable(&self, access_token: &str) -> bool {
         let writes = self.lock_storage_writes();
         {
