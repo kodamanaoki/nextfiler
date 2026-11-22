@@ -243,8 +243,10 @@ removed: a refresh updates memory before its save, and after a `Declined` refres
 while the file keeps the sign-in), written without the lock, for every service. A stored token of
 a session begun after the sign-out (a later sign-in or its refresh, noted before each save) is
 left out of it, and nothing is recorded when the clears given up on have finished by the time the
-file is read (it then holds what came after them, perhaps another instance's sign-in; while a
-clear is still waiting for the lock, no other instance can save either) — and the restore at the next startup leaves a stored token named there
+file is read (it then holds what came after them, perhaps another instance's sign-in). A clear
+marks itself finished inside the lock, right after deleting the file
+(`TokenStorage::clear_and_then`), so while it is still unfinished no other instance can have
+saved since — and the restore at the next startup leaves a stored token named there
 out and clears it without waiting (`TokenStorage::is_signed_out`). A token another instance
 stored since (its refresh, or a new sign-in) carries another access token, so it is restored, and
 the stale record is dropped. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,

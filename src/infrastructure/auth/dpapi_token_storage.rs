@@ -292,6 +292,13 @@ impl TokenStorage for DpapiTokenStorage {
         Ok(holds)
     }
 
+    fn clear_and_then(&self, then: &dyn Fn()) -> Result<(), AppError> {
+        let _lock = StorageLock::acquire(&self.lock_name);
+        self.store.delete()?;
+        then();
+        Ok(())
+    }
+
     fn mark_signed_out(&self, access_tokens: &[String]) -> Result<(), AppError> {
         self.signed_out.mark(access_tokens)
     }
@@ -308,6 +315,37 @@ impl TokenStorage for DpapiTokenStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `then` runs after the delete and while the lock is still held (#3181 review): another
+    /// instance's save cannot land between them.
+    #[test]
+    fn clear_and_then_runs_then_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = lock_name(&format!("test-clear-and-then-{}", std::process::id()));
+        let storage = DpapiTokenStorage {
+            store: DpapiCredentialStore::with_path(dir.path().join("t.dat")),
+            lock_name: name.clone(),
+            signed_out: SignOutMarker::unused(),
+        };
+        storage.save(&sample_token()).unwrap();
+
+        let seen = std::sync::Mutex::new(None);
+        storage
+            .clear_and_then(&|| {
+                let file_gone = storage.load().unwrap().is_none();
+                // Another thread stands in for another instance: the kernel mutex is recursive
+                // per thread, so this thread would take it.
+                let name = name.clone();
+                let locked = std::thread::spawn(move || StorageLock::try_acquire(&name).is_none())
+                    .join()
+                    .unwrap();
+                *seen.lock().unwrap() = Some((file_gone, locked));
+            })
+            .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some((true, true)));
+        assert!(StorageLock::try_acquire(&name).is_some());
+    }
 
     /// The record names one access token: the one marked, not one stored after it (#3181
     /// review) — another instance's refresh or new sign-in is restored at the next startup.

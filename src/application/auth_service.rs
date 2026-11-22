@@ -118,11 +118,7 @@ impl PendingClear {
 
 impl Drop for PendingClear {
     fn drop(&mut self) {
-        self.svc
-            .lock_pending_clears()
-            .running
-            .retain(|(id, _)| *id != self.id);
-        self.svc.pending_clears.1.notify_all();
+        self.svc.unlist_clear(self.id);
     }
 }
 
@@ -448,16 +444,17 @@ impl AuthService {
             guard.take()
         };
         // Listed before the thread starts, so the exit cannot miss a clear that has not begun;
-        // unlisted when the closure is dropped — at its end, or here if it never starts.
+        // unlisted by the clear inside the storage's lock, else when the closure is dropped — at
+        // its end, or here if it never starts.
         let pending = PendingClear::list(Arc::clone(self), dropped.map(|t| t.access_token));
         match std::thread::Builder::new()
             .name("token-storage-clear".to_string())
-            .spawn(move || pending.svc.clear_signed_out_storage())
+            .spawn(move || pending.svc.clear_signed_out_storage(Some(pending.id)))
         {
             Ok(worker) => Ok(Some(worker)),
             Err(e) => {
                 log::error!("Could not start the token storage clear ({e}); clearing it here");
-                self.clear_signed_out_storage();
+                self.clear_signed_out_storage(None);
                 Ok(None)
             }
         }
@@ -472,7 +469,12 @@ impl AuthService {
     /// the storage already holds the new sign-in, and clearing it would lose that on disk. A
     /// refresh cannot bring the memory back: it replaces only the token it refreshed
     /// ([`replace_if_current`](Self::replace_if_current)), which is gone.
-    fn clear_signed_out_storage(&self) {
+    ///
+    /// `listed` is the clear's id in [`pending_clears`](Self::pending_clears): the clear unlists
+    /// itself inside the storage's lock, right after deleting the file
+    /// ([`TokenStorage::clear_and_then`], #3181 review), so a token another instance stores
+    /// after it never finds it still listed at the exit.
+    fn clear_signed_out_storage(&self, listed: Option<u64>) {
         let service = self.config_snapshot().service_type;
         let _writes = self.lock_storage_writes();
         let signed_in_again = self
@@ -487,9 +489,23 @@ impl AuthService {
             );
             return;
         }
-        if let Err(e) = self.storage.clear() {
+        let unlist = || {
+            if let Some(id) = listed {
+                self.unlist_clear(id);
+            }
+        };
+        if let Err(e) = self.storage.clear_and_then(&unlist) {
             log::error!("{service:?} sign-out could not clear the stored token: {e}");
         }
+    }
+
+    /// Takes the clear `id` off [`pending_clears`](Self::pending_clears) and wakes the exit's
+    /// wait. Its [`PendingClear`] does the same when dropped; the second time finds nothing.
+    fn unlist_clear(&self, id: u64) {
+        self.lock_pending_clears()
+            .running
+            .retain(|(running, _)| *running != id);
+        self.pending_clears.1.notify_all();
     }
 
     /// Waits until every sign-out clear started by [`logout`](Self::logout) has finished, or
@@ -536,10 +552,11 @@ impl AuthService {
     /// `unfinished` are the clears listed at the deadline. Nothing is recorded if every one of
     /// them has finished by the time the storage is read (#3181 review): the file then holds what
     /// came after the clears — possibly another instance's new sign-in — not the signed-out
-    /// session. While a clear is still listed it has not passed the storage's lock, which every
-    /// save takes too, so the file still holds what that clear will remove; a session of this
-    /// process stored meanwhile is left out by [`begun_since_sign_out`](Self::begun_since_sign_out).
-    /// What remains is the instant between a clear releasing the lock and unlisting itself.
+    /// session. A clear unlists itself inside the storage's lock, which every save takes too
+    /// ([`TokenStorage::clear_and_then`]), so while it is still listed no other instance has
+    /// written the file since its last write, and the file still holds what that clear will
+    /// remove; a session of this process stored meanwhile is left out by
+    /// [`begun_since_sign_out`](Self::begun_since_sign_out).
     fn record_unfinished_sign_outs(&self, unfinished: Vec<(u64, Option<String>)>) {
         let service = self.config_snapshot().service_type;
         let mut access_tokens: Vec<String> = unfinished
@@ -3774,6 +3791,88 @@ mod restore_tests {
         drop(listed);
 
         assert_eq!(*storage.signed_out.lock().unwrap(), ["at-1".to_string()]);
+    }
+
+    /// A storage standing in for the shared file at the end of a sign-out's clear: right after
+    /// the delete (and after `then`, when cleared through
+    /// [`clear_and_then`](TokenStorage::clear_and_then)) another instance stores its new
+    /// sign-in, and the clear's worker is then held before it returns — the scheduling gap
+    /// between the storage's lock being released and the worker's own end.
+    struct OvertakenClearStorage {
+        stored: Mutex<Option<AuthToken>>,
+        overtaken: std::sync::mpsc::SyncSender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        signed_out: Mutex<Vec<String>>,
+    }
+
+    impl OvertakenClearStorage {
+        fn after_the_delete(&self) {
+            *self.stored.lock().unwrap() = Some(token("other-instance-at", Some("rt"), 3600));
+            self.overtaken.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+    }
+
+    impl TokenStorage for OvertakenClearStorage {
+        fn save(&self, token: &AuthToken) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = Some(token.clone());
+            Ok(())
+        }
+
+        fn load(&self) -> Result<Option<AuthToken>, AppError> {
+            Ok(self.stored.lock().unwrap().clone())
+        }
+
+        fn clear(&self) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = None;
+            self.after_the_delete();
+            Ok(())
+        }
+
+        fn clear_and_then(&self, then: &dyn Fn()) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = None;
+            then();
+            self.after_the_delete();
+            Ok(())
+        }
+
+        fn mark_signed_out(&self, access_tokens: &[String]) -> Result<(), AppError> {
+            *self.signed_out.lock().unwrap() = access_tokens.to_vec();
+            Ok(())
+        }
+    }
+
+    /// **A token another instance stores right after the clear is not recorded, even while the
+    /// clear's worker has not returned** (#3181 review): the clear unlists itself under the
+    /// storage's lock, so once that lock is released for the other instance's save the exit no
+    /// longer finds it listed.
+    #[test]
+    fn exit_does_not_record_a_token_stored_as_the_clear_releases_the_storage() {
+        let (overtaken_tx, overtaken_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage = Arc::new(OvertakenClearStorage {
+            stored: Mutex::new(None),
+            overtaken: overtaken_tx,
+            release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
+        });
+        let svc = signed_in_service(Arc::clone(&storage) as Arc<dyn TokenStorage>);
+
+        let clear = svc.logout().unwrap().unwrap();
+        // The listing the exit took at its deadline, before the clear ran.
+        let id = svc.lock_pending_clears().next - 1;
+        overtaken_rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the clear never ran");
+
+        svc.record_unfinished_sign_outs(vec![(id, Some("token".to_string()))]);
+        release_tx.send(()).unwrap();
+        clear.join().unwrap();
+
+        assert!(
+            storage.signed_out.lock().unwrap().is_empty(),
+            "another instance's sign-in was recorded as signed out"
+        );
     }
 
     /// **Nothing is recorded once the clears given up on have finished** (#3181 review): the file

@@ -567,6 +567,20 @@ pub trait TokenStorage: Send + Sync {
         Ok(holds)
     }
 
+    /// Clears the storage and runs `then` **before anything else can write it** (#3181 review):
+    /// a storage shared across processes runs `then` under the lock every save takes, so no
+    /// other instance's save lands between the clear and `then`. For the sign-out's clear, which
+    /// marks itself done in `then`: the exit reads the storage and then asks whether the clear
+    /// is done, and a token another instance stored after the clear must find it done.
+    ///
+    /// `then` runs only when the clear succeeded. The default clears and then runs it: a storage
+    /// that lives only in this process has no other writer.
+    fn clear_and_then(&self, then: &dyn Fn()) -> Result<(), AppError> {
+        self.clear()?;
+        then();
+        Ok(())
+    }
+
     /// Records, **without waiting** for another instance that holds the storage, that the tokens
     /// whose access tokens are `access_tokens` were signed out but not yet cleared (#3181
     /// review), replacing any earlier record. For the exit, when sign-out clears are still
