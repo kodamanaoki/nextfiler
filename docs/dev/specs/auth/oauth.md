@@ -247,7 +247,8 @@ If the response has no `expires_in`, 3600 seconds is assumed (the authorization 
 >   announces the lost session once through the session-lost listener (#3162); the background
 >   refresh keeps it until then too, then drops it and reports `error-detail-no-refresh-token`
 >   once (#3142). Whichever route drops it first is the only one that reports it. The stored token
->   is left in place, and the restore at the next startup clears it (expired, no refresh token).
+>   is left in place, and the restore at a later startup clears it (expired, no refresh token; the
+>   next startup, unless another instance holds the storage then).
 >   See [overview.md §3](overview.md#3-authservice-token-acquisition-flow),
 >   [§4](overview.md#4-background-refresh-try_background_refresh) and
 >   [§5](overview.md#5-session-restore-at-startup-try_restore_session).

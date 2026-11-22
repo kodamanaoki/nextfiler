@@ -117,7 +117,7 @@ register their own app as with Box. So we use the **token (implicit) flow, which
   - **At the provisional expiry.** The 10-minute refresh margin does not apply: `get_access_token` hands the token out until it actually
     expires, then drops it from memory and announces the lost session once (#3162); the background refresh keeps it until then too, then
     drops it and reports `error-detail-no-refresh-token` once (#3142). Only the route that drops it first reports it. The stored token is
-    kept, and the restore at the next startup clears it ([overview.md §5](../auth/overview.md#5-session-restore-at-startup-try_restore_session)).
+    kept, and the restore at a later startup clears it (the next one, unless another instance holds the storage then) ([overview.md §5](../auth/overview.md#5-session-restore-at-startup-try_restore_session)).
   - **When the server refuses it first** (2094 / 1000 / 2095 or a 401 → `AppError::Unauthorized`, §5). The provider reports the token it sent
     to `AuthService::reject_unrenewable`, which drops it, clears the stored token while the storage still holds it, and announces the lost
     session once (#3187; [overview.md §4](../auth/overview.md#4-background-refresh-try_background_refresh)). A token whose app access was
@@ -148,7 +148,7 @@ the small PUT of an upload all go through the same rule:
 | --- | --- |
 | `CloudHttp.base_url` is non-empty | Pinned to that host (resolution is skipped; a test seam) |
 | The host of that token is already resolved | Send **only there**. 2094 / 1000 / 2095 is `Unauthorized` (no retry) |
-| Not resolved | Try the candidates in order with **the actual request itself**. On 2094 / 1000, move to the next candidate. 2095 (revoked) is `Unauthorized` at once, whichever host answers it: trying the next host would let that host's network error replace the refusal. The candidate that returned anything else (success or another error) is **cached per token** and its result is returned |
+| Not resolved | Try the candidates in order with **the actual request itself**. On 2094 / 1000, move to the next candidate. 2095 (revoked) is `Unauthorized` at once, whichever host answers it: trying the next host would let that host's network error replace the refusal. The result of the candidate that returned anything else is returned, and that host is **cached per token only on success** (a failure response is not cached, so it cannot pin the token to a wrong region) |
 | Every candidate is 2094 / 1000 | `Unauthorized` |
 
 A wrong region is rejected at the authentication stage and has no side effects (measured), so this retry is safe even for creating operations such as `createfolder`.
@@ -177,8 +177,8 @@ pCloud returns **HTTP 200** even for failures. The judgment is made from the bod
 
 - The string carried by `AlreadyExists` is replaced, in the creating operations `create_dir` / `create_file` and in `rename` / `move_one` / `copy_one`, with the
   conflicting **name** (the same mapping as Box's `item_name_in_use` → `AlreadyExists(name)` and Dropbox's `path/conflict`).
-- An `Unauthorized` that leaves the region resolution (§4) is the server's refusal of the token, so the provider reports that token to
-  `AuthService::reject_unrenewable` (§3.3, #3187).
+- An `Unauthorized` that leaves the region resolution (§4) or the body of a streaming upload (§7.3) is the server's refusal of the token, so
+  the provider reports that token to `AuthService::reject_unrenewable` (§3.3, #3187).
 - Failures of HTTP itself: 401 is `Unauthorized`, and any other non-200 and a dropped connection are `PCloudError("<method>: HTTP … ")`.
 - The display key of `AppError::PCloudError` is `error-pcloud` (argument `message`).
 
