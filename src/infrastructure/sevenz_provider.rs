@@ -247,7 +247,6 @@ impl ArchiveProvider for SevenZArchiveProvider {
         let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
         let target_dir = normalize_path(&internal_path.to_string_lossy());
-        let target_dir = target_dir.trim_end_matches('/').to_string();
         let target_prefix = if target_dir.is_empty() {
             String::new()
         } else {
@@ -260,7 +259,6 @@ impl ArchiveProvider for SevenZArchiveProvider {
             .iter()
             .filter_map(|e| {
                 let path = normalize_path(e.name());
-                let path = path.trim_end_matches('/').to_string();
                 if path.is_empty() {
                     return None;
                 }
@@ -350,7 +348,6 @@ impl ArchiveProvider for SevenZArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy());
-        let path_str = path_str.trim_end_matches('/').to_string();
 
         // **The root answers "present" without opening the archive** (the same order as gz / xz /
         // zst / lz4 / cab / iso).
@@ -369,8 +366,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
 
         Ok(reader.archive().files.iter().any(|e| {
             let name = normalize_path(e.name());
-            let name_trimmed = name.trim_end_matches('/');
-            name_trimmed == path_str || name.starts_with(&dir_prefix)
+            name == path_str || name.starts_with(&dir_prefix)
         }))
     }
 
@@ -522,9 +518,11 @@ fn read_wanted_entries(
     // Normalized name -> file_index (the first one wins; the same rule as `find_original_name`).
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for (file_index, file) in archive.files.iter().enumerate() {
-        by_name
-            .entry(normalize_path(file.name()))
-            .or_insert(file_index);
+        let name = normalize_path(file.name());
+        // A bare `.` entry is the root, not an entry a request can name (#3078).
+        if !name.is_empty() {
+            by_name.entry(name).or_insert(file_index);
+        }
     }
 
     // block -> (file_index -> requested indices).
@@ -669,7 +667,8 @@ fn find_original_name<R: Read + Seek>(
         .archive()
         .files
         .iter()
-        .find(|e| normalize_path(e.name()) == path_str)
+        // A bare `.` entry normalizes to the root, which is never an entry to read (#3078).
+        .find(|e| !path_str.is_empty() && normalize_path(e.name()) == path_str)
         .map(|e| e.name().to_string())
         .ok_or_else(|| {
             AppError::ArchiveError(ErrorDetail::key_with(
@@ -1937,6 +1936,13 @@ mod tests {
             provider
                 .exists(&archive_path, Path::new("folder/inner.txt"), None)
                 .expect("exists")
+        );
+
+        // The bare `./` entry normalizes to the root, which is not a readable entry.
+        let root = provider.read_entry(&archive_path, Path::new(""), None);
+        assert!(
+            matches!(&root, Err(AppError::ArchiveError(m)) if m.to_string().contains(&ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
+            "reading the root should be not-found: {root:?}"
         );
     }
 }

@@ -801,7 +801,8 @@ impl RarArchiveProvider {
                 None => break,
                 Some(header) => {
                     let name = normalize_path(&header.entry().filename.to_string_lossy());
-                    if name == path_str {
+                    // A bare `./` header normalizes to the root, which is never an entry to read.
+                    if !name.is_empty() && name == path_str {
                         let unpacked_size = header.entry().unpacked_size;
                         if let Some(limit) = limit
                             && unpacked_size > limit
@@ -903,7 +904,13 @@ impl RarArchiveProvider {
                     }
                 };
                 let name = normalize_path(&header.entry().filename.to_string_lossy());
-                let Some(indices) = wanted.remove(&name) else {
+                // A bare `./` header is the root, not an entry a request can name.
+                let found = if name.is_empty() {
+                    None
+                } else {
+                    wanted.remove(&name)
+                };
+                let Some(indices) = found else {
                     match skip_entry(header) {
                         Ok(next) => cursor = next,
                         Err(e) => {
@@ -2361,6 +2368,8 @@ mod tests {
         let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
         main[..2].copy_from_slice(&crc.to_le_bytes());
         bytes.extend_from_slice(&main);
+        // A bare `.` directory, the way `tar -C dir .`-style writers record the root itself.
+        push_rar4_file(&mut bytes, ".", b"", true);
         push_rar4_file(&mut bytes, "./folder", b"", true);
         push_rar4_file(&mut bytes, "./hello.txt", b"Hello World", false);
         push_rar4_file(&mut bytes, "./folder/inner.txt", b"Inner", false);
@@ -2385,10 +2394,11 @@ mod tests {
             assert!(
                 raw_names
                     .iter()
-                    .all(|n| n.starts_with("./") || n.starts_with(".\\")),
+                    .all(|n| n == "." || n.starts_with("./") || n.starts_with(".\\")),
                 "premise: raw names lost the ./ spelling: {raw_names:?}"
             );
-            assert_eq!(raw_names.len(), 3, "{raw_names:?}");
+            assert_eq!(raw_names.len(), 4, "{raw_names:?}");
+            assert_eq!(raw_names[0], ".", "premise: the bare root entry survives");
         }
 
         let provider = RarArchiveProvider::default();
@@ -2438,6 +2448,13 @@ mod tests {
             provider
                 .exists(&archive_path, Path::new("folder/inner.txt"), None)
                 .expect("exists")
+        );
+
+        // The bare `./` entry normalizes to the root, which is not a readable entry.
+        let root = provider.read_entry(&archive_path, Path::new(""), None);
+        assert!(
+            matches!(&root, Err(AppError::ArchiveError(m)) if m.to_string().contains(&ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
+            "reading the root should be not-found: {root:?}"
         );
     }
 }
