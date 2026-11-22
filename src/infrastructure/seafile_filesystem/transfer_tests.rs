@@ -616,6 +616,45 @@ fn seafile_upload_fails_when_the_connection_stops_taking_the_body() {
     );
 }
 
+/// An answer whose body keeps arriving for longer than the idle limit is read to its end (PR#3196
+/// review): the answer is bounded per piece, not by the clock of the request's body. The trickled
+/// body is not a JSON array, so the upload fails as an invalid response — but not as a timeout.
+#[test]
+fn seafile_upload_reads_an_answer_that_keeps_arriving() {
+    let (_rt, url) = serve_blocking(Reply::Trickle {
+        len: 15,
+        every: Duration::from_millis(200),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    let err = result.expect_err("a body of `x`s is not the expected JSON array");
+    assert_ne!(
+        err.kind(),
+        io::ErrorKind::TimedOut,
+        "an answer that keeps arriving should not time out: {err}"
+    );
+}
+
+/// An answer whose body stops in the middle fails the upload as `TimedOut` by the idle limit.
+#[test]
+fn seafile_upload_fails_when_the_answer_stops() {
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 200 });
+    let (result, elapsed) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    let err = result.expect_err("an answer that stops should fail the upload");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got {err}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should end by the idle limit, took {elapsed:?}"
+    );
+}
+
 /// A consumer that pauses longer than the idle limit does not cut the download: the transfer
 /// client has no `read_timeout` (which counts the consumer's pause as silence).
 #[test]

@@ -303,37 +303,48 @@ async fn upload(
         .part("file", part);
 
     // No deadline derived from the length: the body is fed by the writer, so the time the request
-    // takes includes the source's (a copy from a slow cloud). The stall watch below is what ends
-    // a dead connection.
-    // The read of the answer's body is inside the watch too: `send()` completes at the headers,
-    // and a body that stops after them would otherwise wait out the rest of the overall cap.
-    let exchange = async {
-        let response = request
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| io::Error::other(format!("{context}: {e}")))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(to_io_error(status, &text, &context));
-        }
-        match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(serde_json::Value::Array(_)) => Ok(()),
-            _ => Err(ErrorDetail::with_diagnostic(
-                "error-detail-server-response-invalid",
-                format!("{context}: expected a JSON array"),
-            )
-            .into_io(io::ErrorKind::Other)),
-        }
-    };
-    match fail_on_stall(exchange, &clock, idle).await {
-        Ok(outcome) => outcome,
+    // takes includes the source's (a copy from a slow cloud). The stall watch is what ends a dead
+    // connection, up to the response headers.
+    let sent = fail_on_stall(request.multipart(form).send(), &clock, idle)
+        .await
         // The body was not pulled (or the answer did not come) for the idle limit.
-        Err(_) => {
-            Err(ErrorDetail::key("error-detail-server-timeout").into_io(io::ErrorKind::TimedOut))
+        .map_err(|_| server_timeout())?;
+    let response = sent.map_err(|e| io::Error::other(format!("{context}: {e}")))?;
+    let status = response.status();
+    // The answer's body is bounded per piece by `idle` from here on, not by the clock of the
+    // request's body: an answer that keeps arriving is read to its end, one that stops fails.
+    let text = read_answer(response, idle).await?;
+    if !status.is_success() {
+        return Err(to_io_error(status, &text, &context));
+    }
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Array(_)) => Ok(()),
+        _ => Err(ErrorDetail::with_diagnostic(
+            "error-detail-server-response-invalid",
+            format!("{context}: expected a JSON array"),
+        )
+        .into_io(io::ErrorKind::Other)),
+    }
+}
+
+/// Reads the answer's body as text, failing as [`server_timeout`] when no piece of it arrives for
+/// `idle` (PR#3196 review). A read error other than the timeout ends the text where it stopped,
+/// as `text().unwrap_or_default()` did: the status and the JSON check decide the outcome.
+async fn read_answer(mut response: reqwest::Response, idle: Duration) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, response.chunk()).await {
+            Ok(Ok(Some(piece))) => bytes.extend_from_slice(&piece),
+            Ok(Ok(None)) | Ok(Err(_)) => break,
+            Err(_) => return Err(server_timeout()),
         }
     }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// No progress for the idle limit (#3185).
+fn server_timeout() -> io::Error {
+    ErrorDetail::key("error-detail-server-timeout").into_io(io::ErrorKind::TimedOut)
 }
 
 impl Write for SeafileWriter {
