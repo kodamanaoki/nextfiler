@@ -1270,19 +1270,16 @@ fn entries_differing_only_in_dot_segments_are_refused_for_editing() {
     make_zip_with_raw_entry_names(&path, &[(b"./a.txt", b"dotted"), (b"a.txt", b"plain")]);
     let before = std::fs::read(&path).unwrap();
 
-    let corrupt_key = |err: AppError| match err {
-        AppError::ArchiveError(ErrorDetail::Localized { key, .. }) => key,
-        other => panic!("unexpected error: {other:?}"),
-    };
+    let expected = format!("{:?}", corrupt("entries that differ only in `.` segments"));
     let mut p = plan();
     p.renames.push(("a.txt".into(), "b.txt".into()));
     assert_eq!(
-        corrupt_key(apply(&path, CP_UTF8, &p, None).unwrap_err()),
-        "error-detail-archive-write-corrupt"
+        format!("{:?}", apply(&path, CP_UTF8, &p, None).unwrap_err()),
+        expected
     );
     assert_eq!(
-        corrupt_key(read_index(&path, CP_UTF8).unwrap_err()),
-        "error-detail-archive-write-corrupt"
+        format!("{:?}", read_index(&path, CP_UTF8).unwrap_err()),
+        expected
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
