@@ -273,7 +273,8 @@ impl ZipArchiveProvider {
         // The price is paid only by a request that matched a dot spelling: the scan then goes on
         // to the end looking for a plain one (a plain match still stops at once). A reader that
         // fails on that extra stretch does not take the found entry away — the dot spelling is
-        // read instead, as it would be if the plain one were absent.
+        // read instead, as it would be if the plain one were absent. A broken entry on it is
+        // skipped like anywhere else.
         let mut found_index: Option<usize> = None;
         let mut dotted_index: Option<usize> = None;
         for i in 0..archive.len() {
@@ -292,8 +293,17 @@ impl ZipArchiveProvider {
                         dotted_index.get_or_insert(i);
                     }
                 }
-                Err(_) if dotted_index.is_some() => break,
-                Err(_) => skip_or_io(&failure)?,
+                // A broken entry is skipped as in the listing, so the plain spelling the listing
+                // shows past it is still found (PR#3206 review P3); only a reader failure ends the
+                // scan, falling back to a dot spelling already found.
+                Err(_) => {
+                    if let Err(e) = skip_or_io(&failure) {
+                        if dotted_index.is_some() {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
 
@@ -1950,6 +1960,32 @@ mod tests {
         assert_eq!(root[0].size, b"plain".len() as u64);
         let flat = provider.list_entries(&zip_path, None).unwrap();
         assert_eq!(flat[0].size, b"plain".len() as u64, "plain first");
+
+        // A broken entry between the dot and the plain spelling is skipped, as the listing skips
+        // it, so the read still returns the plain one the listing shows (PR#3206 review P3).
+        // Fails if any `by_index_raw` error ends the scan at the dot spelling.
+        let broken = dir.path().join("broken.zip");
+        let mut bytes = build_legacy_zip(&[
+            (b"./a.txt", b"dotted"),
+            (b"b.txt", b"broken"),
+            (b"a.txt", b"plain"),
+        ]);
+        // The local header of `b.txt` follows the first block (30-byte header + name + data).
+        let second = 30 + b"./a.txt".len() + b"dotted".len();
+        assert_eq!(&bytes[second..second + 4], b"PK\x03\x04");
+        bytes[second..second + 4].copy_from_slice(b"XXXX");
+        std::fs::write(&broken, bytes).unwrap();
+        let root = provider
+            .list_directory(&broken, Path::new(""), None)
+            .unwrap();
+        assert_eq!(names(&root), ["a.txt"], "the broken entry is skipped");
+        assert_eq!(root[0].size, b"plain".len() as u64);
+        assert_eq!(
+            provider
+                .read_entry(&broken, Path::new("a.txt"), None)
+                .unwrap(),
+            b"plain"
+        );
 
         // With only the dot spelling, it is still found.
         let only = dir.path().join("only.zip");
