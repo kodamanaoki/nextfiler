@@ -743,14 +743,25 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
     /// Looks up the item_path (decoded) relative to the drive root from a driveItem id (#1301).
     /// The drive root itself is an empty string.
-    /// `token` is the search page's (see [`search_page_async`](Self::search_page_async)): its
-    /// 401 is the one the page's retry handles.
+    /// `token` is the search page's (see [`search_page_async`](Self::search_page_async)). Only a
+    /// provider whose synchronous wrapper retries a 401 (SharePoint) sends it: that retry hands
+    /// `force_refresh` the page's token, so this request must carry the same one (#3187 review).
+    /// The others (OneDrive) have no such retry and fetch a token per lookup, as before: one
+    /// refreshed after the page started — the token endpoint was unreachable then and answers
+    /// now — is used instead of letting the page's expire mid-search and fail the whole page.
     async fn item_path_by_id(
         &self,
         content_root: &str,
         id: &str,
         token: &str,
     ) -> Result<String, AppError> {
+        let fetched;
+        let token = if P::should_refresh_on_unauthorized() {
+            token
+        } else {
+            fetched = self.get_token()?;
+            fetched.as_str()
+        };
         let url = format!("{}/items/{}", content_root, id);
         let response = self
             .client
