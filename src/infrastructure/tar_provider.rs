@@ -1,5 +1,6 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io, io_or_recorded,
 };
@@ -19,24 +20,6 @@ type TarReader<'a> = Box<dyn Read + 'a>;
 
 #[derive(Default)]
 pub struct TarArchiveProvider;
-
-/// Aligns an entry name (or a requested internal path) to the form the tree is built from:
-/// `/`-separated, no trailing `/`, and **no `.` segments** (#3050).
-///
-/// `tar -cf x.tar -C dir .` (GNU tar and the bsdtar shipped with Windows) writes `./`,
-/// `./dir/`, `./one.txt`, …, and the tar crate hands the name over as it is. Unless the `.`
-/// segments are dropped here, every entry lands below a directory named `.`. A bare `./` becomes
-/// empty and is skipped as the root itself, the same as the extracting side, where
-/// `safe_out_path` skips `Component::CurDir`. Only `.` is dropped: `..`, dot-prefixed names such
-/// as `.hidden`, and empty segments (a leading `/`) are kept as they are.
-fn normalize_path(name: &str) -> String {
-    name.replace('\\', "/")
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| *s != ".")
-        .collect::<Vec<_>>()
-        .join("/")
-}
 
 fn ext_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?.to_lowercase();
@@ -754,34 +737,6 @@ mod tests {
             let archive_path = temp_dir.path().join(file_name);
             write(&archive_path, &raw_tar);
             assert_tar_container(&archive_path, &format!("./-prefixed {file_name}"));
-        }
-    }
-
-    /// `normalize_path` drops only the `.` segments (#3050): a bare `./` becomes the root, and
-    /// `..`, dot-prefixed names and the other spellings stay as they were.
-    #[test]
-    fn normalize_path_drops_only_dot_segments() {
-        for (raw, expected) in [
-            ("./", ""),
-            (".", ""),
-            ("././", ""),
-            ("./a.txt", "a.txt"),
-            ("././a/b/", "a/b"),
-            ("a/./b", "a/b"),
-            ("a/.", "a"),
-            (".\\a\\b", "a/b"),
-            // Kept as they were.
-            ("a\\b", "a/b"),
-            ("dir/", "dir"),
-            ("..", ".."),
-            ("../a", "../a"),
-            (".hidden", ".hidden"),
-            ("./.hidden/x", ".hidden/x"),
-            ("a..b/c", "a..b/c"),
-            ("/abs/x", "/abs/x"),
-            ("", ""),
-        ] {
-            assert_eq!(normalize_path(raw), expected, "normalize_path({raw:?})");
         }
     }
 

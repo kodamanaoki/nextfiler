@@ -1,6 +1,7 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
 // `unrar`'s `file_time` is an MS-DOS date/time bit string (u32). It is a local time with no
 // time zone information, so `dos_bits_to_system_time` interprets it as a local time (#1154).
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
@@ -169,10 +170,6 @@ type UnrarGuard = MutexGuard<'static, ()>;
 /// broken, so it continues.
 fn lock_unrar() -> UnrarGuard {
     UNRAR.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn normalize_path(name: &str) -> String {
-    name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
 // This provider's entry scan (`Archive::new` / `with_password`, opening directly from the path)
@@ -2327,6 +2324,120 @@ mod tests {
             matches!(&results[0], Err(AppError::ArchiveError(m)) if m.to_string().contains("archive is truncated")),
             "should say truncated, not not found: {:?}",
             results[0]
+        );
+    }
+
+    /// Appends one RAR4 stored (method 0x30) file header and its body to `out`. The header CRC is
+    /// the low 16 bits of the CRC32 over the header from offset 2.
+    fn push_rar4_file(out: &mut Vec<u8>, name: &str, body: &[u8], is_dir: bool) {
+        let flags: u16 = if is_dir { 0x80E0 } else { 0x8000 };
+        let mut header = vec![0u8, 0, 0x74];
+        header.extend_from_slice(&flags.to_le_bytes());
+        header.extend_from_slice(&((32 + name.len()) as u16).to_le_bytes());
+        header.extend_from_slice(&(body.len() as u32).to_le_bytes()); // pack size
+        header.extend_from_slice(&(body.len() as u32).to_le_bytes()); // unpacked size
+        header.push(2); // host OS: Win32
+        header.extend_from_slice(&crc32fast::hash(body).to_le_bytes());
+        header.extend_from_slice(&0x5A21_0000u32.to_le_bytes()); // MS-DOS date-time
+        header.push(if is_dir { 20 } else { 29 }); // unpack version
+        header.push(0x30); // method: stored
+        header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        header.extend_from_slice(&(if is_dir { 0x10u32 } else { 0x20 }).to_le_bytes());
+        header.extend_from_slice(name.as_bytes());
+        let crc = (crc32fast::hash(&header[2..]) & 0xFFFF) as u16;
+        header[..2].copy_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(body);
+    }
+
+    /// Entries written with a `./` prefix show the same tree as the plain spelling (#3078).
+    /// Fails if the `.` segments are not dropped (everything lands below a `.` directory).
+    #[test]
+    fn dot_prefixed_entries_expose_the_same_tree() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        // main header: CRC / 0x73 / flags 0 / size 13 / 6 reserved bytes
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        push_rar4_file(&mut bytes, "./folder", b"", true);
+        push_rar4_file(&mut bytes, "./hello.txt", b"Hello World", false);
+        push_rar4_file(&mut bytes, "./folder/inner.txt", b"Inner", false);
+        // ENDARC: CRC / 0x7b / flags 0x4000 / size 7
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("dot.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+
+        // Premise: unrar hands the `.` prefix over (the separator may come back as `\` on Windows).
+        {
+            let _guard = lock_unrar();
+            let raw_names: Vec<String> = Archive::new(&archive_path)
+                .open_for_listing()
+                .expect("open_for_listing")
+                .map(|h| h.expect("header").filename.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                raw_names
+                    .iter()
+                    .all(|n| n.starts_with("./") || n.starts_with(".\\")),
+                "premise: raw names lost the ./ spelling: {raw_names:?}"
+            );
+            assert_eq!(raw_names.len(), 3, "{raw_names:?}");
+        }
+
+        let provider = RarArchiveProvider::default();
+        let mut root: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        root.sort();
+        assert_eq!(
+            root,
+            vec![
+                ("folder".to_string(), true),
+                ("hello.txt".to_string(), false)
+            ]
+        );
+
+        let sub: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new("folder"), None)
+            .expect("list_directory(folder)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(sub, vec![("inner.txt".to_string(), false)]);
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
+        assert!(entries.iter().any(|e| e.path == "hello.txt"));
+        assert!(entries.iter().any(|e| e.path == "folder/inner.txt"));
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.path.is_empty() && e.path != "." && !e.path.starts_with("./")),
+            "a `.` segment leaked into the listing: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("hello.txt"), None)
+                .expect("read_entry"),
+            b"Hello World"
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .expect("exists")
         );
     }
 }

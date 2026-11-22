@@ -1,4 +1,5 @@
 pub mod app_paths;
+pub(crate) mod archive_entry_name;
 /// Shared test helper for comparing the listing results of archive providers (#710).
 #[cfg(test)]
 pub mod archive_entry_test_support;

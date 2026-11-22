@@ -1,6 +1,7 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
@@ -175,10 +176,6 @@ fn open_reader_with<'a, O: SourceOpener>(
     Ok((reader, failure))
 }
 
-fn normalize_path(name: &str) -> String {
-    name.replace('\\', "/")
-}
-
 impl SevenZArchiveProvider {
     /// Opens `archive_path` through an [`ArchiveSource`].
     ///
@@ -216,21 +213,25 @@ impl ArchiveProvider for SevenZArchiveProvider {
             .archive()
             .files
             .iter()
-            .map(|e| {
+            .filter_map(|e| {
                 let path = normalize_path(e.name());
+                // A bare `.` entry is the root itself (#3078).
+                if path.is_empty() {
+                    return None;
+                }
                 let last_modified = if e.has_last_modified_date {
                     Some(SystemTime::from(e.last_modified_date()))
                 } else {
                     None
                 };
-                ArchiveEntry {
+                Some(ArchiveEntry {
                     name: path.clone(),
                     path,
                     is_dir: e.is_directory(),
                     size: e.size(),
                     compressed_size: e.compressed_size,
                     last_modified,
-                }
+                })
             })
             .collect();
 
@@ -1849,5 +1850,93 @@ mod tests {
         assert!(matches!(got[1], Err(AppError::ArchiveError(_))));
         assert_eq!(got[2].as_ref().unwrap(), b"payload");
         assert_eq!(got[3].as_ref().unwrap(), b"payload");
+    }
+
+    /// Entries written with a `./` prefix (Windows' `tar.exe -a -cf x.7z .`) show the same tree
+    /// as the plain spelling (#3078). Fails if the `.` segments are not dropped (everything
+    /// lands below a `.` directory) or the bare `.` entry is not skipped in `list_entries`.
+    #[test]
+    fn dot_prefixed_entries_expose_the_same_tree() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dot.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+            writer
+                .push_archive_entry::<Cursor<Vec<u8>>>(SzEntry::new_directory("."), None)
+                .expect("push .");
+            writer
+                .push_archive_entry::<Cursor<Vec<u8>>>(SzEntry::new_directory("./folder"), None)
+                .expect("push ./folder");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("./hello.txt"),
+                    Some(Cursor::new(b"Hello World".to_vec())),
+                )
+                .expect("push ./hello.txt");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("./folder/inner.txt"),
+                    Some(Cursor::new(b"Inner".to_vec())),
+                )
+                .expect("push ./folder/inner.txt");
+            writer.finish().expect("finish");
+        }
+
+        // Premise: the archive really keeps the `./` spelling.
+        let raw = ArchiveReader::open(&archive_path, Password::empty()).expect("open");
+        let raw_names: Vec<&str> = raw.archive().files.iter().map(|f| f.name()).collect();
+        assert!(
+            raw_names.contains(&"./hello.txt") && raw_names.contains(&"."),
+            "premise: raw names lost the ./ spelling: {raw_names:?}"
+        );
+
+        let provider = SevenZArchiveProvider::default();
+        let mut root: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        root.sort();
+        assert_eq!(
+            root,
+            vec![
+                ("folder".to_string(), true),
+                ("hello.txt".to_string(), false)
+            ]
+        );
+
+        let sub: Vec<(String, bool)> = provider
+            .list_directory(&archive_path, Path::new("folder"), None)
+            .expect("list_directory(folder)")
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(sub, vec![("inner.txt".to_string(), false)]);
+
+        let entries = provider
+            .list_entries(&archive_path, None)
+            .expect("list_entries");
+        assert!(entries.iter().any(|e| e.path == "hello.txt"));
+        assert!(entries.iter().any(|e| e.path == "folder/inner.txt"));
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.path.is_empty() && e.path != "." && !e.path.starts_with("./")),
+            "a `.` segment leaked into the listing: {:?}",
+            entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("hello.txt"), None)
+                .expect("read_entry"),
+            b"Hello World"
+        );
+        assert!(
+            provider
+                .exists(&archive_path, Path::new("folder/inner.txt"), None)
+                .expect("exists")
+        );
     }
 }
