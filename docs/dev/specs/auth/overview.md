@@ -227,10 +227,13 @@ that the UI thread reads (`is_authenticated` when a menu opens) is never held ac
 call, so a refresh waiting on the storage does not freeze the windows. The restore at startup does
 not wait either: a load leaves the legacy-format migration for a later load while another instance
 holds the lock, and the clear of a dead token (expired, no refresh token) is left for a later
-startup (`TokenStorage::clear_if_unlocked`). The sign-out and the change of OAuth credentials
-still wait for the lock on the UI thread (`AuthService::logout`): normally for one file write, and
-without end only while another process is suspended holding it — moving that storage work off the
-UI thread is #3181. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+startup (`TokenStorage::clear_if_unlocked`). The sign-out and the change of OAuth credentials do
+not wait for it either (#3181): `AuthService::logout` drops the in-memory session at once — every
+window reads the service as signed out from then on — and clears the storage on a worker, in the
+same order as every other change (`storage_writes`). The clear is skipped when a sign-in has
+landed meanwhile, since the storage then holds that sign-in; and it is not waited for at exit, so
+an exit right after a sign-out while another instance holds the lock leaves the stored session for
+the next startup. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
 `unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
 works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
