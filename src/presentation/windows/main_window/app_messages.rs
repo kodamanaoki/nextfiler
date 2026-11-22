@@ -3315,6 +3315,11 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
+        take_held_fs_changes()
+    }
+
+    /// Takes the changes posted to the other windows so far, in `Debug` form.
+    fn take_held_fs_changes() -> Vec<(HWND, String)> {
         take_posted_for_test()
             .into_iter()
             .map(|(hwnd, message)| match message {
@@ -3374,13 +3379,7 @@ mod tests {
         let message = AppMessage::TokenRefreshFailed(ServiceType::Dropbox, err);
         let lparam = LPARAM(Box::into_raw(Box::new(message)) as isize);
         unsafe { handle(ORIGIN, WM_APP_DISPATCH, WPARAM(0), lparam, &mut state) };
-        let posted = take_posted_for_test()
-            .into_iter()
-            .map(|(hwnd, message)| match message {
-                AppMessage::HeldFsChanged { change } => (hwnd, format!("{change:?}")),
-                _ => panic!("only HeldFsChanged is posted"),
-            })
-            .collect();
+        let posted = take_held_fs_changes();
         let held = state
             .services
             .cloud_fs
