@@ -344,7 +344,7 @@ layers, and "never on the UI thread" cannot be guaranteed.
 | Connect timeout, dialog | 20 s (`CONNECT_TIMEOUT`) | the host key probe and the credential check |
 | Connect timeout, pool | 30 s (`pool::DEFAULT_TIMEOUT`) | a session opened by an operation |
 | Keepalive | every 15 s, 3 unanswered = error | the SSH transport for the whole session |
-| Request timeout | 10 s (the `russh-sftp` default) | each SFTP request: listing, stat, read, write |
+| Request timeout | 10 s (the `russh-sftp` default) | each SFTP request: listing, stat, read, write. Counted from when the request is written to the channel; while it waits in the send queue the timer restarts as long as the queue moves, so a request behind a long write pipeline can wait longer than 10 s |
 
 The connect timeout is applied to each stage separately, not as one budget: TCP and the key
 exchange, connecting to the agent (shared between its routes), and listing the agent's identities
