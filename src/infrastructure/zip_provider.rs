@@ -269,6 +269,11 @@ impl ZipArchiveProvider {
         // The match is on the normalized name (#3193). When both `./a.txt` and `a.txt` are
         // stored, the entry spelled like the request wins over the dot spelling
         // (`spells_dot_segments`, the rule of #3078); the first dot spelling is only a fallback.
+        //
+        // The price is paid only by a request that matched a dot spelling: the scan then goes on
+        // to the end looking for a plain one (a plain match still stops at once). A reader that
+        // fails on that extra stretch does not take the found entry away — the dot spelling is
+        // read instead, as it would be if the plain one were absent.
         let mut found_index: Option<usize> = None;
         let mut dotted_index: Option<usize> = None;
         for i in 0..archive.len() {
@@ -287,6 +292,7 @@ impl ZipArchiveProvider {
                         dotted_index.get_or_insert(i);
                     }
                 }
+                Err(_) if dotted_index.is_some() => break,
                 Err(_) => skip_or_io(&failure)?,
             }
         }

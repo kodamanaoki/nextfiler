@@ -510,7 +510,8 @@ The following archives are refused **at the start of the operation** with an err
 - ZIP64 (over 4 GiB, 65535 entries or more)
 - One with leading data such as a self-extracting archive, or a split archive
 - One that looks corrupt (block ranges overlap, or the number of entries read does not match the EOCD record = for example,
-  when raw names are duplicated with the same name and `ZipArchive` folded them)
+  when raw names are duplicated with the same name and `ZipArchive` folded them, or two names differ only in `.`
+  segments such as `./a.txt` and `a.txt`, which would both be the target of every edit of `a.txt` — #3193)
 
 #### When adding to other formats
 
