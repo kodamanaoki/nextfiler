@@ -945,3 +945,97 @@ async fn put_object_if_absent_does_not_map_other_409_to_already_exists() {
         .unwrap_err();
     assert!(!matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 }
+
+// ─── Timeouts of the clients (#3185) ─────────────────────────────────
+
+/// A path-style client against a loopback endpoint with the limits shortened to idle = 1 s.
+fn timeout_client(url: &str) -> S3Client {
+    let url = url::Url::parse(url).unwrap();
+    let endpoint = S3Endpoint {
+        host: url.host_str().unwrap().to_string(),
+        port: url.port().unwrap(),
+        secure: false,
+        path_style: true,
+    };
+    S3Client::with_timeouts(
+        endpoint,
+        creds(),
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+}
+
+/// The reply to a `PutObject` that comes later than the idle limit is waited for: the upload client
+/// carries a deadline from the body length instead of the API client's fixed `read_timeout`.
+#[test]
+fn s3_put_object_waits_for_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::After {
+        delay: Duration::from_millis(1500),
+        status: 200,
+        body: String::new(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        crate::infrastructure::async_utils::block_on_async(client.put_object(
+            "my-bucket",
+            "a.txt",
+            b"hello".to_vec(),
+        ))
+        .expect("the runtime runs the upload")
+    });
+    result.expect("the slow reply should be waited for");
+}
+
+/// A server that never answers ends the upload by the per-request deadline.
+#[test]
+fn s3_put_object_ends_on_a_silent_server_by_the_deadline() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::Silent);
+    let (result, elapsed) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        crate::infrastructure::async_utils::block_on_async(client.put_object(
+            "my-bucket",
+            "a.txt",
+            b"hello".to_vec(),
+        ))
+        .expect("the runtime runs the upload")
+    });
+    assert!(result.is_err(), "a silent server should fail the upload");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should end by the deadline, took {elapsed:?}"
+    );
+}
+
+/// A consumer that pauses longer than the idle limit does not cut the download: the transfer
+/// client has no `read_timeout` (which counts the consumer's pause as silence).
+#[test]
+fn s3_download_survives_a_slow_consumer() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    use std::io::Read;
+    let (_rt, url) = serve_blocking(Reply::Trickle {
+        len: 20,
+        every: Duration::from_millis(20),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        let request = client
+            .get_object_request("my-bucket", "a.txt")
+            .map_err(|e| e.to_string())?;
+        let mut reader =
+            crate::infrastructure::s3_filesystem::transfer::open_read(request, "GET".to_string())
+                .map_err(|e| e.to_string())?;
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).map_err(|e| e.to_string())?;
+        Ok::<usize, String>(1 + rest.len())
+    });
+    assert_eq!(result.expect("the slow consumer should be waited for"), 20);
+}

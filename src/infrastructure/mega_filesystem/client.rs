@@ -65,8 +65,9 @@ pub const MEGA_API_BASE: &str = "https://g.api.mega.co.nz";
 
 /// The timeout for establishing a connection (the same thinking as Seafile).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// The timeout for no communication (waiting for a response). It is not an upper limit on the whole
-/// transfer (a large file is not cut off).
+/// The idle allowance of the clients. The API client uses it as its `read_timeout`; the upload
+/// client uses it as the base of the per-request deadline (`http_client::upload_timeout_with`).
+/// It is not an upper limit on a download (the transfer client has no overall timeout).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The deadline for the PoW search.
 const HASHCASH_DEADLINE: Duration = Duration::from_secs(120);
@@ -335,8 +336,16 @@ pub enum UploadChunkResponse {
 }
 
 /// The client of the MEGA API.
+///
+/// It holds three HTTP clients (#3185; see the docs of `http_client::cloud_api_client_with`,
+/// `cloud_upload_client_with` and `cloud_transfer_client_with` for why): `api` for the command
+/// POSTs, `upload` for the upload chunks, and `transfer` for streaming downloads.
 pub struct MegaClient {
-    http: reqwest::Client,
+    api: reqwest::Client,
+    upload: reqwest::Client,
+    transfer: reqwest::Client,
+    /// The idle allowance given to `http_client::upload_timeout_with` per upload request.
+    upload_idle: Duration,
     api_base: String,
     policy: RetryPolicy,
     /// The sequence number of the next request `id` (with a random starting point).
@@ -419,25 +428,40 @@ fn expect_array16(bytes: Vec<u8>, what: &str) -> Result<[u8; 16]> {
 impl MegaClient {
     /// Creates the client. `api_base` is [`MEGA_API_BASE`] in production (the mockito URL in tests).
     pub fn new(api_base: String) -> Result<Self> {
-        let http = http_client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            // Do not follow redirects. Following a POST through a 301/302 turns it into a GET and the
-            // operation is silently lost.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                AppError::Io(
-                    ErrorDetail::with_diagnostic(
-                        "error-detail-client-start-failed",
-                        format!("MEGA HTTP client: {e}"),
+        Self::with_timeouts(api_base, CONNECT_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// [`Self::new`] with the timeouts given (shortened in tests).
+    pub(crate) fn with_timeouts(
+        api_base: String,
+        connect: Duration,
+        idle: Duration,
+    ) -> Result<Self> {
+        // Do not follow redirects. Following a POST through a 301/302 turns it into a GET and the
+        // operation is silently lost.
+        let finish = |builder: reqwest::ClientBuilder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| {
+                    AppError::Io(
+                        ErrorDetail::with_diagnostic(
+                            "error-detail-client-start-failed",
+                            format!("MEGA HTTP client: {e}"),
+                        )
+                        .into_io(std::io::ErrorKind::Other),
                     )
-                    .into_io(std::io::ErrorKind::Other),
-                )
-            })?;
+                })
+        };
+        let api = finish(http_client::cloud_api_builder(connect, idle))?;
+        let upload = finish(http_client::cloud_upload_builder(connect, idle))?;
+        let transfer = finish(http_client::cloud_transfer_builder(connect))?;
         let start: u64 = rand::random::<u64>() % SEQ_MODULUS;
         Ok(Self {
-            http,
+            api,
+            upload,
+            transfer,
+            upload_idle: idle,
             api_base: api_base.trim_end_matches('/').to_string(),
             policy: RetryPolicy::default(),
             seq: AtomicU64::new(start),
@@ -547,7 +571,7 @@ impl MegaClient {
         loop {
             check_cancel(cancel)?;
             let mut request = self
-                .http
+                .api
                 .post(&url)
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.clone());
@@ -999,10 +1023,7 @@ impl MegaClient {
         let mut failures = 0u32;
         loop {
             check_cancel(cancel)?;
-            let request = self
-                .http
-                .post(&url)
-                .header(CONTENT_TYPE, "application/json");
+            let request = self.api.post(&url).header(CONTENT_TYPE, "application/json");
             let exchange = async {
                 let response = request.send().await?;
                 let status = response.status();
@@ -1202,7 +1223,7 @@ impl MegaClient {
         start: u64,
         end_inclusive: u64,
     ) -> reqwest::RequestBuilder {
-        self.http.get(format!(
+        self.transfer.get(format!(
             "{}/{start}-{end_inclusive}",
             url.trim_end_matches('/')
         ))
@@ -1220,8 +1241,12 @@ impl MegaClient {
     ) -> Result<UploadChunkResponse> {
         let target = format!("{}/{offset}", url.trim_end_matches('/'));
         let response = self
-            .http
+            .upload
             .post(&target)
+            .timeout(http_client::upload_timeout_with(
+                self.upload_idle,
+                body.len() as u64,
+            ))
             .body(body)
             .send()
             .await

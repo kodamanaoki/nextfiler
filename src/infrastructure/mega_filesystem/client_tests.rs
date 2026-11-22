@@ -1295,3 +1295,92 @@ fn invalid_mega_response_keeps_the_invalid_data_kind() {
     assert!(text.contains(&ErrorDetail::key("error-detail-server-response-invalid").to_string()));
     assert!(text.contains("bad shape"));
 }
+
+// ─── Timeouts of the clients (#3185) ─────────────────────────────────
+
+/// A client against a loopback endpoint with the limits shortened to idle = 1 s.
+fn timeout_client(url: &str) -> MegaClient {
+    MegaClient::with_timeouts(
+        url.to_string(),
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+}
+
+/// The reply to an upload chunk that comes later than the idle limit is waited for: the upload
+/// client carries a deadline from the body length instead of the API client's fixed `read_timeout`.
+#[test]
+fn mega_upload_chunk_waits_for_a_reply_slower_than_the_idle_timeout() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::After {
+        delay: Duration::from_millis(1500),
+        status: 200,
+        body: String::new(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        crate::infrastructure::async_utils::block_on_async(client.upload_chunk(
+            &url,
+            0,
+            b"hello".to_vec(),
+        ))
+        .expect("the runtime runs the upload")
+    });
+    assert!(matches!(
+        result.expect("the slow reply should be waited for"),
+        UploadChunkResponse::Continue
+    ));
+}
+
+/// A server that never answers ends the chunk upload by the per-request deadline.
+#[test]
+fn mega_upload_chunk_ends_on_a_silent_server_by_the_deadline() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    let (_rt, url) = serve_blocking(Reply::Silent);
+    let (result, elapsed) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        crate::infrastructure::async_utils::block_on_async(client.upload_chunk(
+            &url,
+            0,
+            b"hello".to_vec(),
+        ))
+        .expect("the runtime runs the upload")
+    });
+    assert!(result.is_err(), "a silent server should fail the upload");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should end by the deadline, took {elapsed:?}"
+    );
+}
+
+/// A consumer that pauses longer than the idle limit does not cut the download: the transfer
+/// client has no `read_timeout` (which counts the consumer's pause as silence).
+#[test]
+fn mega_download_survives_a_slow_consumer() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+    use std::io::Read;
+    let (_rt, url) = serve_blocking(Reply::Trickle {
+        len: 20,
+        every: Duration::from_millis(20),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        let request = client.download_request(&url, 0, 19);
+        let mut reader = crate::infrastructure::cloud_primitives::spawn_streaming_download(
+            request,
+            |r| async move { Ok::<_, AppError>(r) },
+        )
+        .map_err(|e| e.to_string())?;
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).map_err(|e| e.to_string())?;
+        Ok::<usize, String>(1 + rest.len())
+    });
+    assert_eq!(result.expect("the slow consumer should be waited for"), 20);
+}

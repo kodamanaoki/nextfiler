@@ -890,6 +890,7 @@ impl WritableFileSystem for WebDavFileSystem {
         Ok(Box::new(WebDavWriter::start(
             request,
             size_hint,
+            self.client.idle_timeout(),
             progress_callback,
             cancellation_token,
             format!("PUT {server_path}"),

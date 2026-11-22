@@ -11,7 +11,7 @@ use crate::domain::file_system::NameEquivalence;
 use std::future::Future;
 use std::io::{self, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -408,11 +408,20 @@ where
 /// An upload sent as one request has no per-piece answer from the server, so the only sign of a
 /// stalled connection is that the body stops being pulled. The body stream calls [`touch`]
 /// (Self::touch) whenever it hands out a piece, and [`fail_on_stall`] watches the clock.
+///
+/// A body fed by a writer (WebDAV / Seafile) is also not pulled while it waits for the **source**
+/// to supply more data, which is not a sign of a dead connection: a slow source (a copy from a
+/// slow cloud) must not be cut off. The body stream calls [`wait_for_source`]
+/// (Self::wait_for_source) before it polls for data, and the clock does not count the time until
+/// the next [`touch`](Self::touch) (the writer touches it when it hands data over, so the count
+/// starts afresh from that moment).
 #[derive(Clone)]
 pub(crate) struct ProgressClock {
     base: Instant,
     /// Milliseconds since `base` of the last progress.
     last_ms: Arc<AtomicU64>,
+    /// Whether the body stream is waiting for the source's data (not counted as a stall).
+    waiting_for_source: Arc<AtomicBool>,
 }
 
 impl ProgressClock {
@@ -421,17 +430,32 @@ impl ProgressClock {
         Self {
             base: Instant::now(),
             last_ms: Arc::new(AtomicU64::new(0)),
+            waiting_for_source: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Records that the transfer made progress just now.
+    /// Records that the transfer made progress just now. It also ends a wait for the source, and
+    /// the count restarts from this moment.
     pub(crate) fn touch(&self) {
+        // The time is stored before the flag is lowered (`Release`, read with `Acquire`), so a
+        // reader that sees the flag down also sees the new time: lowered first, a reader between
+        // the two stores would measure from the time before the wait and report a false stall.
         self.last_ms
             .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.waiting_for_source.store(false, Ordering::Release);
     }
 
-    /// The time since the last progress.
+    /// Records that the body stream is waiting for the source's data. The wait is not counted as
+    /// a stall until the next [`touch`](Self::touch).
+    pub(crate) fn wait_for_source(&self) {
+        self.waiting_for_source.store(true, Ordering::Release);
+    }
+
+    /// The time since the last progress; zero while waiting for the source.
     fn since_last(&self) -> Duration {
+        if self.waiting_for_source.load(Ordering::Acquire) {
+            return Duration::ZERO;
+        }
         let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
         self.base.elapsed().saturating_sub(last)
     }
@@ -444,9 +468,12 @@ pub(crate) struct StallTimedOut;
 /// Runs `fut`, failing with [`StallTimedOut`] once `clock` has not advanced for `idle`.
 ///
 /// Unlike `tokio::time::timeout`, the deadline moves whenever the clock is touched, so a
-/// transfer that keeps making progress may run for any length of time (the caller keeps an
-/// overall cap of its own), while one that stops is cut off after `idle`. A wait on the
-/// server's answer after the last piece is counted by the same clock, from that last piece.
+/// transfer that keeps making progress may run for any length of time, while one that stops is
+/// cut off after `idle`. A wait on the server's answer after the last piece is counted by the
+/// same clock, from that last piece. A wait for the source
+/// ([`ProgressClock::wait_for_source`]) is not counted at all, so a source that never supplies
+/// more data is bounded by the source's own limits, not here. pCloud also keeps an overall cap
+/// derived from the length; WebDAV and Seafile do not (their body includes the source's time).
 pub(crate) async fn fail_on_stall<F: Future>(
     fut: F,
     clock: &ProgressClock,

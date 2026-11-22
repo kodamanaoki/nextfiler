@@ -9,7 +9,8 @@
 //! Since construction is funneled through one place, settings that should apply to every client
 //! also live here. Currently, besides registering the ring provider, it carries the retry
 //! policy for the connect stage ([`retry_policy`]), and the timeouts of the cloud file systems'
-//! clients ([`cloud_api_client`] / [`cloud_upload_client`], #3184).
+//! clients ([`cloud_api_client`] / [`cloud_upload_client`] / [`cloud_transfer_client`], #3184, and
+//! their builders for the clients that add settings of their own, #3185).
 //! Calling `reqwest::Client::builder()` directly drops both, so always go through [`builder`].
 
 use std::sync::Once;
@@ -86,9 +87,7 @@ pub(crate) fn cloud_api_client() -> reqwest::Client {
 
 /// [`cloud_api_client`] with the limits given (tests shorten them).
 pub(crate) fn cloud_api_client_with(connect: Duration, idle: Duration) -> reqwest::Client {
-    builder()
-        .connect_timeout(connect)
-        .read_timeout(idle)
+    cloud_api_builder(connect, idle)
         .build()
         .expect("an HTTP client with timeouts should be creatable")
 }
@@ -110,9 +109,7 @@ pub(crate) fn cloud_upload_client() -> reqwest::Client {
 
 /// [`cloud_upload_client`] with the limits given (tests shorten them).
 pub(crate) fn cloud_upload_client_with(connect: Duration, idle: Duration) -> reqwest::Client {
-    builder()
-        .connect_timeout(connect)
-        .timeout(idle)
+    cloud_upload_builder(connect, idle)
         .build()
         .expect("an HTTP client with timeouts should be creatable")
 }
@@ -132,10 +129,27 @@ pub(crate) fn cloud_transfer_client() -> reqwest::Client {
 
 /// [`cloud_transfer_client`] with the connect limit given (tests shorten it).
 pub(crate) fn cloud_transfer_client_with(connect: Duration) -> reqwest::Client {
-    builder()
-        .connect_timeout(connect)
+    cloud_transfer_builder(connect)
         .build()
         .expect("an HTTP client with a connect timeout should be creatable")
+}
+
+/// The builder of [`cloud_api_client`] with the limits given, for a client that needs more
+/// settings of its own (a redirect policy, a TLS configuration) (#3185).
+pub(crate) fn cloud_api_builder(connect: Duration, idle: Duration) -> reqwest::ClientBuilder {
+    builder().connect_timeout(connect).read_timeout(idle)
+}
+
+/// The builder of [`cloud_upload_client`] with the limits given (#3185). Every request on it that
+/// carries a body must override the default deadline with [`upload_timeout`].
+pub(crate) fn cloud_upload_builder(connect: Duration, idle: Duration) -> reqwest::ClientBuilder {
+    builder().connect_timeout(connect).timeout(idle)
+}
+
+/// The builder of [`cloud_transfer_client`] with the connect limit given (#3185). Every request
+/// on it must carry its own bound (see [`cloud_transfer_client`]).
+pub(crate) fn cloud_transfer_builder(connect: Duration) -> reqwest::ClientBuilder {
+    builder().connect_timeout(connect)
 }
 
 /// The deadline of one upload request whose body is `body_len` bytes: the idle allowance for the

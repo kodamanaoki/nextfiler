@@ -25,6 +25,16 @@ pub(crate) enum Reply {
     /// Answers by the path of the request: the first route whose `prefix` the path starts with
     /// (a `404` with no body when none does).
     Routes(Vec<Route>),
+    /// Answers `status` with `body` announced as `announced` bytes, then closes the connection
+    /// (a body cut short, PR#3196 review).
+    ShortBody {
+        status: u16,
+        announced: usize,
+        body: String,
+    },
+    /// Accepts the connection and never reads from it (#3185): once the socket buffers are full,
+    /// the client cannot send any more of a request body (a connection that stops taking data).
+    Deaf,
 }
 
 /// One path of [`Reply::Routes`].
@@ -54,6 +64,12 @@ pub(crate) async fn serve(reply: Reply) -> String {
 }
 
 async fn handle(mut stream: TcpStream, reply: Reply) {
+    if matches!(reply, Reply::Deaf) {
+        // Hold the connection unread; the test ends long before this.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        drop(stream);
+        return;
+    }
     let Some(path) = read_request(&mut stream).await else {
         return;
     };
@@ -82,6 +98,21 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
             );
             let _ = stream.write_all(head.as_bytes()).await;
             let _ = stream.write_all(body.as_bytes()).await;
+        }
+        // Served before the request is read, above.
+        Reply::Deaf => {}
+        Reply::ShortBody {
+            status,
+            announced,
+            body,
+        } => {
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: \
+                 {announced}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            // Dropping the stream closes the connection before the announced length.
         }
         Reply::Silent => {
             // Hold the connection without answering; the client's drop closes it.

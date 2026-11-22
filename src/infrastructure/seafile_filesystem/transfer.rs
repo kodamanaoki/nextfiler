@@ -21,10 +21,20 @@
 //! the server commits nothing (measurement: **a POST whose connection is cut midway does not break
 //! the content of the existing file**). Committing the actual file is limited to an explicit
 //! `flush()`.
+//!
+//! # Stalls are watched here, not by `read_timeout` (#3185)
+//!
+//! reqwest's `read_timeout` is one fixed deadline before the response headers (it cuts an upload
+//! that is still sending), and in a body it counts a consumer that stops pulling as silence (it
+//! cuts a download into a slow destination). So the transfer client has none, and the upload fails
+//! when its body is not pulled for the idle limit ([`ProgressClock`]). The time the body stream
+//! spends waiting for the writer's data is not counted (a slow source is not a dead connection).
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::cloud_primitives::spawn_streaming_download;
+use crate::infrastructure::cloud_primitives::{
+    ProgressClock, fail_on_stall, spawn_streaming_download,
+};
 use crate::infrastructure::seafile_filesystem::client::SeafileClient;
 use crate::infrastructure::seafile_filesystem::error::to_io_error;
 use reqwest::Method;
@@ -35,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 /// The number of chunks kept in flight per upload (the memory usage is about chunk size × 4).
 const UPLOAD_CHANNEL_CAPACITY: usize = 4;
@@ -70,13 +81,22 @@ pub fn open_reader(
 struct ChunkStream {
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     finished: Arc<AtomicBool>,
+    /// Marked as waiting while the writer has no data yet, and touched when a chunk (or the end)
+    /// is handed out.
+    clock: ProgressClock,
 }
 
 impl futures_core::Stream for ChunkStream {
     type Item = Result<Vec<u8>, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.rx.poll_recv(cx) {
+        // Until data arrives, the body is waiting for the source, not for the network.
+        self.clock.wait_for_source();
+        let poll = self.rx.poll_recv(cx);
+        if poll.is_ready() {
+            self.clock.touch();
+        }
+        match poll {
             Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
             Poll::Ready(None) => {
                 if self.finished.load(Ordering::Acquire) {
@@ -110,6 +130,8 @@ pub struct SeafileWriter {
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancel: Option<Arc<AtomicBool>>,
     finalized: bool,
+    /// Shared with the body stream; touched when data is handed to the channel.
+    clock: ProgressClock,
 }
 
 impl SeafileWriter {
@@ -138,14 +160,40 @@ impl SeafileWriter {
             format!("{link}?ret-json=1")
         };
         let request = client.link_request(Method::POST, &url)?;
+        Ok(Self::start_upload(
+            request,
+            size_hint,
+            client.idle_timeout(),
+            dir_inner.to_string(),
+            name.to_string(),
+            progress,
+            cancel,
+        ))
+    }
+
+    /// Starts the upload thread for a request that already points at the upload link and returns
+    /// the writer.
+    ///
+    /// `idle` is how long the body may go unpulled (or the answer unreceived) before the upload
+    /// fails.
+    pub(crate) fn start_upload(
+        request: RequestBuilder,
+        size_hint: Option<u64>,
+        idle: Duration,
+        parent_dir: String,
+        name: String,
+        progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let context = format!("POST upload of {name}");
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(UPLOAD_CHANNEL_CAPACITY);
         let (done_tx, done_rx) = mpsc::channel::<io::Result<()>>();
         let finished = Arc::new(AtomicBool::new(false));
         let stream_finished = finished.clone();
-        let parent_dir = dir_inner.to_string();
-        let file_name = name.to_string();
+        let clock = ProgressClock::new();
+        let stream_clock = clock.clone();
+        let file_name = name;
 
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -167,16 +215,18 @@ impl SeafileWriter {
                 ChunkStream {
                     rx,
                     finished: stream_finished,
+                    clock: stream_clock,
                 },
                 size_hint,
                 parent_dir,
                 file_name,
                 context,
+                idle,
             ));
             let _ = done_tx.send(outcome);
         });
 
-        Ok(Self {
+        Self {
             tx: Some(tx),
             finished,
             done: done_rx,
@@ -184,7 +234,8 @@ impl SeafileWriter {
             progress,
             cancel,
             finalized: false,
-        })
+            clock,
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -231,7 +282,10 @@ async fn upload(
     parent_dir: String,
     file_name: String,
     context: String,
+    idle: Duration,
 ) -> io::Result<()> {
+    // The stall watch reads the clock the body stream touches.
+    let clock = stream.clock.clone();
     let body = reqwest::Body::wrap_stream(stream);
     let part = match size_hint {
         Some(len) => reqwest::multipart::Part::stream_with_length(body, len),
@@ -248,13 +302,18 @@ async fn upload(
         .text("replace", "1")
         .part("file", part);
 
-    let response = request
-        .multipart(form)
-        .send()
+    // No deadline derived from the length: the body is fed by the writer, so the time the request
+    // takes includes the source's (a copy from a slow cloud). The stall watch is what ends a dead
+    // connection, up to the response headers.
+    let sent = fail_on_stall(request.multipart(form).send(), &clock, idle)
         .await
-        .map_err(|e| io::Error::other(format!("{context}: {e}")))?;
+        // The body was not pulled (or the answer did not come) for the idle limit.
+        .map_err(|_| server_timeout())?;
+    let response = sent.map_err(|e| io::Error::other(format!("{context}: {e}")))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    // The answer's body is bounded per piece by `idle` from here on, not by the clock of the
+    // request's body: an answer that keeps arriving is read to its end, one that stops fails.
+    let text = read_answer(response, idle, &context).await?;
     if !status.is_success() {
         return Err(to_io_error(status, &text, &context));
     }
@@ -266,6 +325,36 @@ async fn upload(
         )
         .into_io(io::ErrorKind::Other)),
     }
+}
+
+/// Reads the answer's body as text, failing as [`server_timeout`] when no piece of it arrives for
+/// `idle` (PR#3196 review).
+///
+/// A read error fails a successful answer: a `200` cut short after `[]` would otherwise pass the
+/// JSON check with part of its body. On an error status the text read so far is returned, since
+/// the status already decides the failure and the text only adds to its message.
+async fn read_answer(
+    mut response: reqwest::Response,
+    idle: Duration,
+    context: &str,
+) -> io::Result<String> {
+    let success = response.status().is_success();
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, response.chunk()).await {
+            Ok(Ok(Some(piece))) => bytes.extend_from_slice(&piece),
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) if success => return Err(io::Error::other(format!("{context}: {e}"))),
+            Ok(Err(_)) => break,
+            Err(_) => return Err(server_timeout()),
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// No progress for the idle limit (#3185).
+fn server_timeout() -> io::Error {
+    ErrorDetail::key("error-detail-server-timeout").into_io(io::ErrorKind::TimedOut)
 }
 
 impl Write for SeafileWriter {
@@ -288,6 +377,9 @@ impl Write for SeafileWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        // The data is ready from this moment, so the idle count starts here. If the network stops
+        // and the stream is no longer pulled, the upload fails `idle` after this point.
+        self.clock.touch();
         // If the bounded channel is full, block here and apply back pressure to match the upload
         // speed. The caller is a job worker thread, so blocking_send is fine.
         if tx.blocking_send(buf.to_vec()).is_err() {

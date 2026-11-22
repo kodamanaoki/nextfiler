@@ -483,3 +483,222 @@ fn test_reader_missing_file_is_path_not_found() {
     let err = open_reader(&client, "r1", "/x").err().expect("404");
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
 }
+
+// ─── Timeouts of the transfers (#3185) ─────────────────────────────────
+//
+// Every client is built with connect = 5 s and idle (`read_timeout`) = 1 s against a loopback
+// server.
+
+use crate::infrastructure::http_client::test_servers::Reply;
+use crate::infrastructure::rest_cloud_test_support::{finish_within_guard, serve_blocking};
+
+/// A client against the loopback endpoint at `base` (`http://host:port`) with idle = 1 s.
+fn timeout_client(base: &str) -> SeafileClient {
+    let url = url::Url::parse(base).unwrap();
+    SeafileClient::with_timeouts(
+        SeafileEndpoint {
+            host: url.host_str().unwrap().to_string(),
+            port: url.port().unwrap(),
+            secure: false,
+        },
+        Some("tkn".to_string()),
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+}
+
+fn uploaded() -> Reply {
+    Reply::After {
+        delay: Duration::ZERO,
+        status: 200,
+        body: "[]".to_string(),
+    }
+}
+
+/// Starts the upload against `base` without the upload-link round trip.
+fn timeout_writer(base: &str, len: u64) -> SeafileWriter {
+    let client = timeout_client(base);
+    let request = client
+        .link_request(Method::POST, &format!("{base}/seafhttp/upload-api/tok"))
+        .unwrap();
+    SeafileWriter::start_upload(
+        request,
+        Some(len),
+        client.idle_timeout(),
+        "/dir".to_string(),
+        "a.txt".to_string(),
+        None,
+        None,
+    )
+}
+
+/// An upload that keeps sending for longer than the idle limit is not cut: before, the client's
+/// `read_timeout` was a fixed deadline from the start of the send.
+#[test]
+fn seafile_upload_keeps_sending_past_the_idle_timeout() {
+    let (_rt, url) = serve_blocking(uploaded());
+    let chunk = vec![7u8; 4096];
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 6 * 4096);
+        for _ in 0..6 {
+            writer.write_all(&chunk)?;
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        writer.flush()
+    });
+    result.expect("an upload that keeps sending should not be cut");
+}
+
+/// A source that pauses longer than the idle limit does not fail the upload: the wait for the
+/// writer's data is not counted as a stall.
+#[test]
+fn seafile_upload_waits_for_a_slow_source() {
+    let (_rt, url) = serve_blocking(uploaded());
+    let chunk = vec![7u8; 8192];
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 2 * 8192);
+        writer.write_all(&chunk)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        writer.write_all(&chunk)?;
+        writer.flush()
+    });
+    result.expect("a slow source should be waited for");
+}
+
+/// A server that never answers fails the upload as `TimedOut` by the idle limit.
+#[test]
+fn seafile_upload_fails_when_the_server_stops_answering() {
+    let (_rt, url) = serve_blocking(Reply::Silent);
+    let (result, elapsed) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    let err = result.expect_err("a silent server should fail the upload");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got {err}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should end by the idle limit, took {elapsed:?}"
+    );
+}
+
+/// A connection that stops taking the body fails the upload by the idle limit: once the socket
+/// buffers are full the body is no longer pulled, and the writer's last hand-over starts the count.
+/// The body is far larger than the buffers, so the stall comes in the middle of the body rather
+/// than in the wait for the answer.
+#[test]
+fn seafile_upload_fails_when_the_connection_stops_taking_the_body() {
+    const TOTAL: usize = 32 * 1024 * 1024;
+    let (_rt, url) = serve_blocking(Reply::Deaf);
+    let (result, elapsed) = finish_within_guard(move || {
+        let chunk = vec![7u8; 64 * 1024];
+        let mut writer = timeout_writer(&url, TOTAL as u64);
+        let mut sent = 0;
+        for _ in 0..TOTAL / chunk.len() {
+            if let Err(e) = writer.write_all(&chunk) {
+                return (sent, Err(e));
+            }
+            sent += chunk.len();
+        }
+        (sent, writer.flush())
+    });
+    let (sent, result) = result;
+    assert!(
+        sent < TOTAL,
+        "the stall should come in the middle of the body, all {sent} bytes were taken"
+    );
+    let err = result.expect_err("a connection that takes no data should fail the upload");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got {err}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should end by the idle limit, took {elapsed:?}"
+    );
+}
+
+/// An answer whose body keeps arriving for longer than the idle limit is read to its end (PR#3196
+/// review): the answer is bounded per piece, not by the clock of the request's body. The trickled
+/// body is not a JSON array, so the upload fails as an invalid response — but not as a timeout.
+#[test]
+fn seafile_upload_reads_an_answer_that_keeps_arriving() {
+    let (_rt, url) = serve_blocking(Reply::Trickle {
+        len: 15,
+        every: Duration::from_millis(200),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    let err = result.expect_err("a body of `x`s is not the expected JSON array");
+    assert_ne!(
+        err.kind(),
+        io::ErrorKind::TimedOut,
+        "an answer that keeps arriving should not time out: {err}"
+    );
+}
+
+/// A successful answer cut short fails the upload, even when what arrived is a JSON array
+/// (PR#3196 review): `[]` followed by a closed connection, with 8 bytes announced.
+#[test]
+fn seafile_upload_fails_when_a_successful_answer_is_cut_short() {
+    let (_rt, url) = serve_blocking(Reply::ShortBody {
+        status: 200,
+        announced: 8,
+        body: "[]".to_string(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    result.expect_err("an answer cut short should not count as an upload that succeeded");
+}
+
+/// An answer whose body stops in the middle fails the upload as `TimedOut` by the idle limit.
+#[test]
+fn seafile_upload_fails_when_the_answer_stops() {
+    let (_rt, url) = serve_blocking(Reply::StallBody { status: 200 });
+    let (result, elapsed) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    let err = result.expect_err("an answer that stops should fail the upload");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got {err}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "it should end by the idle limit, took {elapsed:?}"
+    );
+}
+
+/// A consumer that pauses longer than the idle limit does not cut the download: the transfer
+/// client has no `read_timeout` (which counts the consumer's pause as silence).
+#[test]
+fn seafile_download_survives_a_slow_consumer() {
+    let (_rt, url) = serve_blocking(Reply::Trickle {
+        len: 20,
+        every: Duration::from_millis(20),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let client = timeout_client(&url);
+        let request = client
+            .link_request(Method::GET, &format!("{url}/seafhttp/files/tok/a.txt"))
+            .map_err(|e| e.to_string())?;
+        let mut reader = spawn_streaming_download(request, |response| async move {
+            if response.status().is_success() {
+                Ok(response)
+            } else {
+                Err(io::Error::other("unexpected status"))
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).map_err(|e| e.to_string())?;
+        Ok::<usize, String>(1 + rest.len())
+    });
+    assert_eq!(result.expect("the slow consumer should be waited for"), 20);
+}
