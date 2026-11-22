@@ -72,6 +72,11 @@ fn report_logging_disabled(reason: &str) {
     unsafe { OutputDebugStringW(&HSTRING::from(format!("nextfiler: {line}\n"))) };
 }
 
+/// How long the exit waits for the sign-out clears still running (#3181). Every window is closed
+/// by then, so nothing visible waits; long enough for a clear behind another instance's file
+/// write, short enough that an instance suspended holding the storage does not hold the exit.
+const SIGN_OUT_CLEAR_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A log that cannot be opened (a read-only folder) must not stop the app: before #1398 this
@@ -440,6 +445,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     auth_services.insert(ServiceType::Box, box_auth_service);
     auth_services.insert(ServiceType::PCloud, pcloud_auth_service);
     let auth_services = Arc::new(auth_services);
+    // Kept for the exit, which waits for the sign-out clears still running (#3181).
+    let exit_auth_services = Arc::clone(&auth_services);
     // A session dropped by an on-demand token refresh (inside a file system, on a worker thread)
     // reaches the windows like a failed background refresh does (#3151).
     nextfiler::presentation::windows::main_window::app_messages::register_session_lost_listeners(
@@ -775,6 +782,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // vanish with the end of the process. All windows are already closed, so there is no window
     // whose responsiveness would stop by waiting.
     nextfiler::infrastructure::operation_log_repository::OperationLogWriter::global().flush();
+
+    // Let a sign-out just before closing finish clearing the stored token (#3181): cut short, the
+    // next startup would restore the session the user signed out of. Normally it is done within
+    // milliseconds; the deadline covers another instance holding the storage without end.
+    if !exit_auth_services.wait_for_sign_out_clears(SIGN_OUT_CLEAR_EXIT_WAIT) {
+        log::warn!(
+            "A sign-out had not cleared the stored token within {SIGN_OUT_CLEAR_EXIT_WAIT:?} of \
+             the exit; the next startup restores that session"
+        );
+    }
 
     Ok(())
 }

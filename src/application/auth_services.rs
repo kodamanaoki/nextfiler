@@ -37,6 +37,16 @@ impl AuthServices {
         self.map.insert(service, auth);
     }
 
+    /// Waits, up to `timeout` in all, for the sign-out clears of every service still running on
+    /// their workers (#3181 review), and says whether they all finished. For the exit; see
+    /// [`AuthService::wait_for_sign_out_clears`].
+    pub fn wait_for_sign_out_clears(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        self.map
+            .values()
+            .all(|auth| auth.wait_for_sign_out_clears(deadline))
+    }
+
     /// Returns the `AuthService` for a service type (`None` if unregistered).
     pub fn get(&self, service: ServiceType) -> Option<Arc<AuthService>> {
         self.map.get(&service).cloned()

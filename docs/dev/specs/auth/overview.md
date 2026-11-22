@@ -231,10 +231,13 @@ startup (`TokenStorage::clear_if_unlocked`). The sign-out and the change of OAut
 not wait for it either (#3181): `AuthService::logout` drops the in-memory session at once — every
 window reads the service as signed out from then on — and clears the storage on a worker, in the
 same order as every other change (`storage_writes`). The clear is skipped when a sign-in has
-landed meanwhile, since the storage then holds that sign-in; and it is not waited for at exit, so
-a process that exits before the clear has finished — normally a few milliseconds, without end
-while another instance holds the lock — leaves the stored session for the next startup to restore.
-Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+landed meanwhile, since the storage then holds that sign-in; a sign-in that was already under way
+when the sign-out came (a credentials change in another window while it saves) gives up instead
+(`AppError::AuthenticationCancelled`), and the clear removes what it saved. The exit, after the
+last window has closed, waits up to two seconds for clears still running
+(`AuthServices::wait_for_sign_out_clears`): a clear normally takes milliseconds, and only one
+behind an instance that holds the lock without end is cut short — that session is then restored at
+the next startup, which beats an exit that never ends. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
 `unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
 works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
