@@ -67,6 +67,15 @@ pub struct AuthService {
     /// the time its token would land: a sign-out or a credentials change that came while the
     /// sign-in was waiting for the user or for the storage must not be undone by it.
     sign_outs: std::sync::atomic::AtomicU64,
+    /// The access tokens of the sessions that began after the last sign-out — sign-ins and the
+    /// refreshes of them — noted before each is saved and forgotten at every sign-out (#3181
+    /// review). The exit leaves them out of the record of a sign-out it could not wait for
+    /// ([`record_unfinished_sign_outs`](Self::record_unfinished_sign_outs)): the token the
+    /// storage holds then may be one of them, stored once the stuck clear finished, and
+    /// recording it would sign out a later sign-in at the next startup. Every sign-in and refresh
+    /// issues a new access token, so the two kinds cannot be confused. Taken after the token lock
+    /// when both are held.
+    begun_since_sign_out: Mutex<Vec<String>>,
     /// The sign-out clears still running on their workers, and the condition the exit waits on
     /// ([`wait_for_sign_out_clears`](Self::wait_for_sign_out_clears), #3181 review).
     pending_clears: (Mutex<PendingClears>, std::sync::Condvar),
@@ -218,6 +227,7 @@ impl AuthService {
             unavailable_slow_after: SLOW_UNAVAILABLE,
             storage_writes: Mutex::new(()),
             sign_outs: std::sync::atomic::AtomicU64::new(0),
+            begun_since_sign_out: Mutex::new(Vec::new()),
             pending_clears: (
                 Mutex::new(PendingClears::default()),
                 std::sync::Condvar::new(),
@@ -277,12 +287,27 @@ impl AuthService {
             if guard.as_ref().is_none_or(|t| t.access_token != refreshed) {
                 return Ok(false);
             }
+            if let Some(token) = &replacement {
+                self.note_begun_since_sign_out(&token.access_token);
+            }
             *guard = replacement.clone();
         }
         if let Some(token) = &replacement {
             let _ = self.storage.save(token);
         }
         Ok(true)
+    }
+
+    /// Notes, before it is saved, a token of a session that began after the last sign-out — a
+    /// sign-in, or a refresh of a session held then ([`begun_since_sign_out`]). Called under the
+    /// token lock, so a sign-out either comes first (and the caller saw it) or forgets this.
+    ///
+    /// [`begun_since_sign_out`]: Self::begun_since_sign_out
+    fn note_begun_since_sign_out(&self, access_token: &str) {
+        self.begun_since_sign_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(access_token.to_string());
     }
 
     /// Takes [`storage_writes`](Self::storage_writes); poisoned or not, it guards no data.
@@ -369,8 +394,14 @@ impl AuthService {
             log::info!("{service:?} sign-in was overtaken by a sign-out; its token is discarded");
             Err(AppError::AuthenticationCancelled)
         };
-        if self.sign_outs.load(Ordering::SeqCst) != started {
-            return superseded();
+        {
+            // Checked and noted together under the token lock, which the sign-out takes to count
+            // itself and to forget the tokens noted before it.
+            let _guard = self.lock_token()?;
+            if self.sign_outs.load(Ordering::SeqCst) != started {
+                return superseded();
+            }
+            self.note_begun_since_sign_out(&token.access_token);
         }
         self.storage.save(&token)?;
         {
@@ -410,6 +441,10 @@ impl AuthService {
             let mut guard = self.lock_token()?;
             self.sign_outs
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.begun_since_sign_out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             guard.take()
         };
         // Listed before the thread starts, so the exit cannot miss a clear that has not begun;
@@ -504,6 +539,20 @@ impl AuthService {
     fn record_unfinished_sign_outs(&self, mut access_tokens: Vec<String>) {
         let service = self.config_snapshot().service_type;
         match self.storage.load() {
+            // Read after the file, so a session that saved what was just read is already noted
+            // (each notes its token before saving it).
+            Ok(Some(stored))
+                if self
+                    .begun_since_sign_out
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&stored.access_token) =>
+            {
+                log::info!(
+                    "{service:?} storage holds a session begun after the sign-out; it is not \
+                     recorded"
+                )
+            }
             Ok(Some(stored)) if !access_tokens.contains(&stored.access_token) => {
                 access_tokens.push(stored.access_token)
             }
@@ -3651,6 +3700,55 @@ mod restore_tests {
 
         release_tx.send(()).unwrap();
         clear.join().unwrap();
+    }
+
+    /// A provider whose every sign-in issues a new access token (`at-1`, `at-2`, ...), as real
+    /// ones do.
+    struct NumberedSignInProvider {
+        sign_ins: Mutex<usize>,
+    }
+
+    impl AuthTokenProvider for NumberedSignInProvider {
+        fn login(&self, _: &AuthConfig, _: Option<isize>) -> Result<AuthToken, AppError> {
+            let mut sign_ins = self.sign_ins.lock().unwrap();
+            *sign_ins += 1;
+            Ok(token(&format!("at-{sign_ins}"), Some("rt"), 3600))
+        }
+
+        fn refresh(&self, _: &AuthConfig, _: &str) -> Result<AuthToken, RefreshError> {
+            unreachable!("not refreshed in these tests")
+        }
+    }
+
+    /// **The exit does not record a sign-in stored after the sign-out** (#3181 review): between
+    /// the deadline and the exit's read of the storage, the stuck clear can finish and a later
+    /// sign-in of this process store its token. Recording that token would sign the user out of
+    /// it at the next startup.
+    #[test]
+    fn exit_does_not_record_a_sign_in_stored_after_the_sign_out() {
+        let storage = Arc::new(RecordingStorage::default());
+        let svc = Arc::new(AuthService::new(
+            Arc::new(NumberedSignInProvider {
+                sign_ins: Mutex::new(0),
+            }),
+            Arc::clone(&storage) as Arc<dyn TokenStorage>,
+            AuthConfig {
+                client_id: "test-client".to_string(),
+                client_secret: None,
+                tenant_id: String::new(),
+                scopes: vec![],
+                service_type: ServiceType::Dropbox,
+            },
+        ));
+        svc.start_login(None).unwrap();
+        svc.logout().unwrap().unwrap().join().unwrap();
+        svc.start_login(None).unwrap();
+        assert_eq!(storage.load().unwrap().unwrap().access_token, "at-2");
+
+        // What the exit does once it has given up on the first sign-out's clear.
+        svc.record_unfinished_sign_outs(vec!["at-1".to_string()]);
+
+        assert_eq!(*storage.signed_out.lock().unwrap(), ["at-1".to_string()]);
     }
 
     /// **Every service records its unfinished sign-out, not only the first** (#3181 review): the
