@@ -252,9 +252,12 @@ If the response has no `expires_in`, 3600 seconds is assumed (the authorization 
 >   See [overview.md §3](overview.md#3-authservice-token-acquisition-flow),
 >   [§4](overview.md#4-background-refresh-try_background_refresh) and
 >   [§5](overview.md#5-session-restore-at-startup-try_restore_session).
-> - **The server refuses it first** — `result: 2094` (invalid), `1000` (log in required), `2095`
->   (the app's access revoked; measured 2026-11-22, not 2094) or a 401, all
->   `AppError::Unauthorized`. The file system reports the token it sent to
+> - **The server refuses it first** — the request ends in `AppError::Unauthorized`: `result: 2094`
+>   (invalid), `1000` (log in required), `2095` (the app's access revoked; measured 2026-11-22, not
+>   2094) or a 401. While the token's region is unresolved, a 2094 / 1000 only moves the request
+>   to the other host, and the session goes on if that host accepts it; only the final result
+>   counts ([pCloud specification §4](../filesystem/pcloud.md#4-region-resolution)). The file
+>   system reports the token it sent to
 >   `AuthService::reject_unrenewable`, which drops it, clears the stored token while the storage
 >   still holds it, and announces the lost session once (#3187; see
 >   [overview.md §4](overview.md#4-background-refresh-try_background_refresh)).
