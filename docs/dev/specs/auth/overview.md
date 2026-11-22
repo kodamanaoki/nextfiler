@@ -232,8 +232,9 @@ not wait for it either (#3181): `AuthService::logout` drops the in-memory sessio
 window reads the service as signed out from then on — and clears the storage on a worker, in the
 same order as every other change (`storage_writes`). The clear is skipped when a sign-in has
 landed meanwhile, since the storage then holds that sign-in; and it is not waited for at exit, so
-an exit right after a sign-out while another instance holds the lock leaves the stored session for
-the next startup. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+a process that exits before the clear has finished — normally a few milliseconds, without end
+while another instance holds the lock — leaves the stored session for the next startup to restore.
+Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
 `unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
 works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
