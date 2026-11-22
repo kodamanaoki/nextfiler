@@ -471,13 +471,13 @@ impl AuthService {
         let mut pending = self.lock_pending_clears();
         while !pending.running.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                let unfinished: Vec<String> = pending
+                let dropped: Vec<String> = pending
                     .running
                     .iter()
                     .filter_map(|(_, access_token)| access_token.clone())
                     .collect();
                 drop(pending);
-                self.record_unfinished_sign_outs(&unfinished);
+                self.record_unfinished_sign_outs(dropped);
                 return false;
             };
             pending = self
@@ -490,15 +490,30 @@ impl AuthService {
         true
     }
 
-    /// Records the sessions whose sign-out clears the exit could not wait for — all of them: with
-    /// several behind one held lock (sign-out, sign-in, sign-out again), which of their tokens the
-    /// storage ends up holding depends on saves that never ran.
-    fn record_unfinished_sign_outs(&self, access_tokens: &[String]) {
+    /// Records the sessions whose sign-out clears the exit could not wait for: the tokens the
+    /// sign-outs dropped from memory (`dropped`), and **the token the storage holds now**.
+    ///
+    /// The stored one is what the stuck clears would have removed, and it need not be among the
+    /// dropped ones (#3181 review): a refresh updates the memory before its save, so a sign-out
+    /// while that save waits for the storage drops the new token while the file still holds the
+    /// old one; and after a `Declined` refresh the memory is empty while the file keeps the
+    /// sign-in, which a credentials change then signs out of. Reading it does not wait for the
+    /// storage's lock ([`TokenStorage::load`] only tries it for the legacy-format migration).
+    /// Several dropped tokens are all kept: with several sign-outs behind one held lock, which
+    /// one a save that never ran would have left there is unknown.
+    fn record_unfinished_sign_outs(&self, mut access_tokens: Vec<String>) {
         let service = self.config_snapshot().service_type;
+        match self.storage.load() {
+            Ok(Some(stored)) if !access_tokens.contains(&stored.access_token) => {
+                access_tokens.push(stored.access_token)
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("{service:?} stored token could not be read at the exit: {e}"),
+        }
         if access_tokens.is_empty() {
             return;
         }
-        match self.storage.mark_signed_out(access_tokens) {
+        match self.storage.mark_signed_out(&access_tokens) {
             Ok(()) => log::warn!(
                 "{service:?} sign-out had not cleared the stored token by the exit; it is \
                  recorded, and the next startup clears it instead of restoring it"
@@ -3178,6 +3193,7 @@ mod restore_tests {
         stored: Mutex<Option<AuthToken>>,
         entered: std::sync::mpsc::SyncSender<()>,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
+        signed_out: Mutex<Vec<String>>,
     }
 
     impl TokenStorage for StalledSaveStorage {
@@ -3196,6 +3212,22 @@ mod restore_tests {
             *self.stored.lock().unwrap() = None;
             Ok(())
         }
+
+        fn mark_signed_out(&self, access_tokens: &[String]) -> Result<(), AppError> {
+            *self.signed_out.lock().unwrap() = access_tokens.to_vec();
+            Ok(())
+        }
+
+        fn is_signed_out(&self, token: &AuthToken) -> bool {
+            self.signed_out
+                .lock()
+                .unwrap()
+                .contains(&token.access_token)
+        }
+
+        fn forget_sign_out(&self) {
+            self.signed_out.lock().unwrap().clear();
+        }
     }
 
     /// While a refresh's save waits on the storage, what the UI thread reads (`is_authenticated`
@@ -3209,6 +3241,7 @@ mod restore_tests {
             stored: Mutex::new(Some(expired_with_refresh_token())),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
         });
         let svc = Arc::new(AuthService::new(
             Arc::new(ScriptedProvider {
@@ -3260,6 +3293,7 @@ mod restore_tests {
                 stored: Mutex::new(None),
                 entered: entered_tx,
                 release: Mutex::new(release_rx),
+                signed_out: Mutex::new(Vec::new()),
             }),
             AuthConfig {
                 client_id: "test-client".to_string(),
@@ -3349,7 +3383,14 @@ mod restore_tests {
     }
 
     fn signed_in_service(storage: Arc<dyn TokenStorage>) -> Arc<AuthService> {
-        let svc = Arc::new(AuthService::new(
+        let svc = dropbox_service(storage);
+        svc.start_login(None).unwrap();
+        svc
+    }
+
+    /// A Dropbox service over `storage`, not signed in.
+    fn dropbox_service(storage: Arc<dyn TokenStorage>) -> Arc<AuthService> {
+        Arc::new(AuthService::new(
             Arc::new(super::tests::MockNoRefreshTokenProvider { expired: false }),
             storage,
             AuthConfig {
@@ -3359,9 +3400,7 @@ mod restore_tests {
                 scopes: vec![],
                 service_type: ServiceType::Dropbox,
             },
-        ));
-        svc.start_login(None).unwrap();
-        svc
+        ))
     }
 
     /// **A sign-out returns while another holder has the storage** (#3181): it runs on the UI
@@ -3453,6 +3492,7 @@ mod restore_tests {
             stored: Mutex::new(None),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
         });
         let svc = Arc::new(AuthService::new(
             Arc::new(super::tests::MockNoRefreshTokenProvider { expired: false }),
@@ -3523,6 +3563,136 @@ mod restore_tests {
         clear.join().unwrap();
     }
 
+    /// **The exit records the token the file still holds, not only the one in memory** (#3181
+    /// review): a refresh updates the memory before its save, so a sign-out while that save
+    /// waits drops the renewed token while the file keeps the old one. Recording only the
+    /// dropped one, the next startup would restore the old token of the signed-out session.
+    #[test]
+    fn exit_records_the_stored_token_a_stalled_refresh_had_not_replaced() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage = Arc::new(StalledSaveStorage {
+            stored: Mutex::new(Some(expired_with_refresh_token())),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
+        });
+        let config = AuthConfig {
+            client_id: "test-client".to_string(),
+            client_secret: None,
+            tenant_id: String::new(),
+            scopes: vec![],
+            service_type: ServiceType::GoogleDrive,
+        };
+        let svc = Arc::new(AuthService::new(
+            Arc::new(ScriptedProvider {
+                outcomes: Mutex::new([Outcome::Renewed].into_iter().collect()),
+                calls: Mutex::new(0),
+            }),
+            Arc::clone(&storage) as Arc<dyn TokenStorage>,
+            config.clone(),
+        ));
+        assert!(svc.try_restore_session().unwrap());
+        let refresher = {
+            let svc = Arc::clone(&svc);
+            std::thread::spawn(move || svc.try_background_refresh())
+        };
+        entered_rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the refresh never reached the save");
+
+        let clear = svc.logout().unwrap().unwrap();
+        assert!(!svc.wait_for_sign_out_clears(Instant::now()));
+        let recorded = storage.signed_out.lock().unwrap().clone();
+        assert!(recorded.contains(&"renewed-at".to_string()), "{recorded:?}");
+        assert!(
+            recorded.contains(&"stale-at".to_string()),
+            "the token still on disk was not recorded: {recorded:?}"
+        );
+
+        // The next startup, before the save ever lands: the old token is not restored.
+        let next_run = AuthService::new(
+            Arc::new(ScriptedProvider {
+                outcomes: Mutex::new(Default::default()),
+                calls: Mutex::new(0),
+            }),
+            Arc::clone(&storage) as Arc<dyn TokenStorage>,
+            config,
+        );
+        assert!(!next_run.try_restore_session().unwrap());
+        assert!(storage.stored.lock().unwrap().is_none());
+
+        release_tx.send(()).unwrap();
+        assert!(refresher.join().unwrap().unwrap());
+        clear.join().unwrap();
+    }
+
+    /// **The exit records a stored sign-in the memory no longer held** (#3181 review): after a
+    /// `Declined` refresh the memory is empty while the file keeps the sign-in, and a credentials
+    /// change signs out of it. There is no dropped token; the stored one is recorded.
+    #[test]
+    fn exit_records_a_stored_token_the_sign_out_did_not_hold() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage = Arc::new(StalledClearStorage {
+            stored: Mutex::new(Some(token("kept-at", Some("rt"), 3600))),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
+        });
+        let svc = dropbox_service(Arc::clone(&storage) as Arc<dyn TokenStorage>);
+
+        let clear = svc.logout().unwrap().unwrap();
+        entered_rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the sign-out never reached the storage");
+        assert!(!svc.wait_for_sign_out_clears(Instant::now()));
+        assert_eq!(*storage.signed_out.lock().unwrap(), ["kept-at".to_string()]);
+
+        release_tx.send(()).unwrap();
+        clear.join().unwrap();
+    }
+
+    /// **Every service records its unfinished sign-out, not only the first** (#3181 review): the
+    /// wait for all services must visit each one after the deadline has passed.
+    #[test]
+    fn exit_records_the_unfinished_sign_outs_of_every_service() {
+        let mut releases = Vec::new();
+        let mut storages = Vec::new();
+        let mut clears = Vec::new();
+        let mut services = crate::application::auth_services::AuthServices::new();
+        for service in [ServiceType::Dropbox, ServiceType::PCloud] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let storage = Arc::new(StalledClearStorage {
+                stored: Mutex::new(None),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+                signed_out: Mutex::new(Vec::new()),
+            });
+            let svc = signed_in_service(Arc::clone(&storage) as Arc<dyn TokenStorage>);
+            clears.push(svc.logout().unwrap().unwrap());
+            entered_rx
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .expect("the sign-out never reached the storage");
+            services.insert(service, svc);
+            releases.push(release_tx);
+            storages.push(storage);
+        }
+
+        assert!(!services.wait_for_sign_out_clears(Duration::ZERO));
+        for storage in &storages {
+            assert_eq!(*storage.signed_out.lock().unwrap(), ["token".to_string()]);
+        }
+
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for clear in clears {
+            clear.join().unwrap();
+        }
+    }
+
     /// **A session signed out at an exit that could not clear it is not restored** (#3181
     /// review): the restore clears it, and drops the record once it has.
     #[test]
@@ -3564,6 +3734,7 @@ mod restore_tests {
             stored: Mutex::new(Some(expired_with_refresh_token())),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
         });
         let svc = Arc::new(AuthService::new(
             Arc::new(ScriptedProvider {

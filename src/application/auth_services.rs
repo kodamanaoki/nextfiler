@@ -40,11 +40,18 @@ impl AuthServices {
     /// Waits, up to `timeout` in all, for the sign-out clears of every service still running on
     /// their workers (#3181 review), and says whether they all finished. For the exit; see
     /// [`AuthService::wait_for_sign_out_clears`].
+    ///
+    /// Every service is visited even after one has run out of time: past the deadline the others
+    /// return at once, and each records its own unfinished sign-outs — stopping at the first would
+    /// leave the later services' signed-out sessions to be restored.
     pub fn wait_for_sign_out_clears(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
-        self.map
+        let finished: Vec<bool> = self
+            .map
             .values()
-            .all(|auth| auth.wait_for_sign_out_clears(deadline))
+            .map(|auth| auth.wait_for_sign_out_clears(deadline))
+            .collect();
+        finished.into_iter().all(|f| f)
     }
 
     /// Returns the `AuthService` for a service type (`None` if unregistered).
