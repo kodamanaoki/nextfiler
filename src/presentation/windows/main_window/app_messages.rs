@@ -215,8 +215,9 @@ fn announce_session_lost(service: ServiceType, cause: &AppError) {
     });
 }
 
-/// Whether `auth` holds a usable session — then an on-demand loss reported for it is stale (a
-/// new sign-in landed between the drop and its handling) and must not tear the session down.
+/// Whether `auth` holds a usable session — then a loss reported for it, on demand or by the
+/// background refresh (#3161), is stale (a new sign-in landed between the drop and its handling)
+/// and must not tear the session down.
 fn session_is_live(auth: Option<&crate::application::auth_service::AuthService>) -> bool {
     auth.is_some_and(|a| a.is_authenticated().unwrap_or(false))
 }
@@ -272,6 +273,18 @@ unsafe fn handle_token_refresh_failed(
 
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
+        // The refresh reports a failure only after dropping the token it was for, so a session
+        // live by now is a new sign-in that landed between the drop and this handling: the report
+        // is stale, and tearing down would clear the live session's file system and turn the other
+        // windows' icons off while the token reads "connected" (#3161). With no state there is
+        // nothing to check against, and the loss is announced as before.
+        if session_is_live(state.services.auth_services.get(service).as_deref()) {
+            log::info!(
+                "{} background refresh failed but the session is live again; nothing to tear down",
+                service_log_label(service)
+            );
+            return LRESULT(0);
+        }
         clear_service_fs(state, service);
         // **The tabs are not set aside** here (#1593). Unlike a sign-out or a credentials swap,
         // this is not the user's intention and can also happen on a temporary network hiccup. If
@@ -3302,6 +3315,11 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
+        take_held_fs_changes()
+    }
+
+    /// Takes the changes posted to the other windows so far, in `Debug` form.
+    fn take_held_fs_changes() -> Vec<(HWND, String)> {
         take_posted_for_test()
             .into_iter()
             .map(|(hwnd, message)| match message {
@@ -3332,6 +3350,65 @@ mod tests {
         assert_eq!(
             dispatch(AppMessage::TokenRefreshFailed(ServiceType::Box, err)),
             vec![(OTHER, "SessionLost(Box)".to_string())]
+        );
+    }
+
+    /// Delivers `TokenRefreshFailed` for Dropbox to [`handle`] for a window holding a Dropbox file
+    /// system, whose authentication service is `auth`. Returns whether the file system is still
+    /// held and what was posted to the other windows.
+    fn deliver_dropbox_refresh_failure(
+        auth: std::sync::Arc<crate::application::auth_service::AuthService>,
+    ) -> (bool, Vec<(HWND, String)>) {
+        use crate::application::auth_services::AuthServices;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+        let mut state = create_test_state();
+        let mut services = AuthServices::new();
+        services.insert(ServiceType::Dropbox, auth);
+        state.services.auth_services = Arc::new(services);
+        state
+            .services
+            .cloud_fs
+            .set_dropbox(Some(Arc::new(MockFileSystem::new(vec![]))));
+        let err = AppError::AuthenticationError(crate::domain::error::ErrorDetail::key(
+            "error-detail-token-refresh-failed",
+        ));
+
+        take_posted_for_test();
+        let message = AppMessage::TokenRefreshFailed(ServiceType::Dropbox, err);
+        let lparam = LPARAM(Box::into_raw(Box::new(message)) as isize);
+        unsafe { handle(ORIGIN, WM_APP_DISPATCH, WPARAM(0), lparam, &mut state) };
+        let posted = take_held_fs_changes();
+        let held = state
+            .services
+            .cloud_fs
+            .fs_for_service(ServiceType::Dropbox)
+            .is_some();
+        (held, posted)
+    }
+
+    /// **A background refresh failure handled after a new sign-in is stale** (#3161). The refresh
+    /// reports only after dropping its own token, so a live session here is a new one; tearing it
+    /// down would clear its file system and turn the other windows' icons off while the token
+    /// still reads "connected".
+    #[test]
+    fn token_refresh_failure_after_a_new_sign_in_leaves_the_session_alone() {
+        use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+        assert_eq!(
+            deliver_dropbox_refresh_failure(auth_service_with_token("new", ServiceType::Dropbox)),
+            (true, vec![])
+        );
+    }
+
+    /// The control of the test above (#3161): with no session the failure tears it down — the
+    /// file system is cleared and the other windows are told. Catches a check written backwards.
+    #[test]
+    fn token_refresh_failure_without_a_session_tears_it_down() {
+        use crate::tests::mocks::cloud_auth_mock::auth_service_logged_out;
+        assert_eq!(
+            deliver_dropbox_refresh_failure(auth_service_logged_out(ServiceType::Dropbox)),
+            (false, vec![(OTHER, "SessionLost(Dropbox)".to_string())])
         );
     }
 
