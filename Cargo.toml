@@ -194,7 +194,7 @@ russh = { version = "0.65.2", default-features = false, features = [
     "flate2",
     "rsa",
 ] }
-russh-sftp = "3.0.1"
+russh-sftp = "4.0.0"
 # FTP / FTPS (#871). Use the synchronous API (`ConnectionProvider` is a synchronous contract) and
 # choose ring for the TLS backend, as with SFTP (avoiding the C dependency of aws-lc-rs). The
 # certificate verification of FTPS is replaced with fingerprint TOFU

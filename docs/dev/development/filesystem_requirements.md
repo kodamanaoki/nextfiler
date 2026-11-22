@@ -575,7 +575,7 @@ authentication, host key TOFU, where it is stored, timeouts and the handling of 
 
 | Element | Implementation |
 |------|----------|
-| Crate | `russh` 0.65.2 + `russh-sftp` 3.0.1 (pure Rust, async, reuses the existing `ring`, no new C dependency) |
+| Crate | `russh` 0.65.2 + `russh-sftp` 4.0.0 (pure Rust, async, reuses the existing `ring`, no new C dependency) |
 | `Session` | The SSH connection handle + the opened `SftpSession` subsystem |
 | `connect` | Authenticates with `Credential::PrivateKey` (key + passphrase) / `UsernamePassword` / `SshAgent` (#949). The host key is verified with TOFU against known_hosts. Applies `timeout` to connection establishment (the SSH transport layer is capped by keepalive) |
 | Agent authentication (#949) | `sftp_filesystem::agent` connects in the order `SSH_AUTH_SOCK` → OpenSSH's default pipe `\\.\pipe\openssh-ssh-agent` → Pageant. `AgentClient` is russh's `Signer` implementation, so it is passed as is to `authenticate_publickey_with`. Which key the server will accept is not known in advance, so, as with `ssh`, they are tried one at a time in the order the agent returns them. The private key does not enter the process (signing is on the agent side) |

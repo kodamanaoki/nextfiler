@@ -24,8 +24,8 @@ use russh::keys::{PublicKey, decode_secret_key};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    Attrs, Data, File as SftpFile, FileAttributes, Handle as SftpHandle, Name, OpenFlags, Status,
-    StatusCode, Version,
+    Attrs, Data, File as SftpFile, FileAttributes, Handle as HandleReply, Name, OpenFlags,
+    SftpHandle, Status, StatusCode, Version,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -288,6 +288,11 @@ impl russh::server::Handler for SshHandler {
     }
 }
 
+/// Recovers the path this server put into a handle: its handles are the UTF-8 paths themselves.
+fn handle_path(handle: SftpHandle) -> String {
+    String::from_utf8(handle.into_bytes()).expect("this server only issues UTF-8 path handles")
+}
+
 /// A read-write handler that exposes the in-memory tree over the SFTP protocol.
 struct SftpHandler {
     tree: SharedTree,
@@ -366,19 +371,23 @@ impl russh_sftp::server::Handler for SftpHandler {
         self.stat(id, path).await
     }
 
-    async fn opendir(&mut self, id: u32, path: String) -> Result<SftpHandle, Self::Error> {
+    async fn opendir(&mut self, id: u32, path: String) -> Result<HandleReply, Self::Error> {
         let tree = self.tree.lock().await;
         match tree.get(&path) {
             Some(Node::Dir) => {
                 drop(tree);
                 self.dir_read.remove(&path);
-                Ok(SftpHandle { id, handle: path })
+                Ok(HandleReply {
+                    id,
+                    handle: path.into(),
+                })
             }
             _ => Err(StatusCode::NoSuchFile),
         }
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let handle = handle_path(handle);
         if self.dir_read.contains(&handle) {
             return Err(StatusCode::Eof);
         }
@@ -400,7 +409,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         filename: String,
         pflags: OpenFlags,
         _attrs: FileAttributes,
-    ) -> Result<SftpHandle, Self::Error> {
+    ) -> Result<HandleReply, Self::Error> {
         let mut tree = self.tree.lock().await;
         if pflags.contains(OpenFlags::WRITE) {
             // A write open. Equivalent to the `create` of CREATE|TRUNCATE. An existing directory
@@ -413,16 +422,16 @@ impl russh_sftp::server::Handler for SftpHandler {
                     }
                 }
             }
-            Ok(SftpHandle {
+            Ok(HandleReply {
                 id,
-                handle: filename,
+                handle: filename.into(),
             })
         } else {
             // A read open. Existing files only.
             match tree.get(&filename) {
-                Some(Node::File(_)) => Ok(SftpHandle {
+                Some(Node::File(_)) => Ok(HandleReply {
                     id,
-                    handle: filename,
+                    handle: filename.into(),
                 }),
                 Some(Node::Dir) | Some(Node::Symlink) | Some(Node::Raw(_)) => {
                     Err(StatusCode::Failure)
@@ -435,10 +444,11 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        let handle = handle_path(handle);
         let tree = self.tree.lock().await;
         let Some(Node::File(bytes)) = tree.get(&handle) else {
             return Err(StatusCode::NoSuchFile);
@@ -457,10 +467,11 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        let handle = handle_path(handle);
         let mut tree = self.tree.lock().await;
         let Some(Node::File(bytes)) = tree.get_mut(&handle) else {
             return Err(StatusCode::NoSuchFile);
@@ -548,7 +559,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         Ok(ok_status(id))
     }
 
-    async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
         Ok(ok_status(id))
     }
 }
