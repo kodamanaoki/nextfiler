@@ -51,7 +51,7 @@ Infrastructure
 | Crate | Version | Role |
 | --- | --- | --- |
 | `russh` | 0.65.2 | SSH transport, key exchange, authentication, agent client |
-| `russh-sftp` | 3.0.1 | SFTP v3 client over an SSH channel |
+| `russh-sftp` | 4.0.0 | SFTP v3 client over an SSH channel |
 
 Both are pure Rust and reuse the `ring` already in the dependency tree, so SFTP adds no C
 dependency.
