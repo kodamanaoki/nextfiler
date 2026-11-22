@@ -493,6 +493,25 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
     }
 }
 
+/// The packaging script refuses an executable that is not x64 (PR#3210 review).
+///
+/// It packs the exe at the path Cargo reports, so a `build.target` in the releasing machine's
+/// Cargo config could hand it an ARM64 build, which the PE32+ and CRT checks accept. The zip is
+/// named `-x64`, so the COFF `Machine` field has to be AMD64.
+#[test]
+fn the_packaging_script_requires_an_x64_executable() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    assert!(
+        script.lines().any(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#') && line.contains("$machine -ne 0x8664")
+        }),
+        "package_release.ps1 no longer checks that the executable is x64 (COFF Machine 0x8664)"
+    );
+}
+
 /// The workflow and the packaging script hold the name of the zip with the same spelling.
 ///
 /// If they disagree, the workflow looks for "the zip that should have been made" and fails — or,

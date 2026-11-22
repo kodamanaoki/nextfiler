@@ -148,7 +148,22 @@ function Get-ImportedDlls {
     return $names
 }
 
-$imports = @(Get-ImportedDlls -Bytes ([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)))
+$exeBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)
+
+# --- The executable must be x64 (PR#3210 review) ------------------------------------
+#
+# The zip is named `-x64`, but the artifact paths come from Cargo, so a `build.target` in the
+# releasing machine's Cargo config (an ARM64 Windows machine with aarch64-pc-windows-msvc, say)
+# would hand over an ARM64 build. PE32+ and the CRT check below accept ARM64 as well, so look at
+# the COFF `Machine` field: IMAGE_FILE_MACHINE_AMD64 = 0x8664.
+$peOffset = [BitConverter]::ToInt32($exeBytes, 0x3C)
+$machine = [BitConverter]::ToUInt16($exeBytes, $peOffset + 4)
+if ($machine -ne 0x8664) {
+    throw ("the executable is not x64 (COFF Machine 0x{0:X4}, expected 0x8664): $ExePath — check build.target in the Cargo config" -f $machine)
+}
+Write-Host 'confirmed that the executable is x64 (COFF Machine 0x8664)'
+
+$imports = @(Get-ImportedDlls -Bytes $exeBytes)
 # If the reading breaks and yields 0 entries, the check below passes vacuously.
 if ($imports -notcontains 'kernel32.dll') {
     throw "cannot read the import table of the executable (kernel32.dll was not found): $ExePath"
