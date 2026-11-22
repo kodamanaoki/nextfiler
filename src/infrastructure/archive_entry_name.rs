@@ -29,9 +29,42 @@ pub(crate) fn normalize_entry_path(name: &str) -> String {
         .join("/")
 }
 
+/// Whether `raw` only matches its normalized form after `.` segments are dropped (`./a`, `.`,
+/// `a/./b`); a spelling that differs only in separators or a trailing `/` is still plain.
+///
+/// Precedence rule for providers that find an entry by name (#3078, PR #3195): when an archive
+/// stores both `./report.txt` and `report.txt`, the entry whose raw spelling already equals the
+/// request (separators unified, trailing `/` trimmed) wins over one that matches only after the
+/// `.` segments are dropped, as it did before `.` segments were normalized. Among entries of the
+/// same kind the first still wins.
+pub(crate) fn spells_dot_segments(raw: &str) -> bool {
+    normalize_entry_path(raw) != raw.replace('\\', "/").trim_end_matches('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `spells_dot_segments` is true only when dropping `.` segments changes the spelling.
+    #[test]
+    fn spells_dot_segments_only_for_dot_spellings() {
+        for (raw, expected) in [
+            ("./a", true),
+            (".", true),
+            ("a/./b", true),
+            ("a", false),
+            ("dir/", false),
+            ("a\\b", false),
+            ("..", false),
+            (".hidden", false),
+        ] {
+            assert_eq!(
+                spells_dot_segments(raw),
+                expected,
+                "spells_dot_segments({raw:?})"
+            );
+        }
+    }
 
     /// `normalize_entry_path` drops only the `.` segments (#3050): a bare `./` becomes the root,
     /// and `..`, dot-prefixed names and the other spellings stay as they were.

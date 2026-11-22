@@ -2,6 +2,7 @@ use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
+use crate::infrastructure::archive_entry_name::spells_dot_segments;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
@@ -209,10 +210,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let (reader, _failure) = self.open_reader(archive_path, cancel)?;
 
-        let entries = reader
-            .archive()
-            .files
-            .iter()
+        // Plain spellings before dot spellings (stable), so a consumer that takes the first of a
+        // duplicated path agrees with the reads (#3078).
+        let mut files: Vec<_> = reader.archive().files.iter().collect();
+        files.sort_by_key(|e| spells_dot_segments(e.name()));
+        let entries = files
+            .into_iter()
             .filter_map(|e| {
                 let path = normalize_path(e.name());
                 // A bare `.` entry is the root itself (#3078).
@@ -253,10 +256,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let raw_entries: Vec<(String, bool, u64, u64, Option<SystemTime>)> = reader
-            .archive()
-            .files
-            .iter()
+        // Plain spellings before dot spellings (stable), so the first-wins fold below keeps the
+        // entry whose spelling equals the request (#3078).
+        let mut files: Vec<_> = reader.archive().files.iter().collect();
+        files.sort_by_key(|e| spells_dot_segments(e.name()));
+        let raw_entries: Vec<(String, bool, u64, u64, Option<SystemTime>)> = files
+            .into_iter()
             .filter_map(|e| {
                 let path = normalize_path(e.name());
                 if path.is_empty() {
@@ -515,13 +520,19 @@ fn read_wanted_entries(
         }
     };
 
-    // Normalized name -> file_index (the first one wins; the same rule as `find_original_name`).
+    // Normalized name -> file_index (plain spellings first, then the first of each kind wins; the
+    // same rule as `find_original_name`).
     let mut by_name: HashMap<String, usize> = HashMap::new();
-    for (file_index, file) in archive.files.iter().enumerate() {
-        let name = normalize_path(file.name());
-        // A bare `.` entry is the root, not an entry a request can name (#3078).
-        if !name.is_empty() {
-            by_name.entry(name).or_insert(file_index);
+    for dotted in [false, true] {
+        for (file_index, file) in archive.files.iter().enumerate() {
+            if spells_dot_segments(file.name()) != dotted {
+                continue;
+            }
+            let name = normalize_path(file.name());
+            // A bare `.` entry is the root, not an entry a request can name (#3078).
+            if !name.is_empty() {
+                by_name.entry(name).or_insert(file_index);
+            }
         }
     }
 
@@ -663,12 +674,17 @@ fn find_original_name<R: Read + Seek>(
     reader: &ArchiveReader<R>,
     path_str: &str,
 ) -> Result<String, AppError> {
-    reader
-        .archive()
-        .files
+    let files = &reader.archive().files;
+    // A bare `.` entry normalizes to the root, which is never an entry to read (#3078). An entry
+    // spelled exactly like the request wins over one that matches only after dropping `.`
+    // segments (PR #3195); otherwise the first match wins.
+    let matches = |e: &&sevenz_rust2::ArchiveEntry| {
+        !path_str.is_empty() && normalize_path(e.name()) == path_str
+    };
+    files
         .iter()
-        // A bare `.` entry normalizes to the root, which is never an entry to read (#3078).
-        .find(|e| !path_str.is_empty() && normalize_path(e.name()) == path_str)
+        .find(|e| matches(e) && !spells_dot_segments(e.name()))
+        .or_else(|| files.iter().find(matches))
         .map(|e| e.name().to_string())
         .ok_or_else(|| {
             AppError::ArchiveError(ErrorDetail::key_with(
@@ -1944,5 +1960,47 @@ mod tests {
             matches!(&root, Err(AppError::ArchiveError(m)) if m.to_string().contains(&ErrorDetail::key("error-detail-archive-entry-not-found").to_string())),
             "reading the root should be not-found: {root:?}"
         );
+    }
+
+    /// When an archive stores `./report.txt` and then `report.txt`, the entry whose spelling
+    /// equals the request wins over the dot spelling in listings and reads (#3078, PR #3195).
+    /// Fails if the first-stored dot spelling wins.
+    #[test]
+    fn plain_spelling_wins_over_dot_spelling() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("both.7z");
+        {
+            let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("./report.txt"),
+                    Some(Cursor::new(b"dotted!".to_vec())),
+                )
+                .expect("push ./report.txt");
+            writer
+                .push_archive_entry(
+                    SzEntry::new_file("report.txt"),
+                    Some(Cursor::new(b"plain".to_vec())),
+                )
+                .expect("push report.txt");
+            writer.finish().expect("finish");
+        }
+
+        let provider = SevenZArchiveProvider::default();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""), None)
+            .expect("list_directory(root)");
+        let reports: Vec<_> = root.iter().filter(|e| e.name == "report.txt").collect();
+        assert_eq!(reports.len(), 1, "{root:?}");
+        assert_eq!(reports[0].size, 5);
+
+        assert_eq!(
+            provider
+                .read_entry(&archive_path, Path::new("report.txt"), None)
+                .expect("read_entry"),
+            b"plain"
+        );
+        let got = collect_entries(&provider, &archive_path, &["report.txt"], 1024);
+        assert_eq!(got[0].as_ref().unwrap(), b"plain");
     }
 }
