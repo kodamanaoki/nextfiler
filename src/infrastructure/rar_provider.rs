@@ -130,9 +130,9 @@ impl RarArchiveProvider {
     }
 }
 
-/// Skips an entry that is not needed in a bulk read (#2640). In a solid archive this means
-/// extracting the body, so tests count the calls to confirm that "no unneeded extraction is
-/// done".
+/// Skips an entry that is not needed in a read (#2640; the single read too since #3078). In a
+/// solid archive this means extracting the body, so tests count the calls to confirm that "no
+/// unneeded extraction is done".
 fn skip_entry(
     header: OpenArchive<Process, CursorBeforeFile>,
 ) -> Result<OpenArchive<Process, CursorBeforeHeader>, UnrarError> {
@@ -799,6 +799,45 @@ impl ArchiveProvider for RarArchiveProvider {
 }
 
 impl RarArchiveProvider {
+    /// Picks, for each of `names` (normalized), the raw header name a read should take: a plain
+    /// spelling wins over a dot spelling (`./a`), and the first of each kind wins otherwise
+    /// (#3078, PR #3195). A name with no entry is absent from the result.
+    ///
+    /// It walks the headers in listing mode, which never extracts a body, so deciding the
+    /// spelling costs no decompression even in a solid archive.
+    fn resolve_spellings<'n>(
+        &self,
+        archive_path: &Path,
+        names: impl IntoIterator<Item = &'n String>,
+    ) -> Result<HashMap<String, String>, AppError> {
+        let names: std::collections::HashSet<&str> =
+            names.into_iter().map(String::as_str).collect();
+        // Normalized name -> (raw name, whether it is a dot spelling).
+        let mut picks: HashMap<String, (String, bool)> = HashMap::new();
+        let (unrar, archive) = self.open_for_listing(archive_path)?;
+        for result in archive {
+            let header = result.map_err(|e| classify(e, archive_path))?;
+            let raw_name = header.filename.to_string_lossy().into_owned();
+            let name = normalize_path(&raw_name);
+            if name.is_empty() || !names.contains(name.as_str()) {
+                continue;
+            }
+            let dotted = spells_dot_segments(&raw_name);
+            let replace = match picks.get(&name) {
+                None => true,
+                Some((_, picked_dotted)) => *picked_dotted && !dotted,
+            };
+            if replace {
+                picks.insert(name, (raw_name, dotted));
+            }
+        }
+        drop(unrar);
+        Ok(picks
+            .into_iter()
+            .map(|(name, (raw_name, _))| (name, raw_name))
+            .collect())
+    }
+
     /// Reads the entry's contents. If `limit` is `Some`, an entry whose declared extracted size
     /// exceeds the limit is made an error without being read.
     fn read_entry_limited(
@@ -811,13 +850,15 @@ impl RarArchiveProvider {
         let path_str = normalize_path(&entry_path.to_string_lossy());
 
         // An entry spelled exactly like the request wins over one that matches only after `.`
-        // segments are dropped (#3078, PR #3195). The first pass skips dot spellings; only when
-        // it finds no plain match and saw a dot spelling is the archive reopened for a second
-        // pass that accepts the first match of either kind.
-        let mut accept_dotted = false;
+        // segments are dropped (#3078, PR #3195). The first pass takes only a plain spelling. At
+        // the first dot spelling it stops **without skipping it** — a solid skip extracts the
+        // body — and the header-only listing decides which spelling to read
+        // (`resolve_spellings`); the second pass then matches that raw name exactly, so the size
+        // check still runs on the target's header before any extraction.
+        let mut target: Option<Option<String>> = None;
         loop {
             let (unrar, mut cursor) = self.open_for_processing(archive_path)?;
-            let mut skipped_dotted = false;
+            let mut needs_resolve = false;
 
             loop {
                 let header = cursor
@@ -832,9 +873,16 @@ impl RarArchiveProvider {
                         // A bare `./` header normalizes to the root, which is never an entry to
                         // read.
                         if !name.is_empty() && name == path_str {
-                            if !accept_dotted && spells_dot_segments(&raw_name) {
-                                skipped_dotted = true;
-                            } else {
+                            let take = match &target {
+                                None => !spells_dot_segments(&raw_name),
+                                Some(resolved) => resolved.as_deref() == Some(raw_name.as_str()),
+                            };
+                            if !take && target.is_none() {
+                                needs_resolve = true;
+                                drop(header);
+                                break;
+                            }
+                            if take {
                                 let unpacked_size = header.entry().unpacked_size;
                                 if let Some(limit) = limit
                                     && unpacked_size > limit
@@ -854,14 +902,15 @@ impl RarArchiveProvider {
                                 return Ok(data);
                             }
                         }
-                        cursor = header.skip().map_err(|e| classify(e, archive_path))?;
+                        cursor = skip_entry(header).map_err(|e| classify(e, archive_path))?;
                     }
                 }
             }
 
             drop(unrar);
-            if skipped_dotted && !accept_dotted {
-                accept_dotted = true;
+            if needs_resolve {
+                let mut resolved = self.resolve_spellings(archive_path, [&path_str])?;
+                target = Some(resolved.remove(&path_str));
                 continue;
             }
             ensure_not_truncated(archive_path, cancel)?;
@@ -906,11 +955,12 @@ impl RarArchiveProvider {
                 .push(i);
         }
 
-        // Dot spellings are skipped until a pass has finished without settling every request;
-        // `dotted_skipped` holds the wanted names for which one was skipped (#3078, PR #3195).
-        let mut accept_dotted = false;
-        let mut dotted_skipped: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        // Until `resolved` is filled, only plain spellings are taken; the first dot spelling of a
+        // wanted name stops the pass without skipping it (a solid skip extracts the body), and
+        // the header-only listing then picks the raw name to read for every remaining request
+        // (#3078, PR #3195). Afterwards a header is taken only when its raw name is that pick.
+        let mut resolved: Option<HashMap<String, String>> = None;
+        let mut needs_resolve = false;
 
         loop {
             if is_cancelled() {
@@ -952,17 +1002,18 @@ impl RarArchiveProvider {
                 let raw_name = header.entry().filename.to_string_lossy().into_owned();
                 let name = normalize_path(&raw_name);
                 // A bare `./` header is the root, not an entry a request can name.
-                let found = if name.is_empty() {
-                    None
-                } else if !accept_dotted
+                let take = !name.is_empty()
                     && wanted.contains_key(&name)
-                    && spells_dot_segments(&raw_name)
-                {
-                    dotted_skipped.insert(name.clone());
-                    None
-                } else {
-                    wanted.remove(&name)
-                };
+                    && match &resolved {
+                        None => !spells_dot_segments(&raw_name),
+                        Some(picks) => picks.get(&name) == Some(&raw_name),
+                    };
+                if !take && resolved.is_none() && wanted.contains_key(&name) && !name.is_empty() {
+                    needs_resolve = true;
+                    drop(header);
+                    break true;
+                }
+                let found = if take { wanted.remove(&name) } else { None };
                 let Some(indices) = found else {
                     match skip_entry(header) {
                         Ok(next) => cursor = next,
@@ -1035,16 +1086,21 @@ impl RarArchiveProvider {
             };
             drop(unrar);
 
+            if needs_resolve {
+                needs_resolve = false;
+                match self.resolve_spellings(archive_path, wanted.keys()) {
+                    Ok(picks) => resolved = Some(picks),
+                    Err(e) => {
+                        fail_undelivered(on_entry, &mut delivered, &all, e);
+                        return;
+                    }
+                }
+            }
             if reopen {
                 continue;
             }
             if wanted.is_empty() {
                 return;
-            }
-            // A request that only a skipped dot spelling can satisfy gets a second pass.
-            if !accept_dotted && wanted.keys().any(|name| dotted_skipped.contains(name)) {
-                accept_dotted = true;
-                continue;
             }
             // Before answering "not found", rule out the possibility that it was there after a
             // cut (#2150).
@@ -2518,6 +2574,46 @@ mod tests {
         // The batch read finds a dot-only entry through its second pass.
         let (got, _) = read_batch(&provider, &archive_path, &["hello.txt"], 1024, None);
         assert_eq!(got[0].as_ref().unwrap(), b"Hello World");
+    }
+
+    /// A dot spelling that is the only match and is over the limit is answered from its header,
+    /// without skipping it first (PR #3195 P2): a solid skip extracts the body, holding `UNRAR`
+    /// meanwhile. Fails if the first pass skips the dot spelling to look for a plain one.
+    #[test]
+    fn over_limit_dot_spelling_is_not_skipped_before_the_size_error() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RAR4_MARKER);
+        let mut main = vec![0u8, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+        let crc = (crc32fast::hash(&main[2..]) & 0xFFFF) as u16;
+        main[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+        push_rar4_file(&mut bytes, "./large.bin", &[b'x'; 64], false);
+        let mut end = vec![0u8, 0, 0x7b, 0x00, 0x40, 7, 0];
+        let crc = (crc32fast::hash(&end[2..]) & 0xFFFF) as u16;
+        end[..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive_path = dir.path().join("large.rar");
+        std::fs::write(&archive_path, &bytes).expect("write");
+        let provider = RarArchiveProvider::default();
+
+        SKIPS.with(|n| n.set(0));
+        let single = provider.read_entry_bounded(&archive_path, Path::new("large.bin"), 16, None);
+        assert!(
+            matches!(&single, Err(AppError::ArchiveEntryTooLarge(_))),
+            "{single:?}"
+        );
+        assert_eq!(SKIPS.with(|n| n.get()), 0, "single read skipped the target");
+
+        SKIPS.with(|n| n.set(0));
+        let (results, _) = read_batch(&provider, &archive_path, &["large.bin"], 16, None);
+        assert!(
+            matches!(&results[0], Err(AppError::ArchiveEntryTooLarge(_))),
+            "{:?}",
+            results[0]
+        );
+        assert_eq!(SKIPS.with(|n| n.get()), 0, "batch read skipped the target");
     }
 
     /// When an archive stores `./report.txt` and then `report.txt`, the entry whose spelling
