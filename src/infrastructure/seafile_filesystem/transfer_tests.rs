@@ -638,6 +638,23 @@ fn seafile_upload_reads_an_answer_that_keeps_arriving() {
     );
 }
 
+/// A successful answer cut short fails the upload, even when what arrived is a JSON array
+/// (PR#3196 review): `[]` followed by a closed connection, with 8 bytes announced.
+#[test]
+fn seafile_upload_fails_when_a_successful_answer_is_cut_short() {
+    let (_rt, url) = serve_blocking(Reply::ShortBody {
+        status: 200,
+        announced: 8,
+        body: "[]".to_string(),
+    });
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    result.expect_err("an answer cut short should not count as an upload that succeeded");
+}
+
 /// An answer whose body stops in the middle fails the upload as `TimedOut` by the idle limit.
 #[test]
 fn seafile_upload_fails_when_the_answer_stops() {

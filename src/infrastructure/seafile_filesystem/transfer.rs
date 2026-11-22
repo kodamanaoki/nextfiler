@@ -313,7 +313,7 @@ async fn upload(
     let status = response.status();
     // The answer's body is bounded per piece by `idle` from here on, not by the clock of the
     // request's body: an answer that keeps arriving is read to its end, one that stops fails.
-    let text = read_answer(response, idle).await?;
+    let text = read_answer(response, idle, &context).await?;
     if !status.is_success() {
         return Err(to_io_error(status, &text, &context));
     }
@@ -328,14 +328,24 @@ async fn upload(
 }
 
 /// Reads the answer's body as text, failing as [`server_timeout`] when no piece of it arrives for
-/// `idle` (PR#3196 review). A read error other than the timeout ends the text where it stopped,
-/// as `text().unwrap_or_default()` did: the status and the JSON check decide the outcome.
-async fn read_answer(mut response: reqwest::Response, idle: Duration) -> io::Result<String> {
+/// `idle` (PR#3196 review).
+///
+/// A read error fails a successful answer: a `200` cut short after `[]` would otherwise pass the
+/// JSON check with part of its body. On an error status the text read so far is returned, since
+/// the status already decides the failure and the text only adds to its message.
+async fn read_answer(
+    mut response: reqwest::Response,
+    idle: Duration,
+    context: &str,
+) -> io::Result<String> {
+    let success = response.status().is_success();
     let mut bytes = Vec::new();
     loop {
         match tokio::time::timeout(idle, response.chunk()).await {
             Ok(Ok(Some(piece))) => bytes.extend_from_slice(&piece),
-            Ok(Ok(None)) | Ok(Err(_)) => break,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) if success => return Err(io::Error::other(format!("{context}: {e}"))),
+            Ok(Err(_)) => break,
             Err(_) => return Err(server_timeout()),
         }
     }
