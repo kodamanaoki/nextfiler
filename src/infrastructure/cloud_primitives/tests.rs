@@ -748,3 +748,71 @@ async fn fail_on_stall_lets_a_future_that_keeps_progressing_finish() {
     let result = fail_on_stall(work, &clock, Duration::from_millis(600)).await;
     assert_eq!(result, Ok("done"));
 }
+
+/// **Giving up in the same instant the headers are handed over still drops the request**
+/// (#3079 / PR#3189 review P2).
+///
+/// The server answers the headers and then sends no body. `stop` sleeps on its first call, so
+/// the headers arrive and the handshake succeeds while the caller is deciding to give up; the
+/// caller then never takes the reader. A download thread that stopped watching the give-up
+/// notice after the handshake would sit in `chunk()` with the connection open.
+#[test]
+fn giving_up_while_the_headers_are_handed_over_closes_the_connection() {
+    use std::io::Read;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+    let url = format!("http://{}/dl", listener.local_addr().unwrap());
+    let (closed_tx, closed_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 4096];
+        // The request (headers only, no body).
+        let _ = stream.read(&mut buf);
+        // Answer only after the caller's first wait slice has ended and it is inside `stop`.
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .and_then(|_| stream.flush());
+        let closed = loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(_) => continue,
+                Err(e) => {
+                    break !matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    );
+                }
+            }
+        };
+        let _ = closed_tx.send(closed);
+    });
+
+    let first_call = AtomicBool::new(true);
+    let stop = || {
+        if first_call.swap(false, Ordering::SeqCst) {
+            // Long enough for the headers to arrive and the handshake to be sent.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Some(AppError::OperationCancelled)
+    };
+    let client = new_client();
+    let result = spawn_streaming_download_sized_until(
+        client.get(&url),
+        |r: reqwest::Response| async move { Ok::<_, AppError>(r) },
+        Duration::from_millis(1),
+        &stop,
+    );
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "the caller gave up, so no reader is returned"
+    );
+    assert_eq!(
+        closed_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
+        Ok(true),
+        "the request whose headers were handed over must still be dropped"
+    );
+}

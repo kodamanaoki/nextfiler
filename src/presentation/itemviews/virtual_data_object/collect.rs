@@ -1062,6 +1062,7 @@ mod tests {
             &self,
             _path: &Path,
             _plan: &ExportPlan,
+            _cancelled: &dyn Fn() -> bool,
         ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
             unreachable!("the body is not opened when collecting descriptors")
         }

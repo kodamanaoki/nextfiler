@@ -97,7 +97,7 @@ impl ItemSubkind {
 
     /// The Google-native MIME type of this subkind whose icon can be taken from the Drive API
     /// (#3067), from [`GOOGLE_FILE_TYPES`](crate::domain::google_export::GOOGLE_FILE_TYPES). `None`
-    /// for rows without an icon extension (Google Drive video) and for [`Bookmark`](Self::Bookmark).
+    /// for a row without an icon extension and for [`Bookmark`](Self::Bookmark).
     pub fn google_icon_mime(self) -> Option<&'static str> {
         GOOGLE_FILE_TYPES
             .iter()
@@ -124,8 +124,25 @@ pub struct ExportPlan {
     /// caught as a conflict, and it would be overwritten without showing the overwrite
     /// confirmation.
     pub file_name: String,
-    /// The requested format (the value of `export?mimeType=`).
+    /// The requested format (the value of `mimeType=` on the route's request).
     pub mime_type: &'static str,
+    /// Which Drive endpoint carries the content out (#3079): `files.export` for the Docs editors
+    /// files, `files.download` (a long-running operation) for Google Vids, which refuses export.
+    pub route: ExportRoute,
+}
+
+/// The Drive endpoint an [`ExportPlan`] is fetched through (#3079).
+///
+/// It rides in the plan rather than being looked up again by the reader because the reader sees
+/// only `gdrive://{id}` and the plan — the kind is gone by then. Deciding it in the same table
+/// row as the format keeps the name, the format and the route one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportRoute {
+    /// `GET /files/{id}/export?mimeType=…` — answers the bytes directly.
+    Export,
+    /// `POST /files/{id}/download?mimeType=…` — answers a long-running operation; the bytes are
+    /// fetched from its `downloadUri` once it is done.
+    Download,
 }
 
 /// How far a file system treats names as the same (#970 / #1162).
@@ -2948,10 +2965,17 @@ pub trait ExportableFileSystem: Send + Sync {
     /// 25,403 against 3,032,344 for the docx = about 119 times). If it cannot be obtained here,
     /// return `None`, and the caller treats it as "total unknown" — **do not fill it with a guessed
     /// value**.
+    ///
+    /// `cancelled` is polled while the content is being **prepared** on the server (#3079: Google
+    /// Vids is rendered by a long-running operation that can take minutes before a single byte
+    /// can be read). Once the reader is returned, cancellation is the caller's as before. A
+    /// caller with no way to cancel passes `&|| false`; the wait is bounded by the
+    /// implementation's own deadline.
     fn open_export(
         &self,
         path: &Path,
         plan: &ExportPlan,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError>;
 }
 
@@ -4118,7 +4142,7 @@ mod tests {
     use std::sync::Arc;
 
     /// `google_icon_mime` follows the `GOOGLE_FILE_TYPES` table: rows with an icon extension give
-    /// their MIME, Google Drive video (no extension) and Bookmark give `None`. Fails if the correspondence breaks.
+    /// their MIME, Bookmark gives `None`. Fails if the correspondence breaks.
     #[test]
     fn google_icon_mime_follows_the_table() {
         use crate::domain::google_export::{GoogleAppKind, GoogleNativeKind};
@@ -4131,8 +4155,8 @@ mod tests {
             Some("application/vnd.google-apps.form")
         );
         assert_eq!(
-            ItemSubkind::GoogleNative(GoogleNativeKind::Video).google_icon_mime(),
-            None
+            ItemSubkind::GoogleNative(GoogleNativeKind::Vids).google_icon_mime(),
+            Some("application/vnd.google-apps.vid")
         );
         assert_eq!(ItemSubkind::Bookmark.google_icon_mime(), None);
     }

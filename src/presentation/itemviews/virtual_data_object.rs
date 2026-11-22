@@ -662,12 +662,17 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             // the contents do not disagree. The real byte count the response advertised is first
             // known here, so put it in `IStream::Stat` (a value that was unknown at the descriptor
             // stage is settled at the stage of handing over the body).
+            //
+            // A Google Vids plan waits here for Drive to prepare the MP4 (#3079). A drop target
+            // has no way to cancel this call, so it passes `|| false` and the wait is bounded by
+            // the reader's own deadline; the drop target's thread, not NextFiler's UI thread, is
+            // the one that waits.
             let (reader, size) = match &entry.export {
                 Some(plan) => self
                     .fs
                     .as_exportable()
                     .ok_or_else(|| windows::core::Error::from(E_FAIL))?
-                    .open_export(&entry.path, plan)
+                    .open_export(&entry.path, plan, &|| false)
                     .map(|(reader, size)| (reader, size.unwrap_or(0)))
                     .map_err(|_| windows::core::Error::from(E_FAIL))?,
                 None => (
@@ -2169,6 +2174,7 @@ mod tests {
         let plan = ExportPlan {
             file_name: "メモ.docx".to_string(),
             mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            route: crate::domain::file_system::ExportRoute::Export,
         };
         let sources = vec![
             (PathBuf::from("gdrive://DOC"), "メモ".to_string()),

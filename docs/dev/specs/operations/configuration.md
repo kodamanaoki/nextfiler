@@ -220,7 +220,7 @@ the same convention as `[icons] mode`). The default is Drive's own download defa
 is written the output is the same as in #1874. For `csv` / `tsv`, Drive's specification exports
 **only the first sheet**.
 
-Apps Script (`json`) and Vids (`mp4`) have no setting, because Drive returns only one format for
+Apps Script (`json`) and Google Vids (`mp4`, through `files.download`; #3079) have no setting, because Drive returns only one format for
 them. For how the selection reaches the exporting side see the
 [Google Drive specification 5.3.1](../filesystem/google_drive.md#531-export-open_export-1874).
 

@@ -56,6 +56,14 @@
 //! pair), and nothing is lost, so it is accepted in exchange for the wiring that runs through the
 //! routes.
 //!
+//! # Google Vids goes through `files.download` (#3079)
+//!
+//! Vids (`…apps.vid`) refuses `files.export` with 403 "Use files.download". Its plan therefore
+//! carries [`ExportRoute::Download`]: the reader starts a long-running operation, waits for it to
+//! finish and reads the MP4 from the `downloadUri` it answers. The name, the format and the
+//! route all come from [`GoogleNativeKind::plan`], so the copy and the external D&D see the same
+//! `<name>.mp4` (conflict detection included) without either knowing about the route.
+//!
 //! # Kinds that cannot be exported remain "cannot"
 //!
 //! Forms / Sites / Maps / Jamboard are outside the scope of `export`. The listing marks them
@@ -66,7 +74,7 @@
 //! side a MIME type lands on is in [`GOOGLE_FILE_TYPES`].
 //! [`AppError::GoogleDriveNotDownloadable`]: crate::domain::error::AppError::GoogleDriveNotDownloadable
 
-use super::file_system::{ExportPlan, ItemSubkind};
+use super::file_system::{ExportPlan, ExportRoute, ItemSubkind};
 use std::sync::{Arc, RwLock};
 
 /// One format to export — **a pair of the `mimeType` to fire and the extension to append**.
@@ -171,7 +179,8 @@ pub const SCRIPT_JSON: ExportFormatSpec = ExportFormatSpec {
     mime: "application/vnd.google-apps.script+json",
     extension: "json",
 };
-/// The MP4 of Vids. **There is no choice.**
+/// The MP4 of Vids. **There is no choice.** Fetched through `files.download`, not `files.export`
+/// (#3079).
 pub const MP4: ExportFormatSpec = ExportFormatSpec {
     mime: "video/mp4",
     extension: "mp4",
@@ -393,8 +402,7 @@ impl ExportFormatCell {
     }
 }
 
-/// Google-native kinds that **cannot be exported** (Forms, Sites, Maps, Jamboards, Fusion Tables,
-/// Vids).
+/// Google-native kinds that **cannot be exported** (Forms, Sites, Maps, Jamboards, Fusion Tables).
 ///
 /// They exist only to carry the icon kind in the listing; they do not change the export/copy
 /// behaviour (the diagnosis of #1868 stays).
@@ -410,8 +418,6 @@ pub enum GoogleAppKind {
     Jam,
     /// Google Fusion Tables.
     FusionTable,
-    /// Google Vids (`…apps.vid`). Drive refuses `files.export` for it (#3066).
-    Vids,
 }
 
 /// The single table of Google-native file types: Drive `mimeType` → subkind → the file extension
@@ -446,20 +452,17 @@ pub const GOOGLE_FILE_TYPES: &[(&str, ItemSubkind, Option<&str>)] = &[
         ItemSubkind::GoogleNative(GoogleNativeKind::Script),
         Some(".gscript"),
     ),
-    // "Google Drive video" in Drive's MIME type guide — **not Google Vids**, which #1874 assumed.
-    // Kept as the exportable kind it was; no file of this type was seen, so no icon is claimed.
-    (
-        "application/vnd.google-apps.video",
-        ItemSubkind::GoogleNative(GoogleNativeKind::Video),
-        None,
-    ),
     // Google Vids is `…apps.vid` (measured 2026-11-15, #3066: a real Vids file got its icon only
-    // under this spelling). It is not exportable: `files.export` answers 403 "Google Vids does
-    // not support files.export. Use files.download …", so it carries only its icon and copying
-    // stops at the diagnosis of #1868.
+    // under this spelling). `files.export` answers 403 "Google Vids does not support
+    // files.export. Use files.download …", so its plan takes the download route (#3079).
+    //
+    // `…apps.video` is deliberately absent. #1874 took it for Vids; Drive's MIME type guide calls
+    // it "Google Drive video", no file of that type was ever seen and its MP4 export was never
+    // shown to work, so it is an ordinary item again (#3079) and stops at the diagnosis of #1868
+    // if one turns up.
     (
         "application/vnd.google-apps.vid",
-        ItemSubkind::GoogleApp(GoogleAppKind::Vids),
+        ItemSubkind::GoogleNative(GoogleNativeKind::Vids),
         Some(".gvid"),
     ),
     (
@@ -489,7 +492,8 @@ pub const GOOGLE_FILE_TYPES: &[(&str, ItemSubkind, Option<&str>)] = &[
     ),
 ];
 
-/// The kinds of Google native formats that can be taken out with `export` (#1874).
+/// The kinds of Google native formats that can be taken out — with `files.export` (#1874), or
+/// with `files.download` for Vids (#3079).
 ///
 /// **The spelling of `mimeType` itself is not carried around.** Folding it into a kind confines the
 /// correspondence table to this one module, and the [`ItemSubkind`](super::file_system::ItemSubkind)
@@ -506,10 +510,9 @@ pub enum GoogleNativeKind {
     Drawing,
     /// Google Apps Script.
     Script,
-    /// `…apps.video`. #1874 took it for Google Vids, but Vids is `…apps.vid` and refuses
-    /// `files.export` (measured in #3066), so Vids is [`GoogleAppKind::Vids`]. What Drive lists
-    /// under `…video` is unmeasured; #3079 settles this kind.
-    Video,
+    /// Google Vids (`…apps.vid`). Refuses `files.export` (measured in #3066), so it is carried
+    /// out through `files.download` as MP4 (#3079).
+    Vids,
 }
 
 impl GoogleNativeKind {
@@ -540,7 +543,21 @@ impl GoogleNativeKind {
             Self::Presentation => formats.presentation.spec(),
             Self::Drawing => formats.drawing.spec(),
             Self::Script => SCRIPT_JSON,
-            Self::Video => MP4,
+            Self::Vids => MP4,
+        }
+    }
+
+    /// The Drive endpoint this kind is fetched through (#3079). Only Vids takes `files.download`;
+    /// it answers 403 to `files.export`, and the Docs editors files are not documented to take
+    /// a `mimeType` on `files.download` for every format they offer, so they stay on export.
+    pub const fn route(self) -> ExportRoute {
+        match self {
+            Self::Vids => ExportRoute::Download,
+            Self::Document
+            | Self::Spreadsheet
+            | Self::Presentation
+            | Self::Drawing
+            | Self::Script => ExportRoute::Export,
         }
     }
 
@@ -556,6 +573,7 @@ impl GoogleNativeKind {
         ExportPlan {
             file_name: format!("{}.{}", name, spec.extension),
             mime_type: spec.mime,
+            route: self.route(),
         }
     }
 }
@@ -590,7 +608,7 @@ mod tests {
                 "application/vnd.google-apps.script",
                 GoogleNativeKind::Script,
             ),
-            ("application/vnd.google-apps.video", GoogleNativeKind::Video),
+            ("application/vnd.google-apps.vid", GoogleNativeKind::Vids),
         ] {
             assert_eq!(
                 GoogleNativeKind::from_mime(mime),
@@ -633,13 +651,8 @@ mod tests {
                 ".gscript",
             ),
             (
-                "application/vnd.google-apps.video",
-                ItemSubkind::GoogleNative(N::Video),
-                "",
-            ),
-            (
                 "application/vnd.google-apps.vid",
-                ItemSubkind::GoogleApp(A::Vids),
+                ItemSubkind::GoogleNative(N::Vids),
                 ".gvid",
             ),
             (
@@ -680,6 +693,9 @@ mod tests {
             "application/vnd.google-apps.shortcut",
             "image/jpeg",
             "application/vnd.google-apps.unknown",
+            // "Google Drive video", not Vids (#3079): an ordinary item, so the #1868 diagnosis
+            // speaks for it instead of an export that was never shown to work.
+            "application/vnd.google-apps.video",
         ] {
             assert_eq!(ItemSubkind::from_google_mime(mime), None, "{mime}");
         }
@@ -699,8 +715,7 @@ mod tests {
             "application/vnd.google-apps.map",
             "application/vnd.google-apps.jam",
             "application/vnd.google-apps.shortcut",
-            // Google Vids: `files.export` answers 403 for it (#3066).
-            "application/vnd.google-apps.vid",
+            "application/vnd.google-apps.video",
             "application/pdf",
             "text/plain",
             "",
@@ -741,7 +756,7 @@ mod tests {
                 "application/vnd.google-apps.script+json",
                 "json",
             ),
-            (GoogleNativeKind::Video, "video/mp4", "mp4"),
+            (GoogleNativeKind::Vids, "video/mp4", "mp4"),
         ] {
             let plan = kind.plan("memo", formats);
             assert_eq!(plan.mime_type, mime, "default mime of {kind:?}");
@@ -796,7 +811,7 @@ mod tests {
             "マクロ.json"
         );
         assert_eq!(
-            GoogleNativeKind::Video.plan("記録", formats).file_name,
+            GoogleNativeKind::Vids.plan("記録", formats).file_name,
             "記録.mp4"
         );
     }
@@ -934,6 +949,32 @@ mod tests {
         check!(SpreadsheetFormat);
         check!(PresentationFormat);
         check!(DrawingFormat);
+    }
+
+    /// **Vids takes the download route, every other kind the export route** (#3079). Vids
+    /// answers 403 to `files.export`, so a plan that sent it there would fail after the
+    /// destination name had already become `.mp4`; a Docs editors file sent to `files.download`
+    /// would be fetched through an endpoint whose format choices are not documented.
+    #[test]
+    fn only_vids_takes_the_download_route() {
+        let formats = GoogleExportFormats::default();
+        let plan = GoogleNativeKind::Vids.plan("記録", formats);
+        assert_eq!(plan.route, ExportRoute::Download);
+        assert_eq!(plan.file_name, "記録.mp4");
+        assert_eq!(plan.mime_type, "video/mp4");
+        for kind in [
+            GoogleNativeKind::Document,
+            GoogleNativeKind::Spreadsheet,
+            GoogleNativeKind::Presentation,
+            GoogleNativeKind::Drawing,
+            GoogleNativeKind::Script,
+        ] {
+            assert_eq!(
+                kind.plan("memo", formats).route,
+                ExportRoute::Export,
+                "{kind:?}"
+            );
+        }
     }
 
     /// The cell **shares one entity**. A value written to a cloned handle can also be read from the

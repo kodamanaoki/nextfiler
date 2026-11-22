@@ -165,6 +165,101 @@ where
     Fut: Future<Output = Result<reqwest::Response, E>>,
     E: Into<AppError>,
 {
+    let (ready_rx, rx) = start_streaming_download(request, check, idle, None);
+    // The handshake fails to arrive only when the download thread died before sending (a failure
+    // to build the runtime sends `Err`). Do not silently turn it into success.
+    match ready_rx.recv() {
+        Ok(ready) => ready.map(|len| streaming_reader(rx, len)),
+        Err(_) => Err(handshake_lost()),
+    }
+}
+
+/// [`spawn_streaming_download_sized`] whose wait for the response headers **can be given up**
+/// (#3079 / PR#3189 review).
+///
+/// The idle limit of #3184 ends a connection that stays silent, but a caller that is cancelled
+/// — or whose own deadline runs out — must not wait for that limit. Here the caller waits in
+/// `tick` slices and asks `stop` between them; when it answers `Some`, the download thread is
+/// told to drop the request (which closes the connection) and that error is returned. Once the
+/// headers are handed over, the body streams as with [`spawn_streaming_download_sized`], under
+/// the same idle limit.
+pub fn spawn_streaming_download_sized_until<C, Fut, E>(
+    request: reqwest::RequestBuilder,
+    check: C,
+    tick: Duration,
+    stop: &dyn Fn() -> Option<AppError>,
+) -> Result<(Box<dyn Read + Send>, Option<u64>), AppError>
+where
+    C: FnOnce(reqwest::Response) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<reqwest::Response, E>>,
+    E: Into<AppError>,
+{
+    let abandon = Arc::new(tokio::sync::Notify::new());
+    let (ready_rx, rx) = start_streaming_download(
+        request,
+        check,
+        crate::infrastructure::http_client::CLOUD_IDLE_TIMEOUT,
+        Some(abandon.clone()),
+    );
+    loop {
+        match ready_rx.recv_timeout(tick) {
+            Ok(ready) => return ready.map(|len| streaming_reader(rx, len)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(e) = stop() {
+                    // A stored permit: the thread drops the request even if it has not reached
+                    // the `select!` yet.
+                    abandon.notify_one();
+                    return Err(e);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(handshake_lost()),
+        }
+    }
+}
+
+fn streaming_reader(
+    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    len: Option<u64>,
+) -> (Box<dyn Read + Send>, Option<u64>) {
+    (Box::new(CloudStreamingReader::new(rx)), len)
+}
+
+fn handshake_lost() -> AppError {
+    AppError::Io(
+        ErrorDetail::with_diagnostic(
+            "error-detail-download-failed",
+            "cloud download thread ended before the response was checked",
+        )
+        .into_io(io::ErrorKind::Other),
+    )
+}
+
+/// No response within the idle limit (#3184).
+fn server_timeout() -> AppError {
+    AppError::Io(ErrorDetail::key("error-detail-server-timeout").into_io(io::ErrorKind::TimedOut))
+}
+
+/// The download thread shared by the `spawn_streaming_download_sized*` functions: returns the
+/// handshake (the checked headers' `Content-Length`, or the error) and the body channel.
+///
+/// Every wait on the network — the headers, the response check and each piece of the body — is
+/// bounded by `idle` (#3184). With `abandon`, those waits also race a give-up notification; a
+/// notified thread drops the request and its connection (#3079).
+#[allow(clippy::type_complexity)]
+fn start_streaming_download<C, Fut, E>(
+    request: reqwest::RequestBuilder,
+    check: C,
+    idle: Duration,
+    abandon: Option<Arc<tokio::sync::Notify>>,
+) -> (
+    mpsc::Receiver<Result<Option<u64>, AppError>>,
+    mpsc::Receiver<io::Result<Vec<u8>>>,
+)
+where
+    C: FnOnce(reqwest::Response) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<reqwest::Response, E>>,
+    E: Into<AppError>,
+{
     // Bounded channel: keep at most 4 chunks in flight, which holds down memory use while
     // keeping the downloader one step ahead of the writer.
     let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
@@ -194,37 +289,35 @@ where
         };
 
         rt.block_on(async move {
-            let sent = match tokio::time::timeout(idle, request.send()).await {
-                Ok(sent) => sent,
-                Err(_) => {
+            let headers = async move {
+                let sent = match tokio::time::timeout(idle, request.send()).await {
+                    Ok(sent) => sent,
                     // No response headers within the idle limit.
-                    let _ = ready_tx.send(Err(AppError::Io(
-                        ErrorDetail::key("error-detail-server-timeout")
-                            .into_io(io::ErrorKind::TimedOut),
-                    )));
-                    return;
+                    Err(_) => return Err(server_timeout()),
+                };
+                // `check` may read the body (an error response's message), and the client has
+                // no read timeout, so that read is bounded here too.
+                match sent {
+                    Ok(r) => match tokio::time::timeout(idle, check(r)).await {
+                        Ok(checked) => checked.map_err(Into::into),
+                        Err(_) => Err(server_timeout()),
+                    },
+                    Err(e) => Err(AppError::Io(io::Error::other(e))),
                 }
             };
-            // `check` may read the body (an error response's message), and the client has no
-            // read timeout, so that read is bounded here too.
-            let checked = match sent {
-                Ok(r) => tokio::time::timeout(idle, check(r)).await,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(AppError::Io(io::Error::other(e))));
-                    return;
-                }
+            let checked = match &abandon {
+                Some(abandon) => tokio::select! {
+                    checked = headers => checked,
+                    // The caller gave up: dropping `headers` drops the request and its
+                    // connection.
+                    _ = abandon.notified() => return,
+                },
+                None => headers.await,
             };
             let mut response = match checked {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    let _ = ready_tx.send(Err(e.into()));
-                    return;
-                }
-                Err(_) => {
-                    let _ = ready_tx.send(Err(AppError::Io(
-                        ErrorDetail::key("error-detail-server-timeout")
-                            .into_io(io::ErrorKind::TimedOut),
-                    )));
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
@@ -237,8 +330,23 @@ where
 
             // Stream the response body in network-sized chunks. `chunk()` does not need
             // reqwest's `stream` feature.
+            //
+            // **The give-up notice is still watched here** (PR#3189 review P2): the caller may
+            // decide to give up in the same instant the handshake above succeeds, and then never
+            // takes the reader. Without this, a body whose first chunk never comes would keep this
+            // thread and its connection until the idle limit, since a dropped reader is noticed
+            // only at the next send. After a successful hand-over the caller never notifies, so
+            // this never cuts a body the reader is consuming.
             loop {
-                let chunk = match tokio::time::timeout(idle, response.chunk()).await {
+                let next = tokio::time::timeout(idle, response.chunk());
+                let waited = match &abandon {
+                    Some(abandon) => tokio::select! {
+                        waited = next => waited,
+                        _ = abandon.notified() => break,
+                    },
+                    None => next.await,
+                };
+                let chunk = match waited {
                     Ok(chunk) => chunk,
                     Err(_) => {
                         // The body stopped arriving for the idle limit.
@@ -263,20 +371,7 @@ where
             // Here `tx` is dropped and the channel closes, telling the reader about EOF.
         });
     });
-
-    // The handshake fails to arrive only when the download thread died before sending (a failure
-    // to build the runtime sends `Err` above). Do not silently turn it into success.
-    match ready_rx.recv() {
-        Ok(Ok(len)) => Ok((Box::new(CloudStreamingReader::new(rx)), len)),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(AppError::Io(
-            ErrorDetail::with_diagnostic(
-                "error-detail-download-failed",
-                "cloud download thread ended before the response was checked",
-            )
-            .into_io(io::ErrorKind::Other),
-        )),
-    }
+    (ready_rx, rx)
 }
 
 /// HTTP response validation common to the three simple REST services (Dropbox / Box / Google

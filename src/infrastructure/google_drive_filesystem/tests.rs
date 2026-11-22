@@ -4224,7 +4224,6 @@ fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
             GoogleNativeKind::Script,
             "application/vnd.google-apps.script+json",
         ),
-        (GoogleNativeKind::Video, "video/mp4"),
     ] {
         let mut server = Server::new();
         let body = "exported bytes";
@@ -4243,7 +4242,13 @@ fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
         let provider = GoogleDriveProvider::create();
         let plan = kind.plan("メモ", GoogleExportFormats::default());
         let (mut reader, size) = provider
-            .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
+            .open_export(
+                &http!(client, url),
+                Path::new("gdrive://DOC"),
+                &plan,
+                &|| false,
+                &dummy_fresh_token(),
+            )
             .unwrap_or_else(|e| panic!("the export of {kind:?} should succeed: {e:?}"));
 
         let mut buf = String::new();
@@ -4287,7 +4292,13 @@ fn export_without_a_content_length_reports_an_unknown_size() {
     let provider = GoogleDriveProvider::create();
     let plan = GoogleNativeKind::Document.plan("メモ", GoogleExportFormats::default());
     let (mut reader, size) = provider
-        .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
+        .open_export(
+            &http!(client, url),
+            Path::new("gdrive://DOC"),
+            &plan,
+            &|| false,
+            &dummy_fresh_token(),
+        )
         .expect("it must open even with chunked transfer");
 
     let mut buf = String::new();
@@ -4335,7 +4346,13 @@ fn export_over_the_size_limit_is_its_own_error_with_the_item_name() {
     let provider = GoogleDriveProvider::create();
     let plan = GoogleNativeKind::Document.plan("大きな資料", GoogleExportFormats::default());
     let err = provider
-        .open_export(&http!(client, url), Path::new("gdrive://BIG"), &plan)
+        .open_export(
+            &http!(client, url),
+            Path::new("gdrive://BIG"),
+            &plan,
+            &|| false,
+            &dummy_fresh_token(),
+        )
         .err()
         .expect("exceeding the limit should be Err");
 
@@ -4392,7 +4409,13 @@ fn export_retries_a_shortcut_with_its_target_id() {
     let provider = GoogleDriveProvider::create();
     let plan = GoogleNativeKind::Document.plan("近道", GoogleExportFormats::default());
     let (mut reader, size) = provider
-        .open_export(&http!(client, url), Path::new("gdrive://SHORT"), &plan)
+        .open_export(
+            &http!(client, url),
+            Path::new("gdrive://SHORT"),
+            &plan,
+            &|| false,
+            &dummy_fresh_token(),
+        )
         .expect("it must open by retrying on the target");
 
     let mut buf = String::new();
@@ -4579,4 +4602,837 @@ fn google_drive_upload_survives_a_reply_slower_than_the_idle_timeout() {
         writer.flush().map_err(|e| e.to_string())
     });
     result.expect("Google Drive simple PATCH: the slow reply should be waited for");
+}
+
+// ─── The download route of Google Vids (#3079) ───────────────────────────────
+
+/// A wait short enough for tests: polls every few milliseconds, gives up after `deadline_ms`.
+fn quick_wait(deadline_ms: u64) -> super::reader::DownloadWait {
+    use std::time::Duration;
+    super::reader::DownloadWait {
+        first_interval: Duration::from_millis(5),
+        max_interval: Duration::from_millis(10),
+        deadline: Duration::from_millis(deadline_ms),
+        tick: Duration::from_millis(1),
+    }
+}
+
+/// `POST /files/{id}/download?mimeType=video/mp4` with an explicit `Content-Length: 0` (reqwest
+/// sends none for an empty body, and Google answers 411 without it).
+fn gd_download_start(server: &mut Server, id: &str, body: &str) -> mockito::Mock {
+    server
+        .mock(
+            "POST",
+            Matcher::Regex(format!(r"^/files/{id}/download\?mimeType=video%2Fmp4$")),
+        )
+        .match_header("content-length", "0")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(body)
+        .expect(1)
+        .create()
+}
+
+/// A token source that always answers `dummy_token` (the token the `http!` macro carries).
+fn dummy_fresh_token() -> crate::infrastructure::rest_cloud_filesystem::FreshToken {
+    std::sync::Arc::new(|| Ok("dummy_token".to_string()))
+}
+
+fn vids_plan() -> crate::domain::file_system::ExportPlan {
+    GoogleNativeKind::Vids.plan("記録", GoogleExportFormats::default())
+}
+
+/// Opens `gdrive://VID` along the Vids plan, with `dummy_token` as every fresh token.
+fn open_vids(
+    http: &CloudHttp<'_>,
+    cancelled: &dyn Fn() -> bool,
+    timing: &super::reader::DownloadWait,
+) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
+    super::reader::open_export_with(
+        http,
+        Path::new("gdrive://VID"),
+        &vids_plan(),
+        &super::reader::Waiting {
+            cancelled,
+            fresh_token: &dummy_fresh_token(),
+            timing,
+            started: std::time::Instant::now(),
+        },
+    )
+}
+
+/// **A Vids copy starts the download operation, polls it until done and reads the MP4 from the
+/// `downloadUri`** (#3079). `files.export` must not be fired at all — Drive answers 403 to it for
+/// Vids, which is the defect this route exists for.
+#[test]
+fn vids_download_polls_the_operation_then_reads_the_download_uri() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let start = gd_download_start(&mut server, "VID", r#"{"name":"operations/OP1"}"#);
+    let poll = server
+        .mock("GET", "/operations/OP1")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"name":"operations/OP1","done":true,"response":{{"@type":"type.googleapis.com/google.apps.drive.v3.DownloadFileResponse","downloadUri":"{url}/dl/VID","partialDownloadAllowed":false}}}}"#
+        ))
+        .expect(1)
+        .create();
+    let body = "\0\0\0\x18ftypmp42 video bytes";
+    let content = server
+        .mock("GET", "/dl/VID")
+        .match_header("authorization", "Bearer dummy_token")
+        .with_status(200)
+        .with_body(body)
+        .expect(1)
+        .create();
+    let export = server
+        .mock("GET", Matcher::Regex(r"^/files/VID/export".to_string()))
+        .expect(0)
+        .create();
+
+    let client = client();
+    let (mut reader, size) = open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+        .expect("the download route should succeed");
+
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
+    assert_eq!(buf, body);
+    assert_eq!(
+        size,
+        Some(body.len() as u64),
+        "the length of the downloadUri response"
+    );
+    start.assert();
+    poll.assert();
+    content.assert();
+    export.assert();
+}
+
+/// **An operation already done in the first answer is not polled** (#3079). Polling a finished
+/// operation is documented to risk a 403, and it would be a wasted round trip anyway.
+#[test]
+fn vids_download_done_in_the_first_answer_is_not_polled() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let start = gd_download_start(
+        &mut server,
+        "VID",
+        &format!(
+            r#"{{"name":"operations/OP1","done":true,"response":{{"downloadUri":"{url}/dl/VID"}}}}"#
+        ),
+    );
+    let poll = server
+        .mock("GET", Matcher::Regex(r"^/operations/".to_string()))
+        .expect(0)
+        .create();
+    let content = server
+        .mock("GET", "/dl/VID")
+        .with_status(200)
+        .with_body("mp4")
+        .expect(1)
+        .create();
+
+    let client = client();
+    let (mut reader, _) = open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+        .expect("the download route should succeed");
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "mp4");
+    start.assert();
+    poll.assert();
+    content.assert();
+}
+
+/// **A failed operation is reported, and nothing more is fetched** (#3079). The failure is the
+/// answer for this item, so no shortcut lookup is fired either.
+#[test]
+fn vids_download_reports_a_failed_operation() {
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = gd_download_start(
+        &mut server,
+        "VID",
+        r#"{"name":"operations/OP1","done":true,"error":{"code":13,"message":"render failed"}}"#,
+    );
+    let probe = server
+        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
+        .expect(0)
+        .create();
+
+    let client = client();
+    let err = open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+        .err()
+        .expect("a failed operation should be Err");
+    match err {
+        AppError::GoogleDriveError(detail) => assert!(
+            format!("{detail:?}").contains("render failed"),
+            "the server's reason must reach the message: {detail:?}"
+        ),
+        other => panic!("expected GoogleDriveError, got {other:?}"),
+    }
+    probe.assert();
+}
+
+/// **A cancellation stops the wait, and the content is never fetched** (#3079). The operation
+/// never finishes here; without the check during the pause the call would run to the deadline.
+#[test]
+fn vids_download_stops_when_cancelled() {
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = gd_download_start(
+        &mut server,
+        "VID",
+        r#"{"name":"operations/OP1","done":false}"#,
+    );
+    let _poll = server
+        .mock("GET", "/operations/OP1")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"name":"operations/OP1","done":false}"#)
+        .expect_at_least(0)
+        .create();
+    let content = server
+        .mock("GET", Matcher::Regex(r"^/dl/".to_string()))
+        .expect(0)
+        .create();
+
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    // Cancelled after a few checks, i.e. in the middle of the wait.
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
+        .err()
+        .expect("a cancelled wait should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the cancellation must cut the wait short, not run to the deadline"
+    );
+    content.assert();
+}
+
+/// **An operation that never finishes gives up at the deadline** (#3079). The external D&D cannot
+/// cancel, so without a deadline its drop target would wait forever.
+#[test]
+fn vids_download_gives_up_after_the_deadline() {
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = gd_download_start(&mut server, "VID", r#"{"name":"operations/OP1"}"#);
+    let _poll = server
+        .mock("GET", "/operations/OP1")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"name":"operations/OP1","done":false}"#)
+        .expect_at_least(1)
+        .create();
+
+    let client = client();
+    let err = open_vids(&http!(client, url), &|| false, &quick_wait(100))
+        .err()
+        .expect("an overdue operation should be Err");
+    match err {
+        AppError::GoogleDriveError(detail) => assert!(
+            format!("{detail:?}").contains("not done"),
+            "the message must say the operation did not finish: {detail:?}"
+        ),
+        other => panic!("expected GoogleDriveError, got {other:?}"),
+    }
+}
+
+/// **A refused start (a Vids file the user may not download) carries the item's name**, as the
+/// export route does (#1868 / #3079): the first request failed, so the one lookup is fired.
+#[test]
+fn vids_download_refused_at_the_start_carries_the_name() {
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
+        )
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
+        .expect(1)
+        .create();
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "VID",
+        r#"{"id":"VID","name":"記録","mimeType":"application/vnd.google-apps.vid"}"#,
+    );
+
+    let client = client();
+    let err = open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+        .err()
+        .expect("a refused start should be Err");
+    match err {
+        AppError::GoogleDriveNotDownloadable(name) => {
+            assert_eq!(name.as_deref(), Some("記録"))
+        }
+        other => panic!("expected GoogleDriveNotDownloadable, got {other:?}"),
+    }
+    probe.assert();
+}
+
+/// **The polls and the `downloadUri` take a fresh token** (#3079 self-review). The wait can run
+/// for longer than the token of `http` still lives (refresh margin 10 min, deadline 15 min); a
+/// route that reused it would fail with 401 after minutes of waiting.
+#[test]
+fn vids_download_polls_with_a_fresh_token() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let url = server.url();
+    // Every request takes the next token the source hands out (PR#3189 review P3): a request
+    // that reused an earlier token would miss its mock.
+    let start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=video%2Fmp4$".to_string()),
+        )
+        .match_header("authorization", "Bearer token-1")
+        .match_header("content-length", "0")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"name":"operations/OP1"}"#)
+        .expect(1)
+        .create();
+    let poll = server
+        .mock("GET", "/operations/OP1")
+        .match_header("authorization", "Bearer token-2")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"name":"operations/OP1","done":true,"response":{{"downloadUri":"{url}/dl/VID"}}}}"#
+        ))
+        .expect(1)
+        .create();
+    let content = server
+        .mock("GET", "/dl/VID")
+        .match_header("authorization", "Bearer token-3")
+        .with_status(200)
+        .with_body("mp4")
+        .expect(1)
+        .create();
+
+    let issued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = issued.clone();
+    let tokens: crate::infrastructure::rest_cloud_filesystem::FreshToken =
+        std::sync::Arc::new(move || {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(format!("token-{n}"))
+        });
+    let client = client();
+    let (mut reader, _) = super::reader::open_export_with(
+        &http!(client, url),
+        Path::new("gdrive://VID"),
+        &vids_plan(),
+        &super::reader::Waiting {
+            cancelled: &|| false,
+            fresh_token: &tokens,
+            timing: &quick_wait(5_000),
+            started: std::time::Instant::now(),
+        },
+    )
+    .expect("the download route should succeed");
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "mp4");
+    start.assert();
+    poll.assert();
+    content.assert();
+    assert_eq!(
+        issued.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "one token per request: the start, the poll and the downloadUri"
+    );
+}
+
+/// **The poll URL takes the id after the last `operations/`** (#3079 self-review). Drive
+/// documents `name` only as *ending in* `operations/{id}`; a bare id, a prefixed name and a
+/// name with a longer path in front must all poll the same resource.
+#[test]
+fn vids_download_polls_the_same_resource_for_every_name_form() {
+    for name in ["OP1", "operations/OP1", "files/VID/operations/OP1"] {
+        let mut server = Server::new();
+        let url = server.url();
+        let _start = gd_download_start(&mut server, "VID", &format!(r#"{{"name":"{name}"}}"#));
+        let poll = server
+            .mock("GET", "/operations/OP1")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"{{"name":"{name}","done":true,"response":{{"downloadUri":"{url}/dl/VID"}}}}"#
+            ))
+            .expect(1)
+            .create();
+        let _content = server
+            .mock("GET", "/dl/VID")
+            .with_status(200)
+            .with_body("mp4")
+            .create();
+
+        let client = client();
+        open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+            .unwrap_or_else(|e| panic!("{name}: the download route should succeed: {e:?}"));
+        poll.assert();
+    }
+}
+
+/// **A shortcut to a Vids file is retried on its target when the start is refused** (#3079), as
+/// the export route does (#1869): the listing gives the shortcut the target's kind, so its own
+/// id reaches `files.download` first.
+#[test]
+fn vids_download_retries_a_shortcut_with_its_target_id() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let first = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
+        )
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
+        .expect(1)
+        .create();
+    let probe = gd_shortcut_probe(
+        &mut server,
+        "VID",
+        &gd_shortcut(
+            "VID",
+            "近道",
+            "TARGET",
+            Some("application/vnd.google-apps.vid"),
+        ),
+    );
+    let retry = gd_download_start(
+        &mut server,
+        "TARGET",
+        &format!(
+            r#"{{"name":"operations/OP2","done":true,"response":{{"downloadUri":"{url}/dl/TARGET"}}}}"#
+        ),
+    );
+    let content = server
+        .mock("GET", "/dl/TARGET")
+        .with_status(200)
+        .with_body("target mp4")
+        .expect(1)
+        .create();
+
+    let client = client();
+    let (mut reader, _) = open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+        .expect("it must open by retrying on the target");
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "target mp4");
+    first.assert();
+    probe.assert();
+    retry.assert();
+    content.assert();
+}
+
+/// **`"done": null` is "not done", not a broken answer** (PR#3189 review P2). Drive's guide
+/// shows it in a first answer; reading `done` as a plain `bool` failed the copy without a single
+/// poll.
+#[test]
+fn vids_download_treats_a_null_done_as_not_done() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = gd_download_start(
+        &mut server,
+        "VID",
+        r#"{"name":"operations/OP1","done":null}"#,
+    );
+    let poll = server
+        .mock("GET", "/operations/OP1")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"name":"operations/OP1","done":true,"response":{{"downloadUri":"{url}/dl/VID"}}}}"#
+        ))
+        .expect(1)
+        .create();
+    let _content = server
+        .mock("GET", "/dl/VID")
+        .with_status(200)
+        .with_body("mp4")
+        .create();
+
+    let client = client();
+    let (mut reader, _) = open_vids(&http!(client, url), &|| false, &quick_wait(5_000))
+        .expect("a null `done` must be polled, not rejected");
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "mp4");
+    poll.assert();
+}
+
+/// **A cancellation reaches a request whose answer has stalled** (PR#3189 review P2). The
+/// shared client has no request timeout, so a wait that only looked at the cancellation between
+/// polls would sit in the stalled read; here the body of the first answer takes 3 s, and the
+/// cancellation must end the call long before that.
+#[test]
+fn vids_download_cancels_a_stalled_request() {
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
+        )
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_chunked_body(|w| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            w.write_all(br#"{"name":"operations/OP1","done":false}"#)
+        })
+        .create();
+    let probe = server
+        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
+        .expect(0)
+        .create();
+
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5;
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
+        .err()
+        .expect("a cancelled request should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the cancellation must not wait for the stalled answer ({:?})",
+        started.elapsed()
+    );
+    // Cancelling the start is the answer for the item, not a reason to look for a shortcut.
+    probe.assert();
+}
+
+/// **A start that ends by its own request timeout is the deadline, not a refused start**
+/// (PR#3189 review P2). The tick is longer than the deadline here, so the request's timeout
+/// answers before the wait looks at the deadline; reading that failure as a refused start sent
+/// the caller to the shortcut lookup, which then ran without any bound.
+#[test]
+fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
+    use std::time::Duration;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
+        )
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_chunked_body(|w| {
+            std::thread::sleep(Duration::from_secs(3));
+            w.write_all(br#"{"name":"operations/OP1","done":false}"#)
+        })
+        .create();
+    let probe = server
+        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
+        .expect(0)
+        .create();
+
+    let timing = super::reader::DownloadWait {
+        first_interval: Duration::from_millis(5),
+        max_interval: Duration::from_millis(10),
+        deadline: Duration::from_millis(300),
+        tick: Duration::from_secs(5),
+    };
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = open_vids(&http!(client, url), &|| false, &timing)
+        .err()
+        .expect("a start that timed out should be Err");
+    match err {
+        AppError::GoogleDriveError(detail) => assert!(
+            format!("{detail:?}").contains("not done"),
+            "the deadline must be reported: {detail:?}"
+        ),
+        other => panic!("expected the deadline error, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the call must end at the deadline ({:?})",
+        started.elapsed()
+    );
+    probe.assert();
+}
+
+/// **The shortcut lookup after a refused start is bounded too** (PR#3189 review P2): the first
+/// attempt, the lookup and the retry share one budget. The lookup's answer stalls for 3 s; the
+/// cancellation must end the call long before that.
+#[test]
+fn vids_download_cancels_a_stalled_shortcut_lookup() {
+    use std::time::Duration;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
+        )
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
+        .create();
+    let _probe = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/VID\?fields=.*shortcutDetails".to_string()),
+        )
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_chunked_body(|w| {
+            std::thread::sleep(Duration::from_secs(3));
+            w.write_all(br#"{"id":"VID","name":"video"}"#)
+        })
+        .create();
+
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5;
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
+        .err()
+        .expect("a cancelled lookup should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cancellation must not wait for the stalled lookup ({:?})",
+        started.elapsed()
+    );
+}
+
+/// A server that accepts one connection and never answers. The receiver gets `true` once the
+/// client closes that connection, `false` if it is still open after 5 s.
+fn silent_server() -> (String, std::sync::mpsc::Receiver<bool>) {
+    use std::io::Read;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf = [0u8; 1024];
+        let closed = loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(_) => continue,
+                Err(e) => {
+                    break !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    );
+                }
+            }
+        };
+        let _ = tx.send(closed);
+    });
+    (base, rx)
+}
+
+/// **A `downloadUri` whose response headers never come does not hold the call, and its
+/// connection is closed when the wait gives up** (PR#3189 review P2). Leaving the request
+/// running would pile up a thread and a connection with every cancelled copy.
+#[test]
+fn vids_download_cancels_a_download_uri_that_never_answers() {
+    use std::time::Duration;
+
+    let (silent_base, closed) = silent_server();
+    let silent = format!("{silent_base}/dl/VID");
+
+    let mut server = Server::new();
+    let url = server.url();
+    let _start = gd_download_start(
+        &mut server,
+        "VID",
+        &format!(
+            r#"{{"name":"operations/OP1","done":true,"response":{{"downloadUri":"{silent}"}}}}"#
+        ),
+    );
+
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
+        .err()
+        .expect("a cancelled wait for the headers should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cancellation must not wait for the silent downloadUri ({:?})",
+        started.elapsed()
+    );
+    assert_eq!(
+        closed.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
+        Ok(true),
+        "the abandoned downloadUri request must close its connection"
+    );
+}
+
+/// **An operation request given up on closes its connection** (PR#3189 review P2): the start
+/// goes to a server that never answers, and after the cancellation the request must be dropped,
+/// not left on its thread.
+#[test]
+fn vids_download_drops_an_abandoned_operation_request() {
+    let (silent_base, closed) = silent_server();
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let client = client();
+    let err = open_vids(&http!(client, silent_base), &cancelled, &quick_wait(60_000))
+        .err()
+        .expect("a cancelled start should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert_eq!(
+        closed.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
+        Ok(true),
+        "the abandoned operation request must close its connection"
+    );
+}
+
+/// **The first token of a Vids download is taken within the budget too** (PR#3189 review P2):
+/// a refresh due right at the start must not hold a cancelled copy, and no request is sent
+/// once the wait has stopped. The token source blocks for 3 s here.
+#[test]
+fn vids_download_bounds_the_first_token_too() {
+    use std::time::Duration;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let start = server
+        .mock("POST", Matcher::Regex(r"^/files/".to_string()))
+        .expect(0)
+        .create();
+
+    let slow_token: crate::infrastructure::rest_cloud_filesystem::FreshToken =
+        std::sync::Arc::new(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok("late".to_string())
+        });
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = super::reader::open_export_with(
+        &http!(client, url),
+        Path::new("gdrive://VID"),
+        &vids_plan(),
+        &super::reader::Waiting {
+            cancelled: &cancelled,
+            fresh_token: &slow_token,
+            timing: &quick_wait(60_000),
+            started: std::time::Instant::now(),
+        },
+    )
+    .err()
+    .expect("a cancelled wait for the first token should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cancellation must not wait out the first token ({:?})",
+        started.elapsed()
+    );
+    start.assert();
+}
+
+/// **A token refresh during the wait is bounded too, and no Drive request follows a stop**
+/// (PR#3189 review P2). The first token is handed out at once, so the start is sent; the token
+/// for the first poll then blocks for 3 s (a refresh waiting for the shared lock and the token
+/// endpoint). The cancellation must end the call long before that, and the poll it was fetched
+/// for must not be sent. (The first token alone is covered by
+/// `vids_download_bounds_the_first_token_too`.)
+#[test]
+fn vids_download_does_not_wait_out_a_token_refresh_after_a_cancellation() {
+    use std::time::Duration;
+
+    let mut server = Server::new();
+    let url = server.url();
+    let start = gd_download_start(
+        &mut server,
+        "VID",
+        r#"{"name":"operations/OP1","done":false}"#,
+    );
+    let poll = server
+        .mock("GET", Matcher::Regex(r"^/operations/".to_string()))
+        .expect(0)
+        .create();
+
+    let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let slow_token: crate::infrastructure::rest_cloud_filesystem::FreshToken =
+        std::sync::Arc::new(move || {
+            if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Ok("dummy_token".to_string())
+        });
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 40;
+    let client = client();
+    let started = std::time::Instant::now();
+    let err = super::reader::open_export_with(
+        &http!(client, url),
+        Path::new("gdrive://VID"),
+        &vids_plan(),
+        &super::reader::Waiting {
+            cancelled: &cancelled,
+            fresh_token: &slow_token,
+            timing: &quick_wait(60_000),
+            started: std::time::Instant::now(),
+        },
+    )
+    .err()
+    .expect("a cancelled wait for the token should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cancellation must not wait out the token refresh ({:?})",
+        started.elapsed()
+    );
+    start.assert();
+    poll.assert();
+}
+
+/// The bearer token goes only to Google's hosts over HTTPS or to the API's own origin (#3079):
+/// the `downloadUri` is read from a response body.
+#[test]
+fn the_download_uri_gets_the_token_only_on_google_hosts() {
+    use super::reader::may_carry_token;
+    let base = "https://www.googleapis.com/drive/v3";
+    assert!(may_carry_token(
+        "https://www.googleapis.com/download/drive/v3/x",
+        base
+    ));
+    assert!(may_carry_token(
+        "https://doc-0s-1c-docs.googleusercontent.com/x",
+        base
+    ));
+    assert!(!may_carry_token("http://www.googleapis.com/x", base));
+    assert!(!may_carry_token(
+        "https://googleapis.com.evil.example/x",
+        base
+    ));
+    assert!(!may_carry_token("https://example.com/x", base));
+    assert!(may_carry_token(
+        "http://127.0.0.1:1234/dl",
+        "http://127.0.0.1:1234"
+    ));
 }

@@ -1480,6 +1480,7 @@ impl crate::domain::file_system::ExportableFileSystem for MockFileSystem {
         &self,
         path: &Path,
         _plan: &crate::domain::file_system::ExportPlan,
+        _cancelled: &dyn Fn() -> bool,
     ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
         let data = self
             .read_data

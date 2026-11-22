@@ -4061,7 +4061,16 @@ fn copy_one_item(
             // not announced (chunked transfer), it stays 0 = carried with an unknown total.
             let mut reader = match &export {
                 Some((exportable, plan)) => {
-                    let (reader, size) = exportable.open_export(&src_path, plan)?;
+                    let (reader, size) =
+                        exportable.open_export(&src_path, plan, &|| ctx.is_cancelled())?;
+                    // A cancellation that came while the export was being prepared (Google Vids
+                    // can wait for minutes, #3079) must stop the item **before** the destination
+                    // is touched: the answer may still have succeeded, and an overwrite opens the
+                    // existing file with truncation, which the transfer loop would notice only
+                    // after the old content is gone (PR#3189 review P2).
+                    if ctx.is_cancelled() {
+                        return Err(AppError::OperationCancelled);
+                    }
                     file_total_bytes = size.unwrap_or(0);
                     reader
                 }
