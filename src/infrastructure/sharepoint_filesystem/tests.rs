@@ -602,6 +602,45 @@ fn test_list_directory_401() {
     );
 }
 
+/// **A 401 for a token without a refresh token drops the session that sent it, once** (#3187):
+/// the listing hands `force_refresh` the token its request carried, which is the session's, so
+/// the session is over — dropped and announced, rather than left "connected" while every
+/// operation fails.
+#[test]
+fn list_directory_401_without_refresh_token_drops_the_session_once() {
+    let mut server = Server::new();
+    let path = Path::new("testsite|testdrive|folder");
+    let _mock_site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _mock_drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _mock_list = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer dummy_token")
+        .with_status(401)
+        .with_body("Unauthorized")
+        .create();
+    let auth = auth_service_with_token("dummy_token", ServiceType::SharePoint);
+    let losses = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&losses);
+    auth.set_session_lost_listener(Box::new(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let fs = SharePointFileSystem::new(std::sync::Arc::clone(&auth)).with_base_url(&server.url());
+
+    assert!(collect_directory(&fs, path).is_err());
+    assert!(collect_directory(&fs, path).is_err());
+
+    assert!(!auth.is_authenticated().unwrap());
+    assert_eq!(losses.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 // -----------------------------------------------------------------------
 // rename: normal case (PATCH 200)
 // -----------------------------------------------------------------------

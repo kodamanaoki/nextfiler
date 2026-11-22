@@ -2000,6 +2000,7 @@ fn pcloud_upload_survives_a_reply_slower_than_the_idle_timeout() {
             parent_folder_id: 0,
             name: "a.txt".to_string(),
             subject: "pcloud://f1".to_string(),
+            auth: None,
         };
         let mut w = writer::open_write(target, None, None).map_err(|e| e.to_string())?;
         w.write_all(b"hello").map_err(|e| e.to_string())?;
@@ -2027,6 +2028,7 @@ fn pcloud_upload_fails_when_the_answer_body_stops() {
             parent_folder_id: 0,
             name: "a.txt".to_string(),
             subject: "pcloud://f1".to_string(),
+            auth: None,
         };
         let mut spool = tempfile::tempfile().expect("a temporary file");
         spool.write_all(b"hello").expect("write the spool");
@@ -2108,4 +2110,128 @@ fn pcloud_open_write_through_the_provider_survives_a_slow_upload_reply() {
         writer.flush().map_err(|e| e.to_string())
     });
     result.expect("pCloud open_write: the slow upload reply should be waited for");
+}
+
+// ─── A refused token drops the session (#3187) ────────────────────────────────
+
+/// An auth service for `dummy_token` that counts the session-lost announcements.
+fn counting_auth() -> (
+    Arc<crate::application::auth_service::AuthService>,
+    Arc<AtomicU64>,
+) {
+    let auth = auth_service_with_token("dummy_token", ServiceType::PCloud);
+    let losses = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&losses);
+    auth.set_session_lost_listener(Box::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    (auth, losses)
+}
+
+/// pCloud tokens have no refresh token, so a 2094 on every host means the token is dead: the
+/// session is dropped and announced once, however many operations hit the refusal.
+#[test]
+fn listing_refused_with_2094_drops_the_session_and_announces_once() {
+    let mut server = Server::new();
+    let _mock = server
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(INVALID_TOKEN)
+        .create();
+    let (auth, losses) = counting_auth();
+    let mut fs = PCloudFileSystem::new(Arc::clone(&auth));
+    fs.provider_mut().hosts = vec![server.url()];
+
+    assert!(collect_directory(&fs, Path::new("pcloud://d0")).is_err());
+    assert!(
+        !auth.is_authenticated().unwrap(),
+        "dropped after the refusal"
+    );
+    assert!(collect_directory(&fs, Path::new("pcloud://d0")).is_err());
+    assert_eq!(losses.load(Ordering::SeqCst), 1, "announced exactly once");
+}
+
+/// **A token whose app access was revoked is answered `2095`, not `2094`** (measured on the real
+/// service, #3187): it is a refusal too, so the session is dropped. Mapped to a plain
+/// `PCloudError` before, the operation failed with the raw message and the service stayed
+/// connected.
+#[test]
+fn listing_refused_with_2095_revoked_drops_the_session() {
+    let mut server = Server::new();
+    let _mock = server
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(
+            r#"{"result":2095,"error":"Revoked 'access_token' provided, you need to re-authorize the application."}"#,
+        )
+        .create();
+    let (auth, losses) = counting_auth();
+    let mut fs = PCloudFileSystem::new(Arc::clone(&auth));
+    fs.provider_mut().hosts = vec![server.url()];
+
+    assert!(matches!(
+        collect_directory(&fs, Path::new("pcloud://d0")),
+        Err(AppError::Unauthorized)
+    ));
+    assert!(!auth.is_authenticated().unwrap());
+    assert_eq!(losses.load(Ordering::SeqCst), 1);
+}
+
+/// **A revoked token is a refusal at the first host that says so** (#3187 review). Treated as a
+/// possible wrong region, the next host was tried, and its network error (a timeout, a 503)
+/// replaced the refusal: the dead session and its stored token stayed.
+#[test]
+fn revoked_token_is_refused_without_trying_the_other_region() {
+    let mut first = Server::new();
+    let mut second = Server::new();
+    let _revoked = first
+        .mock("GET", listfolder_pattern(0))
+        .with_status(200)
+        .with_body(r#"{"result":2095,"error":"Revoked 'access_token' provided"}"#)
+        .create();
+    let other_region = second
+        .mock("GET", listfolder_pattern(0))
+        .with_status(503)
+        .expect(0)
+        .create();
+    let (auth, losses) = counting_auth();
+    let mut fs = PCloudFileSystem::new(Arc::clone(&auth));
+    fs.provider_mut().hosts = vec![first.url(), second.url()];
+
+    assert!(matches!(
+        collect_directory(&fs, Path::new("pcloud://d0")),
+        Err(AppError::Unauthorized)
+    ));
+    other_region.assert();
+    assert!(!auth.is_authenticated().unwrap());
+    assert_eq!(losses.load(Ordering::SeqCst), 1);
+}
+
+/// The upload does not go through `api_request`, so it reports a refusal itself.
+#[test]
+fn upload_refused_with_2094_drops_the_session() {
+    let mut server = Server::new();
+    let _mock = server
+        .mock("PUT", Matcher::Regex(r"^/uploadfile".to_string()))
+        .with_status(200)
+        .with_body(INVALID_TOKEN)
+        .create();
+    let (auth, losses) = counting_auth();
+    let target = writer::UploadTarget {
+        client: client(),
+        token: "dummy_token".to_string(),
+        base: server.url(),
+        parent_folder_id: 0,
+        name: "a.txt".to_string(),
+        subject: "pcloud://f1".to_string(),
+        auth: Some(Arc::clone(&auth)),
+    };
+    let mut w = writer::open_write(target, None, None).expect("open_write");
+    w.write_all(b"hello").expect("write");
+    assert!(w.flush().is_err(), "the refused upload fails");
+    assert!(
+        !auth.is_authenticated().unwrap(),
+        "dropped after the refusal"
+    );
+    assert_eq!(losses.load(Ordering::SeqCst), 1);
 }

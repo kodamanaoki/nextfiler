@@ -71,6 +71,11 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     /// Creates the default provider instance (containing the provider-specific settings).
     fn create() -> Self;
 
+    /// Plugged in once by [`RestCloudFileSystem::new`], so a provider whose server refusal means
+    /// "this token is dead" (one whose tokens never have a refresh token) can report it to
+    /// [`AuthService::reject_unrenewable`] (#3187). The default does nothing.
+    fn attach_auth(&mut self, _auth: &Arc<AuthService>) {}
+
     /// The base URL of the API (it becomes the base field of [`RestCloudFileSystem`]).
     fn base_url(&self) -> String;
 
@@ -646,7 +651,8 @@ pub struct RestCloudFileSystem<P: CloudProvider> {
 
 impl<P: CloudProvider> RestCloudFileSystem<P> {
     pub fn new(auth_service: Arc<AuthService>) -> Self {
-        let provider = P::create();
+        let mut provider = P::create();
+        provider.attach_auth(&auth_service);
         let base_url = provider.base_url();
         Self {
             provider,

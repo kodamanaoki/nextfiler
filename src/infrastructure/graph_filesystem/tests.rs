@@ -634,6 +634,37 @@ fn open_read_surfaces_error_status_before_returning_reader() {
 
 // ─── Creation time (#1748) ────────────────────────────────────────────────
 
+/// **A provider without the synchronous 401 retry (OneDrive) fetches the token for a parent
+/// lookup itself** (#3187 review). Sending the search page's token instead, a page started with
+/// a token about to expire — its refresh failed then and works now — would keep sending it after
+/// it expired, and the lookup's 401 would fail the whole page.
+#[tokio::test]
+async fn parent_lookup_without_401_retry_fetches_its_own_token() {
+    let mut server = Server::new_async().await;
+    let lookup = server
+        .mock("GET", "/drives/testdrive/items/p1")
+        .match_header("authorization", &format!("Bearer {}", TEST_TOKEN) as &str)
+        .with_status(200)
+        .with_body(
+            r#"{"id": "p1", "name": "Sub", "size": 0,
+                 "lastModifiedDateTime": "2026-01-02T03:04:05Z",
+                 "parentReference": { "path": "/drives/testdrive/root:/folder" }}"#,
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let fs = test_fs(&server.url());
+    let content_root = TestProvider::content_root(&fs, &String::new());
+    let path = fs
+        .item_path_by_id(&content_root, "p1", "the-page-token-that-has-expired")
+        .await
+        .expect("the parent lookup should succeed");
+
+    lookup.assert_async().await;
+    assert_eq!(path, "folder/Sub");
+}
+
 /// A single-item fetch also carries `createdDateTime`. Unless all 3 routes are aligned with
 /// listing and search, the creation time is missing for the one item right after the
 /// properties display or navigation.

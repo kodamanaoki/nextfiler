@@ -1,5 +1,6 @@
 use super::models::UploadResponse;
 use super::provider::{build_url, check_result, empty_upload_form, read_json};
+use crate::application::auth_service::AuthService;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{ProgressClock, fail_on_stall};
@@ -24,6 +25,8 @@ pub(crate) struct UploadTarget {
     pub name: String,
     /// The `pcloud://f…` to put in the not-found error.
     pub subject: String,
+    /// Told when the server refuses the token (#3187). `None` in tests that do not need it.
+    pub auth: Option<Arc<AuthService>>,
 }
 
 /// The write side (`open_write`). The bytes received are **accumulated in a temporary file** and
@@ -239,8 +242,18 @@ pub(super) async fn upload(
             AppError::Io(
                 ErrorDetail::key("error-detail-server-timeout").into_io(io::ErrorKind::TimedOut),
             )
-        })??;
-    let value = check_result("uploadfile", value, &target.subject)?;
+        })?;
+    let value = value.and_then(|value| check_result("uploadfile", value, &target.subject));
+    let value = match value {
+        Err(AppError::Unauthorized) => {
+            // The server refused the token: pCloud has no refresh token to recover with (#3187).
+            if let Some(auth) = &target.auth {
+                auth.reject_unrenewable(&target.token);
+            }
+            return Err(AppError::Unauthorized);
+        }
+        other => other?,
+    };
     let parsed: UploadResponse = serde_json::from_value(value).map_err(|e| {
         AppError::PCloudError(ErrorDetail::with_diagnostic(
             "error-detail-server-response-invalid",

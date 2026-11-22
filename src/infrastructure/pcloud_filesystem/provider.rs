@@ -2,6 +2,7 @@ use super::models::{
     FileLink, IdKind, MetadataResponse, PCloudEntry, ROOT_DISPLAY_NAME, ROOT_ID, UploadResponse,
     extract_id, format_id, item_path, parse_id,
 };
+use crate::application::auth_service::AuthService;
 use crate::domain::auth::PCLOUD_API_HOSTS;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence, TimestampSupport};
@@ -22,6 +23,9 @@ use std::time::SystemTime;
 const RESULT_INVALID_TOKEN: i64 = 2094;
 /// Log in required (no token / the token has expired).
 const RESULT_LOGIN_REQUIRED: i64 = 1000;
+/// "Revoked 'access_token' provided, you need to re-authorize the application." — what a token
+/// whose app access the user revoked gets (measured 2026-11-22, #3187; not 2094).
+const RESULT_REVOKED_TOKEN: i64 = 2095;
 /// File not found.
 const RESULT_FILE_NOT_FOUND: i64 = 2009;
 /// Directory does not exist.
@@ -33,9 +37,21 @@ const RESULT_ALREADY_EXISTS: i64 = 2004;
 /// against cycles and abnormal responses).
 const MAX_ANCESTOR_DEPTH: usize = 128;
 
+/// Whether an authentication failure may only mean that the token was sent to the other region
+/// (2094 is measured to; 1000 is treated alike): the region resolution then tries the next host.
+/// A revoked token (2095) is refused outright, whichever host answers it (#3187 review): trying
+/// the next host would let that host's network error replace the refusal, and the dead session
+/// would stay.
+fn may_be_wrong_region(result: i64) -> bool {
+    result == RESULT_INVALID_TOKEN || result == RESULT_LOGIN_REQUIRED
+}
+
 /// Whether the `result` of a pCloud API response is an authentication failure.
 fn is_auth_error(result: i64) -> bool {
-    result == RESULT_INVALID_TOKEN || result == RESULT_LOGIN_REQUIRED
+    matches!(
+        result,
+        RESULT_INVALID_TOKEN | RESULT_LOGIN_REQUIRED | RESULT_REVOKED_TOKEN
+    )
 }
 
 /// Builds an `AppError` from the `result` (0 = success) and `error` of the response body.
@@ -44,7 +60,7 @@ fn is_auth_error(result: i64) -> bool {
 /// pCloud returns HTTP 200 even on failure, so the decision is made here rather than from the HTTP
 /// status.
 ///
-/// - 2094 / 1000 → [`AppError::Unauthorized`]
+/// - 2094 / 1000 / 2095 → [`AppError::Unauthorized`]
 /// - 2009 / 2005 → [`AppError::PathNotFound`] (`subject` is the `pcloud://…` spelling)
 /// - 2004 → [`AppError::AlreadyExists`]. This matches Box's `item_name_in_use` (409) and Dropbox's
 ///   `path/conflict`, which are both mapped to the same `AlreadyExists` for the creation kinds
@@ -207,9 +223,23 @@ pub struct PCloudProvider {
     pub(super) hosts: Vec<String>,
     /// The resolved regions (token → base URL).
     resolved: RwLock<HashMap<String, String>>,
+    /// Where a refused token is reported (#3187). `None` for a provider built without a service
+    /// (`create()`, provider-level tests); `RestCloudFileSystem::new` plugs it in.
+    auth: Option<Arc<AuthService>>,
 }
 
 impl PCloudProvider {
+    /// Reports `token` as dead when `result` is [`AppError::Unauthorized`] (pCloud tokens have no
+    /// refresh token, so a refusal cannot be recovered from) and returns `result` unchanged.
+    fn report_refusal<T>(&self, token: &str, result: Result<T, AppError>) -> Result<T, AppError> {
+        if matches!(result, Err(AppError::Unauthorized))
+            && let Some(auth) = &self.auth
+        {
+            auth.reject_unrenewable(token);
+        }
+        result
+    }
+
     /// The pin by `CloudHttp.base_url` (no pin if it is empty).
     fn pinned_base<'h>(&self, http: &'h CloudHttp<'_>) -> Option<&'h str> {
         (!http.base_url.is_empty()).then_some(http.base_url)
@@ -301,9 +331,10 @@ impl PCloudProvider {
     /// are done here.
     ///
     /// - If the host of that token is already resolved, the request goes to **that host only**.
-    ///   2094 / 1000 is [`AppError::Unauthorized`] (no retry).
+    ///   2094 / 1000 / 2095 is [`AppError::Unauthorized`] (no retry).
     /// - If it is unresolved, the candidates are tried in turn with **the actual request itself**,
-    ///   and on an authentication failure (2094 / 1000) the next candidate is tried. When anything
+    ///   and on an authentication failure that may mean a wrong region (2094 / 1000) the next
+    ///   candidate is tried; a revoked token (2095) is a refusal at once. When anything
     ///   else comes back, that result is returned, and the candidate is cached **only on success**.
     ///   If every candidate fails authentication the result is [`AppError::Unauthorized`]. A wrong
     ///   region is rejected at the authentication stage and has no side effect, so this retry is
@@ -337,7 +368,26 @@ impl PCloudProvider {
     /// The body of [`api_call`](Self::api_call). If `put_body` is `Some` it is a `PUT` (for small
     /// uploads; `create_file`). **Writes go through the same rule** — if region resolution were
     /// scattered, reads and writes would end up picking different hosts.
+    ///
+    /// An `Unauthorized` leaving here is the server's refusal (a wrong region is retried inside,
+    /// and a cached host already accepted this token), so it is reported to the auth service
+    /// (#3187).
     async fn api_request(
+        &self,
+        http: &CloudHttp<'_>,
+        method: &str,
+        params: &[(&str, &str)],
+        subject: &str,
+        put_body: Option<&[u8]>,
+        heavy: bool,
+    ) -> Result<serde_json::Value, AppError> {
+        let result = self
+            .api_request_inner(http, method, params, subject, put_body, heavy)
+            .await;
+        self.report_refusal(http.token, result)
+    }
+
+    async fn api_request_inner(
         &self,
         http: &CloudHttp<'_>,
         method: &str,
@@ -365,7 +415,7 @@ impl PCloudProvider {
             let value = self
                 .send(http, base, method, params, put_body, heavy)
                 .await?;
-            if result_code(&value).is_some_and(is_auth_error) {
+            if result_code(&value).is_some_and(may_be_wrong_region) {
                 continue; // Wrong region (or a really invalid token) → the next candidate
             }
             // **Cache only on success.** "A wrong region is always 2094 at the authentication
@@ -479,7 +529,12 @@ impl CloudProvider for PCloudProvider {
                 .map(|h| format!("https://{h}"))
                 .collect(),
             resolved: RwLock::new(HashMap::new()),
+            auth: None,
         }
+    }
+
+    fn attach_auth(&mut self, auth: &Arc<AuthService>) {
+        self.auth = Some(Arc::clone(auth));
     }
 
     /// **Returns empty** (i.e. no pin). The region is decided per token by
@@ -873,6 +928,7 @@ impl CloudProvider for PCloudProvider {
                 parent_folder_id: parent,
                 name,
                 subject,
+                auth: self.auth.clone(),
             },
             progress_callback,
             cancellation_token,

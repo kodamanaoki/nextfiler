@@ -206,7 +206,7 @@ pub fn register_session_lost_listeners(
 fn announce_session_lost(service: ServiceType, cause: &AppError) {
     use crate::presentation::windows::main_window::app_message::AppMessage;
     log::warn!(
-        "{} on-demand token refresh failed; the session is dropped: {}",
+        "{} session lost while in use; the session is dropped: {}",
         service_log_label(service),
         cause
     );

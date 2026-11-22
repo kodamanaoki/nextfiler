@@ -183,7 +183,9 @@ It is called periodically from a thread other than the UI thread to prevent the 
 | `Ok(true)` | Refresh succeeded |
 | `Err(...)` | The token endpoint refused the refresh (`Rejected`: the session is discarded and the stored token cleared, #3174; `Declined`: the session is discarded, the stored token kept), or an expired token has no refresh_token (the session is discarded) |
 
-`force_refresh()` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session (`Rejected` also clears the stored token); `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again (after `UNAVAILABLE_RETRY_AFTER` if the failed request waited for an answer).
+`force_refresh(sent)` tries to refresh immediately, regardless of `needs_refresh()`, when the token turns out to be invalid, for example on a 401 response from the server. It splits its failures like `get_access_token()`: `Rejected` / `Declined` drops and announces the session (`Rejected` also clears the stored token); `Unavailable` keeps it and fails the operation with `token-refresh-unavailable`, and the next 401 tries the refresh again (after `UNAVAILABLE_RETRY_AFTER` if the failed request waited for an answer). A token **without a refresh token** cannot be renewed, so the 401 means it is dead: `force_refresh(sent)` — told the access token the refused request carried — drops it, clears the stored token while the storage still holds it, announces the lost session once, and returns `no-refresh-token` (#3187). If a new sign-in replaced that token meanwhile, nothing is dropped and the new token is returned for the retry.
+
+A file system whose server refuses a token outright — pCloud's `result: 2094` / `1000` / `2095` (the app's access revoked) or a 401; pCloud tokens never have a refresh token — reports the token it sent to `AuthService::reject_unrenewable`. It drops the session the same way, only if that token is still the current one and has no refresh token, so a new sign-in that landed meanwhile and a token with a refresh token are left alone; a second operation refused with the same token finds it gone and announces nothing (#3187).
 
 ---
 
@@ -216,7 +218,7 @@ token.
 A refusal clears the storage **only while it still holds the refused refresh token**. The storage
 is shared by every instance, and another one may have refreshed first and stored a token that
 works — with a single-use refresh token (Box), that refresh is exactly what gets this one's
-refused. The check and the clear (`TokenStorage::clear_if_refresh_token`) run under a named mutex
+refused. The check and the clear (`TokenStorage::clear_if`) run under a named mutex
 per storage key that every write takes too (a save, a clear, the write-back of the legacy-format
 migration), so across processes a token another instance stores is either cleared before it lands
 (and then lands) or seen by the check and kept. Within one process every change of a service's
