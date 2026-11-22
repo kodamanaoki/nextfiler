@@ -1,5 +1,6 @@
 //! Entry-name normalization shared by the archive providers that list names as the container
-//! stores them (tar, 7z, rar, lzh) (#3050 / #3078).
+//! stores them (tar, 7z, rar, lzh, and zip through `zip_utils::normalize_path`) (#3050 / #3078 /
+//! #3193).
 
 /// Aligns an entry name (or a requested internal path) to the form the tree is built from:
 /// `/`-separated, no trailing `/`, and **no `.` segments** (#3050, #3078).
@@ -11,6 +12,7 @@
 /// - tar: `tar -cf x.tar -C dir .` (GNU tar and the bsdtar shipped with Windows).
 /// - 7z: Windows' built-in `tar.exe -a -cf x.7z .` (bsdtar 3.8.9) writes `.`, `./folder`,
 ///   `./hello.txt`.
+/// - zip: the same `tar.exe -a -cf x.zip .` writes `./`, `./folder/`, `./hello.txt` (#3193).
 /// - rar: no writer measured (WinRAR is not at hand), but unrar returns the raw header name when
 ///   listing, so a `./` name from any tool reaches here as it is.
 ///

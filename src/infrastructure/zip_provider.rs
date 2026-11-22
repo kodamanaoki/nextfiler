@@ -4,6 +4,7 @@ use crate::domain::archive_provider::{
     ArchiveEditPlan, ArchiveEditor, ArchiveEntry, ArchiveProvider, read_prefix,
 };
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::archive_entry_name::spells_dot_segments;
 use crate::infrastructure::code_page;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
@@ -89,7 +90,8 @@ fn entries_of<R: Read + Seek>(
     failure: &SourceFailure,
     code_page: u32,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
-    let mut entries = Vec::new();
+    // The flag marks a dot spelling; plain spellings are put first below (#3193).
+    let mut entries: Vec<(bool, ArchiveEntry)> = Vec::new();
 
     for i in 0..archive.len() {
         // **Read with `by_index_raw` (the entry point that never attempts decryption)** (#1397).
@@ -103,11 +105,16 @@ fn entries_of<R: Read + Seek>(
         // Depending on whether the UTF-8 flag is present: with the flag, the zip crate's decoding
         // result is adopted; without it, the name is decoded again with the configured code page
         // (see the doc of decode_entry_name for details).
-        let name = zip_utils::decode_entry_name(
+        let raw_name = zip_utils::decode_entry_name(
             file.name_raw(),
             zip_utils::has_utf8_flag(file.flags().as_u16()),
             code_page,
         );
+        // `.` segments are dropped (#3193); a bare `./` is the root itself.
+        let name = zip_utils::normalize_path(&raw_name);
+        if name.is_empty() {
+            continue;
+        }
 
         // Ignore macOS metadata
         if zip_utils::is_macosx_metadata(&name) {
@@ -122,19 +129,25 @@ fn entries_of<R: Read + Seek>(
         let size = file.size();
         let compressed_size = file.compressed_size();
 
-        entries.push(ArchiveEntry {
-            name: name.clone(), // the name here is the full path
-            path: name,
-            is_dir,
-            size,
-            compressed_size,
-            last_modified: file
-                .last_modified()
-                .and_then(zip_utils::zip_datetime_to_system_time),
-        });
+        entries.push((
+            spells_dot_segments(&raw_name),
+            ArchiveEntry {
+                name: name.clone(), // the name here is the full path
+                path: name,
+                is_dir,
+                size,
+                compressed_size,
+                last_modified: file
+                    .last_modified()
+                    .and_then(zip_utils::zip_datetime_to_system_time),
+            },
+        ));
     }
 
-    Ok(entries)
+    // Plain spellings before dot spellings (stable), so a consumer that takes the first of a
+    // duplicated path agrees with the reads (#3193, the rule of #3078).
+    entries.sort_by_key(|(dotted, _)| *dotted);
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
 /// The body of `exists` (the early `Ok(true)` for the root is left to the caller
@@ -162,11 +175,12 @@ fn exists_in<R: Read + Seek>(
         // would be `Err` and it would answer "does not exist".
         match archive.by_index_raw(i) {
             Ok(file) => {
-                let name = zip_utils::decode_entry_name(
+                // Compared on the normalized name, so `./a/b` answers for `a/b` (#3193).
+                let name = zip_utils::normalize_path(&zip_utils::decode_entry_name(
                     file.name_raw(),
                     zip_utils::has_utf8_flag(file.flags().as_u16()),
                     code_page,
-                );
+                ));
                 if name == path_str || name == dir_path || name.starts_with(&dir_path) {
                     return Ok(true);
                 }
@@ -251,25 +265,49 @@ impl ZipArchiveProvider {
 
         // ZipArchive::by_name() searches by the CP437-decoded name, so it cannot reach entries such
         // as Shift-JIS ones. Look for the index that matches the decoded name.
+        //
+        // The match is on the normalized name (#3193). When both `./a.txt` and `a.txt` are
+        // stored, the entry spelled like the request wins over the dot spelling
+        // (`spells_dot_segments`, the rule of #3078); the first dot spelling is only a fallback.
+        //
+        // The price is paid only by a request that matched a dot spelling: the scan then goes on
+        // to the end looking for a plain one (a plain match still stops at once). A reader that
+        // fails on that extra stretch does not take the found entry away — the dot spelling is
+        // read instead, as it would be if the plain one were absent. A broken entry on it is
+        // skipped like anywhere else.
         let mut found_index: Option<usize> = None;
+        let mut dotted_index: Option<usize> = None;
         for i in 0..archive.len() {
             match archive.by_index_raw(i) {
                 Ok(file) => {
-                    let name = zip_utils::decode_entry_name(
+                    let raw_name = zip_utils::decode_entry_name(
                         file.name_raw(),
                         zip_utils::has_utf8_flag(file.flags().as_u16()),
                         code_page,
                     );
-                    if name == path_str {
-                        found_index = Some(i);
-                        break;
+                    if zip_utils::normalize_path(&raw_name) == path_str {
+                        if !spells_dot_segments(&raw_name) {
+                            found_index = Some(i);
+                            break;
+                        }
+                        dotted_index.get_or_insert(i);
                     }
                 }
-                Err(_) => skip_or_io(&failure)?,
+                // A broken entry is skipped as in the listing, so the plain spelling the listing
+                // shows past it is still found (PR#3206 review P3); only a reader failure ends the
+                // scan, falling back to a dot spelling already found.
+                Err(_) => {
+                    if let Err(e) = skip_or_io(&failure) {
+                        if dotted_index.is_some() {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
 
-        let index = found_index.ok_or_else(|| {
+        let index = found_index.or(dotted_index).ok_or_else(|| {
             AppError::ArchiveError(ErrorDetail::key_with(
                 "error-detail-archive-entry-not-found",
                 vec![("path", path_str.to_string())],
@@ -443,6 +481,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         // ZipArchive::by_index() requires &mut self, so building ArchiveEntry directly inside the
         // iterator chain would complicate lifetime management.
         let mut raw_entries = Vec::new();
+        // Parallel to `raw_entries`: whether the stored name spells `.` segments (#3193).
+        let mut dotted_flags: Vec<bool> = Vec::new();
         let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
             // Only the metadata is needed, so decryption is not attempted (#1397; see the
@@ -455,16 +495,20 @@ impl ArchiveProvider for ZipArchiveProvider {
                 }
             };
             {
-                let name = zip_utils::decode_entry_name(
+                let raw_name = zip_utils::decode_entry_name(
                     file.name_raw(),
                     zip_utils::has_utf8_flag(file.flags().as_u16()),
                     code_page,
                 );
+                // `.` segments are dropped (#3193); a bare `./` becomes empty and is skipped below
+                // as the root itself.
+                let name = zip_utils::normalize_path(&raw_name);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
                         .last_modified()
                         .and_then(zip_utils::zip_datetime_to_system_time);
                     let is_dir = zip_utils::is_dir_entry_name(&name);
+                    dotted_flags.push(spells_dot_segments(&raw_name));
                     raw_entries.push((
                         name,
                         is_dir,
@@ -475,6 +519,13 @@ impl ArchiveProvider for ZipArchiveProvider {
                 }
             }
         }
+
+        // Plain spellings before dot spellings (stable), so the first-wins fold below keeps the
+        // entry whose spelling equals the request (#3193, the rule of #3078).
+        let mut order: Vec<usize> = (0..raw_entries.len()).collect();
+        order.sort_by_key(|&i| dotted_flags[i]);
+        let mut slots: Vec<_> = raw_entries.into_iter().map(Some).collect();
+        let raw_entries: Vec<_> = order.into_iter().filter_map(|i| slots[i].take()).collect();
 
         // 3. Pipeline processing: filtering, relative path resolution, deduplication, entry
         // construction
@@ -1804,6 +1855,146 @@ mod tests {
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
             "it should come back as Io, not ArchiveError: {err:?}"
+        );
+    }
+
+    // ── `.` segments (#3193) ────────────────────────────────────────────────
+
+    /// The names Windows' `tar.exe -a -cf x.zip .` (bsdtar 3.8.9) writes, in its order.
+    const TAR_DOT_ENTRIES: &[(&[u8], &[u8])] = &[
+        (b"./", b""),
+        (b"./folder/", b""),
+        (b"./hello.txt", b"hello"),
+        (b"./folder/inner.txt", b"inner"),
+    ];
+
+    fn names(entries: &[ArchiveEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// A `./`-prefixed zip lists the same tree as a plain one. Fails if the `.` segments are kept:
+    /// the root then shows a single `.` folder.
+    #[test]
+    fn dot_prefixed_zip_lists_like_a_plain_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("dot.zip");
+        make_zip_with_raw_entry_names(&zip_path, TAR_DOT_ENTRIES);
+        let provider = ZipArchiveProvider::default();
+
+        let root = provider
+            .list_directory(&zip_path, Path::new(""), None)
+            .unwrap();
+        assert_eq!(names(&root), ["folder", "hello.txt"]);
+        assert!(root[0].is_dir && !root[1].is_dir);
+        assert_eq!(root[1].path, "hello.txt");
+
+        let folder = provider
+            .list_directory(&zip_path, Path::new("folder"), None)
+            .unwrap();
+        assert_eq!(names(&folder), ["inner.txt"]);
+        assert_eq!(folder[0].path, "folder/inner.txt");
+
+        // The flat listing drops the bare `./` (the root itself) and keeps the dir slash.
+        let flat = provider.list_entries(&zip_path, None).unwrap();
+        assert_eq!(
+            names(&flat),
+            ["folder/", "hello.txt", "folder/inner.txt"],
+            "flat listing"
+        );
+    }
+
+    /// `exists` and `read_entry` find a `./`-prefixed entry by its plain path. Fails if the
+    /// comparison is on the stored spelling.
+    #[test]
+    fn dot_prefixed_zip_reads_and_exists_by_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("dot.zip");
+        make_zip_with_raw_entry_names(&zip_path, TAR_DOT_ENTRIES);
+        let provider = ZipArchiveProvider::default();
+
+        for path in ["folder", "hello.txt", "folder/inner.txt"] {
+            assert!(
+                provider.exists(&zip_path, Path::new(path), None).unwrap(),
+                "exists({path:?})"
+            );
+        }
+        assert!(
+            !provider
+                .exists(&zip_path, Path::new("missing.txt"), None)
+                .unwrap()
+        );
+        assert_eq!(
+            provider
+                .read_entry(&zip_path, Path::new("hello.txt"), None)
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            provider
+                .read_entry(&zip_path, Path::new("folder\\inner.txt"), None)
+                .unwrap(),
+            b"inner"
+        );
+    }
+
+    /// When both `./a.txt` and `a.txt` are stored, the plain spelling wins in the listing and the
+    /// read, whichever comes first (the rule of #3078). Fails if the first match wins regardless of
+    /// spelling (the dot spelling is stored first here).
+    #[test]
+    fn plain_spelling_wins_over_dot_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("both.zip");
+        make_zip_with_raw_entry_names(&zip_path, &[(b"./a.txt", b"dotted"), (b"a.txt", b"plain")]);
+        let provider = ZipArchiveProvider::default();
+
+        assert_eq!(
+            provider
+                .read_entry(&zip_path, Path::new("a.txt"), None)
+                .unwrap(),
+            b"plain"
+        );
+        let root = provider
+            .list_directory(&zip_path, Path::new(""), None)
+            .unwrap();
+        assert_eq!(names(&root), ["a.txt"]);
+        assert_eq!(root[0].size, b"plain".len() as u64);
+        let flat = provider.list_entries(&zip_path, None).unwrap();
+        assert_eq!(flat[0].size, b"plain".len() as u64, "plain first");
+
+        // A broken entry between the dot and the plain spelling is skipped, as the listing skips
+        // it, so the read still returns the plain one the listing shows (PR#3206 review P3).
+        // Fails if any `by_index_raw` error ends the scan at the dot spelling.
+        let broken = dir.path().join("broken.zip");
+        let mut bytes = build_legacy_zip(&[
+            (b"./a.txt", b"dotted"),
+            (b"b.txt", b"broken"),
+            (b"a.txt", b"plain"),
+        ]);
+        // The local header of `b.txt` follows the first block (30-byte header + name + data).
+        let second = 30 + b"./a.txt".len() + b"dotted".len();
+        assert_eq!(&bytes[second..second + 4], b"PK\x03\x04");
+        bytes[second..second + 4].copy_from_slice(b"XXXX");
+        std::fs::write(&broken, bytes).unwrap();
+        let root = provider
+            .list_directory(&broken, Path::new(""), None)
+            .unwrap();
+        assert_eq!(names(&root), ["a.txt"], "the broken entry is skipped");
+        assert_eq!(root[0].size, b"plain".len() as u64);
+        assert_eq!(
+            provider
+                .read_entry(&broken, Path::new("a.txt"), None)
+                .unwrap(),
+            b"plain"
+        );
+
+        // With only the dot spelling, it is still found.
+        let only = dir.path().join("only.zip");
+        make_zip_with_raw_entry_names(&only, &[(b"./a.txt", b"dotted")]);
+        assert_eq!(
+            provider
+                .read_entry(&only, Path::new("a.txt"), None)
+                .unwrap(),
+            b"dotted"
         );
     }
 }

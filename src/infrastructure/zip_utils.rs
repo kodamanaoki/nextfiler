@@ -116,9 +116,24 @@ pub fn is_macosx_metadata(name: &str) -> bool {
     name.starts_with("__MACOSX/") || name == "__MACOSX"
 }
 
-/// Normalizes the path separators to slashes.
+/// Normalizes a ZIP entry name (or a requested internal path): separators become `/` and `.`
+/// segments are dropped (#3193), keeping a trailing `/` so that a directory entry still reads as
+/// one.
+///
+/// Windows' `tar.exe -a -cf x.zip .` (bsdtar 3.8.9) writes `./`, `./folder/`, `./hello.txt`, so
+/// without dropping `.` every entry would land below a directory named `.`. The rule is the one
+/// the other providers share ([`normalize_entry_path`]); a bare `./` becomes empty and is the
+/// root itself. The browsing side (`zip_provider`) and the editing side (`zip_edit`) both go
+/// through here, so an entry the listing shows is the one an edit finds.
+///
+/// [`normalize_entry_path`]: crate::infrastructure::archive_entry_name::normalize_entry_path
 pub fn normalize_path(path: &str) -> String {
-    path.replace('\\', "/")
+    let normalized = crate::infrastructure::archive_entry_name::normalize_entry_path(path);
+    if !normalized.is_empty() && is_dir_entry_name(path) {
+        format!("{normalized}/")
+    } else {
+        normalized
+    }
 }
 
 /// Of the ZIP general purpose bit flags, bit 11 (0x0800), which indicates that the file name is
@@ -322,6 +337,24 @@ mod tests {
             normalize_path("path/already/normalized"),
             "path/already/normalized"
         );
+    }
+
+    /// `.` segments are dropped while a trailing `/` survives (#3193): the names Windows'
+    /// `tar.exe -a` writes become the plain ones, and a bare `./` becomes the root.
+    #[test]
+    fn normalize_path_drops_dot_segments_and_keeps_the_dir_slash() {
+        for (raw, want) in [
+            ("./", ""),
+            (".", ""),
+            ("./folder/", "folder/"),
+            ("./hello.txt", "hello.txt"),
+            (".\\folder\\inner.txt", "folder/inner.txt"),
+            ("a/./b/", "a/b/"),
+            ("../up.txt", "../up.txt"),
+            (".hidden", ".hidden"),
+        ] {
+            assert_eq!(normalize_path(raw), want, "normalize_path({raw:?})");
+        }
     }
 
     /// CP932 (Windows code page number)
