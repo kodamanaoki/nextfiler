@@ -506,13 +506,9 @@ impl AuthService {
         let mut pending = self.lock_pending_clears();
         while !pending.running.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                let dropped: Vec<String> = pending
-                    .running
-                    .iter()
-                    .filter_map(|(_, access_token)| access_token.clone())
-                    .collect();
+                let unfinished = pending.running.clone();
                 drop(pending);
-                self.record_unfinished_sign_outs(dropped);
+                self.record_unfinished_sign_outs(unfinished);
                 return false;
             };
             pending = self
@@ -536,9 +532,35 @@ impl AuthService {
     /// storage's lock ([`TokenStorage::load`] only tries it for the legacy-format migration).
     /// Several dropped tokens are all kept: with several sign-outs behind one held lock, which
     /// one a save that never ran would have left there is unknown.
-    fn record_unfinished_sign_outs(&self, mut access_tokens: Vec<String>) {
+    ///
+    /// `unfinished` are the clears listed at the deadline. Nothing is recorded if every one of
+    /// them has finished by the time the storage is read (#3181 review): the file then holds what
+    /// came after the clears — possibly another instance's new sign-in — not the signed-out
+    /// session. While a clear is still listed it has not passed the storage's lock, which every
+    /// save takes too, so the file still holds what that clear will remove; a session of this
+    /// process stored meanwhile is left out by [`begun_since_sign_out`](Self::begun_since_sign_out).
+    /// What remains is the instant between a clear releasing the lock and unlisting itself.
+    fn record_unfinished_sign_outs(&self, unfinished: Vec<(u64, Option<String>)>) {
         let service = self.config_snapshot().service_type;
-        match self.storage.load() {
+        let mut access_tokens: Vec<String> = unfinished
+            .iter()
+            .filter_map(|(_, access_token)| access_token.clone())
+            .collect();
+        let stored = self.storage.load();
+        let still_listed = {
+            let pending = self.lock_pending_clears();
+            unfinished
+                .iter()
+                .any(|(id, _)| pending.running.iter().any(|(running, _)| running == id))
+        };
+        if !still_listed {
+            log::info!(
+                "{service:?} sign-out clears finished as the exit gave up on them; nothing is \
+                 recorded"
+            );
+            return;
+        }
+        match stored {
             // Read after the file, so a session that saved what was just read is already noted
             // (each notes its token before saving it).
             Ok(Some(stored))
@@ -3745,10 +3767,38 @@ mod restore_tests {
         svc.start_login(None).unwrap();
         assert_eq!(storage.load().unwrap().unwrap().access_token, "at-2");
 
-        // What the exit does once it has given up on the first sign-out's clear.
-        svc.record_unfinished_sign_outs(vec!["at-1".to_string()]);
+        // What the exit does once it has given up on a sign-out's clear that is still listed —
+        // here one that has not unlisted itself yet, stood in for by a listing of our own.
+        let listed = PendingClear::list(Arc::clone(&svc), Some("at-1".to_string()));
+        svc.record_unfinished_sign_outs(vec![(listed.id, Some("at-1".to_string()))]);
+        drop(listed);
 
         assert_eq!(*storage.signed_out.lock().unwrap(), ["at-1".to_string()]);
+    }
+
+    /// **Nothing is recorded once the clears given up on have finished** (#3181 review): the file
+    /// then holds what came after them — here another instance's new sign-in, which this process
+    /// never noted. Recording it would sign that instance's user out at the next startup.
+    #[test]
+    fn exit_records_nothing_once_the_given_up_clears_have_finished() {
+        let storage = Arc::new(RecordingStorage::default());
+        let svc = signed_in_service(Arc::clone(&storage) as Arc<dyn TokenStorage>);
+        // The exit gave up on this clear; it finished right after.
+        let given_up = PendingClear::list(Arc::clone(&svc), Some("token".to_string()));
+        let id = given_up.id;
+        svc.logout().unwrap().unwrap().join().unwrap();
+        drop(given_up);
+        // Another instance signs in and stores its token.
+        storage
+            .save(&token("other-instance-at", Some("rt"), 3600))
+            .unwrap();
+
+        svc.record_unfinished_sign_outs(vec![(id, Some("token".to_string()))]);
+
+        assert!(
+            storage.signed_out.lock().unwrap().is_empty(),
+            "another instance's sign-in was recorded as signed out"
+        );
     }
 
     /// **Every service records its unfinished sign-out, not only the first** (#3181 review): the
