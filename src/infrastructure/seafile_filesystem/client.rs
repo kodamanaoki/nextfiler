@@ -47,9 +47,10 @@ pub const SEAFILE_DEFAULT_PORT_HTTP: u16 = 80;
 
 /// The timeout for establishing a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// The idle limit. The API client uses it as `read_timeout`; the transfers (upload / download
-/// links) watch their own stalls with it (#3185). It is not an upper limit on the whole transfer
-/// (a large file is not cut off).
+/// The idle limit. The API client uses it as `read_timeout`, and an upload fails when its body is
+/// not pulled for it (#3185). A download is bounded per network wait by the shared download loop
+/// (`CLOUD_IDLE_TIMEOUT`) instead. It is not an upper limit on the whole transfer (a large file is
+/// not cut off).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A Seafile endpoint (the non-secret part of the connection identity).

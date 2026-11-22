@@ -437,10 +437,12 @@ impl ProgressClock {
     /// Records that the transfer made progress just now. It also ends a wait for the source, and
     /// the count restarts from this moment.
     pub(crate) fn touch(&self) {
-        // Lowered first, so that a reader never sees the flag down with the old time.
-        self.waiting_for_source.store(false, Ordering::Release);
+        // The time is stored before the flag is lowered (`Release`, read with `Acquire`), so a
+        // reader that sees the flag down also sees the new time: lowered first, a reader between
+        // the two stores would measure from the time before the wait and report a false stall.
         self.last_ms
             .store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.waiting_for_source.store(false, Ordering::Release);
     }
 
     /// Records that the body stream is waiting for the source's data. The wait is not counted as
@@ -466,9 +468,12 @@ pub(crate) struct StallTimedOut;
 /// Runs `fut`, failing with [`StallTimedOut`] once `clock` has not advanced for `idle`.
 ///
 /// Unlike `tokio::time::timeout`, the deadline moves whenever the clock is touched, so a
-/// transfer that keeps making progress may run for any length of time (the caller keeps an
-/// overall cap of its own), while one that stops is cut off after `idle`. A wait on the
-/// server's answer after the last piece is counted by the same clock, from that last piece.
+/// transfer that keeps making progress may run for any length of time, while one that stops is
+/// cut off after `idle`. A wait on the server's answer after the last piece is counted by the
+/// same clock, from that last piece. A wait for the source
+/// ([`ProgressClock::wait_for_source`]) is not counted at all, so a source that never supplies
+/// more data is bounded by the source's own limits, not here. pCloud also keeps an overall cap
+/// derived from the length; WebDAV and Seafile do not (their body includes the source's time).
 pub(crate) async fn fail_on_stall<F: Future>(
     fut: F,
     clock: &ProgressClock,

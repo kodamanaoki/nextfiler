@@ -164,9 +164,9 @@ impl WebDavClient {
     ///   `read_timeout`.
     /// - The **transfer client** (the `GET` / `PUT` bodies handed out by
     ///   [`authorized_request`](Self::authorized_request)) carries `connect_timeout` only. The
-    ///   download watches its own idle time, and the upload watches whether its body is pulled (see
-    ///   `WebDavWriter`), with `read_timeout` as the
-    ///   idle limit ([`idle_timeout`](Self::idle_timeout)).
+    ///   download is bounded per network wait by the shared download loop
+    ///   (`CLOUD_IDLE_TIMEOUT`), and the upload fails when its body is not pulled for
+    ///   `read_timeout` ([`idle_timeout`](Self::idle_timeout); see `WebDavWriter`).
     ///
     /// **No** limit on the whole request is set on either, because a large file takes a long
     /// time.

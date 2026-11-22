@@ -565,6 +565,39 @@ mod tests {
         );
     }
 
+    /// A connection that stops taking the body fails the upload by the idle limit: once the
+    /// socket buffers are full the body is no longer pulled, and the writer's last hand-over
+    /// starts the count. The body is far larger than the buffers, so the stall comes in the middle
+    /// of the body rather than in the wait for the answer.
+    #[test]
+    fn webdav_upload_fails_when_the_connection_stops_taking_the_body() {
+        const TOTAL: usize = 32 * 1024 * 1024;
+        let (_rt, url) = serve_blocking(Reply::Deaf);
+        let (result, elapsed) = finish_within_guard(move || {
+            let chunk = vec![7u8; 64 * 1024];
+            let mut writer = timeout_writer(&url, TOTAL as u64);
+            let mut sent = 0;
+            for _ in 0..TOTAL / chunk.len() {
+                if let Err(e) = writer.write_all(&chunk) {
+                    return (sent, Err(e));
+                }
+                sent += chunk.len();
+            }
+            (sent, writer.flush())
+        });
+        let (sent, result) = result;
+        assert!(
+            sent < TOTAL,
+            "the stall should come in the middle of the body, all {sent} bytes were taken"
+        );
+        let err = result.expect_err("a connection that takes no data should fail the upload");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got {err}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "it should end by the idle limit, took {elapsed:?}"
+        );
+    }
+
     /// A consumer that pauses longer than the idle limit does not cut the download: the transfer
     /// client has no `read_timeout` (which counts the consumer's pause as silence).
     #[test]
