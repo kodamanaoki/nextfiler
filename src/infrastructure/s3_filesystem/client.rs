@@ -44,8 +44,9 @@ pub const S3_DEFAULT_PORT_HTTP: u16 = 80;
 
 /// The timeout for establishing a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// The timeout for silence (waiting for a response). It is not an upper bound on the whole
-/// transfer (a large file is not cut off).
+/// The idle allowance of the clients. The API client uses it as its `read_timeout`; the upload
+/// client uses it as the base of the per-request deadline (`http_client::upload_timeout_with`).
+/// It is not an upper bound on a download (the transfer client has no overall timeout).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The maximum number of entries per page of `ListObjectsV2` (S3's limit).
@@ -263,8 +264,17 @@ pub struct ObjectMeta {
 }
 
 /// The client of an S3 / S3-compatible endpoint.
+///
+/// It holds three HTTP clients (#3185; see the docs of `http_client::cloud_api_client_with`,
+/// `cloud_upload_client_with` and `cloud_transfer_client_with` for why): `api` for the small
+/// requests, `upload` for the bodies of `PutObject` / `UploadPart`, and `transfer` for streaming
+/// `GetObject`.
 pub struct S3Client {
-    http: reqwest::Client,
+    api: reqwest::Client,
+    upload: reqwest::Client,
+    transfer: reqwest::Client,
+    /// The idle allowance given to `http_client::upload_timeout_with` per upload request.
+    upload_idle: Duration,
     endpoint: S3Endpoint,
     credentials: SigningCredentials,
     /// Whether this connection has been retired (disconnected or deleted; #1593). Once set, it
@@ -275,24 +285,40 @@ pub struct S3Client {
 impl S3Client {
     /// Creates a client from the endpoint and the credentials.
     pub fn new(endpoint: S3Endpoint, credentials: SigningCredentials) -> Result<Self, AppError> {
-        let http = http_client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            // An S3 redirect (`PermanentRedirect`) is a notice of the misconfiguration "the endpoint
-            // is wrong", so it is shown as an error instead of being followed silently.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                AppError::Io(
-                    ErrorDetail::with_diagnostic(
-                        "error-detail-client-start-failed",
-                        format!("S3 HTTP client: {e}"),
+        Self::with_timeouts(endpoint, credentials, CONNECT_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// [`Self::new`] with the timeouts given (shortened in tests).
+    pub(crate) fn with_timeouts(
+        endpoint: S3Endpoint,
+        credentials: SigningCredentials,
+        connect: Duration,
+        idle: Duration,
+    ) -> Result<Self, AppError> {
+        // An S3 redirect (`PermanentRedirect`) is a notice of the misconfiguration "the endpoint
+        // is wrong", so it is shown as an error instead of being followed silently.
+        let finish = |builder: reqwest::ClientBuilder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| {
+                    AppError::Io(
+                        ErrorDetail::with_diagnostic(
+                            "error-detail-client-start-failed",
+                            format!("S3 HTTP client: {e}"),
+                        )
+                        .into_io(std::io::ErrorKind::Other),
                     )
-                    .into_io(std::io::ErrorKind::Other),
-                )
-            })?;
+                })
+        };
+        let api = finish(http_client::cloud_api_builder(connect, idle))?;
+        let upload = finish(http_client::cloud_upload_builder(connect, idle))?;
+        let transfer = finish(http_client::cloud_transfer_builder(connect))?;
         Ok(Self {
-            http,
+            api,
+            upload,
+            transfer,
+            upload_idle: idle,
             endpoint,
             credentials,
             retired: AtomicBool::new(false),
@@ -336,6 +362,16 @@ impl S3Client {
     /// With a guard placed per operation, a leak would recur every time an entry point is added
     /// (the same type as #1274).
     fn build(&self, request: &S3Request<'_>) -> Result<RequestBuilder, AppError> {
+        self.build_on(&self.api, request)
+    }
+
+    /// [`Self::build`] on a chosen HTTP client (`upload` / `transfer`, #3185). The retirement check
+    /// lives here so that every route goes through it.
+    fn build_on(
+        &self,
+        client: &reqwest::Client,
+        request: &S3Request<'_>,
+    ) -> Result<RequestBuilder, AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(self.endpoint.endpoint_url()));
         }
@@ -376,7 +412,7 @@ impl S3Client {
             url.push_str(&sigv4::canonical_query_string(&request.query));
         }
 
-        let mut builder = self.http.request(request.method.clone(), url);
+        let mut builder = client.request(request.method.clone(), url);
         for (name, value) in &headers {
             // reqwest sets `host` from the URL (setting it explicitly could duplicate it).
             if name != "host" {
@@ -510,7 +546,10 @@ impl S3Client {
 
     /// The request builder of `GetObject` (for streaming; it does not send).
     pub fn get_object_request(&self, bucket: &str, key: &str) -> Result<RequestBuilder, AppError> {
-        self.build(&S3Request::empty(Method::GET, Some(bucket), key))
+        self.build_on(
+            &self.transfer,
+            &S3Request::empty(Method::GET, Some(bucket), key),
+        )
     }
 
     /// `PutObject`. Takes the whole body and sends it with the real hash attached.
@@ -522,7 +561,11 @@ impl S3Client {
         let context = format!("PUT /{bucket}/{key}");
         let request = S3Request::empty(Method::PUT, Some(bucket), key).payload(&body);
         let response = self
-            .build(&request)?
+            .build_on(&self.upload, &request)?
+            .timeout(http_client::upload_timeout_with(
+                self.upload_idle,
+                body.len() as u64,
+            ))
             .header(reqwest::header::CONTENT_LENGTH, body.len())
             .body(body)
             .send()
@@ -726,7 +769,11 @@ impl S3Client {
             .query("uploadId", upload_id)
             .payload(&body);
         let response = self
-            .build(&request)?
+            .build_on(&self.upload, &request)?
+            .timeout(http_client::upload_timeout_with(
+                self.upload_idle,
+                body.len() as u64,
+            ))
             .header(reqwest::header::CONTENT_LENGTH, body.len())
             .body(body)
             .send()
