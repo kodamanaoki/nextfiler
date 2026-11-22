@@ -38,7 +38,7 @@ Decisions:
 - **The audited targets are `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.** Crates that
   only build elsewhere are not in the release.
 
-Tools: `cargo install --locked cargo-deny` (the gate). `cargo install --locked cargo-audit` gives
+Tools: `cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step) (the gate). `cargo install --locked cargo-audit` gives
 a second view of the same RustSec database and is optional.
 
 ## 2. Results of the audit (2026-11-23, 474 crates in `Cargo.lock`)
@@ -50,16 +50,16 @@ a second view of the same RustSec database and is optional.
 | `url` 2.5.8 | RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs | vulnerability | Yes: `may_carry_token` (`google_drive_filesystem/reader.rs`) calls `origin()` on the `downloadUri` of a Google API response. A crash, and only the API endpoint can send such a URL | Fix: 2.5.9 → #3207 |
 | `heapless` 0.9.3 (via `hadris-common`) | RUSTSEC-2026-0574 … 0582 | unsound (9) | Not analysed; the fix is a lock-only update | Fix: 0.9.4 → #3207 |
 | `chrono` 0.4.45 | RUSTSEC-2026-0543 | unmaintained | — | Accepted: `delharc` and `hadris` require it; the migration waits for them (#3126) |
-| `basic-toml` 0.1.10 (via `i18n-config`) | RUSTSEC-2026-0374 | unmaintained | Build time only: the `i18n-embed-fl` proc-macro reads our own `i18n.toml`. Not linked into the executable | Accepted |
+| `basic-toml` 0.1.10 (via `i18n-config`) | RUSTSEC-2026-0374 | unmaintained | Build time only: the proc-macros `i18n-embed-fl` and `i18n-embed-impl` read our own `i18n.toml` through it. Not linked into the executable | Accepted |
 
 No yanked crate.
 
 ### Bans and sources
 
 - No git dependency and no registry other than crates.io.
-- Ten crates are present in two versions (`getrandom`, `hashbrown`, `miniz_oxide`, `nix`,
-  `roxmltree`, `syn`, `thiserror`, `thiserror-impl`, `toml`, `windows-sys`). They come from
-  upstream crates on different major versions and are left as warnings.
+- In the Windows release graph, eight crates are present in two versions (`getrandom`,
+  `hashbrown`, `miniz_oxide`, `syn`, `thiserror`, `thiserror-impl`, `toml`, `windows-sys`). They
+  come from upstream crates on different major versions and are left as warnings.
 
 ### Vendored C/C++ code
 

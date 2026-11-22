@@ -13,6 +13,9 @@
         cargo build --release
         pwsh packaging/package_release.ps1
 
+    It first runs the supply-chain gate (`cargo deny check`, #3203), so cargo-deny and network
+    access (for the advisory database) are required, and no zip is made while the gate fails.
+
 .PARAMETER Version
     The version that goes into the name of the zip. When omitted, the version in Cargo.toml
     with `v` in front of it.

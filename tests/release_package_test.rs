@@ -415,33 +415,52 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
         .expect("cannot read release.yml");
     let policy = fs::read_to_string(root.join("deny.toml")).expect("cannot read deny.toml");
 
-    assert!(
-        script.contains("check advisories bans sources"),
-        "package_release.ps1 no longer runs `cargo deny check advisories bans sources`"
+    // Only the invocation itself counts (a line starting with the call operator `&`): the same
+    // words in the help block or in a commented-out line must not pass.
+    let invocation = |needles: &[&str]| {
+        script.lines().position(|line| {
+            let line = line.trim_start();
+            line.starts_with('&') && needles.iter().all(|needle| line.contains(needle))
+        })
+    };
+    let gate = invocation(&["cargo deny", "check advisories bans sources"]).expect(
+        "package_release.ps1 no longer runs `cargo deny ... check advisories bans sources`",
     );
     // The gate has to come before anything is packed; a check after `Compress-Archive` would
     // leave the zip behind for whoever uploads it by hand.
-    let gate = script.find("check advisories bans sources").unwrap();
     let pack = script
-        .find("Compress-Archive")
+        .lines()
+        .position(|line| line.trim_start().starts_with("Compress-Archive"))
         .expect("package_release.ps1 no longer packs with Compress-Archive");
     assert!(
         gate < pack,
         "the supply-chain gate runs after the zip is made"
     );
     assert!(
-        workflow.contains("cargo install --locked cargo-deny --version"),
+        workflow.lines().any(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#') && line.contains("cargo install --locked cargo-deny --version")
+        }),
         "release.yml does not install a pinned cargo-deny, so the packaging step cannot run"
     );
-    for key in [
-        "unsound = \"all\"",
-        "unmaintained = \"all\"",
-        "yanked = \"deny\"",
-        "unknown-git = \"deny\"",
+
+    let policy: toml::Table = toml::from_str(&policy).expect("deny.toml is not valid TOML");
+    for (table, key, expected) in [
+        ("advisories", "unsound", "all"),
+        ("advisories", "unmaintained", "all"),
+        ("advisories", "yanked", "deny"),
+        ("sources", "unknown-git", "deny"),
+        ("sources", "unknown-registry", "deny"),
     ] {
-        assert!(
-            policy.contains(key),
-            "deny.toml no longer sets `{key}`; the gate would let that class of problem through"
+        let value = policy
+            .get(table)
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            value,
+            Some(expected),
+            "deny.toml no longer sets `[{table}] {key} = \"{expected}\"`; \
+             the gate would let that class of problem through"
         );
     }
 }

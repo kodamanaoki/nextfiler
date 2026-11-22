@@ -56,7 +56,7 @@ cargo deny check advisories bans sources
 Running it here finds a new RustSec advisory before the version PR, not after the tag has been
 pushed. A failure is either fixed (usually a `cargo update -p <crate>` in its own Issue) or
 accepted in `deny.toml` with a reason — see [Supply-Chain Audit](supply_chain.md). The tool is
-installed with `cargo install --locked cargo-deny`.
+installed with `cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step).
 
 ### Step 2: Update the version in `Cargo.toml`
 
@@ -95,11 +95,31 @@ cargo fmt -- --check
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check advisories bans sources
 git tag v0.2.0
 git push origin v0.2.0
 ```
 
 Pushing the tag automatically triggers the GitHub Actions release workflow.
+
+**If the release workflow fails at the supply-chain gate after the tag was pushed** (an advisory
+published between the check above and the workflow run), nothing has been published yet: the
+gate runs before the zip is made and the upload is the last step. The gate reads `deny.toml` from
+the tagged commit, so re-running the workflow cannot pick up a fix. Fix it on `main` in its own
+Issue (an update, or an acceptance in `deny.toml` with a reason), then move the tag to the new
+commit and push it again:
+
+```bash
+git push origin :refs/tags/v0.2.0
+git tag -d v0.2.0
+git checkout main
+git pull
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Moving the tag is safe only because no release was created from it; once a release is
+published, ship the fix as the next PATCH version instead.
 
 ---
 
@@ -169,7 +189,9 @@ the whole file is rewritten every time dependencies are bumped). That the genera
 measured on every PR by `tests/third_party_licenses_test.rs` — it looks at **whether the materials (the license files
 placed in the source of each crate) are all there**, so it fails without waiting for a release.
 
-You can also build the same zip locally. A tag is not needed.
+You can also build the same zip locally. A tag is not needed, but `cargo-deny` and network
+access are (the script runs the supply-chain gate first, and the advisory database is fetched),
+and the zip is not made while the gate fails.
 
 ```powershell
 cargo build --release
@@ -228,6 +250,7 @@ cargo fmt
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test --verbose
+cargo deny check advisories bans sources
 ```
 
 ### Step 4: Merge into `main`
@@ -245,6 +268,7 @@ cargo fmt -- --check
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check advisories bans sources
 git tag v0.2.1
 git push origin v0.2.1
 ```
@@ -258,7 +282,7 @@ As with a normal release, GitHub Actions starts automatically, and the zip and `
 If the automatic build fails because of GitHub Actions usage limits or the like, release from your local machine with the following steps.
 
 > **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete, and
-> `cargo-deny` is installed (`cargo install --locked cargo-deny`) — the packaging script refuses
+> `cargo-deny` is installed (`cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step)) — the packaging script refuses
 > to run without it.
 
 ### Step 1: Run the release build and packaging locally

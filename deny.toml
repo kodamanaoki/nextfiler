@@ -27,7 +27,7 @@ unsound = "all"
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, but delharc and hadris require it (and delharc exposes it in its API); the migration waits for those, as decided in #3126" },
-    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; it is only used by the i18n-embed-fl proc-macro at build time to read i18n.toml, which is our own file, and is not linked into the executable" },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; it is only used by the i18n-embed-fl and i18n-embed-impl proc-macros at build time to read i18n.toml, which is our own file, and is not linked into the executable" },
 ]
 
 [bans]
