@@ -431,6 +431,19 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         &self,
         path: &Path,
     ) -> Result<Vec<FileItem>, AppError> {
+        let token = self.get_token()?;
+        self.list_directory_with(path, &token).await
+    }
+
+    /// [`list_directory_async`](Self::list_directory_async) with the access token the listing
+    /// requests carry. The synchronous wrapper hands in the one it read, so on a 401 it tells
+    /// `force_refresh` the token that was actually refused, not one read separately (#3187
+    /// review).
+    async fn list_directory_with(
+        &self,
+        path: &Path,
+        token: &str,
+    ) -> Result<Vec<FileItem>, AppError> {
         let url_str = path.to_string_lossy();
         if P::is_sharing_url(url_str.as_ref()) {
             return P::list_sharing_url(self, url_str.as_ref()).await;
@@ -439,7 +452,6 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let ctx = self.provider.resolve_context(self, path).await?;
         let item_path = P::item_path(&ctx).to_string();
         let content_root = P::content_root(self, &ctx);
-        let token = self.get_token()?;
 
         let initial_url = if item_path.is_empty() {
             format!("{}/root/children", content_root)
@@ -474,7 +486,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             let response = self
                 .client
                 .get(&url)
-                .bearer_auth(&token)
+                .bearer_auth(token)
                 .send()
                 .await
                 .map_err(|e| P::make_error(e.to_string().into()))?;
@@ -561,6 +573,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         needle: &str,
         next_link: Option<&str>,
         parent_paths: &mut HashMap<String, String>,
+        token: &str,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
         // The context is looked up again for every page. OneDrive is equivalent to a synchronous
         // parse and SharePoint has the drive cached, so re-resolving once per page is practically
@@ -568,7 +581,6 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let ctx = self.provider.resolve_context(self, path).await?;
         let item_path = P::item_path(&ctx).to_string();
         let content_root = P::content_root(self, &ctx);
-        let token = self.get_token()?;
 
         let url = match next_link {
             Some(link) => link.to_string(),
@@ -583,7 +595,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let response = self
             .client
             .get(&url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
@@ -615,7 +627,12 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             // guesswork, items that can neither be opened nor deleted would line up in the
             // results.
             let Some(parent_item_path) = self
-                .resolve_search_parent(&content_root, gi.parent_reference.as_ref(), parent_paths)
+                .resolve_search_parent(
+                    &content_root,
+                    gi.parent_reference.as_ref(),
+                    parent_paths,
+                    token,
+                )
                 .await?
             else {
                 continue;
@@ -694,6 +711,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         content_root: &str,
         parent: Option<&graph_api_utils::GraphParentReference>,
         parent_paths: &mut HashMap<String, String>,
+        token: &str,
     ) -> Result<Option<String>, AppError> {
         let Some(parent) = parent else {
             return Ok(None);
@@ -711,7 +729,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         if let Some(cached) = parent_paths.get(id) {
             return Ok(Some(cached.clone()));
         }
-        match self.item_path_by_id(content_root, id).await {
+        match self.item_path_by_id(content_root, id, token).await {
             Ok(resolved) => {
                 parent_paths.insert(id.to_string(), resolved.clone());
                 Ok(Some(resolved))
@@ -725,13 +743,19 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
     /// Looks up the item_path (decoded) relative to the drive root from a driveItem id (#1301).
     /// The drive root itself is an empty string.
-    async fn item_path_by_id(&self, content_root: &str, id: &str) -> Result<String, AppError> {
-        let token = self.get_token()?;
+    /// `token` is the search page's (see [`search_page_async`](Self::search_page_async)): its
+    /// 401 is the one the page's retry handles.
+    async fn item_path_by_id(
+        &self,
+        content_root: &str,
+        id: &str,
+        token: &str,
+    ) -> Result<String, AppError> {
         let url = format!("{}/items/{}", content_root, id);
         let response = self
             .client
             .get(&url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string().into()))?;
@@ -1381,17 +1405,18 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        // The token the request is about to carry, so a 401 drops that one and not a sign-in
-        // that landed meanwhile (#3187 review).
-        let sent = self.auth_service.current_access_token().unwrap_or_default();
-        let result = block_on_async(self.list_directory_async(path))?;
+        // The token the requests carry is read here and handed in, so a 401 tells
+        // `force_refresh` the token that was refused — not a sign-in that landed meanwhile
+        // (#3187 review) — and the retry carries the one `force_refresh` hands back.
+        let sent = self.get_token()?;
+        let result = block_on_async(self.list_directory_with(path, &sent))?;
         // On receiving a 401, refresh and retry in a synchronous context that does not use
         // block_in_place (SharePoint only).
         let items = if P::should_refresh_on_unauthorized()
             && matches!(result, Err(AppError::Unauthorized))
         {
-            self.auth_service.force_refresh(&sent)?;
-            block_on_async(self.list_directory_async(path))??
+            let token = self.auth_service.force_refresh(&sent)?;
+            block_on_async(self.list_directory_with(path, &token))??
         } else {
             result?
         };
@@ -1546,13 +1571,14 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
         let mut next_link: Option<String> = None;
         loop {
             check_cancellation(cancel)?;
-            // The token this page's request carries (see `list_directory`).
-            let sent = self.auth_service.current_access_token().unwrap_or_default();
+            // The token this page's requests carry (see `list_directory`).
+            let sent = self.get_token()?;
             let page = block_on_async(self.search_page_async(
                 base,
                 needle,
                 next_link.as_deref(),
                 &mut parent_paths,
+                &sent,
             ))?;
             // As with listing, a 401 is refreshed in a synchronous context that does not use
             // block_in_place and retried only once (SharePoint only).
@@ -1568,12 +1594,13 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             // excessive.
             let (items, next) = match page {
                 Err(AppError::Unauthorized) if P::should_refresh_on_unauthorized() => {
-                    self.auth_service.force_refresh(&sent)?;
+                    let token = self.auth_service.force_refresh(&sent)?;
                     block_on_async(self.search_page_async(
                         base,
                         needle,
                         next_link.as_deref(),
                         &mut parent_paths,
+                        &token,
                     ))??
                 }
                 other => other?,

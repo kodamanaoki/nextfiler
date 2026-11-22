@@ -685,21 +685,11 @@ impl AuthService {
         }
     }
 
-    /// The access token held now, **without refreshing it** — for a caller that must later tell
-    /// which token a request carried ([`force_refresh`](Self::force_refresh), #3187 review). A
-    /// token without a refresh token is never renewed by [`get_access_token`](Self::get_access_token),
-    /// so the one read here is the one the request sends, unless a new sign-in lands in between.
-    pub fn current_access_token(&self) -> Option<String> {
-        self.lock_token()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|t| t.access_token.clone()))
-    }
-
     /// Forces a refresh when the token has become invalid, such as on a 401 response from the
     /// server. Attempts a refresh immediately regardless of the result of `needs_refresh()`.
     ///
-    /// `sent` is the access token the refused request carried (read with
-    /// [`current_access_token`](Self::current_access_token) before sending it). It decides what
+    /// `sent` is the access token the refused request carried — the caller hands that very token
+    /// to the request, rather than reading one again here. It decides what
     /// a token **without a refresh token** is: still the one refused, it is dead and dropped
     /// ([`reject_unrenewable`](Self::reject_unrenewable), #3187); replaced by a new sign-in
     /// meanwhile, the new one is handed back for the retry and nothing is dropped.
@@ -936,7 +926,12 @@ impl AuthService {
     /// [`force_refresh`](Self::force_refresh) for the token held now: the request that was
     /// refused carried it.
     pub(crate) fn force_refresh_current(&self) -> Result<String, AppError> {
-        self.force_refresh(&self.current_access_token().unwrap_or_default())
+        let current = self
+            .lock_token()?
+            .as_ref()
+            .map(|t| t.access_token.clone())
+            .unwrap_or_default();
+        self.force_refresh(&current)
     }
 }
 
