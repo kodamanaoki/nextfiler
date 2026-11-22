@@ -1,0 +1,49 @@
+# cargo-deny configuration: the supply-chain gate of the release (#3203).
+#
+# `packaging/package_release.ps1` runs `cargo deny check advisories bans sources` before it
+# assembles the zip, so a release cannot ship while an advisory below is neither fixed nor
+# accepted here with a reason. It is deliberately not part of the per-PR CI: a new advisory is
+# published on a day of its own, and it should stop the release, not every unrelated PR.
+# The audit behind this file and the decisions are in docs/dev/development/supply_chain.md.
+#
+# Licenses are not checked here. `src/third_party_licenses.rs` holds the allow list of licenses
+# (`PERMISSIVE_LICENSES`) and its tests fail the full CI; a second list here would let the two
+# drift apart.
+
+[graph]
+# The release targets. Without this, crates that only build on other platforms (nix, libc, ...)
+# would be audited too and their advisories would stop a Windows-only release.
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+all-features = false
+no-default-features = false
+
+[advisories]
+# Every unmaintained notice is reported, for direct and transitive dependencies alike. Accepting
+# one goes in `ignore` with a reason, so the acceptance is written down where the gate reads it.
+unmaintained = "all"
+# The default ("workspace") would only report unsound direct dependencies; hadris-common's heapless
+# (RUSTSEC-2026-0574..0582) is transitive and would pass silently.
+unsound = "all"
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, but delharc and hadris require it (and delharc exposes it in its API); the migration waits for those, as decided in #3126" },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained; it is only used by the i18n-embed-fl and i18n-embed-impl proc-macros at build time to read i18n.toml, which is our own file, and is not linked into the executable" },
+]
+
+[bans]
+# Duplicate versions are reported but do not stop the release: they come from upstream crates
+# that have not moved yet (windows-sys, syn, thiserror, ...), and forcing one version is not ours
+# to do.
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies of the workspace itself carry no version.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# Only crates.io. A git dependency or another registry is code that crates.io's immutability and
+# the RustSec database do not cover, so adding one has to be a decision made here.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

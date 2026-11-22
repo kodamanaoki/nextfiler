@@ -47,6 +47,17 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 Before releasing, run the four CI steps ([Developer Guide 3. CI workflow](guide.md#3-ci-workflow)) locally on an up-to-date `main` and confirm that they all pass. There is no CI workflow on GitHub to check (#2992).
 
+Also run the supply-chain gate that the packaging script runs (#3203):
+
+```powershell
+cargo deny check advisories bans sources
+```
+
+Running it here finds a new RustSec advisory before the version PR, not after the tag has been
+pushed. A failure is either fixed (usually a `cargo update -p <crate>` in its own Issue) or
+accepted in `deny.toml` with a reason — see [Supply-Chain Audit](supply_chain.md). The tool is
+installed with `cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step).
+
 ### Step 2: Update the version in `Cargo.toml`
 
 Create a PR against the `main` branch and update the version in `Cargo.toml`.
@@ -84,11 +95,31 @@ cargo fmt -- --check
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check advisories bans sources
 git tag v0.2.0
 git push origin v0.2.0
 ```
 
 Pushing the tag automatically triggers the GitHub Actions release workflow.
+
+**If the release workflow fails at the supply-chain gate after the tag was pushed** (an advisory
+published between the check above and the workflow run), nothing has been published yet: the
+gate runs before the zip is made and the upload is the last step. The gate reads `deny.toml` from
+the tagged commit, so re-running the workflow cannot pick up a fix. Fix it on `main` in its own
+Issue (an update, or an acceptance in `deny.toml` with a reason), then move the tag to the new
+commit and push it again:
+
+```bash
+git push origin :refs/tags/v0.2.0
+git tag -d v0.2.0
+git checkout main
+git pull
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Moving the tag is safe only because no release was created from it; once a release is
+published, ship the fix as the next PATCH version instead.
 
 ---
 
@@ -101,12 +132,12 @@ Tag push (v*)
     ↓
 [release.yml]
     ↓
-Run cargo build --release on a windows-latest runner
-    ↓
-Produce target/release/nextfiler.exe and gen_third_party_licenses.exe
-(gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
+Install cargo-deny (pinned version) on a windows-latest runner
     ↓
 packaging/package_release.ps1
+  ├ Run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
+  ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
   ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
@@ -138,7 +169,7 @@ The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the 
 
 | Bundled item (inside `nextfiler-<tag>-x64/`) | Source |
 | --- | --- |
-| `nextfiler.exe` | `target/release/nextfiler.exe` |
+| `nextfiler.exe` | The release build made by the packaging script (the path Cargo reports for it) |
 | `README.md` | [packaging/README.dist.md](../../../packaging/README.dist.md) |
 | `config.toml.example` | The repository root |
 | `docs/` | The contents of `docs/user/` |
@@ -155,10 +186,14 @@ the whole file is rewritten every time dependencies are bumped). That the genera
 measured on every PR by `tests/third_party_licenses_test.rs` — it looks at **whether the materials (the license files
 placed in the source of each crate) are all there**, so it fails without waiting for a release.
 
-You can also build the same zip locally. A tag is not needed.
+You can also build the same zip locally. A tag is not needed, but `cargo-deny` and network
+access are (the script runs the supply-chain gate first, and the advisory database is fetched),
+and the zip is not made while the gate fails. The script builds the release itself
+(`cargo build --release --locked`) and packs only that build's output, so the checked
+`Cargo.lock` and the packed executable always come from the same checkout; an executable left in
+`target\release` from an earlier build is never packed on its own.
 
 ```powershell
-cargo build --release
 pwsh packaging/package_release.ps1
 ```
 
@@ -214,6 +249,7 @@ cargo fmt
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test --verbose
+cargo deny check advisories bans sources
 ```
 
 ### Step 4: Merge into `main`
@@ -231,6 +267,7 @@ cargo fmt -- --check
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check advisories bans sources
 git tag v0.2.1
 git push origin v0.2.1
 ```
@@ -243,19 +280,25 @@ As with a normal release, GitHub Actions starts automatically, and the zip and `
 
 If the automatic build fails because of GitHub Actions usage limits or the like, release from your local machine with the following steps.
 
-> **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete.
+> **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete, and
+> `cargo-deny` is installed (`cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step)) — the packaging script refuses
+> to run without it.
 
 ### Step 1: Run the release build and packaging locally
 
 Build on a Windows environment (PowerShell) and assemble the zip with the same script as the workflow.
+The script runs the gate, then `cargo build --release --locked`, then packs that build's output —
+do not build separately and do not upload an executable from another build.
 
 ```powershell
-cargo build --release
 pwsh packaging/package_release.ps1 -Version v0.2.0
 ```
 
-On success you get `target\release\nextfiler.exe` and
-`target\release\package\nextfiler-v0.2.0-x64.zip`. If you omit `-Version`, it uses
+On success you get `target\release\package\nextfiler-v0.2.0-x64.zip` and
+`target\release\package\nextfiler.exe` (a copy of the exe from the same build). Upload only these
+two: the script takes the executable from the path Cargo reports for its own build, so it is
+correct even when `CARGO_TARGET_DIR` or `build.target-dir` moves Cargo's output, while
+`target\release\nextfiler.exe` may then be a leftover. If you omit `-Version`, it uses
 the version in `Cargo.toml` with `v` prepended.
 
 ### Step 2: Create the tag if it does not exist
@@ -274,7 +317,7 @@ If the tag has already been pushed (for example, when Actions failed partway), s
 ```bash
 gh release create v0.2.0 \
   target/release/package/nextfiler-v0.2.0-x64.zip \
-  target/release/nextfiler.exe \
+  target/release/package/nextfiler.exe \
   --title "v0.2.0" \
   --notes "Write the release notes here"
 ```
@@ -282,7 +325,7 @@ gh release create v0.2.0 \
 If the release has already been created and you only need to upload, use `upload`.
 
 ```bash
-gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/nextfiler.exe
+gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/package/nextfiler.exe
 ```
 
 ### Step 4: Check the artifacts
@@ -299,6 +342,7 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 
 ```
 [ ] The four CI steps pass locally on the main commit that is tagged
+[ ] cargo deny check advisories bans sources passes (or every failure is accepted in deny.toml with a reason)
 [ ] The version in Cargo.toml has been updated correctly
 [ ] Cargo.lock has been updated to match the change to Cargo.toml
 [ ] The CHANGELOG describes the changes in this release

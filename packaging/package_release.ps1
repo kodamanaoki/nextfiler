@@ -10,20 +10,17 @@
     made locally — **if it could be checked only by pushing a tag, the only time it could be
     confirmed on a real machine would be "after it has been handed out".**
 
-        cargo build --release
         pwsh packaging/package_release.ps1
+
+    It first runs the supply-chain gate (`cargo deny check`, #3203), so cargo-deny and network
+    access (for the advisory database) are required, and no zip is made while the gate fails.
+    It then builds the release itself (`cargo build --release --locked`) from the same checkout and
+    packs only what that build produced, so the zip cannot carry an executable built from a
+    different Cargo.lock than the one that was checked.
 
 .PARAMETER Version
     The version that goes into the name of the zip. When omitted, the version in Cargo.toml
     with `v` in front of it.
-
-.PARAMETER ExePath
-    The executable to bundle. When omitted, target/release/nextfiler.exe.
-
-.PARAMETER GeneratorPath
-    The generator of the license notice. When omitted, it looks for
-    target/release/gen_third_party_licenses.exe and, if that is missing, builds it with
-    `cargo run`.
 
 .PARAMETER OutDir
     Where to put the zip and the working directory. When omitted, target/release/package.
@@ -31,8 +28,6 @@
 [CmdletBinding()]
 param(
     [string]$Version,
-    [string]$ExePath,
-    [string]$GeneratorPath,
     [string]$OutDir
 )
 
@@ -52,13 +47,53 @@ if (-not $Version) {
 if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
     throw "a version that cannot be used in the name of the zip: $Version (only alphanumerics and . _ - are allowed)"
 }
-if (-not $ExePath) { $ExePath = Join-Path $repoRoot 'target\release\nextfiler.exe' }
-if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
-if (-not $GeneratorPath) { $GeneratorPath = Join-Path $repoRoot 'target\release\gen_third_party_licenses.exe' }
-
-if (-not (Test-Path -LiteralPath $ExePath)) {
-    throw "the executable is missing: $ExePath (run cargo build --release first)"
+# --- Supply-chain gate (#3203) ---------------------------------------------------
+#
+# RustSec advisories, yanked crates and non-crates.io sources, with the policy in deny.toml. It is
+# here and not in the workflow so that the manual release (release.md §6) is stopped by the same
+# check: the gate travels with the script that makes the artifact. There is no switch to skip it —
+# an advisory that has to ship anyway is accepted in deny.toml with a reason, which is the record.
+if (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
+    throw 'cargo-deny is not installed (cargo install --locked cargo-deny); the release cannot be checked for advisories without it'
 }
+& cargo deny --manifest-path (Join-Path $repoRoot 'Cargo.toml') --locked check advisories bans sources
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo deny check failed (exit code $LASTEXITCODE): fix the advisory, or accept it in deny.toml with a reason (docs/dev/development/supply_chain.md)"
+}
+Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passed'
+
+# --- Build from the checked Cargo.lock --------------------------------------------
+#
+# The gate checks this checkout's Cargo.lock, so the artifacts must come from a build of the same
+# checkout, made here. Packing whatever exe happens to be in target/release would let a stale
+# binary through: a dependency fix lands, the rebuild fails, and the old exe — built with the
+# vulnerable crate — is packed after a gate that passed on the fixed lock. `--locked` refuses a
+# build that would change Cargo.lock, and a failed build stops here before anything is packed.
+#
+# **The paths of the artifacts are the ones Cargo reports for this build**, not a guess at
+# target\release: CARGO_TARGET_DIR, build.target-dir or build.target move the output elsewhere,
+# and then a guessed path would find the previous build's exe still sitting there (PR#3210
+# review). Cargo prints a `compiler-artifact` message for every unit, fresh or rebuilt, so the
+# paths are there even when nothing had to be compiled.
+$buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --message-format=json-render-diagnostics
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
+}
+$executables = @{}
+foreach ($message in $buildMessages) {
+    if (-not $message.StartsWith('{')) { continue }
+    $parsed = $message | ConvertFrom-Json
+    if ($parsed.reason -eq 'compiler-artifact' -and $parsed.PSObject.Properties['executable'] -and $parsed.executable) {
+        $executables[$parsed.target.name] = $parsed.executable
+    }
+}
+foreach ($bin in @('nextfiler', 'gen_third_party_licenses')) {
+    if (-not $executables.ContainsKey($bin)) { throw "cargo build did not report the executable of $bin" }
+}
+$ExePath = $executables['nextfiler']
+$GeneratorPath = $executables['gen_third_party_licenses']
+Write-Host "packing the executable of this build: $ExePath"
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 
 # --- The C runtime must be statically linked (#2824) ----------------------------
 #
@@ -113,7 +148,22 @@ function Get-ImportedDlls {
     return $names
 }
 
-$imports = @(Get-ImportedDlls -Bytes ([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)))
+$exeBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)
+
+# --- The executable must be x64 (PR#3210 review) ------------------------------------
+#
+# The zip is named `-x64`, but the artifact paths come from Cargo, so a `build.target` in the
+# releasing machine's Cargo config (an ARM64 Windows machine with aarch64-pc-windows-msvc, say)
+# would hand over an ARM64 build. PE32+ and the CRT check below accept ARM64 as well, so look at
+# the COFF `Machine` field: IMAGE_FILE_MACHINE_AMD64 = 0x8664.
+$peOffset = [BitConverter]::ToInt32($exeBytes, 0x3C)
+$machine = [BitConverter]::ToUInt16($exeBytes, $peOffset + 4)
+if ($machine -ne 0x8664) {
+    throw ("the executable is not x64 (COFF Machine 0x{0:X4}, expected 0x8664): $ExePath — check build.target in the Cargo config" -f $machine)
+}
+Write-Host 'confirmed that the executable is x64 (COFF Machine 0x8664)'
+
+$imports = @(Get-ImportedDlls -Bytes $exeBytes)
 # If the reading breaks and yields 0 entries, the check below passes vacuously.
 if ($imports -notcontains 'kernel32.dll') {
     throw "cannot read the import table of the executable (kernel32.dll was not found): $ExePath"
@@ -127,9 +177,13 @@ Write-Host "confirmed that the C runtime is statically linked (no CRT DLL among 
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"
+# The exe attached to the release on its own. It is written here, next to the zip, from the same
+# build, so whoever uploads takes both from $OutDir and never from a cargo output directory.
+$standaloneExe = Join-Path $OutDir 'nextfiler.exe'
 
 if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+if (Test-Path -LiteralPath $standaloneExe) { Remove-Item -LiteralPath $standaloneExe -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
 # --- Read the list of bundled items ---------------------------------------------
@@ -228,13 +282,7 @@ if ($collisions.Count -gt 0) {
 # --- Generate the third-party license notice ------------------------------------
 
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'
-if (Test-Path -LiteralPath $GeneratorPath) {
-    & $GeneratorPath $noticePath $repoRoot
-}
-else {
-    Write-Host "the generator is missing, so build it with cargo run: $GeneratorPath"
-    & cargo run --quiet --release --bin gen_third_party_licenses -- $noticePath $repoRoot
-}
+& $GeneratorPath $noticePath $repoRoot
 if ($LASTEXITCODE -ne 0) { throw "generating the license notice failed (exit code $LASTEXITCODE)" }
 if (-not (Test-Path -LiteralPath $noticePath)) { throw 'the license notice was not generated' }
 
@@ -306,4 +354,7 @@ if ($docsInZip.Count -ne $userDocs.Count) {
 }
 
 Write-Host "the check of the bundled items passed ($($actual.Count) entries, of which $($docsInZip.Count) are under docs/)"
+
+Copy-Item -LiteralPath $ExePath -Destination $standaloneExe -Force
 Write-Host "Done: $zipPath"
+Write-Host "Done: $standaloneExe"

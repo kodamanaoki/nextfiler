@@ -399,6 +399,119 @@ fn looks_like_a_path(span: &str) -> bool {
             .any(|extension| span.ends_with(extension))
 }
 
+/// The packaging script stops the release on a dependency advisory (#3203), and the workflow
+/// installs the tool it needs.
+///
+/// The gate lives in the script so that the manual release (release.md §6) runs it too. If it
+/// were dropped from the script, or if `deny.toml` were removed (cargo-deny would then fall back
+/// to its defaults, which accept unsound transitive crates), releases would ship known
+/// vulnerabilities without anything turning red.
+#[test]
+fn the_packaging_script_runs_the_supply_chain_gate() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("cannot read release.yml");
+    let policy = fs::read_to_string(root.join("deny.toml")).expect("cannot read deny.toml");
+
+    // Only the invocation itself counts (a line that calls cargo with the call operator `&`,
+    // possibly capturing its output): the same words in the help block or in a commented-out
+    // line must not pass.
+    let invocation = |needles: &[&str]| {
+        script.lines().position(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#')
+                && line.contains("& cargo")
+                && needles.iter().all(|needle| line.contains(needle))
+        })
+    };
+    let gate = invocation(&["cargo deny", "check advisories bans sources"]).expect(
+        "package_release.ps1 no longer runs `cargo deny ... check advisories bans sources`",
+    );
+    // The gate has to come before anything is packed; a check after `Compress-Archive` would
+    // leave the zip behind for whoever uploads it by hand.
+    let pack = script
+        .lines()
+        .position(|line| line.trim_start().starts_with("Compress-Archive"))
+        .expect("package_release.ps1 no longer packs with Compress-Archive");
+    assert!(
+        gate < pack,
+        "the supply-chain gate runs after the zip is made"
+    );
+    // What is packed must be built from the lock the gate checked, by the script itself (PR#3210
+    // review). An exe left in target/release by an older build, or one passed in from elsewhere,
+    // would ship the dependencies the gate never saw.
+    let build = invocation(&["cargo build", "--release", "--locked"])
+        .expect("package_release.ps1 no longer builds the release itself with --locked");
+    assert!(
+        gate < build && build < pack,
+        "package_release.ps1 must run the gate, then build, then pack"
+    );
+    assert!(
+        !script.contains("[string]$ExePath") && !script.contains("[string]$GeneratorPath"),
+        "package_release.ps1 accepts an executable from outside its own build again"
+    );
+    // The artifact paths come from Cargo's report of that build: with CARGO_TARGET_DIR,
+    // build.target-dir or build.target the output is elsewhere, and a guessed target\release path
+    // would find the previous build's exe (second PR#3210 review).
+    assert!(
+        invocation(&["cargo build", "--message-format=json"]).is_some(),
+        "package_release.ps1 no longer reads the artifact paths from Cargo's build messages"
+    );
+    assert!(
+        !script.contains(r"target\release\nextfiler.exe")
+            && !script.contains(r"target\release\gen_third_party_licenses.exe"),
+        "package_release.ps1 guesses where Cargo put the executables again"
+    );
+    assert!(
+        workflow.lines().any(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#') && line.contains("cargo install --locked cargo-deny --version")
+        }),
+        "release.yml does not install a pinned cargo-deny, so the packaging step cannot run"
+    );
+
+    let policy: toml::Table = toml::from_str(&policy).expect("deny.toml is not valid TOML");
+    for (table, key, expected) in [
+        ("advisories", "unsound", "all"),
+        ("advisories", "unmaintained", "all"),
+        ("advisories", "yanked", "deny"),
+        ("sources", "unknown-git", "deny"),
+        ("sources", "unknown-registry", "deny"),
+    ] {
+        let value = policy
+            .get(table)
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_str());
+        assert_eq!(
+            value,
+            Some(expected),
+            "deny.toml no longer sets `[{table}] {key} = \"{expected}\"`; \
+             the gate would let that class of problem through"
+        );
+    }
+}
+
+/// The packaging script refuses an executable that is not x64 (PR#3210 review).
+///
+/// It packs the exe at the path Cargo reports, so a `build.target` in the releasing machine's
+/// Cargo config could hand it an ARM64 build, which the PE32+ and CRT checks accept. The zip is
+/// named `-x64`, so the COFF `Machine` field has to be AMD64.
+#[test]
+fn the_packaging_script_requires_an_x64_executable() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    assert!(
+        script.lines().any(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#') && line.contains("$machine -ne 0x8664")
+        }),
+        "package_release.ps1 no longer checks that the executable is x64 (COFF Machine 0x8664)"
+    );
+}
+
 /// The workflow and the packaging script hold the name of the zip with the same spelling.
 ///
 /// If they disagree, the workflow looks for "the zip that should have been made" and fails — or,
@@ -425,7 +538,7 @@ fn the_workflow_and_the_script_agree_on_the_zip_name() {
         "the name of the zip that package_release.ps1 makes has changed"
     );
     assert!(
-        workflow.contains("target/release/nextfiler.exe"),
+        workflow.contains("target/release/package/nextfiler.exe"),
         "release.yml has stopped attaching the exe alone. \
          Existing users operate by swapping the exe (docs/user/installation.md)"
     );

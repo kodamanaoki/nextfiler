@@ -28,6 +28,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Measuring UI Thread Stalls](development/ui_thread_stall_measurement.md) | How to measure the time the application stops responding |
 | [Driving View Rows from Outside](development/view_row_coordinates.md) | How to compute row coordinates in owner-draw views, and the observation points for the expanded result |
 | [Release Procedure](development/release.md)     | Tagging and publishing the artifacts |
+| [Supply-Chain Audit](development/supply_chain.md) | The `cargo deny` release gate, accepted advisories with their reasons, and the vendored C code in `-sys` crates |
 | [Pre-Publication Checklist](development/publishing.md) | Checking personal information, licenses and dependency notices; enabling the reporting channels right after publication |
 | [Unimplemented Features](development/todo.md)   | Only what is not implemented yet, and what was deliberately deferred with the reason (implemented features are in the [feature list](specs/features.md)) |
 
