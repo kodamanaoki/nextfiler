@@ -566,6 +566,28 @@ pub trait TokenStorage: Send + Sync {
         }
         Ok(holds)
     }
+
+    /// Records, **without waiting** for another instance that holds the storage, that the tokens
+    /// whose access tokens are `access_tokens` were signed out but not yet cleared (#3181
+    /// review), replacing any earlier record. For the exit, when sign-out clears are still
+    /// waiting for the storage: the restore at the next startup then leaves those tokens out
+    /// ([`is_signed_out`](Self::is_signed_out)).
+    ///
+    /// The default keeps nothing: a storage that only lives in this process goes with it.
+    fn mark_signed_out(&self, _access_tokens: &[String]) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    /// Whether `token` is one [`mark_signed_out`](Self::mark_signed_out) recorded. Every
+    /// sign-in and refresh issues a new access token, so a token another instance stored since
+    /// — its refresh, or a new sign-in — is not.
+    fn is_signed_out(&self, _token: &AuthToken) -> bool {
+        false
+    }
+
+    /// Drops the record of [`mark_signed_out`](Self::mark_signed_out), once the token it names is
+    /// cleared or has been replaced.
+    fn forget_sign_out(&self) {}
 }
 
 mod system_time_serde {

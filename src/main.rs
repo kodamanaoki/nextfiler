@@ -783,13 +783,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // whose responsiveness would stop by waiting.
     nextfiler::infrastructure::operation_log_repository::OperationLogWriter::global().flush();
 
-    // Let a sign-out just before closing finish clearing the stored token (#3181): cut short, the
-    // next startup would restore the session the user signed out of. Normally it is done within
-    // milliseconds; the deadline covers another instance holding the storage without end.
+    // Let a sign-out just before closing finish clearing the stored token (#3181). Normally it is
+    // done within milliseconds; the deadline covers another instance holding the storage without
+    // end, and then the signed-out session is recorded so the next startup does not restore it
+    // (each service logs that itself).
     if !exit_auth_services.wait_for_sign_out_clears(SIGN_OUT_CLEAR_EXIT_WAIT) {
         log::warn!(
             "A sign-out had not cleared the stored token within {SIGN_OUT_CLEAR_EXIT_WAIT:?} of \
-             the exit; the next startup restores that session"
+             the exit"
         );
     }
 

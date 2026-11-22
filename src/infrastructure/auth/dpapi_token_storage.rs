@@ -32,6 +32,71 @@ pub struct DpapiTokenStorage {
     /// The name of the cross-process lock of this key (NUL-terminated UTF-16); see
     /// [`StorageLock`].
     lock_name: Vec<u16>,
+    /// The record of a sign-out that could not clear this key before the exit; see
+    /// [`SignOutMarker`].
+    signed_out: SignOutMarker,
+}
+
+/// `<key>.signed_out` next to the token file: the SHA-256 (hex, one per line) of the access tokens
+/// of sessions that were signed out but whose clears were still waiting for the storage when the
+/// process exited (#3181 review). The restore at the next startup leaves those tokens out and
+/// clears them.
+///
+/// It is written **without** the storage's lock — the lock is what the clear was stuck behind —
+/// and names tokens rather than "this key is signed out": another instance may refresh or sign in
+/// again before the next startup, and that token must still be restored. Hashes rather than the
+/// tokens, since the file is not encrypted; matching is all it is for.
+struct SignOutMarker {
+    path: std::path::PathBuf,
+}
+
+impl SignOutMarker {
+    fn with_key(key: &str) -> Self {
+        let mut path = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        path.push("nextfiler");
+        path.push(format!("{key}.signed_out"));
+        Self { path }
+    }
+
+    /// For tests that never touch the record: a path no test writes.
+    #[cfg(test)]
+    fn unused() -> Self {
+        Self {
+            path: std::env::temp_dir().join("nextfiler-unused-test.signed_out"),
+        }
+    }
+
+    fn fingerprint(access_token: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(access_token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Writes one fingerprint per line, replacing the file.
+    fn mark(&self, access_tokens: &[String]) -> Result<(), AppError> {
+        let failed = |e: std::io::Error| AppError::AuthenticationError(e.to_string().into());
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        let lines: Vec<String> = access_tokens.iter().map(|t| Self::fingerprint(t)).collect();
+        std::fs::write(&self.path, lines.join("\n")).map_err(failed)
+    }
+
+    fn names(&self, access_token: &str) -> bool {
+        let fingerprint = Self::fingerprint(access_token);
+        std::fs::read_to_string(&self.path)
+            .is_ok_and(|marked| marked.lines().any(|line| line.trim() == fingerprint))
+    }
+
+    fn forget(&self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("Could not remove the sign-out record: {e}"),
+        }
+    }
 }
 
 /// A named mutex held around **every write** of one key's file — a save, a clear, the write-back
@@ -119,6 +184,7 @@ impl DpapiTokenStorage {
         Self {
             store: DpapiCredentialStore::with_key(key),
             lock_name: lock_name(key),
+            signed_out: SignOutMarker::with_key(key),
         }
     }
 
@@ -225,11 +291,49 @@ impl TokenStorage for DpapiTokenStorage {
         }
         Ok(holds)
     }
+
+    fn mark_signed_out(&self, access_tokens: &[String]) -> Result<(), AppError> {
+        self.signed_out.mark(access_tokens)
+    }
+
+    fn is_signed_out(&self, token: &AuthToken) -> bool {
+        self.signed_out.names(&token.access_token)
+    }
+
+    fn forget_sign_out(&self) {
+        self.signed_out.forget();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The record names one access token: the one marked, not one stored after it (#3181
+    /// review) — another instance's refresh or new sign-in is restored at the next startup.
+    #[test]
+    fn sign_out_marker_names_only_the_marked_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = SignOutMarker {
+            path: dir.path().join("dropbox_token.signed_out"),
+        };
+        assert!(!marker.names("signed-out-at"));
+
+        marker
+            .mark(&["earlier-at".to_string(), "signed-out-at".to_string()])
+            .unwrap();
+        assert!(marker.names("signed-out-at"));
+        assert!(marker.names("earlier-at"));
+        assert!(!marker.names("refreshed-at"));
+        // Not the token itself: the file is not encrypted.
+        let written = std::fs::read_to_string(&marker.path).unwrap();
+        assert!(!written.contains("signed-out-at"));
+
+        marker.forget();
+        assert!(!marker.names("signed-out-at"));
+        // Forgetting nothing is not an error.
+        marker.forget();
+    }
 
     fn sample_token() -> AuthToken {
         AuthToken {
@@ -355,6 +459,7 @@ mod tests {
         let storage = DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(path.clone()),
             lock_name: lock_name("test-legacy-migration"),
+            signed_out: SignOutMarker::unused(),
         };
         // It must be readable.
         assert_eq!(storage.load().unwrap(), Some(sample_token()));
@@ -403,6 +508,7 @@ mod tests {
         let storage = DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(dir.path().join("t.dat")),
             lock_name: lock_name(&format!("test-clear-if-{}", std::process::id())),
+            signed_out: SignOutMarker::unused(),
         };
         storage.save(&sample_token()).unwrap();
 
@@ -428,6 +534,7 @@ mod tests {
         let storage_at = |path: &std::path::Path, name: &[u16]| DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(path.to_path_buf()),
             lock_name: name.to_vec(),
+            signed_out: SignOutMarker::unused(),
         };
 
         // "Another instance" holds the lock; the load on another thread must return meanwhile.
@@ -466,6 +573,7 @@ mod tests {
         let storage = std::sync::Arc::new(DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(dir.path().join("t.dat")),
             lock_name: name.clone(),
+            signed_out: SignOutMarker::unused(),
         });
         storage.save(&sample_token()).unwrap();
 

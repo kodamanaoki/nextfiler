@@ -67,37 +67,53 @@ pub struct AuthService {
     /// the time its token would land: a sign-out or a credentials change that came while the
     /// sign-in was waiting for the user or for the storage must not be undone by it.
     sign_outs: std::sync::atomic::AtomicU64,
-    /// How many sign-out clears are still running on their workers, and the condition the exit
-    /// waits on ([`wait_for_sign_out_clears`](Self::wait_for_sign_out_clears), #3181 review).
-    pending_clears: (Mutex<usize>, std::sync::Condvar),
+    /// The sign-out clears still running on their workers, and the condition the exit waits on
+    /// ([`wait_for_sign_out_clears`](Self::wait_for_sign_out_clears), #3181 review).
+    pending_clears: (Mutex<PendingClears>, std::sync::Condvar),
     /// How many times [`unavailable_count`](Self::unavailable_count) was read, so a test can tell
     /// that a caller has read it and is about to wait at the gate.
     #[cfg(test)]
     unavailable_reads: std::sync::atomic::AtomicUsize,
 }
 
-/// One sign-out clear counted in [`AuthService::pending_clears`] for as long as this lives: it is
+/// The sign-out clears still running; see [`AuthService::pending_clears`].
+#[derive(Default)]
+struct PendingClears {
+    /// The id the next clear gets.
+    next: u64,
+    /// Each running clear's id and the access token of the session it signs out (`None` when no
+    /// session was held, e.g. a credentials change while signed out).
+    running: Vec<(u64, Option<String>)>,
+}
+
+/// One sign-out clear listed in [`AuthService::pending_clears`] for as long as this lives: it is
 /// moved into the clear's worker and dropped when the worker ends — panicking or not — or with
 /// the closure when the thread never starts.
 struct PendingClear {
     svc: Arc<AuthService>,
+    id: u64,
 }
 
 impl PendingClear {
-    fn count(svc: Arc<AuthService>) -> Self {
-        *svc.pending_clears
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) += 1;
-        Self { svc }
+    fn list(svc: Arc<AuthService>, access_token: Option<String>) -> Self {
+        let id = {
+            let mut pending = svc.lock_pending_clears();
+            let id = pending.next;
+            pending.next += 1;
+            pending.running.push((id, access_token));
+            id
+        };
+        Self { svc, id }
     }
 }
 
 impl Drop for PendingClear {
     fn drop(&mut self) {
-        let (count, finished) = &self.svc.pending_clears;
-        *count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        finished.notify_all();
+        self.svc
+            .lock_pending_clears()
+            .running
+            .retain(|(id, _)| *id != self.id);
+        self.svc.pending_clears.1.notify_all();
     }
 }
 
@@ -202,7 +218,10 @@ impl AuthService {
             unavailable_slow_after: SLOW_UNAVAILABLE,
             storage_writes: Mutex::new(()),
             sign_outs: std::sync::atomic::AtomicU64::new(0),
-            pending_clears: (Mutex::new(0), std::sync::Condvar::new()),
+            pending_clears: (
+                Mutex::new(PendingClears::default()),
+                std::sync::Condvar::new(),
+            ),
             #[cfg(test)]
             unavailable_reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -381,21 +400,21 @@ impl AuthService {
     /// The exit waits for the clear with a deadline
     /// ([`wait_for_sign_out_clears`](Self::wait_for_sign_out_clears)): normally it takes a few
     /// milliseconds, and only while another instance holds the lock does it have no end — then
-    /// the exit goes ahead and the next startup restores the stored session, which beats an exit
-    /// that never ends.
+    /// the exit goes ahead and records the signed-out session, so the next startup does not
+    /// restore it ([`TokenStorage::mark_signed_out`]).
     ///
     /// When no thread can be started, the clear runs here and `None` is returned: a window that
     /// may wait beats a sign-out the next startup undoes.
     pub fn logout(self: &Arc<Self>) -> Result<Option<std::thread::JoinHandle<()>>, AppError> {
-        {
+        let dropped = {
             let mut guard = self.lock_token()?;
-            *guard = None;
             self.sign_outs
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        // Counted before the thread starts, so the exit cannot miss a clear that has not begun;
-        // uncounted when the closure is dropped — at its end, or here if it never starts.
-        let pending = PendingClear::count(Arc::clone(self));
+            guard.take()
+        };
+        // Listed before the thread starts, so the exit cannot miss a clear that has not begun;
+        // unlisted when the closure is dropped — at its end, or here if it never starts.
+        let pending = PendingClear::list(Arc::clone(self), dropped.map(|t| t.access_token));
         match std::thread::Builder::new()
             .name("token-storage-clear".to_string())
             .spawn(move || pending.svc.clear_signed_out_storage())
@@ -442,19 +461,62 @@ impl AuthService {
     /// until `deadline`, and says whether they all finished (#3181 review). For the exit, after
     /// the last window has closed: a clear cut short by the end of the process would leave the
     /// session the user signed out of for the next startup to restore.
+    ///
+    /// The sessions of the clears still waiting at the deadline are recorded as signed out
+    /// ([`TokenStorage::mark_signed_out`], which does not wait for the storage), so the restore at
+    /// the next startup leaves them out and clears them ([`try_restore_session`]).
+    ///
+    /// [`try_restore_session`]: Self::try_restore_session
     pub fn wait_for_sign_out_clears(&self, deadline: Instant) -> bool {
-        let (count, finished) = &self.pending_clears;
-        let mut pending = count.lock().unwrap_or_else(|e| e.into_inner());
-        while *pending > 0 {
+        let mut pending = self.lock_pending_clears();
+        while !pending.running.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                let unfinished: Vec<String> = pending
+                    .running
+                    .iter()
+                    .filter_map(|(_, access_token)| access_token.clone())
+                    .collect();
+                drop(pending);
+                self.record_unfinished_sign_outs(&unfinished);
                 return false;
             };
-            pending = finished
+            pending = self
+                .pending_clears
+                .1
                 .wait_timeout(pending, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
         true
+    }
+
+    /// Records the sessions whose sign-out clears the exit could not wait for — all of them: with
+    /// several behind one held lock (sign-out, sign-in, sign-out again), which of their tokens the
+    /// storage ends up holding depends on saves that never ran.
+    fn record_unfinished_sign_outs(&self, access_tokens: &[String]) {
+        let service = self.config_snapshot().service_type;
+        if access_tokens.is_empty() {
+            return;
+        }
+        match self.storage.mark_signed_out(access_tokens) {
+            Ok(()) => log::warn!(
+                "{service:?} sign-out had not cleared the stored token by the exit; it is \
+                 recorded, and the next startup clears it instead of restoring it"
+            ),
+            Err(e) => log::error!(
+                "{service:?} sign-out had not cleared the stored token by the exit, and it could \
+                 not be recorded ({e}); the next startup restores that session"
+            ),
+        }
+    }
+
+    /// Takes [`pending_clears`](Self::pending_clears); poisoned or not, every change of it is a
+    /// whole step.
+    fn lock_pending_clears(&self) -> MutexGuard<'_, PendingClears> {
+        self.pending_clears
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Drops the session a refresh of `refreshed` ended with `failure` (`Rejected` or `Declined`),
@@ -1006,8 +1068,37 @@ impl AuthService {
     /// [`try_background_refresh`]: Self::try_background_refresh
     pub fn try_restore_session(&self) -> Result<bool, AppError> {
         let Some(token) = self.storage.load()? else {
+            self.storage.forget_sign_out();
             return Ok(false);
         };
+        // A session signed out just before an exit that could not wait for its clear (#3181
+        // review): not restored, and cleared — without waiting, like the dead token below. The
+        // record stays until the clear succeeds; a token stored since (another instance's
+        // refresh or sign-in) is not named by it, and the record is dropped.
+        if self.storage.is_signed_out(&token) {
+            let signed_out = token.access_token.clone();
+            match self
+                .storage
+                .clear_if_unlocked(&|t| t.access_token == signed_out)
+            {
+                Ok(true) => {
+                    self.storage.forget_sign_out();
+                    log::info!(
+                        "Session restore: the token was signed out at the last exit; cleared"
+                    )
+                }
+                Ok(false) => log::warn!(
+                    "Session restore: the token was signed out at the last exit; the storage is \
+                     busy or has changed, so it is not restored and left for a later startup"
+                ),
+                Err(e) => log::warn!(
+                    "Session restore: the token was signed out at the last exit; clearing it \
+                     failed: {e}"
+                ),
+            }
+            return Ok(false);
+        }
+        self.storage.forget_sign_out();
         let dead = |t: &AuthToken| t.is_expired() && t.refresh_token.is_none();
         if dead(&token) {
             // Without waiting for another instance that holds the storage: this runs before the
@@ -2774,11 +2865,12 @@ mod restore_tests {
         }
     }
 
-    /// An in-memory storage that counts its `clear` calls.
+    /// An in-memory storage that counts its `clear` calls and keeps the sign-out record.
     #[derive(Default)]
     struct RecordingStorage {
         stored: Mutex<Option<AuthToken>>,
         clears: Mutex<usize>,
+        signed_out: Mutex<Vec<String>>,
     }
 
     impl TokenStorage for RecordingStorage {
@@ -2795,6 +2887,22 @@ mod restore_tests {
             *self.clears.lock().unwrap() += 1;
             *self.stored.lock().unwrap() = None;
             Ok(())
+        }
+
+        fn mark_signed_out(&self, access_tokens: &[String]) -> Result<(), AppError> {
+            *self.signed_out.lock().unwrap() = access_tokens.to_vec();
+            Ok(())
+        }
+
+        fn is_signed_out(&self, token: &AuthToken) -> bool {
+            self.signed_out
+                .lock()
+                .unwrap()
+                .contains(&token.access_token)
+        }
+
+        fn forget_sign_out(&self) {
+            self.signed_out.lock().unwrap().clear();
         }
     }
 
@@ -3214,6 +3322,7 @@ mod restore_tests {
         stored: Mutex<Option<AuthToken>>,
         entered: std::sync::mpsc::SyncSender<()>,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
+        signed_out: Mutex<Vec<String>>,
     }
 
     impl TokenStorage for StalledClearStorage {
@@ -3230,6 +3339,11 @@ mod restore_tests {
             self.entered.send(()).unwrap();
             self.release.lock().unwrap().recv().unwrap();
             *self.stored.lock().unwrap() = None;
+            Ok(())
+        }
+
+        fn mark_signed_out(&self, access_tokens: &[String]) -> Result<(), AppError> {
+            *self.signed_out.lock().unwrap() = access_tokens.to_vec();
             Ok(())
         }
     }
@@ -3261,6 +3375,7 @@ mod restore_tests {
             stored: Mutex::new(None),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
         });
         let svc = signed_in_service(Arc::clone(&storage) as Arc<dyn TokenStorage>);
 
@@ -3384,6 +3499,7 @@ mod restore_tests {
             stored: Mutex::new(None),
             entered: entered_tx,
             release: Mutex::new(release_rx),
+            signed_out: Mutex::new(Vec::new()),
         });
         let svc = signed_in_service(Arc::clone(&storage) as Arc<dyn TokenStorage>);
         assert!(svc.wait_for_sign_out_clears(Instant::now()));
@@ -3396,6 +3512,8 @@ mod restore_tests {
             !svc.wait_for_sign_out_clears(Instant::now() + Duration::from_millis(50)),
             "the wait ended while the clear was held"
         );
+        // Given up on: the signed-out session is recorded for the next startup.
+        assert_eq!(*storage.signed_out.lock().unwrap(), ["token".to_string()]);
 
         release_tx.send(()).unwrap();
         assert!(
@@ -3403,6 +3521,37 @@ mod restore_tests {
         );
         assert!(storage.stored.lock().unwrap().is_none());
         clear.join().unwrap();
+    }
+
+    /// **A session signed out at an exit that could not clear it is not restored** (#3181
+    /// review): the restore clears it, and drops the record once it has.
+    #[test]
+    fn restore_clears_a_session_signed_out_at_the_last_exit() {
+        let f = fixture(token("signed-out-at", Some("rt"), 3600), &[]);
+        f.storage
+            .mark_signed_out(&["signed-out-at".to_string()])
+            .unwrap();
+
+        assert!(!f.svc.try_restore_session().unwrap());
+        assert!(!f.svc.is_authenticated().unwrap());
+        assert!(f.stored_access_token().is_none());
+        assert!(f.storage.signed_out.lock().unwrap().is_empty());
+    }
+
+    /// **A token stored after that sign-out is restored** (#3181 review): another instance
+    /// refreshed or signed in again before this startup, and the record names only the token
+    /// that was signed out. The stale record is dropped.
+    #[test]
+    fn restore_keeps_a_token_stored_after_the_recorded_sign_out() {
+        let f = fixture(token("newer-at", Some("rt"), 3600), &[]);
+        f.storage
+            .mark_signed_out(&["signed-out-at".to_string()])
+            .unwrap();
+
+        assert!(f.svc.try_restore_session().unwrap());
+        assert!(f.svc.is_authenticated().unwrap());
+        assert_eq!(f.stored_access_token().as_deref(), Some("newer-at"));
+        assert!(f.storage.signed_out.lock().unwrap().is_empty());
     }
 
     /// **A refresh that saves while the sign-out is pending does not survive it** (#3181): the

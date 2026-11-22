@@ -236,8 +236,12 @@ when the sign-out came (a credentials change in another window while it saves) g
 (`AppError::AuthenticationCancelled`), and the clear removes what it saved. The exit, after the
 last window has closed, waits up to two seconds for clears still running
 (`AuthServices::wait_for_sign_out_clears`): a clear normally takes milliseconds, and only one
-behind an instance that holds the lock without end is cut short — that session is then restored at
-the next startup, which beats an exit that never ends. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
+behind an instance that holds the lock without end is cut short. Then the exit records the
+signed-out session in `<key>.signed_out` next to the token file — the SHA-256 of its access token,
+written without the lock — and the restore at the next startup leaves a stored token named there
+out and clears it without waiting (`TokenStorage::is_signed_out`). A token another instance
+stored since (its refresh, or a new sign-in) carries another access token, so it is restored, and
+the stale record is dropped. Only `invalid_grant` is such a refusal: a refusal of the client (`invalid_client`,
 `unauthorized_client`) is `Declined` and keeps the stored token, since the same refresh token
 works once the client credentials are put right (see [oauth.md §2](oauth.md)).
 
