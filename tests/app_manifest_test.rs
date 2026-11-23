@@ -7,6 +7,9 @@
 //! the built exe (`build.rs` embeds `nextfiler.exe.manifest` as `RT_MANIFEST` #1) is read back
 //! here.
 
+use quick_xml::events::Event;
+use quick_xml::name::ResolveResult;
+use quick_xml::reader::NsReader;
 use std::path::Path;
 use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{
@@ -50,33 +53,67 @@ fn embedded_manifest(exe: &Path) -> Option<Vec<u8>> {
     }
 }
 
-/// `text` with every `<!-- ... -->` comment removed, so prose in comments is not read as markup.
-fn without_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        let end = rest[start..]
-            .find("-->")
-            .unwrap_or_else(|| panic!("unterminated comment in the manifest"));
-        rest = &rest[start + end + 3..];
-    }
-    out.push_str(rest);
-    out
+/// The namespace of the root `assembly` element.
+const ASM_V1: &str = "urn:schemas-microsoft-com:asm.v1";
+/// The namespaces in which the loader reads `trustInfo`.
+const TRUST_INFO_NAMESPACES: [&str; 2] = [
+    "urn:schemas-microsoft-com:asm.v3",
+    "urn:schemas-microsoft-com:asm.v2",
+];
+
+/// One `requestedExecutionLevel` element, with every name resolved to its XML namespace.
+#[derive(Debug)]
+struct ExecutionLevel {
+    namespace: String,
+    /// (namespace, local name) of each ancestor, root first.
+    ancestors: Vec<(String, String)>,
+    level: Option<String>,
+    ui_access: Option<String>,
 }
 
-/// The value of attribute `name` in the start tag `tag` (`<name ... />`).
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=\"");
-    let (found, _) = tag.match_indices(&needle).find(|(at, _)| {
-        tag[..*at]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-    })?;
-    let start = found + needle.len();
-    let end = tag[start..].find('"')? + start;
-    Some(&tag[start..end])
+/// Every element whose local name is `requestedExecutionLevel`, in any namespace and at any
+/// depth, so a misplaced or re-namespaced copy is reported rather than skipped.
+fn execution_levels(manifest: &str) -> Vec<ExecutionLevel> {
+    let mut reader = NsReader::from_str(manifest);
+    let mut stack: Vec<(String, String)> = Vec::new();
+    let mut found = Vec::new();
+    loop {
+        let (resolved, event) = reader
+            .read_resolved_event()
+            .unwrap_or_else(|e| panic!("the manifest is not well-formed XML: {e}"));
+        let namespace = match resolved {
+            ResolveResult::Bound(namespace) => namespace.into_inner().to_owned(),
+            _ => String::new(),
+        };
+        match event {
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                let name = element.local_name().into_inner().to_owned();
+                if name == "requestedExecutionLevel" {
+                    let attribute = |key: &str| {
+                        element
+                            .try_get_attribute(key)
+                            .unwrap_or_else(|e| panic!("bad attribute in {name}: {e}"))
+                            .map(|a| a.value.into_owned())
+                    };
+                    found.push(ExecutionLevel {
+                        namespace: namespace.clone(),
+                        ancestors: stack.clone(),
+                        level: attribute("level"),
+                        ui_access: attribute("uiAccess"),
+                    });
+                }
+                if matches!(event, Event::Start(_)) {
+                    stack.push((namespace, name));
+                }
+            }
+            Event::End(_) => {
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    found
 }
 
 fn manifest_text(exe: &Path) -> String {
@@ -85,62 +122,50 @@ fn manifest_text(exe: &Path) -> String {
     String::from_utf8(bytes).expect("the embedded manifest is not UTF-8")
 }
 
+/// Names are compared after namespace resolution: an element that only looks right as text —
+/// `requestedExecutionLevel` with an `xmlns` of its own, or outside `requestedPrivileges` — is
+/// not a declaration to the loader, and fails here.
 #[test]
 fn app_exe_requests_as_invoker() {
     let exe = Path::new(env!("CARGO_BIN_EXE_nextfiler"));
-    let manifest = without_comments(&manifest_text(exe));
-
-    let levels: Vec<&str> = manifest
-        .match_indices("<requestedExecutionLevel")
-        .map(|(start, _)| {
-            let end = manifest[start..]
-                .find('>')
-                .expect("unterminated requestedExecutionLevel tag")
-                + start;
-            &manifest[start..=end]
-        })
-        .collect();
+    let levels = execution_levels(&manifest_text(exe));
     assert_eq!(
         levels.len(),
         1,
         "the manifest embedded in {} must carry exactly one requestedExecutionLevel \
-         (found {levels:?}); see trustInfo in nextfiler.exe.manifest",
+         (found {levels:#?}); see trustInfo in nextfiler.exe.manifest",
         exe.display()
     );
-    let tag = levels[0];
-    assert_eq!(attribute(tag, "level"), Some("asInvoker"), "{tag}");
-    assert_eq!(attribute(tag, "uiAccess"), Some("false"), "{tag}");
-
-    // The loader reads it only inside trustInfo/security/requestedPrivileges: each opening tag
-    // must come before the next one and each closing tag after it, in that nesting order.
-    let at = |needle: &str| {
-        manifest
-            .find(needle)
-            .unwrap_or_else(|| panic!("no `{needle}` in the manifest:\n{manifest}"))
-    };
-    let order = [
-        ("<trustInfo", at("<trustInfo")),
-        ("<security", at("<security")),
-        ("<requestedPrivileges", at("<requestedPrivileges")),
-        ("<requestedExecutionLevel", at("<requestedExecutionLevel")),
-        ("</requestedPrivileges>", at("</requestedPrivileges>")),
-        ("</security>", at("</security>")),
-        ("</trustInfo>", at("</trustInfo>")),
-    ];
-    for pair in order.windows(2) {
-        assert!(
-            pair[0].1 < pair[1].1,
-            "`{}` must come before `{}`: requestedExecutionLevel must sit in \
-             trustInfo/security/requestedPrivileges",
-            pair[0].0,
-            pair[1].0
-        );
-    }
-    let trust = &manifest[order[0].1..order[6].1];
+    let declared = &levels[0];
+    let namespace = declared.namespace.as_str();
     assert!(
-        trust.contains("urn:schemas-microsoft-com:asm.v3")
-            || trust.contains("urn:schemas-microsoft-com:asm.v2"),
-        "trustInfo is not in the asm.v2/asm.v3 namespace, so the loader ignores it: {trust}"
+        TRUST_INFO_NAMESPACES.contains(&namespace),
+        "requestedExecutionLevel is in namespace {namespace:?}, not asm.v3/asm.v2, so the \
+         loader ignores it: {declared:#?}"
+    );
+    let expected_path: Vec<(String, String)> = [
+        (ASM_V1, "assembly"),
+        (namespace, "trustInfo"),
+        (namespace, "security"),
+        (namespace, "requestedPrivileges"),
+    ]
+    .iter()
+    .map(|(ns, name)| (ns.to_string(), name.to_string()))
+    .collect();
+    assert_eq!(
+        declared.ancestors, expected_path,
+        "requestedExecutionLevel must sit in assembly/trustInfo/security/requestedPrivileges, \
+         all in its own namespace"
+    );
+    assert_eq!(
+        declared.level.as_deref(),
+        Some("asInvoker"),
+        "{declared:#?}"
+    );
+    assert_eq!(
+        declared.ui_access.as_deref(),
+        Some("false"),
+        "{declared:#?}"
     );
 }
 
