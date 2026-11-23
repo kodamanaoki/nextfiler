@@ -196,7 +196,11 @@ fn run_git_with(dir: &Path, args: &[&str], extra: &[(String, String)]) -> Option
     let overrides = BASE_OVERRIDES
         .iter()
         .map(|&(key, value)| (key, value))
-        .chain(extra.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+        .chain(
+            extra
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
     let mut count = 0usize;
     for (n, (key, value)) in overrides.enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{n}"), key)
@@ -690,15 +694,21 @@ mod tests {
         // at the wrong `=` and miss the driver.
         for (name, marker) in [("evil", &clean), ("x=y", &process)] {
             let clean_cmd = format!("{}; cat", touch(marker));
-            run_git(root, &["config", &format!("filter.{name}.clean"), &clean_cmd])
-                .expect("git config");
+            run_git(
+                root,
+                &["config", &format!("filter.{name}.clean"), &clean_cmd],
+            )
+            .expect("git config");
         }
         let process_cmd = touch(&process);
         run_git(root, &["config", "filter.x=y.process", &process_cmd]).expect("git config");
         let info = root.join(".git").join("info");
         std::fs::create_dir_all(&info).expect("create info");
-        std::fs::write(info.join("attributes"), "a.txt filter=evil\nb.txt filter=x=y\n")
-            .expect("write attributes");
+        std::fs::write(
+            info.join("attributes"),
+            "a.txt filter=evil\nb.txt filter=x=y\n",
+        )
+        .expect("write attributes");
         std::fs::write(root.join("b.txt"), b"bee\n").expect("write");
         run_git(root, &["add", "b.txt"]).expect("git add");
         run_git(root, &["commit", "-q", "-m", "b"]).expect("git commit");
@@ -730,7 +740,15 @@ mod tests {
         let url = sub.to_string_lossy().replace('\\', "/");
         run_git(
             &sup,
-            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, "sm"],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &url,
+                "sm",
+            ],
         )
         .expect("git submodule add");
         run_git(&sup, &["commit", "-q", "-m", "sm"]).expect("git commit");
@@ -741,8 +759,11 @@ mod tests {
         run_git(&module, &["config", "filter.sevil.clean", &clean_cmd]).expect("git config");
         let git_dir = sup.join(".git").join("modules").join("sm");
         std::fs::create_dir_all(git_dir.join("info")).expect("create info");
-        std::fs::write(git_dir.join("info").join("attributes"), "a.txt filter=sevil\n")
-            .expect("write attributes");
+        std::fs::write(
+            git_dir.join("info").join("attributes"),
+            "a.txt filter=sevil\n",
+        )
+        .expect("write attributes");
         make_stat_dirty(&module.join("a.txt"));
 
         GitStatusProvider::new()
