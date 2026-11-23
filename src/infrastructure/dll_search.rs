@@ -9,8 +9,10 @@
 //! windows-core's factory uses `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` and is reached only on
 //! `REGDB_E_CLASSNOTREG`, which is not a concern here), and loads by absolute path, such as COM
 //! loading an in-proc server or a shell extension from its registered path. The static imports
-//! resolved before `main` are covered by the linker flag `/DEPENDENTLOADFLAG:0x800` in `build.rs`,
-//! not by this function.
+//! resolved before `main` are covered by `build.rs`, not by this function: the linker flag
+//! `/DEPENDENTLOADFLAG:0x800` for the exe's own imports, and `/DELAYLOAD` for the imports whose
+//! dependencies would otherwise be resolved before this call — a delay-loaded DLL is loaded on its
+//! first call, after this, and its whole dependency tree follows the default set here.
 //!
 //! Accepted constraint: the default is process-wide, so it also applies to the third-party DLLs
 //! that end up in the process (shell extensions, thumbnail providers, IME text services). One of

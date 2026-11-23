@@ -1,3 +1,23 @@
+/// The imports of `nextfiler.exe` loaded on first call instead of at startup (#3216, see `main`).
+#[cfg(windows)]
+const DELAY_LOADED_DLLS: &[&str] = &[
+    "advapi32.dll",
+    "bcrypt.dll",
+    "cfgmgr32.dll",
+    "crypt32.dll",
+    "dwmapi.dll",
+    "mpr.dll",
+    "msimg32.dll",
+    "oleacc.dll",
+    "powrprof.dll",
+    "propsys.dll",
+    "rstrtmgr.dll",
+    "secur32.dll",
+    "uiautomationcore.dll",
+    "uxtheme.dll",
+    "wintrust.dll",
+];
+
 fn main() {
     // Compile resources for Windows
     #[cfg(windows)]
@@ -15,12 +35,26 @@ fn main() {
         // icons turn into a contentless green of "all match at -1".
         let _ = embed_resource::compile_for_everything("resources.rc", [""]);
 
-        // Restrict the DLLs the exe imports statically to System32 (#3216). 0x800 =
-        // LOAD_LIBRARY_SEARCH_SYSTEM32. It is the only thing that protects the static imports
-        // resolved by the loader before `main` runs: imports that are not KnownDLLs (uxtheme,
-        // dwmapi, propsys, crypt32, ...) would otherwise be searched in the exe's folder first,
-        // and a portable exe is often run from Downloads. Only applies to bins (the test
-        // binaries are not distributed); pinned by `tests/dll_search_order_test.rs`.
+        // Keep DLLs planted next to the exe out of the process (#3216). A portable exe is often
+        // run from Downloads, and the loader searches the exe's folder first for every DLL that
+        // is not a KnownDLL — unless told otherwise.
+        //
+        // 0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32 for the exe's own static imports. It does not
+        // reach the dependencies of those imports: a System32 DLL built without the flag
+        // resolves its own imports, the delay loads its DllMain triggers and the export
+        // forwarders it points at with the default search, exe folder first — measured: with
+        // the flag alone, ncrypt / DPAPI / CRYPTBASE / SSPICLI / UMPDC / NTASN1 were still taken
+        // from the exe's folder before `main`.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // So every static import whose dependency tree leaves the KnownDLLs is delay-loaded: the
+        // first call loads it after `main` has run `SetDefaultDllDirectories`, and then the whole
+        // tree resolves from System32. `advapi32` is a KnownDLL, but `SystemFunction036`
+        // (`getrandom` 0.2) is forwarded to CRYPTBASE, which the forwarder would load from the
+        // exe's folder. The list is pinned by `tests/dll_search_order_test.rs`: a new static
+        // import fails the test until it is added here or shown to be safe.
+        for dll in DELAY_LOADED_DLLS {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+        }
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 }

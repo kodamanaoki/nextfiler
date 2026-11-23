@@ -288,12 +288,19 @@ Out of our control (recorded only): COM in-process servers and shell extensions 
 into the process by registered absolute paths.
 
 Hardening in place: `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) in `build.rs`, so
-the static imports are resolved from System32 only; `SetDefaultDllDirectories(
+the exe's own static imports are resolved from System32 only; `/DELAYLOAD` for every import whose
+dependency tree leaves the KnownDLLs (`DELAY_LOADED_DLLS` in `build.rs`) — the flag above does not
+reach a System32 DLL's own imports, its DllMain's delay loads or the export forwarders it points
+at, and with the flag alone ncrypt, DPAPI, CRYPTBASE (through the forwarder
+`advapi32!SystemFunction036`, imported by `getrandom` 0.2), SSPICLI, UMPDC and NTASN1 were measured
+coming from the executable's folder before `main`; `SetDefaultDllDirectories(
 LOAD_LIBRARY_SEARCH_SYSTEM32)` as the first statement of `main` (`infrastructure/dll_search.rs`),
-so loads by bare name skip the executable's folder, the current directory and `PATH`; no
-`LoadLibraryW` / `LoadLibraryA` by bare name in our code (all four pinned by
-`tests/dll_search_order_test.rs`); the distribution documentation tells users to extract the zip
-into a folder of its own; static CRT (no `VCRUNTIME140.dll`); no delay-load imports; Common
+so loads by bare name — and the delay loads with their trees — skip the executable's folder, the
+current directory and `PATH`; no `LoadLibraryW` / `LoadLibraryA` by bare name in our code (all
+pinned by `tests/dll_search_order_test.rs`: the load config value, an allowlist of the static
+imports, their export forwarders, the call's effect and its position in `main`); measured with
+copies of System32 DLLs planted next to the exe: none loaded; the distribution documentation tells
+users to extract the zip into a folder of its own; static CRT (no `VCRUNTIME140.dll`); Common
 Controls v6 through the manifest; `dark_mode.rs` and `synced_folders_filesystem.rs` load
 `uxtheme.dll` / `winsqlite3.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32`; `unrar_sys` loads system
 libraries by absolute path.
