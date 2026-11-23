@@ -511,11 +511,14 @@ Scopes are defined as `*_SCOPES` constants.
 >
 > | Service | PKCE | client_secret | Redirect | Notes |
 > | --- | --- | --- | --- | --- |
-> | SharePoint / OneDrive | Yes | Not needed | `127.0.0.1:0` (any port) | A public client with `DEFAULT_CLIENT_ID` + PKCE |
-> | Dropbox | Yes | Not needed | `127.0.0.1:48484` (fixed) | A PKCE public client. Fixed port because the redirect must match exactly |
-> | Google Drive | Yes | **Required** | `127.0.0.1:0` (any port) | A desktop-app type where the secret is required even with PKCE. BYO credentials |
-> | Box | **No** | **Required** | `127.0.0.1:48485` (fixed) | A confidential client. No PKCE support, so trust is secured by the secret. BYO credentials |
-> | pCloud | **No** (token flow) | **Not needed** | `127.0.0.1:48486` (fixed) | Works with only the embedded public `client_id`. No refresh token |
+> | SharePoint / OneDrive | Yes | Not needed | `127.0.0.1:0` (any port)\* | A public client with `DEFAULT_CLIENT_ID` + PKCE |
+> | Dropbox | Yes | Not needed | `127.0.0.1:48484` (fixed)\* | A PKCE public client. Fixed port because the redirect must match exactly |
+> | Google Drive | Yes | **Required** | `127.0.0.1:0` (any port)\* | A desktop-app type where the secret is required even with PKCE. BYO credentials |
+> | Box | **No** | **Required** | `127.0.0.1:48485` (fixed)\* | A confidential client. No PKCE support, so trust is secured by the secret. BYO credentials |
+> | pCloud | **No** (token flow) | **Not needed** | `127.0.0.1:48486` (fixed)\* | Works with only the embedded public `client_id`. No refresh token |
+>
+> \* The listener binds both `127.0.0.1` and `[::1]` on that port, because `localhost` resolves to `::1` first on Windows
+> (#3218). If either is taken, sign-in fails before the browser opens.
 >
 > `is_ready()` requires both `client_id` and `client_secret` only for Google Drive / Box.
 > With the BYO credentials approach, the official `client_secret` is not bundled; each user registers it from the settings dialog and
@@ -523,7 +526,7 @@ Scopes are defined as `*_SCOPES` constants.
 >
 > **pCloud takes a third form, the token (implicit) flow.** Exchanging the authorization code (`oauth2_token`) requires
 > `client_secret` and has no PKCE either, so it completes with only `client_id` using `response_type=token`.
-> The token comes back in the URL fragment, so the receiver at `127.0.0.1:48486` moves the fragment into the query of `/cb` with a relay page and receives it, and
+> The token comes back in the URL fragment, so the receiver at `127.0.0.1:48486` and `[::1]:48486` moves the fragment into the query of `/cb` with a relay page and receives it, and
 > a token whose `state` does not match is not accepted. There is no refresh token, and
 > the expiry at save time is a provisional one year. The session ends at that local expiry or when the server refuses the token
 > (a request whose final result, after the region resolution, is `Unauthorized`: 2094 / 1000 / 2095 / 401), and the user signs in again

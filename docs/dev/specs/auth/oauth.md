@@ -60,7 +60,12 @@ code does not compile until its page is written.
 |---|---|---|---|
 | `Success` | `code` is present | ✓ green; closes automatically after 1.5 seconds | Proceeds to the token exchange with the authorization code |
 | `Denied` | `error=access_denied` (RFC 6749 §4.1.2.1) | ✕ gray; does not close | `AuthenticationCancelled` (`Notice` = informational toast) |
-| `Failed` | Anything else (`error` present / no code / unparsable) | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
+| `Failed` | `error` other than `access_denied` | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
+
+A request with neither `code` nor `error` (`/favicon.ico`, a bare `/`, an unparsable request) is not
+an authorization response: it gets 404 and the listener keeps accepting, so it never settles the
+sign-in (`is_authorization_response`, #3218). `interpret_callback` still maps it to `Failed`, to stay
+a total function.
 
 - **A refusal is separated from a failure** because showing a blocking modal for a normal action
   that the user took of their own will is poor design. The `AppError` side had been separated by
@@ -103,8 +108,9 @@ The third checks **that the page is written to the socket**
 (`every_outcome_reaches_the_browser_over_the_socket` in `oauth_token_provider`). That a page exists
 and that it actually reaches the browser are separate matters, and the #1659 regression was exactly
 the latter; it is not caught unless a reader is actually placed on the receiving side.
-**Adding an early `return` before the write to `serve_callback` turns this test red** (confirmed by
-mutation: the response becomes an empty string).
+**Adding an early `return` before the write to `serve_code_connection` (the code flow's per-connection
+handler) turns this test red** (confirmed by mutation on the single-connection function it replaced: the
+response becomes an empty string).
 
 ### Per-service branches
 
@@ -122,8 +128,8 @@ than Microsoft do not put a tenant in the URL, so `tenant_segment()` returns an 
 
 | Service | PKCE | `client_secret` | Redirect port | Additional parameters of the authorization request |
 |---|---|---|---|---|
-| SharePoint / OneDrive (Business and Personal) | Yes | Not sent | Random (`127.0.0.1:0`) | None |
-| Google Drive | Yes | **Required** (BYO) | Random (`127.0.0.1:0`) | `access_type=offline` / `prompt=consent` |
+| SharePoint / OneDrive (Business and Personal) | Yes | Not sent | Random (port 0) | None |
+| Google Drive | Yes | **Required** (BYO) | Random (port 0) | `access_type=offline` / `prompt=consent` |
 | Dropbox | Yes | Not sent | **Fixed 48484** | `token_access_type=offline` |
 | Box | **No** | **Required** (BYO) | **Fixed 48485** | None |
 | pCloud | **No** (token flow) | Not sent (has none) | **Fixed 48486** | `response_type=token`, `state` |
@@ -135,6 +141,15 @@ than Microsoft do not put a tenant in the URL, so `tenant_segment()` returns an 
   It is required for Google Drive and Box, which use Bring-your-own credentials, and always `None`
   otherwise. For what happens when sign-in is started without registering it, see "Interactive
   sign-in" in [overview.md](overview.md).
+- **Listening address**: the redirect URI is `http://localhost:<port>`, and Windows resolves
+  `localhost` to `::1` first, so the listener binds **both** `127.0.0.1:<port>` and `[::1]:<port>`
+  (`CallbackListener`). With only `127.0.0.1`, another account could listen on `[::1]` on the same
+  port and receive the callback (for pCloud, the access token; #3218). If either address is already
+  taken, sign-in fails before the browser is opened, and the error names the taken address. Only a
+  machine without an IPv6 stack falls back to `127.0.0.1` alone. A wildcard listener (`[::]` /
+  `0.0.0.0`) on the same port does not take the callback, because Windows gives a connection to the
+  most specific binding (measured). For the random-port services, if the `[::1]` side of the picked
+  port is taken, another ephemeral port is tried (up to 8 times).
 - **Redirect port**: Dropbox and Box match the redirect_uri exactly, port included, and have no
   localhost "any port" exception, so a fixed port is used. The user must register the same URI
   (`http://localhost:48484` / `http://localhost:48485`) in each Developer Console.
@@ -164,13 +179,16 @@ Only Microsoft Graph returns `organization_name`. For Box, `login` is the primar
 ### pCloud token flow
 
 `login_pcloud` (`oauth_token_provider.rs`). It has a receiver separate from the authorization code
-flow's `serve_callback`.
+flow's (`await_authorization_code` / `serve_code_connection`), on the same pair of loopback
+addresses (`127.0.0.1:48486` and `[::1]:48486`).
 
 1. Open `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…` in the browser.
 2. The token comes back in the **URL fragment** (`#access_token=…`) and never reaches the server. To a `GET /` with no query (right after the redirect) it returns a
    **relay page**, and the page's script moves the fragment into the query of `/cb?…` and makes the browser read it again.
 3. The authorization response is determined at `/cb` (or at `/` with a query). Connections that are not the authorization response, such as `/favicon.ico`, are ignored and the listener keeps accepting
-   (unlike the authorization code flow, which ends after 1 connection, this receives 2 or more, so `accept` is repeated until the authorization response arrives. The deadline is 120 seconds).
+   (the authorization code flow does the same: it only takes `/` carrying `code` or `error` as the authorization response, answers anything else with 404, and keeps accepting, so `accept` is repeated in both flows until the authorization response arrives. The deadline is 120 seconds).
+   Each connection has a 5-second read deadline (`CALLBACK_READ_TIMEOUT`, shared by both flows); a silent, timed-out or broken connection is dropped and accepting continues.
+   The request is read up to the end of its headers (at most 4 KiB, `read_request`) before it is classified, since TCP may deliver the request line in pieces; a request line that does not end within the deadline is dropped, so a truncated code or token is never used.
 4. **A token whose `state` does not match is treated as a failure** (a CSRF in which someone else sends a token to the port that is being listened on; RFC 6749 §10.12).
    A refusal (`access_denied`) or an error response saves nothing, so `state` is not checked for it.
 5. The response's `hostname` (`api` / `eapi`) is not saved. The FS side decides the region per request ([pCloud specification §4](../filesystem/pcloud.md#4-region-resolution)).
