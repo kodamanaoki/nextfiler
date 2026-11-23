@@ -1934,6 +1934,36 @@ mod tests {
         assert!(path.starts_with(dir.path()));
     }
 
+    /// A drive-relative name (`C:…`) that **only this test run uses**, and where a regression
+    /// would put a file named by it: the current directory of drive C.
+    ///
+    /// The name carries the process ID and the time, and is confirmed absent before the test
+    /// acts, so a file found there afterwards was created by this run — and removing it can never
+    /// touch a file that someone else owns (nothing is removed beforehand).
+    fn owned_drive_relative_name(tag: &str) -> (String, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("C:nf3212-{tag}-{}-{nanos}.zip", std::process::id());
+        let target = std::path::absolute(&name).unwrap();
+        assert!(
+            !target.exists(),
+            "the name owned by this run already exists: {target:?}"
+        );
+        (name, target)
+    }
+
+    /// Whether the regression wrote `target`; if it did, the file (created by this run, see
+    /// [`owned_drive_relative_name`]) is removed again.
+    fn took_stray_file(target: &Path) -> bool {
+        let escaped = target.exists();
+        if escaped {
+            let _ = std::fs::remove_file(target);
+        }
+        escaped
+    }
+
     /// **A drive-relative name stays inside the temporary directory** (#3212).
     ///
     /// `Path::join` with `C:x.zip` replaces the whole temporary path, so without reducing the name
@@ -1941,13 +1971,9 @@ mod tests {
     /// survive, because the provider is chosen by it.
     #[test]
     fn spill_to_temp_keeps_a_drive_relative_name_inside_the_temp_dir() {
-        // A name unique to this test, removed again so that a regression leaves nothing behind.
-        let escape_target = std::path::absolute("C:nf3212-spill.zip").unwrap();
-        // A leftover from an earlier failing run would make the assertion below meaningless.
-        let _ = std::fs::remove_file(&escape_target);
-        let spilled = spill_to_temp(&b"x"[..], std::ffi::OsStr::new("C:nf3212-spill.zip"), 10);
-        let escaped = escape_target.exists();
-        let _ = std::fs::remove_file(&escape_target);
+        let (name, escape_target) = owned_drive_relative_name("spill");
+        let spilled = spill_to_temp(&b"x"[..], std::ffi::OsStr::new(&name), 10);
+        let escaped = took_stray_file(&escape_target);
         let (dir, path, _) = spilled.expect("it should be writable");
 
         assert!(
@@ -2627,25 +2653,14 @@ mod tests {
             }
         }
 
-        /// Resolves `path` and lists its root, recording whether the drive-relative `leaf`
-        /// appeared in the current directory of drive C on the way (and removing it again).
-        ///
-        /// Each test passes a leaf of its own: the tests run in parallel, and with a shared name
-        /// one test could remove another's stray file before that one looks for it.
-        fn list_and_check_escape(
+        /// Resolves `path` and lists its root.
+        fn list_root(
             provider: &ArchiveSchemeProvider,
             path: &VirtualPath,
-            leaf: &str,
-        ) -> (Result<Vec<crate::domain::FileItem>, AppError>, bool) {
-            let escape_target = std::path::absolute(leaf).unwrap();
-            // A leftover from an earlier failing run would make the check meaningless.
-            let _ = std::fs::remove_file(&escape_target);
-            let listed = provider
+        ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+            provider
                 .resolve(path, &ResolveContext { current: None })
-                .and_then(|fs| collect_directory(fs.as_ref(), Path::new("")));
-            let escaped = escape_target.exists();
-            let _ = std::fs::remove_file(&escape_target);
-            (listed, escaped)
+                .and_then(|fs| collect_directory(fs.as_ref(), Path::new("")))
         }
 
         fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -2663,19 +2678,20 @@ mod tests {
             writer.finish().unwrap().into_inner()
         }
 
-        /// The route the app takes: the row `C:nf3212-inner.zip` is joined onto the current
+        /// The route the app takes: a row named `C:…` is joined onto the current
         /// folder `d`, and `Path::join` drops `d`. The result must be the refusal naming what
         /// arrived — not "entry not found" — and nothing may be written on the way.
         #[test]
         fn a_nested_archive_entered_from_its_row_is_refused_with_its_name() {
-            const LEAF: &str = "C:nf3212-row.zip";
+            let (leaf, escape_target) = owned_drive_relative_name("row");
             let dir = tempfile::tempdir().unwrap();
-            let outer = outer_with(dir.path(), &[&format!("d/{LEAF}")]);
+            let outer = outer_with(dir.path(), &[&format!("d/{leaf}")]);
             let row = VirtualPath::from_archive(outer, PathBuf::from("d"))
-                .join(LEAF)
+                .join(&leaf)
                 .unwrap();
 
-            let (listed, escaped) = list_and_check_escape(&provider(), &root_of(row), LEAF);
+            let listed = list_root(&provider(), &root_of(row));
+            let escaped = took_stray_file(&escape_target);
 
             assert!(
                 !escaped,
@@ -2685,7 +2701,7 @@ mod tests {
                 format!("{:?}", listed.map(|_| ())),
                 format!(
                     "{:?}",
-                    Err::<(), _>(unusable_internal_name_error(&Path::new("d").join(LEAF)))
+                    Err::<(), _>(unusable_internal_name_error(&Path::new("d").join(&leaf)))
                 ),
             );
         }
@@ -2694,13 +2710,14 @@ mod tests {
         /// same way, before anything is read or spilled.
         #[test]
         fn a_nested_archive_spelled_with_its_full_path_is_refused_too() {
-            const LEAF: &str = "C:nf3212-full.zip";
+            let (leaf, escape_target) = owned_drive_relative_name("full");
             let dir = tempfile::tempdir().unwrap();
-            let full = format!("d/{LEAF}");
+            let full = format!("d/{leaf}");
             let outer = outer_with(dir.path(), &[&full]);
             let archive = VirtualPath::from_archive(outer, PathBuf::from(&full));
 
-            let (listed, escaped) = list_and_check_escape(&provider(), &root_of(archive), LEAF);
+            let listed = list_root(&provider(), &root_of(archive));
+            let escaped = took_stray_file(&escape_target);
 
             assert!(
                 !escaped,
@@ -2751,10 +2768,8 @@ mod tests {
                 .join("File::Spec.zip")
                 .unwrap();
 
-            let (listed, _) =
-                list_and_check_escape(&provider(), &root_of(row), "C:nf3212-unused.zip");
-
-            let items = listed.expect("the inner archive should open");
+            let items =
+                list_root(&provider(), &root_of(row)).expect("the inner archive should open");
             assert!(
                 items.iter().any(|item| item.name == "hello.txt"),
                 "the inner archive's content did not appear: {:?}",
