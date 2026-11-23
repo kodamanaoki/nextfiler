@@ -292,10 +292,14 @@ impl FileSystem for LocalFileSystem {
     fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
         // Just as a copy carries the original ADS, the file's own mark is carried over as it is
         // (#2896). The local file system is opened directly by the shell, so it never comes to
-        // the fetch for opening, but this implementation is so that, when it is used as the fetch
-        // source (such as in a test of the fetch job), a false mark is not attached with the
-        // default Internet.
-        crate::infrastructure::zone_identifier::read(path)
+        // the fetch for opening, but the streaming copy reads it (#3213): a local file copied out
+        // of search results or a tag view goes through `copy_one_item`, and the default Internet
+        // would put a false mark on it.
+        //
+        // `read_as_origin`, not `read` (PR#3237 review): `read` folds every failure (a sharing
+        // violation, access denied) into `None`, so a mark that merely cannot be read right now
+        // would be dropped. `None` here means only "confirmed unmarked".
+        crate::infrastructure::zone_identifier::read_as_origin(path)
     }
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
@@ -883,6 +887,14 @@ impl WritableFileSystem for LocalFileSystem {
 
     fn remove_zone_identifier(&self, path: &Path) -> Result<bool, AppError> {
         crud::remove_zone_identifier(path)
+    }
+
+    fn write_zone_identifier(
+        &self,
+        path: &Path,
+        zone: crate::domain::zone_identifier::ZoneId,
+    ) -> Result<(), AppError> {
+        crud::write_zone_identifier(path, zone)
     }
 
     fn supports_link_creation(&self) -> bool {

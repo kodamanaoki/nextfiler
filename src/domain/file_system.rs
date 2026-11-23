@@ -1480,8 +1480,9 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// The Mark of the Web zone to put on a temporary copy of `path` fetched locally to be opened by
-    /// association (#2896). `None` puts no mark. The default is Internet (the origin of a remote
-    /// cannot be trusted). [`ZoneId::Unknown`](crate::domain::zone_identifier::ZoneId::Unknown)
+    /// association (#2896), and on every file the streaming copy lands from `path` (#3213; written
+    /// through [`WritableFileSystem::write_zone_identifier`]). `None` puts no mark. The default is
+    /// Internet (the origin of a remote cannot be trusted). [`ZoneId::Unknown`](crate::domain::zone_identifier::ZoneId::Unknown)
     /// may be returned (a mark that cannot be read) and is written as Internet
     /// ([`ZoneId::id`](crate::domain::zone_identifier::ZoneId::id)). **Do not list FS names here** (the same convention as the doc of
     /// [`timestamp_change_support`](Self::timestamp_change_support)).
@@ -3978,6 +3979,18 @@ pub trait WritableFileSystem: Send + Sync {
     /// there was none to begin with. The default is unsupported.
     fn remove_zone_identifier(&self, _path: &Path) -> Result<bool, AppError> {
         Err(AppError::Unsupported)
+    }
+
+    /// Writes the Mark of the Web of a file this FS just received from a transfer (#3213).
+    ///
+    /// The default does nothing (an FS with no such mark). **Do not list FS names here** (the same
+    /// convention as [`supports_zone_identifier_removal`](Self::supports_zone_identifier_removal)).
+    fn write_zone_identifier(
+        &self,
+        _path: &Path,
+        _zone: crate::domain::zone_identifier::ZoneId,
+    ) -> Result<(), AppError> {
+        Ok(())
     }
 
     /// Whether links (symbolic links / hard links / junctions) can be created (#1342). The default is

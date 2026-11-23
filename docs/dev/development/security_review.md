@@ -21,7 +21,7 @@ that is already in place and must not be lost.
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
 | 7 | DLL loading | No search-path hardening — fixed by #3216 | #3216 |
-| 8 | Mark of the Web | Not propagated on extraction, copy-out or download | #3213 |
+| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off to other applications is still to be measured (#3236) | #3213, #3236 |
 | 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
 | 10 | Config parsing | Robust against malformed files; settings import can install commands silently | #3217 |
 
@@ -316,14 +316,22 @@ libraries by absolute path.
 | Route | Mark written? |
 | --- | --- |
 | Open of a remote or archived file (`diff_fetch.rs`, `FetchPurpose::Open`) | Yes — Internet for remote files; for archives the root physical archive's zone (none when that archive has no mark, Internet when it cannot be read); a failure to write it fails the open |
-| Edit of a remote or archived file (`FetchPurpose::Edit`) | No, on purpose (Protected View would block editing) — revisited in #3213 |
+| Edit of a remote or archived file (`FetchPurpose::Edit`) | No, on purpose (Protected View would block editing). Kept after #3213: the copy lives in NextFiler's temporary folder and is written back to its origin on save, so it does not spread further |
 | Diff (`FetchPurpose::Diff`) | No; the copy is read-only and not run |
-| Extraction (`extract_items`) | **No → #3213** |
-| Copy / move / drag-and-drop out of an archive (`copy_one_item`) | **No → #3213** |
-| Copy from SFTP, FTP, WebDAV, S3 and the clouds to a local folder | **No → #3213** |
-| Local-to-local copy (`IFileOperation`) | Kept by the OS |
+| Extraction (`extract_items`) | Yes (#3213) — the archive's own zone on every extracted file (none when the archive has no mark, Internet when it cannot be read); folders are not marked |
+| Copy / move / drag-and-drop out of an archive (`copy_one_item`) | Yes (#3213) — the root physical archive's zone, as for Open |
+| Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
+| Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
+| Drag-and-drop or paste out of an archive / remote to another application (`virtual_data_object`) | Not examined → #3236 |
 
-No `IAttachmentExecute` call; the Open route relies on the mark it writes so SmartScreen and the
+Extraction and copy write the mark **best effort**: a destination without alternate data streams
+(FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
+it before restoring the source's modification time, because writing a named stream updates the
+file's `LastWriteTime`. When the source has no mark and an existing file is replaced, the replaced
+file's old mark is removed (a truncating overwrite leaves named streams alone). Extraction marks
+the name the body actually got (the normal namespace strips a trailing `.` / space).
+
+No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.
 
 ## 10. `unsafe` and FFI

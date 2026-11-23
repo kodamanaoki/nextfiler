@@ -3974,6 +3974,9 @@ fn copy_one_item(
             // row; #1387). Normal and overwrite use `dest_name`, and "keep both" uses the
             // alternative name. It is decided in one place together with `planned_target`.
             let mut landed_name = dest_name.to_string();
+            // Whether this file's write replaces an existing destination file (#3213): the old
+            // Mark of the Web survives a truncating overwrite and must be dropped below.
+            let mut overwrote_existing = false;
             let planned_target = if let Some(existing_handle) = existing {
                 // The comparison material is gathered **only when asking**. Gathering it even after
                 // an "all ..." answer is fixed would waste the destination's `get_item` (one round
@@ -4034,6 +4037,7 @@ fn copy_one_item(
                     // which item to drop from the record.
                     ConflictResolution::Overwrite => {
                         landed |= is_root;
+                        overwrote_existing = true;
                         PlannedWriteTarget::Resolved(existing_handle)
                     }
                     // Leave the existing one as is, and write a new one under an alternative name such
@@ -4249,6 +4253,37 @@ fn copy_one_item(
             // can build the destination key from it. It is resolved **before the next write** (the
             // file system notes only the immediately preceding write per thread).
             let landed_at = landed_dest(ctx.w_dest_fs, &write_target);
+            // Mark the landed file with the source's zone (#3213). Without it, a program or macro
+            // document carried out of an archive / remote / cloud FS would open without SmartScreen
+            // or Office's block, as the Open fetch's copy (#2896) already does.
+            //
+            // **It must come before restoring the modification time**: writing a named stream
+            // updates the file's LastWriteTime (measured on NTFS, 2026-11-23), which would undo the
+            // restore below.
+            //
+            // Best effort: a failure (a FAT / non-ADS destination, a denied write) is only logged and
+            // must not fail the copy, as in Explorer.
+            //
+            // A source with no mark landing on an overwritten file must also drop the replaced
+            // file's mark (PR#3237 review): truncating the body leaves the named stream alone, so
+            // the stale mark would otherwise keep describing content it never came with.
+            match ctx.src_fs.fetched_copy_zone(&src_path) {
+                Some(zone) => {
+                    if let Err(e) = ctx.w_dest_fs.write_zone_identifier(&write_target, zone) {
+                        log::warn!(
+                            "copy: could not write the Mark of the Web on {write_target:?}: {e}"
+                        );
+                    }
+                }
+                None if overwrote_existing && ctx.w_dest_fs.supports_zone_identifier_removal() => {
+                    if let Err(e) = ctx.w_dest_fs.remove_zone_identifier(&write_target) {
+                        log::warn!(
+                            "copy: could not remove the old Mark of the Web on {write_target:?}: {e}"
+                        );
+                    }
+                }
+                None => {}
+            }
             // Restore the source's modification time to the destination (#1827). The value is what
             // `get_item` returned before carrying, so no round trip is added on the source side.
             //

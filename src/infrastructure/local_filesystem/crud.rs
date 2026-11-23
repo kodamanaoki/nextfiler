@@ -120,6 +120,18 @@ pub fn remove_zone_identifier(path: &Path) -> Result<bool, AppError> {
     crate::infrastructure::zone_identifier::remove(&path)
 }
 
+/// Writes the `Zone.Identifier` (Mark of the Web) stream of `path` with `zone` (#3213).
+///
+/// Like [`remove_zone_identifier`], it goes through [`resolved_target`] and delegates to
+/// [`crate::infrastructure::zone_identifier::write`].
+pub fn write_zone_identifier(
+    path: &Path,
+    zone: crate::domain::zone_identifier::ZoneId,
+) -> Result<(), AppError> {
+    let path = resolved_target(path);
+    crate::infrastructure::zone_identifier::write(&path, zone)
+}
+
 /// Creates a directory and returns **the path actually created**.
 ///
 /// The return value is the normalized path, not the input. If the caller redid the normalization,

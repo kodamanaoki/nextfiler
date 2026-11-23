@@ -635,6 +635,11 @@ struct ExtractContext<'a> {
     /// The destination is the same across entries, so it is decided just once in
     /// [`ExtractRequest::context`] (`GetDriveTypeW` is not called per entry).
     output_mode: OutputMode,
+    /// The Mark of the Web zone of the archive itself, written on every extracted file (#3213).
+    /// `None` when the archive has no mark (then nothing is written, as in Explorer). Read once
+    /// with [`zone_identifier::read_as_origin`](crate::infrastructure::zone_identifier::read_as_origin),
+    /// so a mark that cannot be read counts as Internet rather than as "no mark".
+    zone: Option<crate::domain::zone_identifier::ZoneId>,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
@@ -1183,6 +1188,44 @@ fn extract_entry(
                 discard_partial_output(&outpath, name);
                 return Err(e);
             }
+            // Carry the archive's own mark over to the extracted file (#3213), as Explorer's
+            // extraction does — otherwise a program or a macro document from a downloaded archive
+            // opens without SmartScreen or Office's block. Written only once the file is complete.
+            // Best effort: a destination without alternate data streams (FAT) cannot hold it, and
+            // that must not fail the extraction, so a failure is only logged.
+            //
+            // The body went through `std::fs` in the normal Win32 namespace, which strips a
+            // trailing `.` / space from the last segment (`x.txt.` becomes `x.txt`), whereas the
+            // stream functions build a verbatim path. They must address the same entity: opening
+            // `x.txt.:Zone.Identifier` verbatim would create a stray empty `x.txt.` and leave
+            // `x.txt` unmarked. `std::path::absolute` applies the same `GetFullPathNameW`
+            // normalization, so the name it returns is the one the body actually got.
+            match std::path::absolute(&outpath) {
+                Ok(written) => match ctx.zone {
+                    Some(zone) => {
+                        if let Err(e) =
+                            crate::infrastructure::zone_identifier::write(&written, zone)
+                        {
+                            log::warn!(
+                                "extract: could not write the Mark of the Web on {written:?}: {e}"
+                            );
+                        }
+                    }
+                    // An unmarked archive over an existing file: extraction overwrites by
+                    // truncation, which leaves the old named stream alone, so drop the stale mark
+                    // (PR#3237 review). Always removing is cheaper than probing for existence first.
+                    None => {
+                        if let Err(e) = crate::infrastructure::zone_identifier::remove(&written) {
+                            log::warn!(
+                                "extract: could not remove the old Mark of the Web on {written:?}: {e}"
+                            );
+                        }
+                    }
+                },
+                Err(e) => {
+                    log::warn!("extract: could not resolve the written name of {outpath:?}: {e}");
+                }
+            }
         }
         (None, _) => {
             log::warn!("skipped an entry that points outside the extraction destination: {name}");
@@ -1331,6 +1374,7 @@ impl<'a> ExtractRequest<'a> {
                 .then(|| probe.finish())
                 .flatten(),
             output_mode: OutputMode::for_dest(self.dest),
+            zone: crate::infrastructure::zone_identifier::read_as_origin(self.src),
             progress_callback: self.progress_callback,
             cancellation_token: self.cancellation_token,
         }
@@ -3178,6 +3222,183 @@ mod tests {
                 "src".to_string(),
                 "src/a.txt".to_string(),
             ]
+        );
+    }
+
+    /// Extracted files carry the archive's own mark (#3213); the folders do not. Trusted rather
+    /// than Internet, so an implementation that hardcodes Internet fails too. Fails when: the mark
+    /// is not written, or a file below the top level is missed.
+    #[test]
+    fn extract_marks_files_with_the_archive_zone() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zone_identifier;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("marked.zip");
+        make_zip_with_entry_names(&archive_path, &["d/a.txt", "b.txt"]);
+        zone_identifier::write(&archive_path, ZoneId::Trusted).unwrap();
+
+        let dest = temp_dir.path().join("dest");
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        )
+        .expect("extraction failed");
+
+        assert_eq!(
+            zone_identifier::read(&dest.join("d").join("a.txt")),
+            Some(ZoneId::Trusted)
+        );
+        assert_eq!(
+            zone_identifier::read(&dest.join("b.txt")),
+            Some(ZoneId::Trusted)
+        );
+        assert_eq!(zone_identifier::read(&dest.join("d")), None);
+    }
+
+    /// An archive without a mark gives unmarked files (as Explorer's extraction does). Fails when:
+    /// a mark is written regardless of the archive.
+    #[test]
+    fn extract_from_unmarked_archive_leaves_no_mark() {
+        use crate::infrastructure::zone_identifier;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("plain.zip");
+        make_zip_with_entry_names(&archive_path, &["a.txt"]);
+
+        let dest = temp_dir.path().join("dest");
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        )
+        .expect("extraction failed");
+
+        assert!(dest.join("a.txt").exists());
+        assert_eq!(zone_identifier::read(&dest.join("a.txt")), None);
+    }
+
+    /// The body of `x.txt.` lands as `x.txt` (the normal Win32 namespace strips the trailing dot),
+    /// so the mark must go to `x.txt` too, and no stray `x.txt.` may be created by a verbatim
+    /// stream open (PR#3237 review). Fails when: the mark is written on the unnormalized name.
+    #[test]
+    fn extract_marks_a_name_with_a_trailing_dot_on_the_file_it_wrote() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zone_identifier;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("marked.zip");
+        make_zip_with_entry_names(&archive_path, &["x.txt."]);
+        zone_identifier::write(&archive_path, ZoneId::Trusted).unwrap();
+
+        let dest = temp_dir.path().join("dest");
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        )
+        .expect("extraction failed");
+
+        assert_eq!(
+            zone_identifier::read(&dest.join("x.txt")),
+            Some(ZoneId::Trusted)
+        );
+        let names: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["x.txt".to_string()]);
+    }
+
+    /// An unmarked archive extracted over a marked file must not leave the old mark behind
+    /// (truncation keeps named streams; PR#3237 review). Fails when: the old mark is not removed.
+    #[test]
+    fn extract_from_unmarked_archive_removes_the_old_mark_of_an_overwritten_file() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zone_identifier;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("plain.zip");
+        make_zip_with_entry_names(&archive_path, &["a.txt"]);
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("a.txt"), b"old").unwrap();
+        zone_identifier::write(&dest.join("a.txt"), ZoneId::Internet).unwrap();
+
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        )
+        .expect("extraction failed");
+
+        assert_eq!(zone_identifier::read(&dest.join("a.txt")), None);
+    }
+
+    /// The mark is best effort (#3213): a destination that cannot take it (FAT, a share without
+    /// streams) must still get the extracted file. The failure is made by holding the target's
+    /// mark stream with delete sharing only (sharing is per stream, so the body is still
+    /// written). Fails when: a failure to write the mark fails the extraction or removes the file.
+    #[test]
+    fn extract_succeeds_when_the_mark_cannot_be_written() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zone_identifier;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("marked.zip");
+        make_zip_with_entry_names(&archive_path, &["a.txt"]);
+        zone_identifier::write(&archive_path, ZoneId::Internet).unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let target = dest.join("a.txt");
+        fs::write(&target, b"old content that is longer than the entry").unwrap();
+        let holder = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(format!("{}:Zone.Identifier", target.display()))
+            .expect("hold the mark stream");
+
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        );
+
+        drop(holder);
+        assert!(result.is_ok(), "the extraction failed: {result:?}");
+        assert_ne!(
+            fs::read(&target).unwrap(),
+            b"old content that is longer than the entry"
         );
     }
 

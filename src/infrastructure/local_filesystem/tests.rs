@@ -4488,3 +4488,48 @@ fn open_write_rejects_dot_dot_segments_and_drive_relative_paths() {
             .is_ok()
     );
 }
+
+/// `write_zone_identifier` writes the real stream through the `WritableFileSystem` contract (#3213).
+#[test]
+fn write_zone_identifier_writes_the_mark() {
+    use crate::domain::file_system::WritableFileSystem;
+    use crate::domain::zone_identifier::ZoneId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"x").unwrap();
+    let fs = LocalFileSystem::new();
+    assert_eq!(crate::infrastructure::zone_identifier::read(&path), None);
+
+    WritableFileSystem::write_zone_identifier(&fs, &path, ZoneId::Trusted)
+        .expect("write_zone_identifier failed");
+
+    assert_eq!(
+        crate::infrastructure::zone_identifier::read(&path),
+        Some(ZoneId::Trusted)
+    );
+}
+
+/// A mark that cannot be read (here a sharing violation) is not "no mark": the streaming copy
+/// would drop it (PR#3237 review). Fails when: `fetched_copy_zone` uses `zone_identifier::read`,
+/// which folds the failure into `None`.
+#[test]
+fn fetched_copy_zone_reads_an_unreadable_mark_as_internet() {
+    use crate::domain::zone_identifier::ZoneId;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"x").unwrap();
+    crate::infrastructure::zone_identifier::write(&path, ZoneId::Trusted).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(format!("{}:Zone.Identifier", path.display()))
+        .expect("hold the mark stream exclusively");
+
+    let zone = LocalFileSystem::new().fetched_copy_zone(&path);
+
+    drop(holder);
+    assert_eq!(zone, Some(ZoneId::Internet));
+}

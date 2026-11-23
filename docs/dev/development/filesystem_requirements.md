@@ -249,7 +249,11 @@ writing back is *Edit*), so implementing `open_read` is enough to be openable. T
 with the Mark of the Web zone that `fetched_copy_zone()` answers (#2896): the default is the
 Internet zone, which is right for any remote origin; override it only when the origin has a mark
 of its own to carry over (the archive FS answers with the mark of its physical archive, the local FS
-with the file's own), and a wrapper FS delegates it to its base. An FS that the OS
+with the file's own), and a wrapper FS delegates it to its base (the search FS to its base, the tag
+view to each item's own FS). The same answer also marks every file the streaming copy
+(`copy_one_item`) lands, through the destination's `WritableFileSystem::write_zone_identifier`
+(#3213; the default does nothing, the local FS writes the `Zone.Identifier` stream) — so a wrapper
+that forgets to delegate puts a false Internet mark on local files copied out of it. An FS that the OS
 shell cannot open directly and that wants the browser / Office to open it (clouds) implements
 `as_web_openable()`; without it the file is fetched and opened instead.
 `ExternalOpenUnavailable` is shown only when the URL cannot be prepared or the source FS of the row cannot be resolved.
