@@ -2652,6 +2652,7 @@ fn expand_with(
         &cancel,
         &mut unfinished,
         resolver,
+        None,
     )
     .expect("the expansion should succeed");
     let mut paths: Vec<PathBuf> = expansion.items.iter().map(|i| i.path.clone()).collect();
@@ -2825,6 +2826,7 @@ fn reading_top_level_files_stops_at_cancellation() {
         &cancel,
         &mut unfinished,
         &resolver,
+        None,
     );
 
     assert!(matches!(res, Err(AppError::OperationCancelled)));
@@ -2928,6 +2930,7 @@ fn a_slow_expansion_reports_collecting_progress() {
             &cancel,
             &mut unfinished,
             resolver,
+            None,
         )
         .expect("the expansion should succeed");
         seen.into_inner()
@@ -3092,6 +3095,7 @@ fn descent_rows_carry_the_fs_of_the_item_they_came_from() {
         &cancel,
         &mut rows,
         &crate::infrastructure::item_metadata::MetadataResolver,
+        None,
     )
     .expect("the expansion should succeed");
     let (unfinished, fs) = rows.into_parts();

@@ -359,18 +359,31 @@ fn copy_narrowed(zip: &Path, out: &Path, filter: SubtreeFilter) -> Vec<Unfinishe
         zip.to_path_buf(),
         Arc::new(ZipArchiveProvider::with_code_page(932)),
     ));
+    run_narrowed_copy(&src_fs, "x", filter, out, Arc::new(LocalFileSystem::new()))
+}
+
+/// Runs a `CopyJob` of the folder `src` (named after its last segment) of `src_fs` into `dest` on
+/// `dest_fs` with the narrowing `filter`, and returns the rows of the transfer report.
+fn run_narrowed_copy(
+    src_fs: &Arc<dyn FileSystem>,
+    src: &str,
+    filter: SubtreeFilter,
+    dest: &Path,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Vec<UnfinishedItem> {
+    let name = src.rsplit('/').next().unwrap_or(src).to_string();
     let job = CopyJob {
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
         timestamp_tolerance: Default::default(),
         items: vec![
-            TransferSource::all_from(vec![PathBuf::from("x")], vec!["x".to_string()], &src_fs)
+            TransferSource::all_from(vec![PathBuf::from(src)], vec![name], src_fs)
                 .remove(0)
                 .with_subtree(Some(filter)),
         ],
-        dest: out.to_path_buf(),
-        dest_fs: Arc::new(LocalFileSystem::new()),
+        dest: dest.to_path_buf(),
+        dest_fs,
         hwnd: None,
         verify: false,
     };
@@ -434,6 +447,76 @@ fn narrowed_copy_does_not_create_folders_outside_the_destination() {
             failed_names(&rows),
             vec!["..".to_string()],
             "{label}: the `..` folder is listed"
+        );
+    }
+}
+
+/// A narrowed copy keeps the folder names the destination accepts (PR#3232 review P2): the rule of
+/// the expansion is the destination's, the same as an ordinary copy. A folder `reports:2026` copied
+/// to an SFTP-like path destination, and `2024/Q1` to an id-based one (Google Drive), are descended
+/// into and their matching files carried.
+#[test]
+fn narrowed_copy_keeps_folder_names_the_destination_accepts() {
+    for (folder, dest_dir, id_based) in [
+        ("reports:2026", "/srv/dest", false),
+        ("2024/Q1", "gdrive://PARENT", true),
+    ] {
+        let src = Arc::new(MockFileSystem::new(vec!["/src/x"]));
+        src.mark_as_dir(PathBuf::from("/src/x"));
+        src.mark_as_dir(PathBuf::from("/src/x/r"));
+        src.set_item_name(PathBuf::from("/src/x"), "x");
+        src.set_item_name(PathBuf::from("/src/x/r"), folder);
+        src.set_item_name(PathBuf::from("/src/x/r/a"), "a.txt");
+        src.set_read_data(PathBuf::from("/src/x/r/a"), b"data".to_vec());
+        src.set_directory_listing(
+            PathBuf::from("/src/x"),
+            vec![FileItem::new(
+                folder.to_string(),
+                PathBuf::from("/src/x/r"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )],
+        );
+        src.set_directory_listing(
+            PathBuf::from("/src/x/r"),
+            vec![FileItem::new(
+                "a.txt".to_string(),
+                PathBuf::from("/src/x/r/a"),
+                FileType::File,
+                4,
+                None,
+                0,
+            )],
+        );
+        let src_fs: Arc<dyn FileSystem> = src;
+        let dest = if id_based {
+            Arc::new(MockFileSystem::new(vec![]).with_flat_id_children(dest_dir, vec![]))
+        } else {
+            Arc::new(MockFileSystem::new(vec![dest_dir]))
+        };
+        let dest_fs: Arc<dyn FileSystem> = dest.clone();
+
+        let rows = run_narrowed_copy(
+            &src_fs,
+            "/src/x",
+            SubtreeFilter::Include("*.txt".to_string()),
+            Path::new(dest_dir),
+            dest_fs,
+        );
+
+        assert_eq!(
+            failed_names(&rows),
+            Vec::<String>::new(),
+            "{folder:?}: nothing is rejected"
+        );
+        assert!(
+            dest.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::CreateDir(_, name) if name == folder)),
+            "{folder:?}: the folder is created at the destination: {:?}",
+            dest.get_calls()
         );
     }
 }

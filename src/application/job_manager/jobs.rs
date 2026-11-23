@@ -752,6 +752,19 @@ pub(super) fn distinct_src_fs_count(groups: &[TransferGroup]) -> usize {
     seen.len()
 }
 
+/// The rule for the names a narrowed copy / move puts under `dest` (#3211): the source's folder
+/// names that the expansion turns into subfolders at the destination. The same rule as the one
+/// `copy_one_item` applies to every name it places, taken from the destination root.
+fn transfer_name_rule(
+    dest_fs: &dyn FileSystem,
+    dest: &std::path::Path,
+) -> crate::domain::fs_boundary_path::TransferNameRule {
+    let composes_paths = dest_fs
+        .as_writable()
+        .is_none_or(|w| !w.requires_create_before_write());
+    crate::domain::fs_boundary_path::TransferNameRule::for_destination(dest, composes_paths)
+}
+
 /// Creates the relative hierarchy `rel_dir` under the destination `base` and returns **the
 /// destination that was actually created** (#1645).
 ///
@@ -3447,6 +3460,7 @@ impl FileJob for CopyJob {
             ctx.cancellation_token,
             &mut unfinished,
             &crate::infrastructure::item_metadata::MetadataResolver,
+            Some(transfer_name_rule(self.dest_fs.as_ref(), &self.dest)),
         )?;
         // In a copy it is correct for the source to remain, so the source folders that were opened
         // (#2029) are not used and are discarded — only `MoveJob` calls the cleanup
@@ -4164,6 +4178,7 @@ impl FileJob for MoveJob {
             ctx.cancellation_token,
             &mut unfinished,
             &crate::infrastructure::item_metadata::MetadataResolver,
+            Some(transfer_name_rule(self.dest_fs.as_ref(), &self.dest)),
         )?;
         // `opened` (#2029) is kept to hand to the cleanup after the carrying is done
         // (`remove_emptied_sources`) — a cleanup for **move only**; copy does not call it.

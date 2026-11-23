@@ -185,17 +185,48 @@ pub fn check_transfer_child_name(
     dest_dir: &Path,
     composes_paths: bool,
 ) -> Result<(), crate::domain::error::AppError> {
-    let windows_dest = matches!(
-        dest_dir.components().next(),
-        Some(std::path::Component::Prefix(_))
-    );
-    check_child_name(name, composes_paths, windows_dest)
+    TransferNameRule::for_destination(dest_dir, composes_paths).check(name)
+}
+
+/// The rule of [`check_transfer_child_name`] fixed for one destination (#3211), for a step that
+/// decides names before it knows the folder each lands in — the expansion of a narrowed copy puts
+/// the source's folder names into `rel_dir`, which are created under the destination later.
+/// Everything under a destination shares its kind (Windows path or not) and its FS, so the rule
+/// taken from the destination root holds for every level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferNameRule {
+    reject_separators: bool,
+    reject_colon: bool,
+}
+
+impl TransferNameRule {
+    /// The rule for names placed under `dest_dir` on an FS that does (`composes_paths`) or does not
+    /// (an id-based FS) join names into paths.
+    pub fn for_destination(dest_dir: &Path, composes_paths: bool) -> Self {
+        Self {
+            reject_separators: composes_paths,
+            reject_colon: matches!(
+                dest_dir.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ),
+        }
+    }
+
+    /// The strictest rule, [`is_plain_child_name`] — for a local Windows destination.
+    pub const PLAIN: Self = Self {
+        reject_separators: true,
+        reject_colon: true,
+    };
+
+    pub fn check(&self, name: &str) -> Result<(), crate::domain::error::AppError> {
+        check_child_name(name, self.reject_separators, self.reject_colon)
+    }
 }
 
 /// [`is_plain_child_name`] with the reason (#3211). For an FS whose own paths are Windows paths
 /// (the local FS), which rejects every spelling that would not stay directly under the parent.
 pub fn check_plain_child_name(name: &str) -> Result<(), crate::domain::error::AppError> {
-    check_child_name(name, true, true)
+    TransferNameRule::PLAIN.check(name)
 }
 
 fn check_child_name(
