@@ -98,15 +98,19 @@ impl Pe {
         self.directory(bytes, 10)
     }
 
-    /// The file offset of the `Type` 20 (`EX_DLLCHARACTERISTICS`) debug entry's flags.
-    fn cet_flags(&self, bytes: &[u8]) -> usize {
+    /// The file offset of the `Type` 20 (`EX_DLLCHARACTERISTICS`) debug directory entry.
+    fn cet_entry(&self, bytes: &[u8]) -> usize {
         let debug = self.directory(bytes, 6);
         let size = u32_at(bytes, self.directory_entry(6) + 4) as usize;
         (debug..debug + size)
             .step_by(28)
             .find(|&entry| u32_at(bytes, entry + 12) == 20 && u32_at(bytes, entry + 16) >= 4)
-            .map(|entry| u32_at(bytes, entry + 24) as usize)
             .expect("the intact exe has no EX_DLLCHARACTERISTICS debug entry")
+    }
+
+    /// The file offset of that entry's flags.
+    fn cet_flags(&self, bytes: &[u8]) -> usize {
+        u32_at(bytes, self.cet_entry(bytes) + 24) as usize
     }
 
     /// The file offsets and names of the import and delay-import DLL names.
@@ -240,8 +244,30 @@ fn assert_refused(case: &str, key_phrase: &str, patch: impl FnOnce(&mut Vec<u8>)
         !success,
         "the gate accepted a broken exe ({case}):\n{output}"
     );
+    // PowerShell's error view colors the message with ANSI escapes, wraps it at the console width
+    // and prefixes each continuation line with `| `, so the phrase is looked for in the plain text
+    // with the lines joined back together.
+    let mut plain = String::with_capacity(output.len());
+    let mut chars = output.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC `[`, parameters, then one final byte in `@`..=`~`.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) && c != '[' {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    let joined = plain
+        .lines()
+        .map(|line| line.trim().trim_start_matches('|').trim())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        output.contains(key_phrase),
+        joined.contains(key_phrase),
         "the gate refused ({case}) but not with `{key_phrase}`:\n{output}"
     );
 }
@@ -316,6 +342,56 @@ fn the_gate_refuses_an_empty_cfg_function_table() {
         assert_ne!(u64_at(b, at), 0, "the intact exe has no CFG functions");
         put(b, at, &0u64.to_le_bytes());
     });
+}
+
+#[test]
+fn the_gate_refuses_guard_flags_without_a_function_table() {
+    assert_refused(
+        "guard-flags",
+        "without an instrumented CFG function table",
+        |b| {
+            let at = {
+                let pe = Pe::parse(b);
+                pe.load_config(b) + 0x90
+            };
+            let flags = u32_at(b, at);
+            assert_ne!(
+                flags & 0x400,
+                0,
+                "the intact exe has no function table flag"
+            );
+            put(b, at, &(flags & !0x400).to_le_bytes());
+        },
+    );
+}
+
+#[test]
+fn the_gate_refuses_an_executable_without_a_load_configuration() {
+    assert_refused(
+        "load-config-missing",
+        "no load configuration directory",
+        |b| {
+            let at = Pe::parse(b).directory_entry(10);
+            assert_ne!(u32_at(b, at), 0, "the intact exe has no load configuration");
+            put(b, at, &[0; 8]);
+        },
+    );
+}
+
+#[test]
+fn the_gate_refuses_an_executable_without_the_extended_characteristics_entry() {
+    assert_refused(
+        "cet-entry-missing",
+        "no EX_DLLCHARACTERISTICS debug entry",
+        |b| {
+            let at = {
+                let pe = Pe::parse(b);
+                pe.cet_entry(b) + 12
+            };
+            // IMAGE_DEBUG_TYPE_UNKNOWN: the entry stays, but is no longer the one with the flags.
+            put(b, at, &0u32.to_le_bytes());
+        },
+    );
 }
 
 #[test]
@@ -397,6 +473,31 @@ fn the_gate_refuses_a_manifest_that_is_not_as_invoker() {
     assert_refused("manifest-level", r#"is not level="asInvoker""#, |b| {
         let range = Pe::parse(b).manifest(b);
         replace_in(b, range, br#"level="asInvoker""#, br#"level="asInvokex""#);
+    });
+}
+
+#[test]
+fn the_gate_refuses_a_requested_execution_level_outside_requested_privileges() {
+    assert_refused(
+        "manifest-ancestors",
+        "not assembly/trustInfo/security/requestedPrivileges",
+        |b| {
+            let range = Pe::parse(b).manifest(b);
+            replace_in(b, range, b"requestedPrivileges", b"requestedPrivilegex");
+        },
+    );
+}
+
+#[test]
+fn the_gate_refuses_a_trust_info_in_another_namespace() {
+    assert_refused("manifest-namespace", "not asm.v3/asm.v2", |b| {
+        let range = Pe::parse(b).manifest(b);
+        replace_in(
+            b,
+            range,
+            b"urn:schemas-microsoft-com:asm.v3",
+            b"urn:schemas-microsoft-com:asm.v4",
+        );
     });
 }
 

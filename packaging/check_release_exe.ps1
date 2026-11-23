@@ -293,7 +293,7 @@ foreach ($raw in $ForbiddenPath) {
     foreach ($text in $exeText) {
         foreach ($spelling in @(($leak -replace '\\', '/'), $leak)) {
             if ($text.IndexOf($spelling, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                throw "the executable still contains a build-machine path ($leak): the path remap did not take effect - check RUSTC / build.rustc against the rustc on PATH"
+                throw "the executable still contains a build-machine path ($leak): for the CARGO_HOME, sysroot or rust-src path the remap did not take effect (check RUSTC / build.rustc against the rustc on PATH); any other path, such as one under %USERPROFILE%, is outside the remap and was embedded by the build itself (an absolute path from a build script, or a macro such as file!() or env!()), so find that string in the exe and remove it at its source"
             }
         }
     }
