@@ -219,8 +219,9 @@ Filed:
 - **#3214** — the git overlay (on by default) runs `git status` in every listed local folder, so a
   hostile `.git/config` (`core.fsmonitor`, clean filters) runs a command when the folder is
   opened; `git` is also resolved from the executable's folder. **Fixed:** `git` is resolved by
-  `resolve_program`, and every call overrides `core.fsmonitor`, `core.hooksPath` and the filter
-  drivers of the repository's own scopes, and keeps `status` out of submodules. What remains is
+  `resolve_program` (2.31 or newer only), and every call overrides `core.fsmonitor`,
+  `core.hooksPath`, `protocol.allow` and the filter drivers of the repository's own scopes, turns
+  off the lazy fetch of partial clones, and keeps `status` out of submodules. What remains is
   listed in the module documentation of `overlay/git_status.rs`.
 - **#3215** — `wt -d "<dir>"` does not escape `;`, which Windows Terminal uses to split
   subcommands (to be measured).

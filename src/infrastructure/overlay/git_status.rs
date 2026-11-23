@@ -38,18 +38,24 @@
 //!   scope other than `system` / `global` are listed first ([`repository_filter_overrides`]) and
 //!   overridden with an empty value, which makes git treat the driver as absent. The user's own
 //!   drivers (`git lfs install` writes them to `global`) stay in effect, so an LFS file does not
-//!   turn "modified".
+//!   turn "modified". A driver name that is not UTF-8 cannot be overridden (see
+//!   [`parse_filter_listing`]), so such a repository is not read at all.
 //! - **Submodules**: `status` descends into each submodule with a child `git status`, which reads
 //!   **that** repository's config — the filter listing above does not cover it.
-//!   `--ignore-submodules=dirty` keeps git out of the submodule; a submodule whose checked-out
-//!   commit moved is still reported.
+//!   `--ignore-submodules=dirty` keeps git out of the submodule. A submodule whose checked-out
+//!   commit moved is still reported; one whose only changes are uncommitted or untracked files
+//!   inside it no longer gets a badge.
+//! - **Lazy fetch**: in a partial clone, git fetches a missing object from the repository's remote,
+//!   which runs `remote.<name>.uploadpack` (a `file://` remote) or `core.sshCommand`.
+//!   `protocol.allow=never` refuses every transport and `GIT_NO_LAZY_FETCH=1` stops the attempt.
 //! - **Hooks**: `status` with `--no-optional-locks` writes no index and runs none, but
 //!   `core.hooksPath=NUL` is set anyway so that a future flag cannot bring one in.
 //!
 //! The overrides are passed through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` /
 //! `GIT_CONFIG_VALUE_<n>`, not `-c key=value`: a subsection may contain `=`, and `-c` splits at the
 //! first one, so a driver named `a=b` would turn the override into a different key. The variables
-//! are inherited by the child processes git starts.
+//! are inherited by the child processes git starts. git reads them from 2.31 on; an older git
+//! would ignore them silently, so it is not used ([`MIN_GIT_VERSION`]).
 //!
 //! `git` itself is resolved to an absolute path by
 //! [`resolve_program`](crate::infrastructure::process_launch::resolve_program) (System32, Windows,
@@ -57,9 +63,14 @@
 //! folder** first, so a `git.exe` placed next to a portable `nextfiler.exe` would run on every
 //! listing.
 //!
-//! Not covered: the `core.virtualFilesystem` hook of Microsoft's git fork (VFS for Git), and a
-//! `.git` file whose `gitdir:` names a UNC path, which makes git contact that server the way any
-//! other access to the path would.
+//! Not covered:
+//!
+//! - the `core.virtualFilesystem` hook of Microsoft's git fork (VFS for Git);
+//! - a `.git` file whose `gitdir:` names a UNC path, which makes git contact that server the way
+//!   any other access to the path would;
+//! - a config that changes between the filter listing and `status` (two processes, each reading
+//!   `.git/config` afresh): a share whose server answers the two reads differently can add a
+//!   driver the listing did not see.
 //!
 //! # Matching paths
 //!
@@ -185,7 +196,15 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// The config every call is run with, ahead of the per-call `extra` overrides (see the module
 /// documentation for what each one closes).
-const BASE_OVERRIDES: [(&str, &str); 2] = [("core.fsmonitor", "false"), ("core.hooksPath", "NUL")];
+const BASE_OVERRIDES: [(&str, &str); 3] = [
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", "NUL"),
+    ("protocol.allow", "never"),
+];
+
+/// The oldest git that reads `GIT_CONFIG_COUNT` (2.31). An older one ignores the overrides
+/// silently and would run everything they are meant to switch off, so it is not used at all.
+const MIN_GIT_VERSION: (u32, u32) = (2, 31);
 
 /// Runs `git` in `dir` with [`BASE_OVERRIDES`] and `extra` applied as command-scope config, and
 /// returns the output whatever the exit code. `None` only when git cannot be found or started.
@@ -208,19 +227,47 @@ fn run_git_with(dir: &Path, args: &[&str], extra: &[(String, String)]) -> Option
         count = n + 1;
     }
     cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    // A partial clone fetches a missing object on demand through the repository's remote, which
+    // runs `remote.<name>.uploadpack` (file) or `core.sshCommand` (ssh). `protocol.allow=never`
+    // refuses every transport; this variable (git 2.45+) stops the attempt itself.
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.arg("--no-optional-locks").arg("-C").arg(dir).args(args);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().ok()
 }
 
-/// The absolute path of `git.exe`, resolved once. `None` when git is not installed.
+/// The absolute path of `git.exe`, resolved once per run of the app. `None` when git is not
+/// installed or is older than [`MIN_GIT_VERSION`] (a git installed after startup is picked up on
+/// the next start).
 ///
 /// Never a bare `"git"`: `CreateProcessW` would look in the executable's own folder and the current
 /// directory first (#3214).
 fn git_program() -> Option<&'static OsStr> {
+    use std::os::windows::process::CommandExt;
+
     static GIT: OnceLock<Option<OsString>> = OnceLock::new();
-    GIT.get_or_init(|| crate::infrastructure::process_launch::resolve_program("git.exe"))
-        .as_deref()
+    GIT.get_or_init(|| {
+        let git = crate::infrastructure::process_launch::resolve_program("git.exe")?;
+        let output = Command::new(&git)
+            .arg("version")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let version = parse_git_version(&output.stdout)?;
+        (version >= MIN_GIT_VERSION).then_some(git)
+    })
+    .as_deref()
+}
+
+/// `(major, minor)` from the output of `git version` (`git version 2.56.0.windows.4`).
+fn parse_git_version(out: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(out).ok()?;
+    let mut numbers = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split('.')
+        .map(|part| part.parse::<u32>().ok());
+    Some((numbers.next()??, numbers.next()??))
 }
 
 /// The overrides that switch off every filter driver the **repository** defines.
@@ -244,7 +291,7 @@ fn repository_filter_overrides(dir: &Path) -> Option<Vec<(String, String)>> {
         &[],
     )?;
     match output.status.code() {
-        Some(0) => Some(parse_filter_listing(&output.stdout)),
+        Some(0) => parse_filter_listing(&output.stdout),
         // `--get-regexp` exits with 1 when no key matches.
         Some(1) => Some(Vec::new()),
         _ => None,
@@ -253,16 +300,22 @@ fn repository_filter_overrides(dir: &Path) -> Option<Vec<(String, String)>> {
 
 /// Turns the `--null --show-scope --name-only` listing (`<scope>\0<key>\0` per entry) into the
 /// overrides for the keys outside `system` / `global`.
-fn parse_filter_listing(out: &[u8]) -> Vec<(String, String)> {
+///
+/// `None` when one of those keys is not UTF-8. A subsection is any byte string, but Windows passes
+/// environment variables as UTF-16 and git for Windows turns them back into UTF-8, so the exact
+/// bytes of such a name cannot reach git and the override would miss the driver (a lossy
+/// conversion turns the name into a different one). The caller then reads nothing.
+fn parse_filter_listing(out: &[u8]) -> Option<Vec<(String, String)>> {
     let mut fields = out.split(|&b| b == 0);
     let mut overrides = Vec::new();
     while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
         if key.is_empty() || scope == b"system" || scope == b"global" {
             continue;
         }
-        overrides.push((String::from_utf8_lossy(key).into_owned(), String::new()));
+        let key = std::str::from_utf8(key).ok()?;
+        overrides.push((key.to_string(), String::new()));
     }
-    overrides
+    Some(overrides)
 }
 
 /// Turns the output of `git status --porcelain=v1 -z` into a sequence of `(path relative to the
@@ -726,6 +779,30 @@ mod tests {
         assert!(!process.exists(), "the repository's process filter was run");
     }
 
+    /// A driver whose name is not UTF-8 cannot be overridden (Windows passes environment variables
+    /// as UTF-16, so the exact bytes never reach git). Such a repository is not read at all.
+    #[test]
+    fn a_driver_name_that_is_not_utf8_is_not_run() {
+        let repo = tempfile::tempdir().expect("temporary directory");
+        let root = repo.path();
+        init_repo(root);
+        let marker = root.join("clean-ran");
+        let mut config = std::fs::read(root.join(".git").join("config")).expect("read config");
+        config.extend_from_slice(b"[filter \"\xff\"]\n\tclean = ");
+        config.extend_from_slice(format!("{}; cat\n", touch(&marker)).as_bytes());
+        std::fs::write(root.join(".git").join("config"), config).expect("write config");
+        let info = root.join(".git").join("info");
+        std::fs::create_dir_all(&info).expect("create info");
+        std::fs::write(info.join("attributes"), b"a.txt filter=\xff\n").expect("write attributes");
+        make_stat_dirty(&root.join("a.txt"));
+
+        let result =
+            GitStatusProvider::new().begin(&VirtualPath::from_physical(root.to_path_buf()));
+
+        assert!(!marker.exists(), "the non-UTF-8 clean filter was run");
+        assert!(result.is_err(), "the repository must not be read");
+    }
+
     /// `status` does not descend into a submodule, whose own config the filter listing of the
     /// superproject does not see (#3214).
     #[test]
@@ -791,12 +868,59 @@ mod tests {
         ]);
         assert_eq!(
             parse_filter_listing(&listing),
-            vec![
+            Some(vec![
                 ("filter.evil.clean".to_string(), String::new()),
                 ("filter.a=b.process".to_string(), String::new()),
                 ("filter.env.smudge".to_string(), String::new()),
-            ]
+            ])
         );
+        // A user's own driver may have any name: only the repository's must be overridable.
+        let mut global_non_utf8 = b"global\0filter.\xff.clean\0".to_vec();
+        global_non_utf8.extend_from_slice(b"local\0filter.ok.clean\0");
+        assert_eq!(
+            parse_filter_listing(&global_non_utf8),
+            Some(vec![("filter.ok.clean".to_string(), String::new())])
+        );
+        assert_eq!(parse_filter_listing(b"local\0filter.\xff.clean\0"), None);
+    }
+
+    #[test]
+    fn git_versions_are_read_and_old_ones_fall_below_the_minimum() {
+        assert_eq!(
+            parse_git_version(b"git version 2.56.0.windows.4\n"),
+            Some((2, 56))
+        );
+        assert_eq!(parse_git_version(b"git version 2.30.2\n"), Some((2, 30)));
+        assert!(parse_git_version(b"git version 2.30.2\n").unwrap() < MIN_GIT_VERSION);
+        assert!(parse_git_version(b"git version 2.31.0\n").unwrap() >= MIN_GIT_VERSION);
+        assert_eq!(parse_git_version(b"something else"), None);
+    }
+
+    /// A lazy fetch of a partial clone does not run the repository's `uploadpack` (#3214).
+    #[test]
+    fn a_partial_clone_does_not_fetch_through_the_repository_remote() {
+        let base = tempfile::tempdir().expect("temporary directory");
+        let src = base.path().join("src");
+        let dst = base.path().join("dst");
+        std::fs::create_dir(&src).expect("create");
+        init_repo(&src);
+        run_git(&src, &["config", "uploadpack.allowFilter", "true"]).expect("git config");
+        // The clone itself needs a transport, which `run_git` refuses: run it unguarded.
+        let url = format!("file://{}", src.to_string_lossy().replace('\\', "/"));
+        let status = Command::new(git_program().expect("git"))
+            .args(["clone", "-q", "--filter=blob:none", "--no-checkout", &url])
+            .arg(&dst)
+            .status()
+            .expect("git clone");
+        assert!(status.success(), "git clone failed");
+        let marker = base.path().join("uploadpack-ran");
+        let pack = format!("{}; git-upload-pack", touch(&marker));
+        run_git(&dst, &["config", "remote.origin.uploadpack", &pack]).expect("git config");
+
+        // The blob of `a.txt` is missing, so reading it is a lazy fetch.
+        let _ = run_git_with(&dst, &["cat-file", "-p", "HEAD:a.txt"], &[]);
+
+        assert!(!marker.exists(), "the repository's uploadpack was run");
     }
 
     /// `git` is an absolute path outside the executable's folder and the current directory, never
