@@ -750,7 +750,10 @@ mod tests {
     #[test]
     fn semicolons_in_the_directory_are_escaped_for_windows_terminal() {
         for (dir, expected) in [
-            (r"C:\work\x;notepad", r#""C:\wt\wt.exe" -d "C:\work\x\;notepad""#),
+            (
+                r"C:\work\x;notepad",
+                r#""C:\wt\wt.exe" -d "C:\work\x\;notepad""#,
+            ),
             (r"C:\work\b;", r#""C:\wt\wt.exe" -d "C:\work\b\;""#),
             (r"C:\work\a;;b", r#""C:\wt\wt.exe" -d "C:\work\a\;\;b""#),
             (r"C:\work\;b", r#""C:\wt\wt.exe" -d "C:\work\\;b""#),
