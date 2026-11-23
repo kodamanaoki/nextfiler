@@ -327,7 +327,9 @@ libraries by absolute path.
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
 it before restoring the source's modification time, because writing a named stream updates the
-file's `LastWriteTime`.
+file's `LastWriteTime`. When the source has no mark and an existing file is replaced, the replaced
+file's old mark is removed (a truncating overwrite leaves named streams alone). Extraction marks
+the name the body actually got (the normal namespace strips a trailing `.` / space).
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.

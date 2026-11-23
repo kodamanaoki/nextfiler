@@ -201,3 +201,24 @@ fn copy_succeeds_when_the_mark_cannot_be_written() {
     drop(holder);
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
 }
+
+/// An unmarked source overwriting a marked destination must not leave the old mark on the new
+/// content (truncation keeps named streams; PR#3237 review). Fails when: the old mark is not
+/// removed on overwrite.
+#[test]
+fn copy_overwriting_with_an_unmarked_source_removes_the_old_mark() {
+    let dest = TempDir::new().unwrap();
+    let target = dest.path().join("a.txt");
+    std::fs::write(&target, b"old").unwrap();
+    zone_identifier::write(&target, ZoneId::Internet).unwrap();
+    let src = source_with_file(r"C:\src\a.txt", b"new").with_fetched_copy_zone(None);
+
+    copy_to_local(
+        vec![PathBuf::from(r"C:\src\a.txt")],
+        Arc::new(src),
+        dest.path(),
+    );
+
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert_eq!(zone_identifier::read(&target), None);
+}

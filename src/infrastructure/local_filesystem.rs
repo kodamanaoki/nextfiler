@@ -295,7 +295,11 @@ impl FileSystem for LocalFileSystem {
         // the fetch for opening, but the streaming copy reads it (#3213): a local file copied out
         // of search results or a tag view goes through `copy_one_item`, and the default Internet
         // would put a false mark on it.
-        crate::infrastructure::zone_identifier::read(path)
+        //
+        // `read_as_origin`, not `read` (PR#3237 review): `read` folds every failure (a sharing
+        // violation, access denied) into `None`, so a mark that merely cannot be read right now
+        // would be dropped. `None` here means only "confirmed unmarked".
+        crate::infrastructure::zone_identifier::read_as_origin(path)
     }
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
