@@ -218,7 +218,7 @@ fn test_create_dir_forward_slashes() {
 
     // Create with a name containing slashes (expected to be rejected by validation).
     // Even after names became passable as they are, locally `/` is a real separator, so it is
-    // rejected (#1855).
+    // rejected (#1855) — by the name check, before the name is joined (#3211).
     let result = fs.create_dir(temp_path, "x/y/z", None);
 
     assert!(result.is_err());
@@ -226,13 +226,17 @@ fn test_create_dir_forward_slashes() {
         let msg = e.to_string();
         assert!(
             msg.contains(
-                &crate::domain::error::ErrorDetail::key("error-detail-folder-path-slash")
-                    .to_string()
+                &crate::domain::error::ErrorDetail::key_with(
+                    "error-detail-name-forbidden-chars",
+                    vec![("name", "x/y/z".to_string())]
+                )
+                .to_string()
             ),
-            "Error message should name the forward-slash key, but was: {}",
+            "Error message should name the forbidden-characters key, but was: {}",
             msg
         );
     }
+    assert!(!temp_path.join("x").exists());
 }
 
 #[test]
