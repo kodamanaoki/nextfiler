@@ -28,6 +28,10 @@ The zip contains the following.
 For those who already use NextFiler and only want to replace the executable, `nextfiler.exe` alone
 is also available on the same page.
 
+The Releases page shows a SHA-256 value for each file. To check a download, run
+`Get-FileHash .\<file> -Algorithm SHA256` in PowerShell and compare the result with that value.
+If they differ, do not use the file; download it again.
+
 ## Choosing where to put it
 
 Extract the contents of the zip as they are into a folder of its own (see below). **Choose a folder

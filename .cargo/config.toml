@@ -16,5 +16,33 @@
 # here are **ignored entirely instead of being added to**. Conversely, these take precedence over
 # `[build] rustflags`, so a `[build] rustflags` written in the per-user ~/.cargo/config.toml stops
 # taking effect.
+#
+# Control Flow Guard (#3204) is set here for the same reason: the shipped configuration is the one
+# CI runs. `-C control-flow-guard` instruments our crates and makes the linker emit the guard
+# table and `IMAGE_DLLCHARACTERISTICS_GUARD_CF`; the precompiled std is not instrumented (only
+# `-Z build-std` could change that), so indirect calls inside std stay unchecked. The C/C++ code
+# of the `-sys` crates gets `/guard:cf` from `[env]` below, which `cc` reads. Both are pinned by
+# tests/binary_hardening_test.rs: the image's guard table for ours, and the `[env]` values for
+# the C/C++ (a C object compiled without it still links into a `GUARD_CF` image).
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]
+
+# CET shadow stack compatibility (#3204). Marking the image `CET_COMPAT` makes Windows give the
+# process a hardware shadow stack on CPUs that have one, so a return address overwritten on the
+# stack ends the process instead of being followed. x86-64 only: CET does not exist on ARM64, and
+# its linker has no use for the flag. Cargo joins the rustflags of every matching `target` table,
+# so this adds to the flags above. Measured on the release build: the app starts and runs with
+# `UserShadowStack: ON`; DLLs loaded into the process that are not marked (shell extensions,
+# thumbnail providers) are tolerated in the default compatibility mode.
+[target.'cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))']
+rustflags = ["-C", "link-arg=/CETCOMPAT"]
+
+# `cc` adds these to every C/C++ compilation for x86-64 MSVC (#3204, see CFG above). The
+# target-specific names are used on purpose: `cc` joins `CFLAGS_<target>` with a plain `CFLAGS`
+# instead of choosing one, so a releaser's own `CFLAGS` adds to `/guard:cf` rather than dropping
+# it; and ARM64 is left alone, because `ring` compiles its C with GNU-style `clang` there, which
+# would read `/guard:cf` as an input file. Only a value of these same names already in the
+# environment replaces them; tests/binary_hardening_test.rs fails in that case.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/guard:cf"
+CXXFLAGS_x86_64_pc_windows_msvc = "/guard:cf"

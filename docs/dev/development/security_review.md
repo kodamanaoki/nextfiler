@@ -4,7 +4,8 @@ A manual, threat-driven review of the source before the repository is made publi
 #3205). NextFiler stores credentials, talks to many remote services, unpacks archives from
 untrusted sources and runs external programs, so the review is organised by **threat area**
 rather than by module. The dependencies and the vendored C code are covered separately in
-[Supply-Chain Audit](supply_chain.md).
+[Supply-Chain Audit](supply_chain.md). The mitigations of the release binary and the
+distributed files are covered in [Release Binary Hardening](release_hardening.md).
 
 Each area lists the entry points that were actually read, the verdict, the findings that were
 filed (one Issue per finding), what was looked at and accepted with its reason, and the hardening

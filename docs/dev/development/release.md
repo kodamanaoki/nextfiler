@@ -162,6 +162,15 @@ statically linking the MSVC C runtime into the exe. As a result, the distributed
   it stops at the packaging check. Also, `[target.…] rustflags` in `.cargo/config.toml` takes precedence over
   `[build] rustflags`, so a `[build] rustflags` written in a per-user config has no effect.
 
+### Mitigations (#3204)
+
+[.cargo/config.toml](../../../.cargo/config.toml) also turns on Control Flow Guard (`-C control-flow-guard`
+plus `/guard:cf` in `CFLAGS_x86_64_pc_windows_msvc` / `CXXFLAGS_x86_64_pc_windows_msvc` for the C/C++ code
+of the dependencies) and, on x86-64, CET shadow stack compatibility (`-C link-arg=/CETCOMPAT`). A plain
+`CFLAGS` / `CXXFLAGS` in the environment adds to these; a variable of the same target-specific name replaces
+them, and `tests/binary_hardening_test.rs` then fails. The measurements, what is accepted and how to
+re-measure are in [Release Binary Hardening](release_hardening.md).
+
 ### Contents of the distribution (#1513)
 
 The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the bundled items below are packed into it
@@ -208,6 +217,9 @@ pwsh packaging/package_release.ps1
 3. Confirm that `nextfiler-<tag>-x64.zip` and `nextfiler.exe` are shown in the **Assets** section
 4. Download and extract the zip, and confirm that `nextfiler.exe` starts and that copying the bundled
    `config.toml.example` to `config.toml` makes the settings get read
+5. Compare the **SHA-256 digest** that GitHub shows for each asset with the downloaded file:
+   `(Get-FileHash .\<file> -Algorithm SHA256).Hash` must equal the digest (compare without case)
+   (no separate checksum file is published; see [Checksums](release_hardening.md#4-checksums))
 
 `nextfiler.exe` is listed on its own so as not to break the practice in which users who already use the app
 replace only the executable ([Installation and launch](../../user/installation.md#replacing-with-a-newer-version)).
@@ -351,6 +363,8 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 [ ] release.yml in GitHub Actions completed normally
 [ ] The contents of the zip shown in the packaging step log contain no developer documents
 [ ] nextfiler-<tag>-x64.zip and nextfiler.exe are attached to GitHub Releases
+[ ] The release executable keeps its mitigations (release_hardening.md §7)
+[ ] The SHA-256 of each downloaded asset equals the digest shown on the Releases page
 [ ] Operation has been confirmed with the nextfiler.exe from the extracted zip
 [ ] Copying the bundled config.toml.example to config.toml makes the settings get read
 ```
