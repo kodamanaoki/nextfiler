@@ -16,7 +16,7 @@ that is already in place and must not be lost.
 | --- | --- | --- | --- |
 | 1 | Credentials | No exploitable issue; one defensive gap | #3225 |
 | 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues | #3222, #3223 |
-| 3 | OAuth flows | Issues in the loopback callback | #3218, #3219, #3220 |
+| 3 | OAuth flows | Issues in the loopback callback — the listener on one loopback family fixed by #3218 | #3218, #3219, #3220 |
 | 4 | Untrusted names | **Path traversal on copy-out (high; fixed in #3211)** | #3211, #3212 |
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
@@ -153,7 +153,8 @@ certificates are refused rather than accepted unchecked.
 ## 4. OAuth flows
 
 Entry points read: `src/infrastructure/auth/oauth_token_provider.rs` (`generate_code_verifier`,
-`generate_code_challenge`, `interpret_callback`, `serve_callback`, `classify_implicit_request`,
+`generate_code_challenge`, `interpret_callback`, `await_authorization_code`,
+`serve_code_connection`, `classify_implicit_request`,
 `serve_implicit_connection`, `await_implicit_token`, `login_pcloud`, `exchange_code_for_token`,
 `refresh_token_async`, `open_browser`, `login`); `src/infrastructure/auth/oauth_callback_page.rs`
 (`response_for`, `relay_response`, `escape_html`); the call chain from
@@ -164,13 +165,17 @@ Filed:
 - **#3218** — the redirect URI says `localhost` but the listener binds `127.0.0.1` only; another
   account can listen on `[::1]` on the same port and receive the pCloud token. The code flow also
   accepts a single connection and has no per-connection read timeout (only the overall 120 s).
+  Fixed by #3218: both addresses are bound (sign-in fails before the browser opens when either is
+  taken), and the code flow now has a per-connection read deadline and keeps accepting until the
+  authorization response.
 - **#3219** — the pCloud relay page navigates to `/cb?access_token=…`, which stays in the browser
   history.
 - **#3220** — the code flow sends no `state`; Box has no PKCE, so a login CSRF is possible.
 
 Hardening in place: the PKCE verifier is 32 bytes from the OS-seeded RNG with `S256`; the pCloud
-`state` is checked on every token-bearing response; listeners bind loopback only with a 120 s
-limit and a 4 KiB read; the callback pages put no server-provided detail into the HTML and escape
+`state` is checked on every token-bearing response; listeners bind loopback only (both
+`127.0.0.1` and `[::1]`) with a 120 s overall limit, a 5 s read deadline per connection and a
+4 KiB read; the callback pages put no server-provided detail into the HTML and escape
 catalogue text; token endpoints are fixed `https://` URLs; the authorization URL is opened with a
 fixed scheme and host.
 

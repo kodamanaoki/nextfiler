@@ -99,7 +99,7 @@ register their own app as with Box. So we use the **token (implicit) flow, which
    `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…`
    in the browser with the embedded public `client_id` (`PCLOUD_CLIENT_ID`, the official NextFiler app).
    The app registration allows "Allow implicit grant" and the Redirect URI `http://localhost:48486`.
-2. Listen on `127.0.0.1:48486` (the port is fixed as the next after Dropbox 48484 / Box 48485. pCloud also matches the redirect URI exactly).
+2. Listen on `127.0.0.1:48486` and `[::1]:48486` (both; if either is taken, the sign-in fails before the browser opens, #3218. The port is fixed as the next after Dropbox 48484 / Box 48485. pCloud also matches the redirect URI exactly).
 3. **The token comes back in the URL fragment (`#access_token=…`)**, so it never reaches the server. For the query-less
    `GET /` right after the redirect, it returns a **relay page**, and the page's script moves the fragment into the query of `/cb?…` and has it read again.
 4. `/cb` (or `/` with a query) decides the authorization response. Connections that are not authorization responses, such as `/favicon.ico`, are
