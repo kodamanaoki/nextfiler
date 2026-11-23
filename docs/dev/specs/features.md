@@ -952,7 +952,8 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   to take out, and import it on another machine or at recovery. Credentials are tied to this machine
   by DPAPI, so they are not included. Before replacing, the import leaves 1 generation as `.preimport`,
   and everything except key bindings is reflected without a restart. The confirmation lists the
-  programs and network locations the archive would add (#3217).
+  programs and network locations the archive would add (#3217), and the cloud sign-in apps it would
+  change (#3246).
   Detailed specification: [Configuration 3.4](operations/configuration.md#34-exporting-and-importing-settings)
 
 ---

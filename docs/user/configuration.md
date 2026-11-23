@@ -2312,6 +2312,10 @@ included, and importing does not change it. Turn it on again in the Settings dia
   that your current settings do not have (open-with rules, viewer / editor / diff tool, user commands,
   the Migemo dictionary, `\\server\share` folders at startup), the confirmation lists them and the
   default button becomes "No". Import such an archive only if you trust where it came from.
+- If the archive changes **the app that cloud sign-in goes to** (`client_id` / `tenant_id`), the
+  confirmation lists it too and the default button becomes "No". Signing in afterwards gives that app
+  access to your storage. A Google Drive or Box app in that list signs that service out as soon as
+  the import finishes; the other services switch at the next start.
 - Color schemes, fonts, language, bookmarks, tags, key bindings and the like **take effect
   immediately** without a restart.
 - For the window position and the tabs that were open, the current state of the screen takes priority

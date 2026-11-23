@@ -4080,6 +4080,17 @@ changed):
   A location longer than 4096 characters or nesting more than 16 `search` levels is listed as it
   is, without being parsed (parsing recurses per nested search base).
 
+The confirmation also lists **the cloud sign-in app identifiers that change** (#3246), because the
+app the browser sign-in goes to gains access to the user's storage once they sign in: `[sharepoint]`
+`client_id` / `tenant_id`, `[onedrive]` `client_id`, and the `client_id` of `[google_drive]`,
+`[dropbox]` and `[box]`. `[onedrive]` `tenant_id` is not listed (it is not used) and neither is any
+`client_secret` (the DPAPI copy wins, and it is a secret). The values are resolved with the same
+rules the sign-in uses and compared with the current ones; a value equal to the current one or to
+the embedded default (unset, for the bring-your-own services) is not listed. When this list is not
+empty the default button is **No**. Google Drive and Box sign out right after the import when
+they are listed (their `client_id` changed); the other services switch to the new app at the next
+start. The selection is `domain/config/sign_in_apps.rs`.
+
 When the list is not empty the default button is **No**. The list shows at most 20 rows (the rest as
 one "…and N more" row); in each row the command or path comes first (up to 200 characters) and the
 pattern or name follows, cut to 40 characters, so that a long pattern cannot push the command out of

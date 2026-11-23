@@ -71,7 +71,7 @@ fn resolved(config: &AppConfig) -> Vec<(&'static str, &'static str, Option<Strin
 }
 
 /// The identifiers of `config` that are not the embedded default, in a fixed order.
-pub fn sign_in_values(config: &AppConfig) -> Vec<SignInAppValue> {
+fn sign_in_values(config: &AppConfig) -> Vec<SignInAppValue> {
     resolved(config)
         .into_iter()
         .filter_map(|(service, field, value)| {
@@ -154,6 +154,25 @@ mod tests {
                 (GOOGLE_DRIVE, "client_id", "gd-c"),
                 (DROPBOX, "client_id", "db-c"),
                 (BOX, "client_id", "bx-c"),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_from_one_custom_value_to_another_is_reported() {
+        let current = with_ids(["a"; 6]);
+        let imported = with_ids(["b"; 6]);
+        let got = changed_by(&imported, &current);
+        let got: Vec<_> = got.iter().map(triple).collect();
+        assert_eq!(
+            got,
+            vec![
+                (MICROSOFT_BUSINESS, "client_id", "b"),
+                (MICROSOFT_BUSINESS, "tenant_id", "b"),
+                (ONEDRIVE, "client_id", "b"),
+                (GOOGLE_DRIVE, "client_id", "b"),
+                (DROPBOX, "client_id", "b"),
+                (BOX, "client_id", "b"),
             ]
         );
     }
