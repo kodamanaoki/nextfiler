@@ -41,7 +41,9 @@
 //! The working directory is passed with the `-d` argument only to `wt.exe`, because `wt.exe` is not
 //! the terminal itself but a **launcher**, and it does not inherit `lpCurrentDirectory` and opens
 //! at the default profile's starting directory. `pwsh` / `powershell` use `lpCurrentDirectory` as
-//! the working directory as is.
+//! the working directory as is. That argument has its `;` escaped ([`escape_wt_delimiters`],
+//! #3215): `wt.exe` splits at `;` even inside quotes, so a folder name could otherwise run a
+//! command.
 //!
 //! # Opening as administrator (#1360)
 //!
@@ -73,7 +75,7 @@ use crate::infrastructure::process_launch::{
     push_quoted, resolve_program, spawn_detached, to_wide,
 };
 use crate::infrastructure::registry::RegKey;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND,
@@ -206,10 +208,44 @@ fn command_line_for(program: &OsStr, candidate: &TerminalCandidate, dir: &Path) 
     push_quoted(&mut command_line, program);
     if candidate.dir_as_arg {
         command_line.extend(" -d ".encode_utf16());
-        push_quoted(&mut command_line, dir.as_os_str());
+        push_quoted(&mut command_line, &escape_wt_delimiters(dir.as_os_str()));
     }
     command_line.push(0);
     command_line
+}
+
+/// Escapes every `;` in a value passed to `wt.exe` as `\;` (#3215).
+///
+/// `wt.exe` splits its own arguments into subcommands at `;` **even inside a quoted argument** —
+/// the quotes are gone by the time it looks (`CommandLineToArgvW` has removed them). Measured on
+/// Windows Terminal 1.25 (2026-11-23): `wt.exe -d "C:\tmp\x;notepad"` opened a second tab whose
+/// command line was `notepad`, and Notepad started. A folder name from an archive or a share
+/// could therefore run a command of its author's choice.
+///
+/// `\;` is the escape `wt.exe` documents, and it turns `\;` back into `;` and nothing else. Every
+/// `;` gets one, whatever precedes it, which the same measurement confirmed:
+///
+/// - `y;z` / `b;` / `a;;b` each opened one tab in that folder (a trailing `\;` before the closing
+///   quote is not a `\"`, so the quoting rules of [`push_quoted`] are unaffected);
+/// - a folder named `;b` directly under a separator is sent as `…\\;b`, which `wt.exe` reads as
+///   `…\;b`. Sending it unescaped (`…\;b`) **lost the separator** and the tab did not open there.
+///
+/// Built in UTF-16 so that a name that is not valid UTF-16 survives (the reason is in
+/// [`process_launch`](crate::infrastructure::process_launch)). Only `wt.exe` reads `;` this way,
+/// so only its `-d` value goes through here.
+fn escape_wt_delimiters(value: &OsStr) -> OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SEMICOLON: u16 = b';' as u16;
+    let mut escaped: Vec<u16> = Vec::new();
+    for unit in value.encode_wide() {
+        if unit == SEMICOLON {
+            escaped.push(BACKSLASH);
+        }
+        escaped.push(unit);
+    }
+    OsString::from_wide(&escaped)
 }
 
 /// Opens a terminal with `dir` as the working directory.
@@ -457,7 +493,7 @@ pub fn open_admin_terminal_at(dir: &Path) -> Result<TerminalLaunch, AppError> {
 /// be doubled.
 fn elevated_parameters(dir: &Path) -> Vec<u16> {
     let mut parameters: Vec<u16> = "-d ".encode_utf16().collect();
-    push_quoted(&mut parameters, dir.as_os_str());
+    push_quoted(&mut parameters, &escape_wt_delimiters(dir.as_os_str()));
     parameters.push(0);
     parameters
 }
@@ -705,7 +741,36 @@ mod tests {
         );
     }
 
+    /// Every `;` in the folder reaches `wt.exe` as `\;` (#3215). Unescaped, `wt.exe` splits at it
+    /// even inside the quotes and runs the rest as a new tab's command line (measured: a folder
+    /// named `x;notepad` started Notepad).
+    ///
+    /// The last case is a folder whose name starts with `;`: its separator stays `\` and the `;`
+    /// gets its own `\`, because sending `…\;b` as is makes `wt.exe` drop the separator.
+    #[test]
+    fn semicolons_in_the_directory_are_escaped_for_windows_terminal() {
+        for (dir, expected) in [
+            (r"C:\work\x;notepad", r#""C:\wt\wt.exe" -d "C:\work\x\;notepad""#),
+            (r"C:\work\b;", r#""C:\wt\wt.exe" -d "C:\work\b\;""#),
+            (r"C:\work\a;;b", r#""C:\wt\wt.exe" -d "C:\work\a\;\;b""#),
+            (r"C:\work\;b", r#""C:\wt\wt.exe" -d "C:\work\\;b""#),
+        ] {
+            let command_line =
+                command_line_for(OsStr::new(r"C:\wt\wt.exe"), &CANDIDATES[0], Path::new(dir));
+            assert_eq!(text(&command_line), expected, "{dir}");
+        }
+    }
+
     // ===== Opening as administrator (#1360) =====
+
+    /// The elevated route escapes `;` too (#3215). It normally does not reach `wt.exe` (the
+    /// WindowsApps alias is not trusted for elevation), but an installation in an admin-only folder
+    /// would otherwise run the injected command **elevated**.
+    #[test]
+    fn elevated_parameters_escape_semicolons() {
+        let parameters = elevated_parameters(Path::new(r"C:\work\x;notepad"));
+        assert_eq!(text(&parameters), r#"-d "C:\work\x\;notepad""#);
+    }
 
     /// The arguments passed to `wt.exe` on the elevated route **do not carry the executable name**
     /// (`lpFile` holds it). Passing the normal version's [`command_line_for`] as is would give
