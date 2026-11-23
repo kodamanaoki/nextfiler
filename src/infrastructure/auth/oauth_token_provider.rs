@@ -6,13 +6,23 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 
-/// The listener of the pCloud token flow (#2534). It must match the Redirect URI
+/// The listener port of the pCloud token flow (#2534). It must match the Redirect URI
 /// `http://localhost:48486` of the app registration exactly.
 const PCLOUD_CALLBACK_PORT: u16 = 48486;
-const PCLOUD_CALLBACK_ADDR: &str = "127.0.0.1:48486";
-/// The upper limit for waiting on the read of one connection at the token flow's entry
-/// ([`OAuthTokenProvider::serve_implicit_connection`]).
-const IMPLICIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The fixed listener ports of Dropbox and Box: both match the redirect URI exactly, port included.
+const DROPBOX_CALLBACK_PORT: u16 = 48484;
+const BOX_CALLBACK_PORT: u16 = 48485;
+/// The upper limit for waiting on the read of one callback connection, in both flows. The
+/// connections are handled one at a time, so a connection that sends nothing (a browser's
+/// preconnect, or another account connecting to the port, #3218) would otherwise hold the
+/// authorization response behind it until the overall deadline.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The overall deadline of one sign-in, from opening the browser to the authorization response.
+const CALLBACK_DEADLINE: Duration = Duration::from_secs(120);
+/// How many ephemeral ports are tried when the IPv6 loopback side of one is already taken.
+const EPHEMERAL_BIND_ATTEMPTS: usize = 8;
+/// `WSAEAFNOSUPPORT`: the IPv6 stack is not there at all.
+const WSAEAFNOSUPPORT: i32 = 10047;
 /// The upper limit of one request to an authorization or user-info endpoint (#3142). The token
 /// refreshes are serialized per service (`AuthService`'s refresh gate) and the on-demand one runs
 /// on the file operations' path, so a request with no answer (a half-open connection after resume
@@ -47,6 +57,87 @@ fn is_loopback_url(url: &str) -> bool {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
+    }
+}
+
+/// The listener of an OAuth callback: **both loopback addresses on one port** (#3218).
+///
+/// The redirect URI says `http://localhost:<port>`, and a browser may resolve `localhost` to `::1`
+/// before `127.0.0.1` (`getaddrinfo` does on Windows). A listener on `127.0.0.1` alone leaves
+/// `[::1]:<port>` free for another account on the machine, and the authorization response — for
+/// pCloud the access token itself — goes to whoever holds it. So both addresses are bound, and if
+/// either is taken the sign-in fails here, before the browser is opened.
+///
+/// A wildcard listener (`[::]` / `0.0.0.0`) on the same port does not take the callback: Windows
+/// hands a connection to the most specific binding, whichever was bound first (measured).
+struct CallbackListener {
+    v4: tokio::net::TcpListener,
+    /// `None` only when the machine has no IPv6 stack, where nobody can listen on `::1` either.
+    v6: Option<tokio::net::TcpListener>,
+    port: u16,
+}
+
+impl CallbackListener {
+    /// Binds `127.0.0.1:port` and `[::1]:port`. `port == 0` picks an ephemeral port, and one
+    /// whose IPv6 side is already taken is given up for another.
+    async fn bind(port: u16) -> Result<Self, AppError> {
+        let attempts = if port == 0 {
+            EPHEMERAL_BIND_ATTEMPTS
+        } else {
+            1
+        };
+        let mut last_error = None;
+        for _ in 0..attempts {
+            let v4_addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+            let v4 = tokio::net::TcpListener::bind(v4_addr)
+                .await
+                .map_err(|e| Self::bind_error(v4_addr, &e))?;
+            let port = v4
+                .local_addr()
+                .map_err(|e| Self::bind_error(v4_addr, &e))?
+                .port();
+            let v6_addr = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+            match tokio::net::TcpListener::bind(v6_addr).await {
+                Ok(v6) => {
+                    return Ok(Self {
+                        v4,
+                        v6: Some(v6),
+                        port,
+                    });
+                }
+                Err(e) if Self::ipv6_is_unavailable(&e) => return Ok(Self { v4, v6: None, port }),
+                Err(e) => last_error = Some(Self::bind_error(v6_addr, &e)),
+            }
+        }
+        Err(last_error.expect("at least one bind attempt is made"))
+    }
+
+    /// Whether binding `::1` failed because the machine has no IPv6 loopback at all, rather than
+    /// because someone holds the port.
+    fn ipv6_is_unavailable(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::AddrNotAvailable
+            || error.raw_os_error() == Some(WSAEAFNOSUPPORT)
+    }
+
+    fn bind_error(addr: std::net::SocketAddr, error: &std::io::Error) -> AppError {
+        AppError::AuthenticationError(format!("{addr}: {error}").into())
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The next connection on either address. `TcpListener::accept` is cancel-safe, so the
+    /// losing side of the `select!` loses no connection.
+    async fn accept(&self) -> std::io::Result<tokio::net::TcpStream> {
+        let (stream, _) = match &self.v6 {
+            Some(v6) => tokio::select! {
+                accepted = self.v4.accept() => accepted?,
+                accepted = v6.accept() => accepted?,
+            },
+            None => self.v4.accept().await?,
+        };
+        Ok(stream)
     }
 }
 
@@ -154,27 +245,67 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// Handles one connection of the callback. It returns the result **only after returning the
-    /// page to the browser**.
+    /// Whether one request of the authorization code flow is the authorization response: the
+    /// redirect target `/` carrying `code` or `error` (#3218). Anything else — `/favicon.ico`, a
+    /// bare `/`, a request from someone else probing the port — must not settle the sign-in.
+    fn is_authorization_response(request: &str) -> bool {
+        let first_line = request.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+        let Ok(url) = url::Url::parse(&format!("http://localhost{}", path)) else {
+            return false;
+        };
+        url.path() == "/" && url.query_pairs().any(|(k, _)| k == "code" || k == "error")
+    }
+
+    /// Handles one connection of the authorization code flow. Returns `Some` only for the
+    /// authorization response, and **only after returning its page to the browser**.
     ///
-    /// This function has **not a single `?` before the write**. Even a read failure is folded into
-    /// [`CallbackOutcome::Failed`] before going to write (if the peer is broken, the write simply
-    /// fails too, and no harm is done). The regression of #1659 was exactly the "bail out before
-    /// writing" shape, so do not add an early `return` here — the socket-level tests in `tests`
-    /// fail on it.
-    async fn serve_callback(stream: &mut tokio::net::TcpStream) -> Result<String, AppError> {
+    /// Once an authorization response is read there is **not a single `?` before the write**: the
+    /// regression of #1659 was exactly the "bail out before writing" shape, so do not add an early
+    /// `return` after the classification — the socket-level tests in `tests` fail on it. A
+    /// connection that sends nothing within `read_timeout`, fails to read, or is not an
+    /// authorization response (answered with 404) leaves the outcome open (#3218).
+    async fn serve_code_connection(
+        stream: &mut tokio::net::TcpStream,
+        read_timeout: Duration,
+    ) -> Option<Result<String, AppError>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut buf = vec![0u8; 4096];
-        let outcome = match stream.read(&mut buf).await {
-            Ok(n) => Self::interpret_callback(&String::from_utf8_lossy(&buf[..n])),
-            Err(e) => CallbackOutcome::Failed(e.to_string()),
+        let request = match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
+            Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            // No request arrived, so there is nobody to answer.
+            Ok(Err(_)) | Err(_) => return None,
         };
-        let _ = stream
-            .write_all(oauth_callback_page::response_for(&outcome).as_bytes())
-            .await;
+        let (response, result) = if Self::is_authorization_response(&request) {
+            let outcome = Self::interpret_callback(&request);
+            (
+                oauth_callback_page::response_for(&outcome),
+                Some(Self::outcome_into_result(outcome)),
+            )
+        } else {
+            (oauth_callback_page::not_found_response(), None)
+        };
+        let _ = stream.write_all(response.as_bytes()).await;
         let _ = stream.flush().await;
-        Self::outcome_into_result(outcome)
+        result
+    }
+
+    /// Keeps accepting connections until the authorization response of the code flow arrives, and
+    /// returns the authorization code (#3218). The deadline is applied from outside by the caller.
+    async fn await_authorization_code(
+        listener: &CallbackListener,
+        read_timeout: Duration,
+    ) -> Result<String, AppError> {
+        loop {
+            let mut stream = listener
+                .accept()
+                .await
+                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+            if let Some(result) = Self::serve_code_connection(&mut stream, read_timeout).await {
+                return result;
+            }
+        }
     }
 
     /// Classifies one connection that arrived in the token (implicit) flow (pCloud, #2534).
@@ -229,26 +360,25 @@ impl OAuthTokenProvider {
     /// Handles one connection of the token flow. Returns `Some` only for a connection whose outcome
     /// is decided.
     ///
-    /// Like [`serve_callback`](Self::serve_callback), it leaves **only after writing a response to
-    /// the browser, whatever the classification** (there is no `?` before the write).
+    /// Like [`serve_code_connection`](Self::serve_code_connection), once a request is read it
+    /// leaves **only after writing a response to the browser, whatever the classification** (there
+    /// is no `?` before the write).
     async fn serve_implicit_connection(
         stream: &mut tokio::net::TcpStream,
         expected_state: &str,
+        read_timeout: Duration,
     ) -> Option<Result<String, AppError>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut buf = vec![0u8; 4096];
-        // Put a read deadline on each connection. A browser may keep an empty socket open with a
-        // preconnect, and in this entry, which handles connections one at a time in order, stalling
-        // on that read would make the `/cb` behind it wait until the overall deadline. A deadline
-        // expiry is treated as "not an authorization response" and moves on to the next connection.
-        let request = match tokio::time::timeout(IMPLICIT_READ_TIMEOUT, stream.read(&mut buf)).await
-        {
+        // Put a read deadline on each connection ([`CALLBACK_READ_TIMEOUT`]). A deadline expiry or
+        // a broken connection carries no request, so it moves on to the next connection: a
+        // connection reset by someone else must not end the sign-in either (#3218).
+        let request = match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
             Ok(Ok(n)) => {
                 Self::classify_implicit_request(&String::from_utf8_lossy(&buf[..n]), expected_state)
             }
-            Ok(Err(e)) => ImplicitRequest::Done(CallbackOutcome::Failed(e.to_string())),
-            Err(_) => return None,
+            Ok(Err(_)) | Err(_) => return None,
         };
         let (response, result) = match request {
             ImplicitRequest::Relay => (oauth_callback_page::relay_response(), None),
@@ -266,19 +396,21 @@ impl OAuthTokenProvider {
     /// Keeps accepting connections until the authorization response arrives, and returns the token
     /// (pCloud, #2534).
     ///
-    /// The authorization code flow ends with one connection, but the token flow needs two — "the
-    /// redirect (`/`) → the reload of the relay page (`/cb`)" — and in between the browser may also
-    /// come to fetch `/favicon.ico`. The deadline is applied from outside by the caller.
+    /// The token flow needs two connections — "the redirect (`/`) → the reload of the relay page
+    /// (`/cb`)" — and in between the browser may also come to fetch `/favicon.ico`. The deadline
+    /// is applied from outside by the caller.
     async fn await_implicit_token(
-        listener: &tokio::net::TcpListener,
+        listener: &CallbackListener,
         expected_state: &str,
+        read_timeout: Duration,
     ) -> Result<String, AppError> {
         loop {
-            let (mut stream, _) = listener
+            let mut stream = listener
                 .accept()
                 .await
                 .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-            if let Some(result) = Self::serve_implicit_connection(&mut stream, expected_state).await
+            if let Some(result) =
+                Self::serve_implicit_connection(&mut stream, expected_state, read_timeout).await
             {
                 return result;
             }
@@ -297,9 +429,9 @@ impl OAuthTokenProvider {
     /// both hosts to decide the region
     /// ([`PCLOUD_API_HOSTS`](crate::domain::auth::PCLOUD_API_HOSTS)).
     async fn login_pcloud(config: &AuthConfig) -> Result<AuthToken, AppError> {
-        let listener = tokio::net::TcpListener::bind(PCLOUD_CALLBACK_ADDR)
-            .await
-            .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
+        // Bound before the browser is opened: a port taken on either loopback address ends the
+        // sign-in here (#3218).
+        let listener = CallbackListener::bind(PCLOUD_CALLBACK_PORT).await?;
         let redirect_uri = format!("http://localhost:{}", PCLOUD_CALLBACK_PORT);
         let state = Self::generate_code_verifier();
         let auth_url = format!(
@@ -312,8 +444,8 @@ impl OAuthTokenProvider {
         Self::open_browser(&auth_url)?;
 
         let access_token = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            Self::await_implicit_token(&listener, &state),
+            CALLBACK_DEADLINE,
+            Self::await_implicit_token(&listener, &state, CALLBACK_READ_TIMEOUT),
         )
         .await
         .map_err(|_| {
@@ -906,23 +1038,18 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let verifier = Self::generate_code_verifier();
             let challenge = Self::generate_code_challenge(&verifier);
 
-            // 1. Start the local server (started first to obtain the port).
+            // 1. Start the local server (started first to obtain the port), on both loopback
+            // addresses (#3218).
             // Dropbox / Box match the redirect_uri exactly, port included (there is no special
             // case allowing any port on localhost), so a fixed port is used. The user must register
             // the same redirect URI (http://localhost:<port>) in the Developer Console.
-            let bind_addr = match config.service_type {
-                ServiceType::Dropbox => "127.0.0.1:48484",
-                ServiceType::Box => "127.0.0.1:48485",
-                _ => "127.0.0.1:0",
+            let port = match config.service_type {
+                ServiceType::Dropbox => DROPBOX_CALLBACK_PORT,
+                ServiceType::Box => BOX_CALLBACK_PORT,
+                _ => 0,
             };
-            let listener = tokio::net::TcpListener::bind(bind_addr)
-                .await
-                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?
-                .port();
-            let redirect_uri = format!("http://localhost:{}", port);
+            let listener = CallbackListener::bind(port).await?;
+            let redirect_uri = format!("http://localhost:{}", listener.port());
 
             // 2. Build the authentication URL and open the browser.
             let extra_params = match config.service_type {
@@ -948,22 +1075,17 @@ impl AuthTokenProvider for OAuthTokenProvider {
             );
             Self::open_browser(&auth_url)?;
 
-            // 3. Wait for the callback (120-second timeout).
-            let accept = async {
-                let (mut stream, _) = listener
-                    .accept()
-                    .await
-                    .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-                // Once connected, a page is always returned, whether success, decline or failure
-                // (#1659).
-                Self::serve_callback(&mut stream).await
-            };
-
-            let code = tokio::time::timeout(std::time::Duration::from_secs(120), accept)
-                .await
-                .map_err(|_| {
-                    AppError::AuthenticationError(ErrorDetail::key("error-detail-auth-timeout"))
-                })??;
+            // 3. Wait for the authorization response (120-second timeout). Its connection always
+            // gets a page, whether success, decline or failure (#1659); connections that are not
+            // the authorization response do not settle the sign-in (#3218).
+            let code = tokio::time::timeout(
+                CALLBACK_DEADLINE,
+                Self::await_authorization_code(&listener, CALLBACK_READ_TIMEOUT),
+            )
+            .await
+            .map_err(|_| {
+                AppError::AuthenticationError(ErrorDetail::key("error-detail-auth-timeout"))
+            })??;
 
             // 4. Token exchange.
             Self::exchange_code_for_token(config, &code, &verifier, &redirect_uri).await
@@ -1831,7 +1953,7 @@ mod tests {
     /// a pure function cannot catch this shape** — that a page exists and that it is written to the
     /// socket are separate matters, so a reading side is actually put in place to check.
     ///
-    /// Adding an early `return` before the write in `serve_callback` turns this red.
+    /// Adding an early `return` before the write in `serve_code_connection` turns this red.
     #[tokio::test]
     async fn every_outcome_reaches_the_browser_over_the_socket() {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
@@ -1871,7 +1993,10 @@ mod tests {
                 .await
                 .expect("the callback connection should arrive")
                 .expect("accept should succeed");
-            let result = OAuthTokenProvider::serve_callback(&mut stream).await;
+            let result =
+                OAuthTokenProvider::serve_code_connection(&mut stream, ASYNC_RESULT_TIMEOUT)
+                    .await
+                    .expect("an authorization response settles the sign-in");
             // Close this side first so that the peer can read EOF.
             drop(stream);
 
@@ -2006,10 +2131,10 @@ mod tests {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = CallbackListener::bind(0)
             .await
             .expect("should be able to bind to loopback");
-        let addr = listener.local_addr().expect("should get the address");
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, listener.port()));
 
         let browser = tokio::spawn(async move {
             let mut responses = Vec::new();
@@ -2033,7 +2158,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             ASYNC_RESULT_TIMEOUT,
-            OAuthTokenProvider::await_implicit_token(&listener, "S"),
+            OAuthTokenProvider::await_implicit_token(&listener, "S", ASYNC_RESULT_TIMEOUT),
         )
         .await
         .expect("it should settle on the 3rd connection");
@@ -2058,6 +2183,228 @@ mod tests {
             "{:?}",
             responses[2]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Both loopback addresses and the per-connection read deadline (#3218)
+    // -----------------------------------------------------------------------
+
+    /// Holds a listener on `[::1]` (an ephemeral port), or returns `None` on a machine without an
+    /// IPv6 loopback, where nobody can take the callback there either.
+    fn hold_ipv6_loopback() -> Option<std::net::TcpListener> {
+        match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                eprintln!("skipped: no IPv6 loopback on this machine ({e})");
+                None
+            }
+        }
+    }
+
+    /// The role of the browser: sends `request` to `addr` and reads the answer to the end.
+    async fn exchange(addr: std::net::SocketAddr, request: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("should be able to connect");
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("should be able to send the request");
+        let mut received = String::new();
+        client
+            .read_to_string(&mut received)
+            .await
+            .expect("should be able to read the response");
+        received
+    }
+
+    fn loopback_v4(port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
+    }
+
+    fn loopback_v6(port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+    }
+
+    /// A port already held on `[::1]` (another account waiting for the callback there) makes the
+    /// bind fail — before the browser would be opened — instead of leaving that address to it.
+    ///
+    /// A listener on `127.0.0.1` alone (the shape at filing) binds fine next to it, and this turns
+    /// red.
+    #[tokio::test]
+    async fn a_listener_on_the_ipv6_loopback_fails_the_bind() {
+        let Some(squatter) = hold_ipv6_loopback() else {
+            return;
+        };
+        let port = squatter
+            .local_addr()
+            .expect("should get the address")
+            .port();
+
+        match CallbackListener::bind(port).await {
+            Err(AppError::AuthenticationError(detail)) => assert!(
+                detail.to_string().contains(&format!("[::1]:{port}")),
+                "the error should name the taken address: {detail}"
+            ),
+            Err(other) => panic!("the bind failed with an unexpected error: {other:?}"),
+            Ok(_) => panic!("the bind succeeded next to a listener on [::1]:{port}"),
+        }
+    }
+
+    /// The same in the other order: a port held on `127.0.0.1` fails the bind too.
+    #[tokio::test]
+    async fn a_listener_on_the_ipv4_loopback_fails_the_bind() {
+        let squatter = std::net::TcpListener::bind(loopback_v4(0)).expect("bind 127.0.0.1");
+        let port = squatter
+            .local_addr()
+            .expect("should get the address")
+            .port();
+
+        assert!(
+            matches!(
+                CallbackListener::bind(port).await,
+                Err(AppError::AuthenticationError(_))
+            ),
+            "the bind succeeded next to a listener on 127.0.0.1:{port}"
+        );
+    }
+
+    /// The callback is received whichever loopback address the browser resolved `localhost` to.
+    ///
+    /// Accepting only on `127.0.0.1` would leave the `[::1]` connection unanswered, and this turns
+    /// red at the deadline.
+    #[tokio::test]
+    async fn the_callback_arrives_on_both_loopback_families() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+
+        if hold_ipv6_loopback().is_none() {
+            return;
+        }
+        let listener = CallbackListener::bind(0)
+            .await
+            .expect("should be able to bind to loopback");
+        let port = listener.port();
+
+        for addr in [loopback_v6(port), loopback_v4(port)] {
+            let browser = tokio::spawn(exchange(addr, get_request("?code=AUTH_CODE")));
+            let code = tokio::time::timeout(
+                ASYNC_RESULT_TIMEOUT,
+                OAuthTokenProvider::await_authorization_code(&listener, ASYNC_RESULT_TIMEOUT),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the callback on {addr} was not received"));
+            assert_eq!(code.expect("should succeed"), "AUTH_CODE", "{addr}");
+            let page = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+                .await
+                .expect("the browser role should finish reading")
+                .expect("the browser role panicked");
+            assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{addr}: {page:?}");
+        }
+    }
+
+    /// A connection that sends nothing (a preconnect, or another account connecting to the port)
+    /// does not hold the authorization response behind it: its read gives up at the deadline.
+    ///
+    /// Without a per-connection read deadline the code flow waits on the silent connection, and
+    /// this turns red at the outer deadline.
+    #[tokio::test]
+    async fn a_silent_connection_does_not_hold_the_code_flow() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+
+        let listener = CallbackListener::bind(0)
+            .await
+            .expect("should be able to bind to loopback");
+        let addr = loopback_v4(listener.port());
+
+        let browser = tokio::spawn(async move {
+            // Kept open, silent, until the callback behind it has been answered.
+            let silent = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("should be able to connect");
+            let page = exchange(addr, get_request("?code=AUTH_CODE")).await;
+            drop(silent);
+            page
+        });
+
+        let code = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::await_authorization_code(&listener, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the silent connection held the callback behind it");
+        assert_eq!(code.expect("should succeed"), "AUTH_CODE");
+        let page = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+            .await
+            .expect("the browser role should finish reading")
+            .expect("the browser role panicked");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page:?}");
+    }
+
+    /// Requests that are not the authorization response get 404 and leave the sign-in open; the
+    /// authorization response behind them settles it.
+    ///
+    /// The shape at filing settled on the first connection — `/favicon.ico` became a failed
+    /// sign-in — and this turns red.
+    #[tokio::test]
+    async fn the_code_flow_waits_past_requests_that_are_not_the_authorization_response() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+
+        let listener = CallbackListener::bind(0)
+            .await
+            .expect("should be able to bind to loopback");
+        let addr = loopback_v4(listener.port());
+
+        let browser = tokio::spawn(async move {
+            let mut pages = Vec::new();
+            for path in ["/favicon.ico", "/", "/?code=AUTH_CODE"] {
+                pages.push(exchange(addr, get_path(path)).await);
+            }
+            pages
+        });
+
+        let code = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::await_authorization_code(&listener, ASYNC_RESULT_TIMEOUT),
+        )
+        .await
+        .expect("it should settle on the 3rd connection");
+        assert_eq!(code.expect("should succeed"), "AUTH_CODE");
+        let pages = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+            .await
+            .expect("the browser role should finish reading")
+            .expect("the browser role panicked");
+        assert!(pages[0].starts_with("HTTP/1.1 404"), "{:?}", pages[0]);
+        assert!(pages[1].starts_with("HTTP/1.1 404"), "{:?}", pages[1]);
+        assert!(
+            pages[2].starts_with("HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            pages[2]
+        );
+    }
+
+    /// Only `/` carrying `code` or `error` is the authorization response of the code flow.
+    #[test]
+    fn only_the_redirect_with_a_code_or_an_error_is_the_authorization_response() {
+        for path in [
+            "/?code=C",
+            "/?code=C&state=S",
+            "/?error=access_denied",
+            "/?error=server_error&error_description=boom",
+        ] {
+            assert!(
+                OAuthTokenProvider::is_authorization_response(&get_path(path)),
+                "{path}"
+            );
+        }
+        for path in ["/", "/?", "/?foo=1", "/favicon.ico", "/cb?code=C", ""] {
+            assert!(
+                !OAuthTokenProvider::is_authorization_response(&get_path(path)),
+                "{path}"
+            );
+        }
+        assert!(!OAuthTokenProvider::is_authorization_response(""));
     }
 
     #[test]
