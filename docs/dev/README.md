@@ -30,6 +30,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Release Procedure](development/release.md)     | Tagging and publishing the artifacts |
 | [Supply-Chain Audit](development/supply_chain.md) | The `cargo deny` release gate, accepted advisories with their reasons, and the vendored C code in `-sys` crates |
 | [Source Security Review](development/security_review.md) | The threat-driven review of the source: entry points per area, verdicts, filed findings and the hardening already in place |
+| [Release Binary Hardening](development/release_hardening.md) | The exploit mitigations of the release exe (CFG, CET, ASLR, DEP, DLL search order), what is accepted, signing, checksums and the contents of the zip, with how to re-measure |
 | [Pre-Publication Checklist](development/publishing.md) | Checking personal information, licenses and dependency notices; enabling the reporting channels right after publication |
 | [Unimplemented Features](development/todo.md)   | Only what is not implemented yet, and what was deliberately deferred with the reason (implemented features are in the [feature list](specs/features.md)) |
 

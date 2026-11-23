@@ -1,0 +1,126 @@
+# Release Binary Hardening
+
+What the release executable does to resist exploitation, what is deliberately not done, and how
+the distributed files are protected against corruption (#3204, part of #3205). It complements
+the source review in [Source Security Review](security_review.md) and the dependency audit in
+[Supply-Chain Audit](supply_chain.md): those look at what the code does, this page looks at what
+the built binary and the zip carry.
+
+Measured on 2026-11-23: the published v0.1.1 `nextfiler.exe`, and a `cargo build --release` of
+`main` plus the changes of #3204.
+
+## 1. Summary (2026-11-23)
+
+| Mitigation | v0.1.1 | now (after #3204) | Where it is set | Notes |
+| --- | --- | --- | --- | --- |
+| ASLR (`DYNAMIC_BASE`) | on | on | linker default | Pinned by `tests/binary_hardening_test.rs` |
+| High-entropy ASLR (`HIGH_ENTROPY_VA`) | on | on | linker default | Pinned by the same test |
+| DEP (`NX_COMPAT`) | on | on | linker default | Pinned by the same test |
+| Control Flow Guard | off | on | `.cargo/config.toml` | `GUARD_CF` set, 9,646 functions in the table; std is not instrumented (accepted) |
+| CET shadow stack | not compatible | compatible (x86-64) | `.cargo/config.toml` | Compatibility mode; `UserShadowStack: ON` on a CPU with CET |
+| `/GS` | C/C++ code only | C/C++ code only | `cc` default | Rust has no stable stack protector (accepted) |
+| `DependentLoadFlags` | 0 | 0x800 | `build.rs` (#3216) | See section 2 |
+| Build-machine paths | 492 occurrences | not fixed here | #3239 | Cargo registry and rustup paths in the exe |
+| PDB | not shipped | not shipped | packaging | CodeView path is the file name `nextfiler.pdb` only |
+| Manifest execution level | not declared | not declared | #3240 | No effect on x64 |
+| Signing | unsigned | unsigned | #3241 | Decision: not now |
+| Checksums | GitHub digest | GitHub digest | GitHub | No separate file (decision) |
+| Zip contents | 13 files | 13 files | `packaging/contents.txt` | Matches the list; nothing extra |
+
+## 2. Mitigations
+
+**ASLR, high-entropy ASLR, DEP.** `llvm-readobj` shows `DYNAMIC_BASE`, `HIGH_ENTROPY_VA` and
+`NX_COMPAT` in `DllCharacteristics` of both builds. They are the MSVC linker's defaults, so
+nothing sets them; the test below is what notices if that ever changes.
+
+**Control Flow Guard.** v0.1.1 had no CFG: `GuardFlags` was 0x100 (`CF_INSTRUMENTED`), which comes
+from a stub in the CRT, with no `GUARD_CF` bit in `DllCharacteristics` and no function table.
+`.cargo/config.toml` now adds `-C control-flow-guard` to the rustflags and `CFLAGS` / `CXXFLAGS`
+= `/guard:cf` to `[env]`, which `cc` passes to the C/C++ of the `-sys` crates. A trial build has
+`GUARD_CF` and 9,646 functions, and `Get-ProcessMitigation` on the running process shows
+`Cfg: ON`. A value of `CFLAGS` / `CXXFLAGS` that is already in the environment wins over
+`[env]`, so whoever sets them must keep `/guard:cf`.
+
+**CFG in std (accepted).** The standard library is precompiled without CFG instrumentation; only
+`-Z build-std` (nightly) would change that. Indirect calls inside std stay unchecked.
+
+**CET shadow stack.** `-C link-arg=/CETCOMPAT`, x86-64 only (ARM64 has no CET), sets
+`IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT`. On an Intel Core Ultra 7 265K the running process shows
+`UserShadowStack: ON` with strict mode off, which is the compatibility mode: a DLL loaded into the
+process that is not CET-compatible (a shell extension or thumbnail provider from another vendor)
+is tolerated instead of ending the process. The app started and worked.
+
+**`/GS` (accepted).** Only the C/C++ part has stack cookies (`cc` default). Rust has no
+stack protector on stable (`-Z stack-protector` is nightly). In safe Rust the bounds checks do
+that job.
+
+**DLL search order.** `DependentLoadFlags` was 0 in v0.1.1 and is 0x800 on `main` (#3216, see
+`build.rs` and `tests/dll_search_order_test.rs`).
+
+**What the test pins.** `tests/binary_hardening_test.rs` reads the PE headers of the debug
+`nextfiler.exe` and of the test's own exe (the flags apply to both with the same value) and
+requires ASLR, high-entropy ASLR, DEP, `GUARD_CF` with a function table, and, on x86-64, the CET
+compatibility bit. It fails if a flag is dropped, and also if the environment variable
+`RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` replaces the configured rustflags. It does not look at the
+release exe: that check belongs to the packaging gate (#3242).
+
+**Build-machine paths.** The v0.1.1 exe holds `C:\Users\<user>\.cargo\registry\src\...` and
+`...\.rustup\toolchains\...\lib\rustlib\src\rust\...` in 492 places (the repository's own sources
+are relative). The release was built locally because `release.yml` failed in 3 seconds
+(Actions billing). #3239 removes them with `--remap-path-prefix` (0 occurrences in a trial build);
+this change does not.
+
+**PDB.** None is shipped. The CodeView entry carries only `nextfiler.pdb`, not a full path.
+
+**Manifest.** There is no `trustInfo` / `requestedExecutionLevel`. On x64 neither installer
+detection nor UAC virtualization applies, so there is no effect; #3240 declares `asInvoker`.
+
+## 3. Signing and SmartScreen
+
+The exe is unsigned (`Get-AuthenticodeSignature` reports `NotSigned`). Decision: do not sign for
+now. A paid certificate or Azure Trusted Signing costs money and needs identity verification, and
+releases are built by hand. After the repository is public we apply to the SignPath Foundation
+(free signing for open source) in #3241. The SmartScreen explanation in
+[Installation and launch](../../user/installation.md) ("Launching") stays as it is.
+
+## 4. Checksums
+
+GitHub computes and shows a SHA-256 digest for every release asset (`gh release view --json
+assets` lists it as `digest` = `sha256:...`; confirmed on v0.1.1). Decision: no separate
+`SHA256SUMS` file; the digest is used, and the user-facing way to compare it is documented in
+`docs/user/installation.md` and in [Release Procedure](release.md) section 4. Limit: the value
+lives on the same server as the file, so it detects corruption and mix-ups, not a compromised
+distribution point. That is the job of signing (#3241).
+
+## 5. Contents of the zip
+
+The v0.1.1 zip has 13 entries and matches `packaging/contents.txt`. It holds no debug artifact,
+configuration file, credential or test fixture. The `nextfiler.exe` in the zip and the one
+attached on its own are byte-identical.
+
+## 6. Follow-ups
+
+- #3239: remove the build-machine paths with `--remap-path-prefix`.
+- #3240: declare `asInvoker` in the manifest.
+- #3241: apply to the SignPath Foundation for signing after the repository is public.
+- #3242: gate in `package_release.ps1` (mitigations, `DependentLoadFlags`, manifest, path strings;
+  print the SHA-256); after #3239 and #3240.
+
+The v0.1.0 and v0.1.1 GitHub Releases were deleted in #3204 because of the embedded paths; the
+tags remain.
+
+## 7. Re-measuring
+
+1. Headers of the image:
+
+   ```powershell
+   llvm-readobj --file-headers --coff-load-config --coff-debug-directory <exe>
+   ```
+
+   Look at `DllCharacteristics` (`DYNAMIC_BASE`, `HIGH_ENTROPY_VA`, `NX_COMPAT`, `GUARD_CF`),
+   `GuardFlags` and `GuardCFFunctionCount` (non-zero), `DependentLoadFlags` (0x800) and
+   `ExtendedDLLCharacteristics` (`CET_COMPAT`).
+2. A running process: `Get-ProcessMitigation -Id <pid>`; read `UserShadowStack` and `Cfg`.
+3. Build-machine paths: search the exe for the CARGO_HOME path, the sysroot path
+   (`rustc --print sysroot`) and the user profile path; the count must be 0 once #3239 is in.
+4. Signature: `Get-AuthenticodeSignature <exe>`.

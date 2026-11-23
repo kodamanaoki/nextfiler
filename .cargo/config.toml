@@ -16,5 +16,29 @@
 # here are **ignored entirely instead of being added to**. Conversely, these take precedence over
 # `[build] rustflags`, so a `[build] rustflags` written in the per-user ~/.cargo/config.toml stops
 # taking effect.
+#
+# Control Flow Guard (#3204) is set here for the same reason: the shipped configuration is the one
+# CI runs. `-C control-flow-guard` instruments our crates and makes the linker emit the guard
+# table and `IMAGE_DLLCHARACTERISTICS_GUARD_CF`; the precompiled std is not instrumented (only
+# `-Z build-std` could change that), so indirect calls inside std stay unchecked. The C/C++ code
+# of the `-sys` crates gets `/guard:cf` from `CFLAGS` / `CXXFLAGS` in `[env]` below, which `cc`
+# reads. Pinned by tests/binary_hardening_test.rs.
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]
+
+# CET shadow stack compatibility (#3204). Marking the image `CET_COMPAT` makes Windows give the
+# process a hardware shadow stack on CPUs that have one, so a return address overwritten on the
+# stack ends the process instead of being followed. x86-64 only: CET does not exist on ARM64, and
+# its linker has no use for the flag. Cargo joins the rustflags of every matching `target` table,
+# so this adds to the flags above. Measured on the release build: the app starts and runs with
+# `UserShadowStack: ON`; DLLs loaded into the process that are not marked (shell extensions,
+# thumbnail providers) are tolerated in the default compatibility mode.
+[target.'cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))']
+rustflags = ["-C", "link-arg=/CETCOMPAT"]
+
+# `cc` adds CFLAGS / CXXFLAGS to every C/C++ compilation of the build scripts (#3204, see CFG
+# above). A value already in the environment wins over this one, so a releaser who sets CFLAGS
+# must keep `/guard:cf` in it.
+[env]
+CFLAGS = "/guard:cf"
+CXXFLAGS = "/guard:cf"
