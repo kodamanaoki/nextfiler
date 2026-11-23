@@ -275,26 +275,31 @@ Write-Host 'confirmed that the manifest requests asInvoker without uiAccess'
 # --- No build-machine path may remain (#3239, #3242) --------------------------------------
 #
 # The remap of package_release.ps1 removes the CARGO_HOME path and the sysroot; this is the check
-# that it took effect, for whatever paths the caller names. ASCII and UTF-16 (the latter at both
-# alignments, since a string need not start at an even offset), ignoring case.
+# that it took effect, for whatever paths the caller names. UTF-8 (Rust strings; a profile such as
+# `C:\Users\<non-ASCII name>` would not match a byte-per-character reading, PR#3256 review), Latin1
+# (any other 8-bit string) and UTF-16 (at both alignments, since a string need not start at an even
+# offset), ignoring case.
+#
+# rustc joins path components with either separator (measured:
+# `...\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\...`), so every separator is
+# made `/` in the image text and in the path before comparing: a spelling that mixes them still
+# matches.
 $exeText = @(
+    [Text.Encoding]::UTF8.GetString($exeBytes),
     [Text.Encoding]::Latin1.GetString($exeBytes),
     [Text.Encoding]::Unicode.GetString($exeBytes),
     [Text.Encoding]::Unicode.GetString($exeBytes, 1, $exeBytes.Length - 1)
-)
+) | ForEach-Object { $_.Replace('\', '/') }
 $checkedPaths = 0
 foreach ($raw in $ForbiddenPath) {
     if ([string]::IsNullOrWhiteSpace($raw)) { continue }
     $leak = $raw.TrimEnd('\', '/')
     if (-not $leak) { continue }
     $checkedPaths++
-    # rustc joins the sysroot with `lib/rustlib/src/rust` (measured:
-    # `...\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\...`), so both separators.
+    $spelling = $leak.Replace('\', '/')
     foreach ($text in $exeText) {
-        foreach ($spelling in @(($leak -replace '\\', '/'), $leak)) {
-            if ($text.IndexOf($spelling, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                throw "the executable still contains a build-machine path ($leak): for the CARGO_HOME, sysroot or rust-src path the remap did not take effect (check RUSTC / build.rustc against the rustc on PATH); any other path, such as one under %USERPROFILE%, is outside the remap and was embedded by the build itself (an absolute path from a build script, or a macro such as file!() or env!()), so find that string in the exe and remove it at its source"
-            }
+        if ($text.IndexOf($spelling, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "the executable still contains a build-machine path ($leak): for the CARGO_HOME, sysroot or rust-src path the remap did not take effect (check RUSTC / build.rustc against the rustc on PATH); any other path, such as one under %USERPROFILE%, is outside the remap and was embedded by the build itself (an absolute path from a build script, or a macro such as file!() or env!()), so find that string in the exe and remove it at its source"
         }
     }
 }

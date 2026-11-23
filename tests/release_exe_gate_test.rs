@@ -201,15 +201,24 @@ impl Drop for TempDir {
 /// Runs the gate on a copy of the debug exe patched by `patch`; returns whether it succeeded and
 /// its stdout and stderr.
 fn run_gate(case: &str, patch: impl FnOnce(&mut Vec<u8>)) -> (bool, String) {
+    run_gate_with(case, MARKER, patch)
+}
+
+/// [`run_gate`] with `forbidden` as the build-machine path.
+fn run_gate_with(case: &str, forbidden: &str, patch: impl FnOnce(&mut Vec<u8>)) -> (bool, String) {
     let original = fs::read(env!("CARGO_BIN_EXE_nextfiler")).expect("cannot read nextfiler.exe");
-    for spelling in [MARKER.replace('\\', "/"), MARKER.to_owned()] {
-        assert!(
-            !original
-                .windows(spelling.len())
-                .any(|w| w.eq_ignore_ascii_case(spelling.as_bytes())),
-            "the marker path is in the exe already"
-        );
-    }
+    // With every separator as `/`, in UTF-8: the marker must not be there before the patch.
+    let normalized: Vec<u8> = original
+        .iter()
+        .map(|&b| if b == b'\\' { b'/' } else { b })
+        .collect();
+    let spelling = forbidden.replace('\\', "/");
+    assert!(
+        !normalized
+            .windows(spelling.len())
+            .any(|w| w.eq_ignore_ascii_case(spelling.as_bytes())),
+        "the marker path {forbidden} is in the exe already"
+    );
     let mut bytes = original;
     patch(&mut bytes);
 
@@ -226,7 +235,7 @@ fn run_gate(case: &str, patch: impl FnOnce(&mut Vec<u8>)) -> (bool, String) {
         .arg("-ExePath")
         .arg(&exe)
         .arg("-ForbiddenPath")
-        .arg(MARKER)
+        .arg(forbidden)
         .output()
         .expect("cannot run `pwsh`: PowerShell 7 must be on PATH for the release gate tests");
     let text = format!(
@@ -239,7 +248,17 @@ fn run_gate(case: &str, patch: impl FnOnce(&mut Vec<u8>)) -> (bool, String) {
 
 /// The gate must refuse the broken copy, and with the message of the check that was broken.
 fn assert_refused(case: &str, key_phrase: &str, patch: impl FnOnce(&mut Vec<u8>)) {
-    let (success, output) = run_gate(case, patch);
+    assert_refused_with(case, MARKER, key_phrase, patch);
+}
+
+/// [`assert_refused`] with `forbidden` as the build-machine path.
+fn assert_refused_with(
+    case: &str,
+    forbidden: &str,
+    key_phrase: &str,
+    patch: impl FnOnce(&mut Vec<u8>),
+) {
+    let (success, output) = run_gate_with(case, forbidden, patch);
     assert!(
         !success,
         "the gate accepted a broken exe ({case}):\n{output}"
@@ -545,4 +564,38 @@ fn the_gate_refuses_a_build_machine_path_with_forward_slashes() {
     assert_refused("path-slashes", "build-machine path", |b| {
         append_aligned(b, MARKER.replace('\\', "/").as_bytes(), false)
     });
+}
+
+/// rustc joins path components with either separator (`...msvc\lib/rustlib/src/rust\library`),
+/// so a spelling that mixes them must match the forbidden path too (PR#3256 review).
+#[test]
+fn the_gate_refuses_a_build_machine_path_with_mixed_separators() {
+    assert_refused_with(
+        "path-mixed",
+        r"C:\nf3242\mixed\separator\marker",
+        "build-machine path",
+        |b| append_aligned(b, br"C:\nf3242/mixed\separator/marker", false),
+    );
+}
+
+/// A profile such as `C:\Users\開発者` stays in Rust strings as UTF-8, which a byte-per-character
+/// reading cannot match (PR#3256 review).
+#[test]
+fn the_gate_refuses_a_non_ascii_build_machine_path_as_utf8() {
+    const NON_ASCII: &str = r"C:\Users\開発者-nf3242";
+    assert_refused_with("path-utf8", NON_ASCII, "build-machine path", |b| {
+        append_aligned(b, NON_ASCII.as_bytes(), false)
+    });
+}
+
+/// The same path as UTF-16, the form the C `__FILE__` of xz takes (#3239).
+#[test]
+fn the_gate_refuses_a_non_ascii_build_machine_path_as_utf16() {
+    const NON_ASCII: &str = r"C:\Users\開発者-nf3242";
+    assert_refused_with(
+        "path-utf16-non-ascii",
+        NON_ASCII,
+        "build-machine path",
+        |b| append_aligned(b, &utf16le(NON_ASCII), true),
+    );
 }

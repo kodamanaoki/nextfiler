@@ -152,12 +152,13 @@ and makes no zip when any check fails (#3242). In order, the gate requires:
    `assembly/trustInfo/security/requestedPrivileges` with the asm.v1 / asm.v3 (or v2) namespaces,
    `level="asInvoker"` and no `uiAccess` other than `false`;
 7. none of the CARGO_HOME path, the sysroot, any `lib\rustlib\src\rust` path or `%USERPROFILE%`,
-   in ASCII or UTF-16 (both alignments), with either separator, ignoring case.
+   in UTF-8, any 8-bit encoding or UTF-16 (both alignments), ignoring case, with every
+   separator made `/` on both sides, so a spelling that mixes `\` and `/` still matches.
 
 `tests/release_exe_gate_test.rs` runs the gate on copies of the debug exe with one property
 broken in the bytes (a flag cleared, the CFG count zeroed, `DependentLoadFlags` zeroed, the
-manifest renamed, `uiAccess="true"`, the resource directory removed, a path appended as ASCII and
-UTF-16) and requires each to be refused with that check's message, and the intact copy to pass.
+manifest renamed, `uiAccess="true"`, the resource directory removed, a path appended as ASCII,
+UTF-8 with non-ASCII characters, UTF-16 and with mixed separators) and requires each to be refused with that check's message, and the intact copy to pass.
 
 At the end the script prints the SHA-256 of the zip and of the standalone exe, to compare with the
 digests GitHub shows for the uploaded assets ([Release Procedure](release.md) section 4).
