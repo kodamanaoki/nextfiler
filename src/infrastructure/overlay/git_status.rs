@@ -20,6 +20,47 @@
 //!   the root of the repository is open, the `src` folder shows "changed" (the same as Dolphin).
 //!   Without folding, you would not know there is a change inside until you open the folder.
 //!
+//! # The browsed repository is untrusted (#3214)
+//!
+//! The overlay is on by default and runs as soon as a folder is listed, and the folder may come
+//! from an extracted archive, a USB stick or a network share. Its `.git/config` must therefore not
+//! be able to make git run a command. `git status` runs repository-controlled commands through
+//! these routes (each measured with a marker command on git 2.56 for Windows), and every call is
+//! closed off as follows:
+//!
+//! - **`core.fsmonitor`** (a hook command, or `true` for the built-in daemon) is run by `status`.
+//!   Overridden with `core.fsmonitor=false`.
+//! - **Filter drivers** (`filter.<name>.clean` / `.process`) are run by `status` to compare the
+//!   content of a file whose stat data no longer matches the index — which is every file of an
+//!   extracted copy. The attribute that selects the driver can live in the tree's `.gitattributes`
+//!   or in `.git/info/attributes`, so it cannot be overridden from outside
+//!   (`core.attributesFile` ranks below both). Instead the **driver definitions** coming from any
+//!   scope other than `system` / `global` are listed first ([`repository_filter_overrides`]) and
+//!   overridden with an empty value, which makes git treat the driver as absent. The user's own
+//!   drivers (`git lfs install` writes them to `global`) stay in effect, so an LFS file does not
+//!   turn "modified".
+//! - **Submodules**: `status` descends into each submodule with a child `git status`, which reads
+//!   **that** repository's config — the filter listing above does not cover it.
+//!   `--ignore-submodules=dirty` keeps git out of the submodule; a submodule whose checked-out
+//!   commit moved is still reported.
+//! - **Hooks**: `status` with `--no-optional-locks` writes no index and runs none, but
+//!   `core.hooksPath=NUL` is set anyway so that a future flag cannot bring one in.
+//!
+//! The overrides are passed through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` /
+//! `GIT_CONFIG_VALUE_<n>`, not `-c key=value`: a subsection may contain `=`, and `-c` splits at the
+//! first one, so a driver named `a=b` would turn the override into a different key. The variables
+//! are inherited by the child processes git starts.
+//!
+//! `git` itself is resolved to an absolute path by
+//! [`resolve_program`](crate::infrastructure::process_launch::resolve_program) (System32, Windows,
+//! the absolute entries of `PATH`). A bare `Command::new("git")` looks in the **executable's own
+//! folder** first, so a `git.exe` placed next to a portable `nextfiler.exe` would run on every
+//! listing.
+//!
+//! Not covered: the `core.virtualFilesystem` hook of Microsoft's git fork (VFS for Git), and a
+//! `.git` file whose `gitdir:` names a UNC path, which makes git contact that server the way any
+//! other access to the path would.
+//!
 //! # Matching paths
 //!
 //! The paths `--porcelain` returns are **relative to the root of the repository** and separated by
@@ -31,8 +72,10 @@
 //! (`/`-separated, lowercase) and the resulting string is used as the key.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use crate::application::item_model::OverlayCorner;
 use crate::application::overlay_provider::{OverlayProvider, OverlaySession};
@@ -79,11 +122,27 @@ impl OverlayProvider for GitStatusProvider {
             // would be buried).
             return Ok(None);
         };
-        let Some(output) = run_git(path, &["status", "--porcelain=v1", "-z", "--", "."]) else {
-            return Err(AppError::Unknown(ErrorDetail::key(
-                "error-detail-git-status-failed",
-            )));
+        let status_failed =
+            || AppError::Unknown(ErrorDetail::key("error-detail-git-status-failed"));
+        // If the drivers cannot be listed, the status is not read at all (fail closed): running it
+        // without the overrides is exactly what this guards against.
+        let filters = repository_filter_overrides(path).ok_or_else(status_failed)?;
+        let Some(output) = run_git_with(
+            path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=dirty",
+                "--",
+                ".",
+            ],
+            &filters,
+        )
+        .filter(|output| output.status.success()) else {
+            return Err(status_failed());
         };
+        let output = output.stdout;
         let states = fold_to_directory(&parse_porcelain_z(&output), &root, path);
         Ok(Some(Box::new(GitStatusSession { states })))
     }
@@ -117,18 +176,89 @@ fn repo_root(path: &Path) -> Option<String> {
 /// to tell "out of scope" from "cannot run" is it separated, by the result of the preceding
 /// `rev-parse`.
 fn run_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks").arg("-C").arg(dir).args(args);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let output = cmd.output().ok()?;
+    let output = run_git_with(dir, args, &[])?;
     if !output.status.success() {
         return None;
     }
     Some(output.stdout)
+}
+
+/// The config every call is run with, ahead of the per-call `extra` overrides (see the module
+/// documentation for what each one closes).
+const BASE_OVERRIDES: [(&str, &str); 2] = [("core.fsmonitor", "false"), ("core.hooksPath", "NUL")];
+
+/// Runs `git` in `dir` with [`BASE_OVERRIDES`] and `extra` applied as command-scope config, and
+/// returns the output whatever the exit code. `None` only when git cannot be found or started.
+fn run_git_with(dir: &Path, args: &[&str], extra: &[(String, String)]) -> Option<Output> {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = Command::new(git_program()?);
+    let overrides = BASE_OVERRIDES
+        .iter()
+        .map(|&(key, value)| (key, value))
+        .chain(extra.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    let mut count = 0usize;
+    for (n, (key, value)) in overrides.enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{n}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
+        count = n + 1;
+    }
+    cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    cmd.arg("--no-optional-locks").arg("-C").arg(dir).args(args);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.output().ok()
+}
+
+/// The absolute path of `git.exe`, resolved once. `None` when git is not installed.
+///
+/// Never a bare `"git"`: `CreateProcessW` would look in the executable's own folder and the current
+/// directory first (#3214).
+fn git_program() -> Option<&'static OsStr> {
+    static GIT: OnceLock<Option<OsString>> = OnceLock::new();
+    GIT.get_or_init(|| crate::infrastructure::process_launch::resolve_program("git.exe"))
+        .as_deref()
+}
+
+/// The overrides that switch off every filter driver the **repository** defines.
+///
+/// Lists the `clean` / `smudge` / `process` keys of `filter.*` with their scope, and returns an
+/// empty value for each one whose scope is not `system` or `global` (`local`, `worktree`, and a
+/// file pulled in by `include.path` from either, which reports the includer's scope). An empty
+/// command makes git treat the driver as undefined. `None` when the listing itself fails, so that
+/// the caller does not go on to run `status` unprotected.
+fn repository_filter_overrides(dir: &Path) -> Option<Vec<(String, String)>> {
+    let output = run_git_with(
+        dir,
+        &[
+            "config",
+            "--null",
+            "--show-scope",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..+\.(clean|smudge|process)$",
+        ],
+        &[],
+    )?;
+    match output.status.code() {
+        Some(0) => Some(parse_filter_listing(&output.stdout)),
+        // `--get-regexp` exits with 1 when no key matches.
+        Some(1) => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// Turns the `--null --show-scope --name-only` listing (`<scope>\0<key>\0` per entry) into the
+/// overrides for the keys outside `system` / `global`.
+fn parse_filter_listing(out: &[u8]) -> Vec<(String, String)> {
+    let mut fields = out.split(|&b| b == 0);
+    let mut overrides = Vec::new();
+    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
+        if key.is_empty() || scope == b"system" || scope == b"global" {
+            continue;
+        }
+        overrides.push((String::from_utf8_lossy(key).into_owned(), String::new()));
+    }
+    overrides
 }
 
 /// Turns the output of `git status --porcelain=v1 -z` into a sequence of `(path relative to the
@@ -487,6 +617,177 @@ mod tests {
             session.state(&item("sub", true)),
             Some(OverlayState::Modified)
         );
+    }
+
+    /// Builds a committed repository at `root` with one file `a.txt`.
+    fn init_repo(root: &Path) {
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "t"],
+        ] {
+            run_git(root, args).expect("git setup");
+        }
+        std::fs::write(root.join("a.txt"), b"one\n").expect("write");
+        run_git(root, &["add", "-A"]).expect("git add");
+        run_git(root, &["commit", "-q", "-m", "init"]).expect("git commit");
+    }
+
+    /// A shell command that creates `marker` (git runs these through its `sh`).
+    fn touch(marker: &Path) -> String {
+        format!("touch '{}'", marker.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Moves the mtime of `file` away from what the index recorded, so that `status` has to
+    /// compare its content — the moment it runs the clean filter.
+    fn make_stat_dirty(file: &Path) {
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_modified(past))
+            .expect("set mtime");
+    }
+
+    /// A hostile `core.fsmonitor` in the browsed repository's own config is not run (#3214).
+    #[test]
+    fn a_hostile_fsmonitor_is_not_run() {
+        let repo = tempfile::tempdir().expect("temporary directory");
+        let root = repo.path();
+        init_repo(root);
+        let marker = root.join("fsmonitor-ran");
+        let hook = format!("{}; false", touch(&marker));
+        run_git(root, &["config", "core.fsmonitor", &hook]).expect("git config");
+        std::fs::write(root.join("a.txt"), b"two\n").expect("write");
+
+        let session = GitStatusProvider::new()
+            .begin(&VirtualPath::from_physical(root.to_path_buf()))
+            .expect("must be scannable")
+            .expect("must be recognized as a repository");
+
+        assert!(!marker.exists(), "the repository's fsmonitor hook was run");
+        let item = FileItem::new(
+            "a.txt".to_string(),
+            root.join("a.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        );
+        assert_eq!(session.state(&item), Some(OverlayState::Modified));
+    }
+
+    /// A filter driver defined by the repository and selected through `.git/info/attributes` is
+    /// not run, while a file whose stat no longer matches the index is compared (#3214).
+    #[test]
+    fn a_repository_filter_driver_is_not_run() {
+        let repo = tempfile::tempdir().expect("temporary directory");
+        let root = repo.path();
+        init_repo(root);
+        let clean = root.join("clean-ran");
+        let process = root.join("process-ran");
+        // `filter.x=y` has `=` in its subsection: with `-c key=value` the override would be split
+        // at the wrong `=` and miss the driver.
+        for (name, marker) in [("evil", &clean), ("x=y", &process)] {
+            let clean_cmd = format!("{}; cat", touch(marker));
+            run_git(root, &["config", &format!("filter.{name}.clean"), &clean_cmd])
+                .expect("git config");
+        }
+        let process_cmd = touch(&process);
+        run_git(root, &["config", "filter.x=y.process", &process_cmd]).expect("git config");
+        let info = root.join(".git").join("info");
+        std::fs::create_dir_all(&info).expect("create info");
+        std::fs::write(info.join("attributes"), "a.txt filter=evil\nb.txt filter=x=y\n")
+            .expect("write attributes");
+        std::fs::write(root.join("b.txt"), b"bee\n").expect("write");
+        run_git(root, &["add", "b.txt"]).expect("git add");
+        run_git(root, &["commit", "-q", "-m", "b"]).expect("git commit");
+        let _ = std::fs::remove_file(&clean);
+        let _ = std::fs::remove_file(&process);
+        make_stat_dirty(&root.join("a.txt"));
+        make_stat_dirty(&root.join("b.txt"));
+
+        GitStatusProvider::new()
+            .begin(&VirtualPath::from_physical(root.to_path_buf()))
+            .expect("must be scannable")
+            .expect("must be recognized as a repository");
+
+        assert!(!clean.exists(), "the repository's clean filter was run");
+        assert!(!process.exists(), "the repository's process filter was run");
+    }
+
+    /// `status` does not descend into a submodule, whose own config the filter listing of the
+    /// superproject does not see (#3214).
+    #[test]
+    fn a_submodule_config_is_not_run() {
+        let base = tempfile::tempdir().expect("temporary directory");
+        let sub = base.path().join("sub");
+        let sup = base.path().join("super");
+        std::fs::create_dir(&sub).expect("create");
+        std::fs::create_dir(&sup).expect("create");
+        init_repo(&sub);
+        init_repo(&sup);
+        let url = sub.to_string_lossy().replace('\\', "/");
+        run_git(
+            &sup,
+            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, "sm"],
+        )
+        .expect("git submodule add");
+        run_git(&sup, &["commit", "-q", "-m", "sm"]).expect("git commit");
+
+        let module = sup.join("sm");
+        let clean = base.path().join("sub-clean-ran");
+        let clean_cmd = format!("{}; cat", touch(&clean));
+        run_git(&module, &["config", "filter.sevil.clean", &clean_cmd]).expect("git config");
+        let git_dir = sup.join(".git").join("modules").join("sm");
+        std::fs::create_dir_all(git_dir.join("info")).expect("create info");
+        std::fs::write(git_dir.join("info").join("attributes"), "a.txt filter=sevil\n")
+            .expect("write attributes");
+        make_stat_dirty(&module.join("a.txt"));
+
+        GitStatusProvider::new()
+            .begin(&VirtualPath::from_physical(sup.clone()))
+            .expect("must be scannable")
+            .expect("must be recognized as a repository");
+
+        assert!(!clean.exists(), "the submodule's clean filter was run");
+    }
+
+    /// The filter listing keeps the user's own drivers and switches off everything else.
+    #[test]
+    fn only_drivers_outside_system_and_global_are_overridden() {
+        let listing = z(&[
+            "global",
+            "filter.lfs.clean",
+            "system",
+            "filter.sys.process",
+            "local",
+            "filter.evil.clean",
+            "worktree",
+            "filter.a=b.process",
+            "command",
+            "filter.env.smudge",
+        ]);
+        assert_eq!(
+            parse_filter_listing(&listing),
+            vec![
+                ("filter.evil.clean".to_string(), String::new()),
+                ("filter.a=b.process".to_string(), String::new()),
+                ("filter.env.smudge".to_string(), String::new()),
+            ]
+        );
+    }
+
+    /// `git` is an absolute path outside the executable's folder and the current directory, never
+    /// a bare name resolved from them (#3214).
+    #[test]
+    fn git_is_resolved_outside_the_exe_folder() {
+        let git = Path::new(git_program().expect("git must be installed on this machine"));
+        assert!(git.is_absolute(), "{git:?}");
+        let parent = git.parent().expect("parent");
+        let exe = std::env::current_exe().expect("current exe");
+        assert_ne!(Some(parent), exe.parent());
+        assert_ne!(parent, std::env::current_dir().expect("cwd").as_path());
     }
 
     /// A folder not under git is "out of scope", not an error. If this became an error, a warning

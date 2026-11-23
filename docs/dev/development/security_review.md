@@ -207,7 +207,7 @@ superscript `COM` / `LPT` digits); unify them when either is touched.
 | `terminal_launch.rs:launch` / `launch_elevated` | `CreateProcessW` / `ShellExecuteExW runas` | `resolve_program` (System32, Windows, absolute `PATH` entries; never the current directory) plus `elevation_trust` for runas | folder path in `-d` → **#3215** |
 | `explorer_launch.rs:open_in_explorer` | `CreateProcessW` | `resolve_program` | folder path, quoted |
 | `external_app_launch.rs`, `diff_tool.rs`, `user_command_launch.rs` | `CreateProcessW` | the user's own setting | file paths, each `push_quoted` |
-| `overlay/git_status.rs:run_git` | `Command::new("git")` | bare name | the browsed folder and its repository config → **#3214** |
+| `overlay/git_status.rs:run_git_with` | `Command` (`CREATE_NO_WINDOW`) | `resolve_program` (was a bare name until #3214) | the browsed folder and its repository config; repository-controlled commands overridden (#3214) |
 | `local_filesystem/shell_action.rs`, `shell_filesystem.rs` | `ShellExecuteExW` (default verb, `edit`, `properties`) | absolute path | the file itself |
 | `external_open.rs:open_uri` | `ShellExecuteW` | URI | cloud web URLs, http/https-only `.url`, the release page of the update toast |
 | `oauth_token_provider.rs:open_browser` | `ShellExecuteW open` | fixed endpoint | URL-encoded parameters |
@@ -218,7 +218,10 @@ Filed:
 
 - **#3214** — the git overlay (on by default) runs `git status` in every listed local folder, so a
   hostile `.git/config` (`core.fsmonitor`, clean filters) runs a command when the folder is
-  opened; `git` is also resolved from the executable's folder.
+  opened; `git` is also resolved from the executable's folder. **Fixed:** `git` is resolved by
+  `resolve_program`, and every call overrides `core.fsmonitor`, `core.hooksPath` and the filter
+  drivers of the repository's own scopes, and keeps `status` out of submodules. What remains is
+  listed in the module documentation of `overlay/git_status.rs`.
 - **#3215** — `wt -d "<dir>"` does not escape `;`, which Windows Terminal uses to split
   subcommands (to be measured).
 
