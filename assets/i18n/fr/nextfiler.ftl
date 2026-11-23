@@ -1619,6 +1619,7 @@ error-detail-folder-path-control-chars = Le chemin du dossier contient des carac
 error-detail-folder-path-slash = Le chemin du dossier ne peut pas contenir de barre oblique (/) : {$path}
 error-detail-folder-path-component = Partie {$part} non valide dans le chemin : {$reason}
 error-detail-migemo-no-entries = Le dictionnaire Migemo ne contient aucune entrée : {$path}
+error-detail-migemo-too-large = Le dictionnaire Migemo est trop volumineux pour être chargé (plus de {$limit} Mo) : {$path}
 error-detail-remote-edit-snapshot-unreadable = La copie à réécrire n'a pas pu être relue
 error-detail-upload-cancelled = Le chargement a été annulé
 error-detail-upload-interrupted = Le chargement s'est terminé de façon inattendue ({$detail})
@@ -2467,6 +2468,15 @@ settings-transfer-import-confirm = Vos paramètres actuels seront remplacés par
     Exportés : { $exported } (NextFiler { $version })
 
     Une génération du contenu précédent est conservée à côté, avec le suffixe .preimport. Continuer ?
+settings-transfer-import-runnable-header = L'archive définit aussi ces programmes et emplacements. NextFiler les exécute ou les ouvre de lui-même ; n'importez l'archive que si vous faites confiance à son origine :
+settings-transfer-runnable-open-rule = Ouvrir avec
+settings-transfer-runnable-viewer = Visionneuse
+settings-transfer-runnable-editor = Éditeur
+settings-transfer-runnable-diff = Outil de comparaison
+settings-transfer-runnable-user-command = Commande personnalisée
+settings-transfer-runnable-migemo-dictionary = Dictionnaire Migemo (lu au démarrage)
+settings-transfer-runnable-network-location = Emplacement réseau (ouvert au démarrage)
+settings-transfer-import-runnable-more = …et { $count } de plus
 settings-transfer-import-done = Paramètres importés. Ils prennent effet immédiatement, sans redémarrer NextFiler.
 settings-transfer-error-title = Exporter / importer les paramètres
 settings-transfer-error-nothing-to-export = Aucun fichier de paramètres à exporter n'a été trouvé.

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub mod key_value;
+pub mod runnable;
 
 /// The current version number of the settings schema.
 ///

@@ -1604,6 +1604,7 @@ error-detail-folder-path-control-chars = Der Ordnerpfad enthält Steuerzeichen: 
 error-detail-folder-path-slash = Der Ordnerpfad darf keinen Schrägstrich (/) enthalten: {$path}
 error-detail-folder-path-component = Ungültiger Teil {$part} im Pfad: {$reason}
 error-detail-migemo-no-entries = Das Migemo-Wörterbuch enthält keine Einträge: {$path}
+error-detail-migemo-too-large = Das Migemo-Wörterbuch ist zu groß zum Laden (über {$limit} MB): {$path}
 error-detail-remote-edit-snapshot-unreadable = Die zurückzuschreibende Kopie konnte nicht erneut gelesen werden
 error-detail-upload-cancelled = Das Hochladen wurde abgebrochen
 error-detail-upload-interrupted = Das Hochladen wurde unerwartet beendet ({$detail})
@@ -2470,6 +2471,15 @@ settings-transfer-import-confirm = Ihre aktuellen Einstellungen werden durch den
     Exportiert: { $exported } (NextFiler { $version })
 
     Eine Generation des bisherigen Inhalts wird daneben mit der Endung .preimport aufbewahrt. Fortsetzen?
+settings-transfer-import-runnable-header = Das Archiv legt außerdem diese Programme und Orte fest. NextFiler führt sie selbstständig aus oder öffnet sie, importieren Sie das Archiv daher nur, wenn Sie seiner Herkunft vertrauen:
+settings-transfer-runnable-open-rule = Öffnen mit
+settings-transfer-runnable-viewer = Betrachter
+settings-transfer-runnable-editor = Texteditor
+settings-transfer-runnable-diff = Vergleichstool
+settings-transfer-runnable-user-command = Benutzerbefehl
+settings-transfer-runnable-migemo-dictionary = Migemo-Wörterbuch (wird beim Start gelesen)
+settings-transfer-runnable-network-location = Netzwerkort (wird beim Start geöffnet)
+settings-transfer-import-runnable-more = …und { $count } weitere
 settings-transfer-import-done = Einstellungen importiert. Sie werden sofort wirksam, ohne dass NextFiler neu gestartet werden muss.
 settings-transfer-error-title = Einstellungen exportieren / importieren
 settings-transfer-error-nothing-to-export = Es wurden keine Einstellungsdateien zum Exportieren gefunden.

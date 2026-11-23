@@ -1569,6 +1569,7 @@ error-detail-folder-path-control-chars = 制御文字がフォルダーのパス
 error-detail-folder-path-slash = フォルダーのパスにスラッシュ (/) は使用できません: {$path}
 error-detail-folder-path-component = パスの {$part} の部分が無効です: {$reason}
 error-detail-migemo-no-entries = Migemo 辞書に項目がありません: {$path}
+error-detail-migemo-too-large = Migemo 辞書が大きすぎるため読み込みません（{$limit} MB 超）: {$path}
 error-detail-remote-edit-snapshot-unreadable = 書き戻すコピーを読み直せませんでした
 error-detail-upload-cancelled = アップロードをキャンセルしました
 error-detail-upload-interrupted = アップロードが途中で終了しました ({$detail})
@@ -2502,6 +2503,15 @@ settings-transfer-import-confirm = 現在の設定を、選んだアーカイブ
     書き出し: { $exported }（NextFiler { $version }）
 
     置き換える前の内容は、同じ場所に .preimport を付けた名前で 1 世代だけ残ります。続行しますか？
+settings-transfer-import-runnable-header = このアーカイブは次のプログラムと場所も設定します。NextFiler がこれらを自動で実行したり開いたりするので、入手元を信頼できる場合だけ読み込んでください：
+settings-transfer-runnable-open-rule = 開くアプリ
+settings-transfer-runnable-viewer = ビューアー
+settings-transfer-runnable-editor = エディター
+settings-transfer-runnable-diff = 比較ツール
+settings-transfer-runnable-user-command = ユーザーコマンド
+settings-transfer-runnable-migemo-dictionary = Migemo 辞書（起動時に読み込み）
+settings-transfer-runnable-network-location = ネットワーク上の場所（起動時に開く）
+settings-transfer-import-runnable-more = …ほか { $count } 件
 settings-transfer-import-done = 設定を読み込みました。再起動しなくても、すぐ反映されます。
 settings-transfer-error-title = 設定の書き出し / 読み込み
 settings-transfer-error-nothing-to-export = 書き出せる設定ファイルが見つかりませんでした。

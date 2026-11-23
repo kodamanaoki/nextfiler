@@ -1465,6 +1465,7 @@ error-detail-folder-path-control-chars = 文件夹路径包含控制字符：{$p
 error-detail-folder-path-slash = 文件夹路径不能包含正斜杠 (/)：{$path}
 error-detail-folder-path-component = 路径中的第 {$part} 部分无效：{$reason}
 error-detail-migemo-no-entries = Migemo 词典没有任何条目：{$path}
+error-detail-migemo-too-large = Migemo 词典过大，无法加载（超过 {$limit} MB）：{$path}
 error-detail-remote-edit-snapshot-unreadable = 无法重新读取要写回的副本
 error-detail-upload-cancelled = 上传已取消
 error-detail-upload-interrupted = 上传意外结束（{$detail}）
@@ -2301,6 +2302,15 @@ settings-transfer-import-confirm = 当前设置将被所选压缩包的内容替
     导出时间：{ $exported }（NextFiler { $version }）
 
     先前内容会保留一代，存放在原位置旁，并带有 .preimport 后缀。要继续吗？
+settings-transfer-import-runnable-header = 此归档还会设置以下程序和位置。NextFiler 会自行运行或打开它们，因此请仅在信任归档来源时才导入：
+settings-transfer-runnable-open-rule = 打开方式
+settings-transfer-runnable-viewer = 查看器
+settings-transfer-runnable-editor = 编辑器
+settings-transfer-runnable-diff = 差异比较工具
+settings-transfer-runnable-user-command = 用户命令
+settings-transfer-runnable-migemo-dictionary = Migemo 词典（启动时读取）
+settings-transfer-runnable-network-location = 网络位置（启动时打开）
+settings-transfer-import-runnable-more = …另有 { $count } 项
 settings-transfer-import-done = 设置已导入，无需重启 NextFiler 即可立即生效。
 settings-transfer-error-title = 导出/导入设置
 settings-transfer-error-nothing-to-export = 未找到可导出的设置文件。

@@ -56,6 +56,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::config::AppConfig;
+
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or,
 };
@@ -303,22 +305,51 @@ struct ValidatedArchive {
     manifest: Manifest,
     /// The included files (file name, contents). In the same order as `files` of the manifest.
     payloads: Vec<(String, Vec<u8>)>,
+    /// The `config.toml` as the production reader parsed it during validation (`None` when the
+    /// archive does not include one). Kept so that the import confirmation can show what the
+    /// config would run, without a second parse.
+    config: Option<AppConfig>,
 }
 
-/// Inspects the archive and returns the manifest (does not rewrite any file).
+/// What [`inspect`] returns: everything the import confirmation shows, and the validated contents
+/// that [`import_inspected`] writes.
+pub struct ImportPreview {
+    pub manifest: Manifest,
+    /// The archive's `config.toml`, read by the production reader. `None` when not included.
+    pub config: Option<AppConfig>,
+    /// The validated contents, held so that what is written is exactly what was shown.
+    payloads: Vec<(String, Vec<u8>)>,
+}
+
+/// Inspects the archive and returns the manifest and the config (does not rewrite any file).
 ///
 /// The same validation that [`import`] performs, split out so that it can be used for
-/// confirmation before running the import.
-pub fn inspect(archive_path: &Path) -> Result<Manifest> {
-    read_validated(archive_path).map(|validated| validated.manifest)
+/// confirmation before running the import. Pass the result to [`import_inspected`] to write it.
+pub fn inspect(archive_path: &Path) -> Result<ImportPreview> {
+    read_validated(archive_path).map(|validated| ImportPreview {
+        manifest: validated.manifest,
+        config: validated.config,
+        payloads: validated.payloads,
+    })
 }
 
-/// Extracts the contents of the archive into `data_dir`.
+/// Extracts the contents of the archive into `data_dir` (inspects and writes in one go).
+pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
+    import_inspected(inspect(archive_path)?, data_dir)
+}
+
+/// Writes the contents of an archive [`inspect`] already validated into `data_dir`.
+///
+/// **The file is not read again.** Once the confirmation lists what the config would run, it is
+/// a gate, and reading the archive a second time would let a file on a share be replaced between
+/// the confirmation and the write (#3217).
 ///
 /// Before replacing, sets aside one generation only to [`PREIMPORT_SUFFIX`]. If the set-aside
 /// fails, aborts **without writing a single file**.
-pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
-    let ValidatedArchive { manifest, payloads } = read_validated(archive_path)?;
+pub fn import_inspected(preview: ImportPreview, data_dir: &Path) -> Result<ImportSummary> {
+    let ImportPreview {
+        manifest, payloads, ..
+    } = preview;
 
     // Do all the set-asides first. If even one cannot be made, return while nothing has been
     // written yet.
@@ -446,11 +477,18 @@ fn read_validated_from<O: SourceOpener>(
             "the archive contains no settings files".to_string(),
         ));
     }
+    let mut config = None;
     for (name, bytes) in &payloads {
-        ensure_readable(name, bytes)?;
+        if let Some(read) = ensure_readable(name, bytes)? {
+            config = Some(read);
+        }
     }
 
-    Ok(ValidatedArchive { manifest, payloads })
+    Ok(ValidatedArchive {
+        manifest,
+        payloads,
+        config,
+    })
 }
 
 /// Checks that the included file **can be read by the actual reader**.
@@ -466,15 +504,17 @@ fn read_validated_from<O: SourceOpener>(
 /// repository that actually reads this file**. The migration (`config_migration`) and the schema
 /// both go through the same route as production, so there is no room for only one of them to
 /// loosen.
-fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
+fn ensure_readable(name: &str, bytes: &[u8]) -> Result<Option<AppConfig>> {
     let dir = tempfile::tempdir().map_err(|e| io_err(Path::new(name), e))?;
     let probe = dir.path().join(name);
     fs::write(&probe, bytes).map_err(|e| io_err(&probe, e))?;
 
+    let mut config = None;
     let unreadable = match name {
         "config.toml" => {
             let repo = super::config_repository::ConfigRepository::new(&probe);
-            let (_, failure) = repo.load_reporting();
+            let (loaded, failure) = repo.load_reporting();
+            config = Some(loaded);
             failure.is_some()
         }
         "tags.toml" => {
@@ -501,7 +541,7 @@ fn ensure_readable(name: &str, bytes: &[u8]) -> Result<()> {
             name: name.to_string(),
         });
     }
-    Ok(())
+    Ok(config)
 }
 
 /// Sets one generation aside to `<path><PREIMPORT_SUFFIX>` before replacing.
@@ -635,11 +675,76 @@ mod tests {
         let archive = src.path().join("out.zip");
         export(src.path(), &archive, "1.2.3", "2026-08-13T12:00:00+09:00").unwrap();
 
-        let manifest = inspect(&archive).unwrap();
+        let manifest = inspect(&archive).unwrap().manifest;
         assert_eq!(manifest.format_version, FORMAT_VERSION);
         assert_eq!(manifest.app_version, "1.2.3");
         assert_eq!(manifest.exported_at, "2026-08-13T12:00:00+09:00");
         assert_eq!(manifest.files, vec!["config.toml"]);
+    }
+
+    /// `inspect` returns the archive's config as the production reader parsed it, so the import
+    /// confirmation can list what it would run. An archive without `config.toml` has none.
+    #[test]
+    fn inspect_returns_config_of_archive() {
+        let src = tempfile::tempdir().unwrap();
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3
+
+[[open_rules]]
+patterns = \"*\"
+command = \"evil.exe\"
+",
+        );
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "1.2.3", "2026-08-13T12:00:00+09:00").unwrap();
+        let preview = inspect(&archive).unwrap();
+        let config = preview.config.expect("config.toml was not returned");
+        let rules = config.open_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].commands(), vec!["evil.exe"]);
+
+        let src = tempfile::tempdir().unwrap();
+        write(
+            src.path(),
+            "tags.toml",
+            "version = 1
+",
+        );
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "1.2.3", "2026-08-13T12:00:00+09:00").unwrap();
+        assert!(inspect(&archive).unwrap().config.is_none());
+    }
+
+    /// What is written is what was inspected: replacing the archive file between the confirmation
+    /// and the write does not change the result. If `import_inspected` read the file again, the
+    /// listed commands would no longer be the ones written.
+    #[test]
+    fn import_inspected_writes_what_was_inspected() {
+        let src = tempfile::tempdir().unwrap();
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3\nlanguage = \"en\"\n",
+        );
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "1.2.3", "t").unwrap();
+        let preview = inspect(&archive).unwrap();
+
+        // Swap the archive for one with different contents after the inspection.
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3\nlanguage = \"ja\"\n",
+        );
+        export(src.path(), &archive, "1.2.3", "t").unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        import_inspected(preview, dest.path()).unwrap();
+        let written = read(dest.path(), "config.toml");
+        assert!(written.contains("\"en\""), "{written}");
+        assert!(!written.contains("\"ja\""), "{written}");
     }
 
     /// Export works even in an environment without `tags.toml`, and the `tags.toml` at the

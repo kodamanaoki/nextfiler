@@ -1611,6 +1611,7 @@ error-detail-folder-path-control-chars = La ruta de la carpeta contiene caracter
 error-detail-folder-path-slash = La ruta de la carpeta no puede contener una barra diagonal (/): {$path}
 error-detail-folder-path-component = Parte {$part} no válida en la ruta: {$reason}
 error-detail-migemo-no-entries = El diccionario de Migemo no tiene entradas: {$path}
+error-detail-migemo-too-large = El diccionario de Migemo es demasiado grande para cargarlo (más de {$limit} MB): {$path}
 error-detail-remote-edit-snapshot-unreadable = No se pudo volver a leer la copia que se iba a escribir de nuevo
 error-detail-upload-cancelled = Se canceló la carga
 error-detail-upload-interrupted = La carga terminó de forma inesperada ({$detail})
@@ -2462,6 +2463,15 @@ settings-transfer-import-confirm = Su configuración actual se reemplazará con 
     Exportado: { $exported } (NextFiler { $version })
 
     Se conserva una generación del contenido anterior junto a él con el sufijo .preimport. ¿Continuar?
+settings-transfer-import-runnable-header = El archivo también define estos programas y ubicaciones. NextFiler los ejecuta o los abre por sí mismo, así que importa el archivo solo si confías en su procedencia:
+settings-transfer-runnable-open-rule = Abrir con
+settings-transfer-runnable-viewer = Visor
+settings-transfer-runnable-editor = Editor de texto
+settings-transfer-runnable-diff = Comparación
+settings-transfer-runnable-user-command = Comando de usuario
+settings-transfer-runnable-migemo-dictionary = Diccionario de Migemo (se lee al iniciar)
+settings-transfer-runnable-network-location = Ubicación de red (se abre al iniciar)
+settings-transfer-import-runnable-more = …y { $count } más
 settings-transfer-import-done = Se importó la configuración. Surte efecto de inmediato, sin reiniciar NextFiler.
 settings-transfer-error-title = Exportar / importar configuración
 settings-transfer-error-nothing-to-export = No se encontraron archivos de configuración para exportar.
