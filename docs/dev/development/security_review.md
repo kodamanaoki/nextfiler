@@ -20,7 +20,7 @@ that is already in place and must not be lost.
 | 4 | Untrusted names | **Path traversal on copy-out (high)** | #3211, #3212 |
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
-| 7 | DLL loading | No search-path hardening | #3216 |
+| 7 | DLL loading | No search-path hardening — fixed by #3216 | #3216 |
 | 8 | Mark of the Web | Not propagated on extraction, copy-out or download | #3213 |
 | 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
 | 10 | Config parsing | Robust against malformed files; settings import can install commands silently | #3217 |
@@ -271,14 +271,28 @@ machine's KnownDLLs; `LoadLibrary*` in our code and in dependency sources.
 Filed: **#3216** — no `SetDefaultDllDirectories` and `DependentLoadFlags` is 0, so fifteen static
 imports that are not KnownDLLs (`uxtheme`, `dwmapi`, `propsys`, `crypt32`, …) are searched in the
 executable's folder first; `dark_mode.rs` loads `uxtheme.dll` by relative name; `windows-core`'s
-factory fallback uses `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+factory fallback uses `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`. **Fixed by #3216** (see "Hardening in
+place"), except the `windows-core` fallback below.
+
+Accepted: `windows-core`'s factory fallback (`factory_cache.rs`) passes
+`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` explicitly, which overrides the process default and includes the
+executable's folder. It runs only when `RoGetActivationFactory` returns `REGDB_E_CLASSNOTREG`; the
+only class we activate is `Windows.UI.ViewManagement.UISettings` (`color_tokens.rs`), which is
+registered on every supported Windows, so the fallback is not reached.
 
 Out of our control (recorded only): COM in-process servers and shell extensions the shell loads
 into the process by registered absolute paths.
 
-Hardening in place: static CRT (no `VCRUNTIME140.dll`); no delay-load imports; Common Controls v6
-through the manifest; `synced_folders_filesystem.rs` loads `winsqlite3.dll` with
-`LOAD_LIBRARY_SEARCH_SYSTEM32`; `unrar_sys` loads system libraries by absolute path.
+Hardening in place: `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) in `build.rs`, so
+the static imports are resolved from System32 only; `SetDefaultDllDirectories(
+LOAD_LIBRARY_SEARCH_SYSTEM32)` as the first statement of `main` (`infrastructure/dll_search.rs`),
+so loads by bare name skip the executable's folder, the current directory and `PATH`; no
+`LoadLibraryW` / `LoadLibraryA` by bare name in our code (all four pinned by
+`tests/dll_search_order_test.rs`); the distribution documentation tells users to extract the zip
+into a folder of its own; static CRT (no `VCRUNTIME140.dll`); no delay-load imports; Common
+Controls v6 through the manifest; `dark_mode.rs` and `synced_folders_filesystem.rs` load
+`uxtheme.dll` / `winsqlite3.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32`; `unrar_sys` loads system
+libraries by absolute path.
 
 ## 9. Mark of the Web
 
@@ -361,8 +375,8 @@ dictionary, UNC tabs) it will install. The Migemo dictionary is read with no siz
 
 Accepted: the configuration files live next to the executable; whoever can write them can replace
 the executable too, so they are not a separate trust boundary. Running the portable folder from a
-location other accounts can write to is unsafe for that reason (to be said in the distribution
-documentation together with #3216).
+location other accounts can write to is unsafe for that reason (said in the distribution
+documentation, `docs/user/installation.md`, by #3216).
 
 Not read: the contents of `config_migration.rs`; the `%APPDATA%` JSON stores (`known_hosts.json`,
 `*_trusted_certs.json`, `connections/*.json`); name validation when a virtual-trash manifest is

@@ -37,6 +37,12 @@ NextFiler saves its settings in `config.toml` in the **same folder** as the exec
 in a place where writing is restricted, such as under `C:\Program Files`, the window position and
 display settings are not saved.
 
+**Give NextFiler a folder of its own**, and do not run it straight from `Downloads` or from another
+folder that collects files from many places. NextFiler loads system libraries only from the Windows
+system folder, but it reads its settings files from the folder of the executable as they are, so
+anything that can write to that folder can change what NextFiler does. For the same reason, do not
+put it in a folder that other user accounts on the PC can write to.
+
 Example location:
 
 ```text

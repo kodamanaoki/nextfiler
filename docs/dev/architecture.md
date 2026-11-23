@@ -257,6 +257,7 @@ src/
 │   ├── temp_spill.rs              # Common handling that writes the contents of a virtual FS item to a temporary file
 │   ├── async_utils.rs             # Async helpers (bridging async to a synchronous contract)
 │   ├── com_scope.rs               # RAII guard for COM apartment initialization
+│   ├── dll_search.rs              # Restricting the process-wide DLL search to System32 (#3216)
 │   ├── zip_utils.rs               # Utilities shared by the browsing and extracting sides of ZIP (typing key errors, password candidates, decoding and normalizing entry names, time conversion)
 │   ├── code_page.rs               # Decoding byte sequences by Windows code page (#1502 / #1633)
 │   ├── dos_time.rs                # Converting MS-DOS date and time (ZIP / RAR / CAB / LZH)
@@ -747,6 +748,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `shortcut.rs` / `internet_shortcut.rs` / `shell_new.rs` / `external_open.rs` | Resolving the targets of `.lnk` / `.url`, enumerating and generating "New" templates (#884), and opening a URI in an external app / the default browser (#857) |
 | `terminal_launch.rs`                        | Launching a terminal with the current folder as the working directory. It falls back in the order Windows Terminal → `pwsh` → `powershell` (#877). When something other than Windows Terminal has been **explicitly chosen** as the OS "Default terminal application", it skips the first candidate and leaves the choice of host to the OS console handoff (#1503) |
 | `registry.rs` / `com_scope.rs`              | The shared wrapper for reading the Windows registry (#1071) and the RAII guard for COM apartment initialization |
+| `dll_search.rs`                             | Restricts the process-wide default DLL search to System32 (`SetDefaultDllDirectories`, #3216), called first in `main` so that a DLL planted next to the exe is not loaded by bare name. The static imports are covered by `/DEPENDENTLOADFLAG:0x800` in `build.rs` |
 | `zip_utils.rs`                              | Utilities shared by the browsing side of ZIP (`ZipArchiveProvider`) and the extracting side (`local_filesystem::archive`). Typing key-related errors (#1397), password candidates, decoding and normalizing entry names, and converting MS-DOS date and time |
 | `single_instance.rs` (`single_instance/`)   | Single instance and named-pipe IPC (#487)                    |
 | `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | Persistence of settings and SMB connection information. Versioning and migration of the settings schema: [`development/config_migration.md`](development/config_migration.md) |
