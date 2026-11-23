@@ -22,7 +22,7 @@ Measured on 2026-11-23: the published v0.1.1 `nextfiler.exe`, and a `cargo build
 | `DependentLoadFlags` | 0 | 0x800 | `build.rs` (#3216) | See section 2 |
 | Build-machine paths | 492 occurrences | 0 (#3239) | `packaging/package_release.ps1` | `--remap-path-prefix` for CARGO_HOME and rust-src |
 | PDB | not shipped | not shipped | packaging | CodeView path is the file name `nextfiler.pdb` only |
-| Manifest execution level | not declared | not declared | #3240 | No effect on x64 |
+| Manifest execution level | not declared | `asInvoker` (#3240) | `nextfiler.exe.manifest` | No effect on x64; pinned by `tests/app_manifest_test.rs` |
 | Signing | unsigned | unsigned | #3241 | Decision: not now |
 | Checksums | GitHub digest | GitHub digest | GitHub | No separate file (decision) |
 | Zip contents | 13 files | 13 files | `packaging/contents.txt` | Matches the list; nothing extra |
@@ -105,8 +105,10 @@ embeds the paths.
 
 **PDB.** None is shipped. The CodeView entry carries only `nextfiler.pdb`, not a full path.
 
-**Manifest.** There is no `trustInfo` / `requestedExecutionLevel`. On x64 neither installer
-detection nor UAC virtualization applies, so there is no effect; #3240 declares `asInvoker`.
+**Manifest.** v0.1.1 has no `trustInfo` / `requestedExecutionLevel`. On x64 neither installer
+detection nor UAC virtualization applies, so there is no effect; #3240 declares `asInvoker` with
+`uiAccess="false"`, and `tests/app_manifest_test.rs` reads it back from the embedded
+`RT_MANIFEST` resource of the built exe.
 
 ## 3. Signing and SmartScreen
 
@@ -133,7 +135,6 @@ attached on its own are byte-identical.
 
 ## 6. Follow-ups
 
-- #3240: declare `asInvoker` in the manifest.
 - #3241: apply to the SignPath Foundation for signing after the repository is public.
 - #3242: gate in `package_release.ps1` (mitigations, `DependentLoadFlags`, manifest, path strings;
   print the SHA-256); after #3239 and #3240.
