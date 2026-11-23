@@ -165,9 +165,10 @@ statically linking the MSVC C runtime into the exe. As a result, the distributed
 ### Mitigations (#3204)
 
 [.cargo/config.toml](../../../.cargo/config.toml) also turns on Control Flow Guard (`-C control-flow-guard`
-plus `/guard:cf` in `CFLAGS` / `CXXFLAGS` for the C/C++ code of the dependencies) and, on x86-64, CET shadow
-stack compatibility (`-C link-arg=/CETCOMPAT`). If you set `CFLAGS` / `CXXFLAGS` in the environment, they win
-over the `[env]` values, so keep `/guard:cf` in them. The measurements, what is accepted and how to
+plus `/guard:cf` in `CFLAGS_x86_64_pc_windows_msvc` / `CXXFLAGS_x86_64_pc_windows_msvc` for the C/C++ code
+of the dependencies) and, on x86-64, CET shadow stack compatibility (`-C link-arg=/CETCOMPAT`). A plain
+`CFLAGS` / `CXXFLAGS` in the environment adds to these; a variable of the same target-specific name replaces
+them, and `tests/binary_hardening_test.rs` then fails. The measurements, what is accepted and how to
 re-measure are in [Release Binary Hardening](release_hardening.md).
 
 ### Contents of the distribution (#1513)

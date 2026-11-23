@@ -35,11 +35,14 @@ nothing sets them; the test below is what notices if that ever changes.
 
 **Control Flow Guard.** v0.1.1 had no CFG: `GuardFlags` was 0x100 (`CF_INSTRUMENTED`), which comes
 from a stub in the CRT, with no `GUARD_CF` bit in `DllCharacteristics` and no function table.
-`.cargo/config.toml` now adds `-C control-flow-guard` to the rustflags and `CFLAGS` / `CXXFLAGS`
-= `/guard:cf` to `[env]`, which `cc` passes to the C/C++ of the `-sys` crates. A trial build has
-`GUARD_CF` and 9,646 functions, and `Get-ProcessMitigation` on the running process shows
-`Cfg: ON`. A value of `CFLAGS` / `CXXFLAGS` that is already in the environment wins over
-`[env]`, so whoever sets them must keep `/guard:cf`.
+`.cargo/config.toml` now adds `-C control-flow-guard` to the rustflags and
+`CFLAGS_x86_64_pc_windows_msvc` / `CXXFLAGS_x86_64_pc_windows_msvc` = `/guard:cf` to `[env]`,
+which `cc` passes to the C/C++ of the `-sys` crates. A trial build has `GUARD_CF` and 9,646
+functions, and `Get-ProcessMitigation` on the running process shows `Cfg: ON`. `cc` joins the
+target-specific variables with a plain `CFLAGS` / `CXXFLAGS`, so a releaser's own flags add to
+`/guard:cf`; only a value of the same target-specific name in the environment replaces it. They
+are x86-64 only because `ring` compiles its C with GNU-style `clang` on ARM64, which would read
+`/guard:cf` as a file name.
 
 **CFG in std (accepted).** The standard library is precompiled without CFG instrumentation; only
 `-Z build-std` (nightly) would change that. Indirect calls inside std stay unchecked.
@@ -60,7 +63,9 @@ that job.
 **What the test pins.** `tests/binary_hardening_test.rs` reads the PE headers of the debug
 `nextfiler.exe` and of the test's own exe (the flags apply to both with the same value) and
 requires ASLR, high-entropy ASLR, DEP, `GUARD_CF` with a function table, and, on x86-64, the CET
-compatibility bit. It fails if a flag is dropped, and also if the environment variable
+compatibility bit. The image cannot show whether the C/C++ objects were compiled with
+`/guard:cf` (the linker marks the image `GUARD_CF` either way), so the test also reads the `[env]`
+values the build saw (`option_env!`). It fails if a flag is dropped, and also if the environment variable
 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` replaces the configured rustflags. It does not look at the
 release exe: that check belongs to the packaging gate (#3242).
 

@@ -183,12 +183,41 @@ fn the_app_is_built_with_control_flow_guard() {
     assert_has_control_flow_guard(app());
 }
 
-/// The test exe is linked with the same rustflags; reading it as well catches an override that
-/// applies only to the test build.
+/// The test exe is linked with the same rustflags as the app; reading a second image makes the
+/// check independent of how the `nextfiler` bin target happens to be linked.
 #[test]
 fn the_test_build_is_built_with_control_flow_guard() {
     let exe = std::env::current_exe().expect("cannot find the location of the test exe");
     assert_has_control_flow_guard(&exe);
+}
+
+/// The C/C++ of the `-sys` crates gets `/guard:cf` only through `[env]` in `.cargo/config.toml`,
+/// and the image cannot show it: the linker marks the image `GUARD_CF` even when a C object was
+/// compiled without CFG. Cargo passes `[env]` to rustc as well, so the values the build scripts
+/// saw are visible here at compile time. It fails when the entries are dropped, or when the
+/// environment already holds a value of the same name without the flag (that value wins).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_c_code_of_the_dependencies_is_compiled_with_control_flow_guard() {
+    for (name, value) in [
+        (
+            "CFLAGS_x86_64_pc_windows_msvc",
+            option_env!("CFLAGS_x86_64_pc_windows_msvc"),
+        ),
+        (
+            "CXXFLAGS_x86_64_pc_windows_msvc",
+            option_env!("CXXFLAGS_x86_64_pc_windows_msvc"),
+        ),
+    ] {
+        let value = value.unwrap_or_else(|| {
+            panic!("{name} is not set: the [env] entry in .cargo/config.toml was dropped")
+        });
+        assert!(
+            value.split_ascii_whitespace().any(|f| f == "/guard:cf"),
+            "{name} = {value:?} has no /guard:cf: the environment overrides the [env] entry of \
+             .cargo/config.toml"
+        );
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
