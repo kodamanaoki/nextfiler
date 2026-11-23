@@ -786,6 +786,16 @@ pub(super) fn ensure_dest_subdir(
             current = known.clone();
             continue;
         }
+        // The segments come from the source's folder names (the held-filter / exclusion
+        // expansion), which check them before they get here (#3211). Checked again at the join, so
+        // a route that forgets cannot put a container — and everything under it — outside the
+        // destination; the failure below is swallowed, so a `..` refused by `create_dir` would
+        // otherwise become the next parent.
+        crate::domain::fs_boundary_path::check_transfer_child_name(
+            segment,
+            &current,
+            !w_dest_fs.requires_create_before_write(),
+        )?;
         let target = crate::domain::fs_boundary_path::join_child(&current, segment);
         current = match w_dest_fs.resolve_existing(&current, segment)? {
             Some(existing) => existing,

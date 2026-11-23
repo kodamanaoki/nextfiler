@@ -8,10 +8,12 @@
 //! destination rather than as a recorded call.
 
 use super::super::{
-    FileJob, ItemOutcomeKind, JobContext, MoveJob, TransferSource, cross_fs_copy_items,
+    CopyJob, FileJob, ItemOutcomeKind, JobContext, MoveJob, TransferSource, cross_fs_copy_items,
 };
 use crate::domain::FileType;
-use crate::domain::file_system::{FileItem, FileSystem, UnfinishedItem, UnfinishedKind};
+use crate::domain::file_system::{
+    FileItem, FileSystem, SubtreeFilter, UnfinishedItem, UnfinishedKind,
+};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::infrastructure::archive_filesystem::ArchiveFileSystem;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -348,4 +350,90 @@ fn remote_path_destination_keeps_names_with_a_colon() {
         dest.get_write_data(Path::new("/srv/dest/12:30.log")),
         Some(b"data".to_vec())
     );
+}
+
+/// Runs a `CopyJob` of the folder `x` of `zip` into `out` with the narrowing `filter` (a held
+/// filter / conditional copy, or an exclusion), and returns the rows of the transfer report.
+fn copy_narrowed(zip: &Path, out: &Path, filter: SubtreeFilter) -> Vec<UnfinishedItem> {
+    let src_fs: Arc<dyn FileSystem> = Arc::new(ArchiveFileSystem::new(
+        zip.to_path_buf(),
+        Arc::new(ZipArchiveProvider::with_code_page(932)),
+    ));
+    let job = CopyJob {
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: vec![
+            TransferSource::all_from(vec![PathBuf::from("x")], vec!["x".to_string()], &src_fs)
+                .remove(0)
+                .with_subtree(Some(filter)),
+        ],
+        dest: out.to_path_buf(),
+        dest_fs: Arc::new(LocalFileSystem::new()),
+        hwnd: None,
+        verify: false,
+    };
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let cancel = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &|_| {},
+        cancellation_token: &cancel,
+        ui: &ui,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let _ = job.execute(&ctx);
+    ctx.transfer_report
+        .into_inner()
+        .map(|report| report.unfinished)
+        .unwrap_or_default()
+}
+
+/// A narrowed copy (held filter / conditional copy #1451, exclusion #1406) puts the **folder names**
+/// of the source into the subfolders it creates under the destination, so a folder named `..` in an
+/// archive (`x/../../sub/a.txt`) would create `sub` — and write `a.txt` — outside the destination.
+#[test]
+fn narrowed_copy_does_not_create_folders_outside_the_destination() {
+    for filter in [
+        SubtreeFilter::Include("*.txt".to_string()),
+        SubtreeFilter::Exclude(
+            crate::domain::exclude_patterns::ExcludePatterns::parse("*.tmp")
+                .unwrap()
+                .unwrap(),
+        ),
+    ] {
+        let label = format!("{filter:?}");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("a").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let zip = tmp.path().join("evil.zip");
+        make_zip(
+            &zip,
+            &[
+                ("x/ok.txt", b"ok"),
+                ("x/skip.tmp", b"tmp"),
+                ("x/../../sub3211/a.txt", b"escaped"),
+            ],
+        );
+
+        let rows = copy_narrowed(&zip, &out, filter);
+
+        assert_eq!(
+            files_under(tmp.path()),
+            vec!["a\\out\\x\\ok.txt".to_string(), "evil.zip".to_string()],
+            "{label}: nothing may be written outside the destination"
+        );
+        assert!(
+            !tmp.path().join("a").join("sub3211").exists() && !tmp.path().join("sub3211").exists(),
+            "{label}: no folder may be created outside the destination"
+        );
+        assert_eq!(
+            failed_names(&rows),
+            vec!["..".to_string()],
+            "{label}: the `..` folder is listed"
+        );
+    }
 }

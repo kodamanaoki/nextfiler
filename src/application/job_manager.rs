@@ -3811,6 +3811,12 @@ fn copy_one_item(
                 }
                 // Path-based file systems ignore the error as before and continue with the synthetic
                 // path as the parent.
+                //
+                // It is not narrowed to `AlreadyExists` (#3211): "already exists" reaches here in a
+                // different shape per FS (WebDAV 405, Graph's `fail`, SFTP / FTP EEXIST), and
+                // narrowing would turn a merge into an existing remote folder into a failure. The
+                // swallow can no longer lead outside the destination — `placed_name` was checked
+                // above, so `target_path` is a direct child of `current_dest_dir`.
                 Err(_) => target_path.clone(),
             };
 

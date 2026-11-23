@@ -935,6 +935,9 @@ fn expand_masked(
     let origin_is_reparse = entry.is_reparse_point();
     let top_name = entry.name.clone();
     let base = item.dest_name.clone().unwrap_or(entry.name);
+    if reject_unplaceable_origin(item, &base, unfinished) {
+        return Ok(());
+    }
 
     // Breadth-first (`pop_front`). The third is for the name column of the list when the
     // enumeration fails.
@@ -999,6 +1002,14 @@ fn expand_masked(
                 continue;
             }
             if child.is_dir() {
+                // The folder's name becomes a segment of `rel_dir` (#3211); one that is not a
+                // plain name is listed and not descended.
+                if let Some(row) =
+                    unplaceable_folder_row(item, &child, folded_prefix(&base, &sub_dirs))
+                {
+                    unfinished.push(row);
+                    continue;
+                }
                 let mut deeper = sub_dirs.clone();
                 deeper.push(child.name.clone());
                 queue.push_back((child.path, deeper, child.name));
@@ -1158,6 +1169,9 @@ fn expand_excluded(
 ) -> Result<(), AppError> {
     let top_name = entry.name.clone();
     let base = item.dest_name.clone().unwrap_or_else(|| entry.name.clone());
+    if reject_unplaceable_origin(item, &base, out.unfinished) {
+        return Ok(());
+    }
 
     // ---- First pass: scan and decide the taint (breadth-first; `nodes` itself is used as the
     // queue) ----
@@ -1216,6 +1230,18 @@ fn expand_excluded(
             if child.is_dir() {
                 if child.is_reparse_point() {
                     nodes[index].reparse_dirs.push(child);
+                    continue;
+                }
+                // The folder's name becomes a segment of `rel_dir` (#3211); one that is not a
+                // plain name is listed and not descended. Its parent can no longer be carried as
+                // one folder (the transfer would meet the same name again and list it twice).
+                if let Some(row) = unplaceable_folder_row(
+                    item,
+                    &child,
+                    folded_prefix(&base, &nodes[index].sub_dirs),
+                ) {
+                    out.unfinished.push(row);
+                    nodes[index].tainted = true;
                     continue;
                 }
                 let mut sub_dirs = nodes[index].sub_dirs.clone();
@@ -1396,6 +1422,66 @@ pub(super) fn remove_emptied_sources(
 /// with its bare name — retrying `img/broken` gives `broken_x.png` instead of `img_broken_x.png`,
 /// and this feature can no longer prevent a collision with a file of the same name in another
 /// folder (the re-review of PR#2027).
+/// The failed row of a folder under a narrowed origin whose name cannot be a segment of
+/// [`TransferSource::rel_dir`] (#3211); `None` for a plain name.
+///
+/// The expansion of a held filter / an exclusion puts the names of the source's folders into
+/// `rel_dir`, and `ensure_dest_subdir` joins them one by one under the destination. A folder named
+/// `..` (an archive provider keeps `x/../y` that way) or `C:x` would put the containers — and the
+/// files under them — outside the destination. `rel_dir` is declared to hold only names that
+/// satisfy `is_plain_child_name` (the field's documentation), so the rule here is that one, not the
+/// destination-dependent one of `copy_one_item`.
+fn unplaceable_folder_row(
+    item: &TransferSource,
+    child: &FileItem,
+    rel_dir: Vec<String>,
+) -> Option<UnfinishedItem> {
+    let e = crate::domain::fs_boundary_path::check_plain_child_name(&child.name).err()?;
+    log::warn!(
+        "Not descending into {:?}, because its name {:?} cannot be a folder under the destination: {e}",
+        child.path,
+        child.name
+    );
+    Some(UnfinishedItem {
+        src: child.path.clone(),
+        name: child.name.clone(),
+        top_src: item.path.clone(),
+        rel_dir,
+        kind: UnfinishedKind::Failed {
+            detail: FailureDetail::of(&e),
+        },
+        landed_name: None,
+    })
+}
+
+/// Lists a narrowed origin whose destination name (`base`) cannot head [`TransferSource::rel_dir`]
+/// and returns `true` (#3211; the reason is in [`unplaceable_folder_row`]). Nothing under it is
+/// carried, so a move keeps it.
+fn reject_unplaceable_origin(
+    item: &TransferSource,
+    base: &str,
+    unfinished: &mut Vec<UnfinishedItem>,
+) -> bool {
+    let Err(e) = crate::domain::fs_boundary_path::check_plain_child_name(base) else {
+        return false;
+    };
+    log::warn!(
+        "Not carrying {:?}, because its name {base:?} cannot be a folder under the destination: {e}",
+        item.path
+    );
+    unfinished.push(UnfinishedItem {
+        src: item.path.clone(),
+        name: item.name.clone(),
+        top_src: item.path.clone(),
+        rel_dir: Vec::new(),
+        kind: UnfinishedKind::Failed {
+            detail: FailureDetail::of(&e),
+        },
+        landed_name: None,
+    });
+    true
+}
+
 fn folded_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
     let mut prefix = Vec::with_capacity(sub_dirs.len() + 1);
     prefix.push(base.to_string());
