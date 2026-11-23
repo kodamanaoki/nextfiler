@@ -1028,16 +1028,14 @@ fn filter_local_tabs(tab_paths: &[SavedTab]) -> Vec<SavedTab> {
 /// Whether this is a tab that [`filter_local_tabs`] keeps (the judgment is in this one place;
 /// [`compute_new_active_index`] counts with the same judgment).
 ///
-/// A `Physical` spelled `search://` / `archive://` is a location nested past the parser's limit
-/// and left unparsed (#3247; a parsed one is `Search` / `Archive`). It opens only to an error, so
-/// it is dropped like a search is — otherwise a value carried in by an imported config would be
-/// written back at every exit and come back at every start.
+/// A location nested past the parser's limit is a `Physical` left unparsed (#3247). It opens only
+/// to an error, so it is dropped like a search is — otherwise a value carried in by an imported
+/// config would be written back at every exit and come back at every start.
 fn is_kept((path, _): &SavedTab) -> bool {
     let vp = VirtualPath::from_string(path);
     matches!(vp, VirtualPath::Physical(_) | VirtualPath::TagQuery { .. })
         && !vp.is_smb()
-        && !path.starts_with("search://")
-        && !path.starts_with("archive://")
+        && !vp.is_unparsed_nesting()
 }
 
 /// Computes the active index for the tab list after filtering.

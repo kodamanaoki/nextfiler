@@ -352,7 +352,10 @@ fn is_network_location(location: &str) -> bool {
     {
         return true;
     }
-    reaches_network(&VirtualPath::from_string(location))
+    // A location the parser left unparsed for nesting too deep (#3247) is listed as well: it fits
+    // under the length cap with archive levels alone, and it opens to nothing but an error.
+    let path = VirtualPath::from_string(location);
+    path.is_unparsed_nesting() || reaches_network(&path)
 }
 
 /// The judgment is **"not on a local drive"** rather than "is UNC": a file-system path has more
@@ -683,27 +686,30 @@ mod tests {
         );
     }
 
-    /// A location nested deeper than a real one is listed without being parsed, so judging it
-    /// cannot exhaust the stack before the confirmation appears. Archive levels are walked
-    /// without recursion.
+    /// A location nested deeper than a real one is listed, so judging it cannot exhaust the stack
+    /// before the confirmation appears, and an unusable value is not imported unseen. The deep
+    /// archive fits under the length cap and reaches the parser, which leaves it unparsed
+    /// (#3247); an archive within the nesting limit on `C:` is local and not listed.
     #[test]
-    fn deeply_nested_locations_are_listed_without_parsing() {
+    fn deeply_nested_locations_are_listed() {
         let nested_search = "search://".repeat(100_000) + r"C:\x";
         let nested_archive = format!("archive:///C:/a.zip{}", "!/b.zip".repeat(500));
+        let shallow_archive = format!("archive:///C:/a.zip{}", "!/b.zip".repeat(2));
         assert!(
             nested_archive.len() <= MAX_PARSED_LOCATION_LEN,
             "premise: parsed"
         );
         let mut config = AppConfig::default();
-        config.window.left_tabs = Some(vec![nested_search.clone(), nested_archive]);
-        let listed = runnable_values(&config);
-        // The deep search is listed unparsed; the archive on `C:` is parsed (within the length
-        // cap) and is local.
-        assert_eq!(listed.len(), 1);
-        assert!(
-            listed[0].target == nested_search,
-            "the deep search was not listed"
-        );
+        config.window.left_tabs = Some(vec![
+            nested_search.clone(),
+            nested_archive.clone(),
+            shallow_archive,
+        ]);
+        let targets: Vec<String> = runnable_values(&config)
+            .into_iter()
+            .map(|v| v.target)
+            .collect();
+        assert_eq!(targets, vec![nested_search, nested_archive]);
     }
 
     /// Many distinct rows are collected in linear time (a quadratic de-duplication would take

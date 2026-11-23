@@ -10,6 +10,20 @@ impl VirtualPath {
         s.starts_with("::{") || s.starts_with("shell:")
     }
 
+    /// Whether this is a location [`Self::from_string`] left unparsed because it nests past
+    /// [`MAX_LOCATION_NESTING`] (#3247). A parsed one is `Search` / `Archive`, so a `Physical`
+    /// spelled with either prefix can only be that. It opens to nothing but an error, so the tab
+    /// save drops it and the import confirmation lists it.
+    pub fn is_unparsed_nesting(&self) -> bool {
+        match self {
+            Self::Physical(p) => {
+                let s = p.to_string_lossy();
+                s.starts_with("search://") || s.starts_with(super::ARCHIVE_URL_PREFIX)
+            }
+            _ => false,
+        }
+    }
+
     /// Creates a path from a string (and decides whether it is a Shell parsing name).
     /// Accepts both encoded and unencoded https:// URLs typed by the user.
     ///
