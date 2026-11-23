@@ -17,7 +17,7 @@ when you add a dependency or cut a release.
 | Bundled files | The notices for dependencies with their own terms are in [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) | ✕ (check by hand when you add a dependency) |
 | Bundled files | The copyright notice of each crate goes into the release zip | `tests/third_party_licenses_test.rs` |
 | Dependencies | No known vulnerability, unsound or unmaintained crate, yanked crate or non-crates.io source ships unless `deny.toml` accepts it with a reason ([Supply-Chain Audit](supply_chain.md)) | `cargo deny check` in `packaging/package_release.ps1` |
-| Source | Each threat area (credentials, transport identity, OAuth, untrusted names, process launch, IPC, DLL loading, MOTW, `unsafe`/FFI, config parsing) has a recorded verdict, and every finding has its own Issue ([Source Security Review](security_review.md)) | ✕ (re-run the review when an area gains an entry point) |
+| Source | Each threat area (credentials, transport identity, OAuth, untrusted names, process launch, IPC, DLL loading, MOTW, `unsafe`/FFI, config parsing) has a recorded verdict, every finding has its own Issue ([Source Security Review](security_review.md)), and **every finding is fixed or accepted with a recorded reason before the switch to public** (the condition of the tracking Issue #3205; filing alone does not satisfy it) | ✕ (check the findings listed in §1 of the review; re-run the review when an area gains an entry point) |
 | Distribution | Developer documents are not mixed into the zip | `tests/release_package_test.rs` and the listing at packaging time |
 | Settings file | A `config.toml` with real data is not tracked (already in `.gitignore`) | ✕ |
 

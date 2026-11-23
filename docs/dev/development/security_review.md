@@ -61,6 +61,17 @@ Entry points read:
   `mega_filesystem/error.rs:map_reqwest_error`; `google_drive_filesystem/reader.rs`
   (`may_carry_token`)
 - `src/infrastructure/s3_filesystem/sigv4.rs`
+- The clipboard: every text and image write goes through `itemviews/clipboard.rs`
+  (`set_clipboard_text`, `set_clipboard_image`; the only two `SetClipboardData` calls). The six
+  text callers put paths and names (`handle_copy_path_text` → `path_text::build_text`, whose
+  `VirtualPath` text carries no credentials), a folder tree (`finish_copy_dir_tree`), checksums
+  (`checksum_verify_dialog.rs`, `file_verify_dialog.rs`) and the text the user selected in the
+  preview (`preview_host.rs:copy_text_selection`). File copies place paths or a virtual data
+  object, never connection settings. The clipboard history (`clipboard/history.rs`) records only
+  NextFiler's own file placements and lives for the session. Secret fields are `ES_PASSWORD`, which
+  Windows does not let the user copy from. Result: no route puts a token, password or key on the
+  clipboard. A shared-link location keeps its link token in the path by design (#1795), so copying
+  that path copies the link the user opened
 - Repository-wide: `log::*!` with token / secret / password / URL, `format!` of secret variables,
   `ES_PASSWORD` on every secret field, and `git log -G` for key formats
 
