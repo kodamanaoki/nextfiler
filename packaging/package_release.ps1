@@ -75,7 +75,33 @@ Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passe
 # and then a guessed path would find the previous build's exe still sitting there (PR#3210
 # review). Cargo prints a `compiler-artifact` message for every unit, fresh or rebuilt, so the
 # paths are there even when nothing had to be compiled.
-$buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --message-format=json-render-diagnostics
+#
+# **The build machine's paths are remapped out of the executable (#3239).** Panic locations of the
+# dependencies and of std generics monomorphized in our crate carry the absolute path of their
+# source: `<CARGO_HOME>\registry\src\...` and `<sysroot>\lib\rustlib\src\rust\library\...`. Both
+# usually sit under %USERPROFILE%, so a release built by hand (release.md §6) would publish the
+# releaser's user name and directory layout (492 places in v0.1.1). Our own sources are already
+# relative. CARGO_HOME becomes `/cargo`, and rust-src becomes `/rustc/<commit-hash>` — the
+# spelling the precompiled std already uses for the same files.
+#
+# The flags go through `--config` into a `target.'cfg(windows)'` table, not through RUSTFLAGS:
+# Cargo joins the rustflags of every matching `target` table, so `+crt-static` and the mitigations
+# of .cargo/config.toml are kept, whereas the environment variable would replace them all. The
+# value is written as a TOML basic string through ConvertTo-Json (whose escapes are valid TOML),
+# so a path with a quote or a backslash cannot break the key.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$cargoHome = [IO.Path]::GetFullPath($cargoHome)
+$sysroot = (& rustc --print sysroot).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'cannot read the sysroot from rustc --print sysroot' }
+$commitLine = & rustc -vV | Where-Object { $_ -match '^commit-hash:\s*(\S+)' } | Select-Object -First 1
+if (-not $commitLine) { throw 'cannot read the commit hash from rustc -vV' }
+$commitHash = ($commitLine -replace '^commit-hash:\s*', '').Trim()
+$remaps = @(
+    "--remap-path-prefix=$cargoHome=/cargo",
+    "--remap-path-prefix=$(Join-Path $sysroot 'lib\rustlib\src\rust')=/rustc/$commitHash"
+)
+$remapConfig = "target.'cfg(windows)'.rustflags=[" + (($remaps | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ', ') + ']'
+$buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
 }

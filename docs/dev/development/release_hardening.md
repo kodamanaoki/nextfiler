@@ -20,7 +20,7 @@ Measured on 2026-11-23: the published v0.1.1 `nextfiler.exe`, and a `cargo build
 | CET shadow stack | not compatible | compatible (x86-64) | `.cargo/config.toml` | Compatibility mode; `UserShadowStack: ON` on a CPU with CET |
 | `/GS` | C/C++ code only | C/C++ code only | `cc` default | Rust has no stable stack protector (accepted) |
 | `DependentLoadFlags` | 0 | 0x800 | `build.rs` (#3216) | See section 2 |
-| Build-machine paths | 492 occurrences | not fixed here | #3239 | Cargo registry and rustup paths in the exe |
+| Build-machine paths | 492 occurrences | 0 (#3239) | `packaging/package_release.ps1` | `--remap-path-prefix` for CARGO_HOME and rust-src |
 | PDB | not shipped | not shipped | packaging | CodeView path is the file name `nextfiler.pdb` only |
 | Manifest execution level | not declared | not declared | #3240 | No effect on x64 |
 | Signing | unsigned | unsigned | #3241 | Decision: not now |
@@ -72,8 +72,19 @@ release exe: that check belongs to the packaging gate (#3242).
 **Build-machine paths.** The v0.1.1 exe holds `C:\Users\<user>\.cargo\registry\src\...` and
 `...\.rustup\toolchains\...\lib\rustlib\src\rust\...` in 492 places (the repository's own sources
 are relative). The release was built locally because `release.yml` failed in 3 seconds
-(Actions billing). #3239 removes them with `--remap-path-prefix` (0 occurrences in a trial build);
-this change does not.
+(Actions billing).
+
+Since #3239 the packaging script remaps them: `cargo build --config` adds
+`--remap-path-prefix=<CARGO_HOME>=/cargo` and
+`--remap-path-prefix=<sysroot>\lib\rustlib\src\rust=/rustc/<commit-hash>` (the spelling the
+precompiled std already uses) to a `target.'cfg(windows)'` rustflags table. Cargo joins the
+rustflags of every matching `target` table, so `+crt-static`, CFG and CET from
+`.cargo/config.toml` stay; putting the flags in `RUSTFLAGS` would have replaced them. Measured on
+2026-11-23 with the exe the script produced: 0 occurrences of the CARGO_HOME path, the sysroot
+and `%USERPROFILE%` (ASCII and UTF-16); the two remaining hits of the user name are the public
+repository URL. The control, a plain `cargo build --release` of `main` (2026-11-09) scanned the
+same way, had 2,120. Only the script's build is remapped: a plain `cargo build --release` still
+embeds the paths.
 
 **PDB.** None is shipped. The CodeView entry carries only `nextfiler.pdb`, not a full path.
 
@@ -105,7 +116,6 @@ attached on its own are byte-identical.
 
 ## 6. Follow-ups
 
-- #3239: remove the build-machine paths with `--remap-path-prefix`.
 - #3240: declare `asInvoker` in the manifest.
 - #3241: apply to the SignPath Foundation for signing after the repository is public.
 - #3242: gate in `package_release.ps1` (mitigations, `DependentLoadFlags`, manifest, path strings;
@@ -127,5 +137,6 @@ tags remain.
    `ExtendedDLLCharacteristics` (`CET_COMPAT`).
 2. A running process: `Get-ProcessMitigation -Id <pid>`; read `UserShadowStack` and `Cfg`.
 3. Build-machine paths: search the exe for the CARGO_HOME path, the sysroot path
-   (`rustc --print sysroot`) and the user profile path; the count must be 0 once #3239 is in.
+   (`rustc --print sysroot`) and the user profile path, in ASCII and UTF-16, in the exe that
+   `packaging/package_release.ps1` produced; the count must be 0 (#3239).
 4. Signature: `Get-AuthenticodeSignature <exe>`.
