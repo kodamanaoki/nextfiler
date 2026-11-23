@@ -14,7 +14,9 @@
 //! The list uses the same accessors the launch paths use (`open_rules()`, `viewer_command()`, …):
 //! a row those accessors drop is never run, so listing it would only be noise.
 
-use super::AppConfig;
+use std::collections::{HashMap, HashSet};
+
+use super::{AppConfig, StartupLocation};
 use crate::domain::virtual_path::VirtualPath;
 
 /// What a [`RunnableValue`] is.
@@ -78,37 +80,27 @@ impl RunnableValue {
 /// Lists every value of `config` that runs something or is contacted automatically, in the order
 /// of [`RunnableKind`] and then in the config's own order. A value that appears twice is listed
 /// once.
+///
+/// Linear in the number of values: a `config.toml` may be up to 16 MiB with any number of rules,
+/// and this runs on the UI thread before the confirmation appears.
 pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
     let mut out: Vec<RunnableValue> = Vec::new();
+    let mut seen: HashSet<RunnableValue> = HashSet::new();
     let mut push = |value: RunnableValue| {
-        if !out.contains(&value) {
+        if seen.insert(value.clone()) {
             out.push(value);
         }
     };
 
-    for rule in config.open_rules() {
-        let patterns = rule.patterns().unwrap_or_default();
-        for command in rule.commands() {
-            push(RunnableValue::with_context(
-                RunnableKind::OpenRule,
-                command,
-                patterns,
-            ));
-        }
+    for row in rule_rows(&config.open_rules()) {
+        row.values(RunnableKind::OpenRule).for_each(&mut push);
     }
 
     if let Some(command) = config.viewer_command() {
         push(RunnableValue::new(RunnableKind::Viewer, command));
     }
-    for rule in config.viewer_rules() {
-        let patterns = rule.patterns().unwrap_or_default();
-        for command in rule.commands() {
-            push(RunnableValue::with_context(
-                RunnableKind::Viewer,
-                command,
-                patterns,
-            ));
-        }
+    for row in rule_rows(&config.viewer_rules()) {
+        row.values(RunnableKind::Viewer).for_each(&mut push);
     }
 
     if let Some(command) = config.editor_command() {
@@ -125,15 +117,9 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
             continue;
         };
         let name = entry.name.as_deref().map(str::trim).unwrap_or_default();
-        let args = entry.args();
-        let line = if args.is_empty() {
-            program.to_string()
-        } else {
-            format!("{program} {args}")
-        };
         push(RunnableValue::with_context(
             RunnableKind::UserCommand,
-            line,
+            user_command_line(program, entry.args()),
             name,
         ));
         // A working directory on a share is contacted at every launch (and becomes the child's
@@ -160,16 +146,7 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
         push(RunnableValue::new(RunnableKind::MigemoDictionary, path));
     }
 
-    let window = &config.window;
-    let locations = window
-        .startup_folder
-        .iter()
-        .chain(window.left_pane_path.iter())
-        .chain(window.right_pane_path.iter())
-        .chain(window.left_tabs.iter().flatten())
-        .chain(window.right_tabs.iter().flatten())
-        .chain(config.pinned_folders.iter().flatten());
-    for location in locations {
+    for location in startup_locations(config).chain(config.pinned_folders.iter().flatten()) {
         let location = location.trim();
         if is_network_location(location) {
             push(RunnableValue::new(RunnableKind::NetworkLocation, location));
@@ -185,18 +162,143 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
 /// Values already present in `current` are left out: restoring one's own backup must not show a
 /// warning, or the warning stops being read. A changed value shows up as its new form (the old
 /// form is no longer run, so it is not listed).
+///
+/// A rule row that exists on both sides is still listed when it **moved ahead of a row it used to
+/// follow**: the first matching row wins (`LaunchRules::resolve`), so reordering alone changes
+/// which program opens a file. Whether the two rows' patterns actually overlap is not worked out —
+/// a moved row is listed either way.
 pub fn introduced_by(imported: &AppConfig, current: &AppConfig) -> Vec<RunnableValue> {
-    let existing = runnable_values(current);
+    let existing: HashSet<RunnableValue> = runnable_values(current).into_iter().collect();
+    let mut promoted: HashSet<RunnableValue> = HashSet::new();
+    for (kind, imported_rows, current_rows) in [
+        (
+            RunnableKind::OpenRule,
+            rule_rows(&imported.open_rules()),
+            rule_rows(&current.open_rules()),
+        ),
+        (
+            RunnableKind::Viewer,
+            rule_rows(&imported.viewer_rules()),
+            rule_rows(&current.viewer_rules()),
+        ),
+    ] {
+        for row in rows_moved_ahead(&imported_rows, &current_rows) {
+            promoted.extend(row.values(kind));
+        }
+    }
     runnable_values(imported)
         .into_iter()
-        .filter(|value| !existing.contains(value))
+        .filter(|value| !existing.contains(value) || promoted.contains(value))
         .collect()
 }
 
+/// One rule row as it takes part in the dispatch: its patterns and its usable commands.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RuleRow {
+    patterns: String,
+    commands: Vec<String>,
+}
+
+impl RuleRow {
+    fn values(&self, kind: RunnableKind) -> impl Iterator<Item = RunnableValue> + '_ {
+        self.commands.iter().map(move |command| {
+            RunnableValue::with_context(kind, command.clone(), self.patterns.clone())
+        })
+    }
+}
+
+fn rule_rows(rules: &[&super::LaunchRuleConfig]) -> Vec<RuleRow> {
+    rules
+        .iter()
+        .map(|rule| RuleRow {
+            patterns: rule.patterns().unwrap_or_default().to_string(),
+            commands: rule.commands().into_iter().map(str::to_string).collect(),
+        })
+        .collect()
+}
+
+/// The rows of `imported` that also exist in `current` but now come before a row they followed
+/// there. Linear: walking `imported` from the end, a row moved ahead when some later row sat
+/// earlier in `current`.
+fn rows_moved_ahead<'a>(imported: &'a [RuleRow], current: &[RuleRow]) -> Vec<&'a RuleRow> {
+    let mut position: HashMap<&RuleRow, usize> = HashMap::new();
+    for (index, row) in current.iter().enumerate() {
+        position.entry(row).or_insert(index);
+    }
+    let mut moved = Vec::new();
+    let mut earliest_after = usize::MAX;
+    for row in imported.iter().rev() {
+        if let Some(&at) = position.get(row) {
+            if earliest_after < at {
+                moved.push(row);
+            }
+            earliest_after = earliest_after.min(at);
+        }
+    }
+    moved
+}
+
+/// The command line of a user command as one display string. The program is quoted when it
+/// contains whitespace or a quote, so that the boundary between program and arguments stays
+/// visible and `program = "C:\a b.exe"` does not compare equal to `program = "C:\a"` +
+/// `args = "b.exe"` (the launcher passes the program as its own argument).
+fn user_command_line(program: &str, args: &str) -> String {
+    let program = if program.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{program}\"")
+    } else {
+        program.to_string()
+    };
+    if args.is_empty() {
+        program
+    } else {
+        format!("{program} {args}")
+    }
+}
+
+/// The locations the startup **actually opens** under the config's own startup mode
+/// ([`AppConfig::startup_location`], the judgment `startup_tabs` uses): the fixed folder in folder
+/// mode, the saved pane paths and tabs when restoring, nothing for Home. A saved but unused value
+/// is skipped on both sides, so switching only the mode to one that opens a saved share is
+/// reported.
+fn startup_locations(config: &AppConfig) -> Box<dyn Iterator<Item = &String> + '_> {
+    let window = &config.window;
+    match config.startup_location() {
+        StartupLocation::Folder(_) => Box::new(window.startup_folder.iter()),
+        StartupLocation::Restore => Box::new(
+            window
+                .left_pane_path
+                .iter()
+                .chain(window.right_pane_path.iter())
+                .chain(window.left_tabs.iter().flatten())
+                .chain(window.right_tabs.iter().flatten()),
+        ),
+        StartupLocation::Home => Box::new(std::iter::empty()),
+    }
+}
+
+/// The longest location string that is parsed to judge it. Anything longer is listed as it is.
+const MAX_PARSED_LOCATION_LEN: usize = 4096;
+
+/// The most `search` levels a location may nest before it is listed without parsing.
+const MAX_SEARCH_NESTING: usize = 16;
+
 /// Whether opening `location` (a path as saved in the config) makes Windows reach outside this
 /// machine.
+///
+/// **A location that nests deeper than a real one would is listed without being parsed.**
+/// `VirtualPath::from_string` recurses once per nested `search://` base, so a crafted value could
+/// exhaust the stack before the confirmation appears. The word `search` survives every level of
+/// percent-encoding, so counting it bounds the recursion; the length cap bounds the rest.
 fn is_network_location(location: &str) -> bool {
-    !location.is_empty() && reaches_network(&VirtualPath::from_string(location))
+    if location.is_empty() {
+        return false;
+    }
+    if location.len() > MAX_PARSED_LOCATION_LEN
+        || location.to_ascii_lowercase().matches("search").count() > MAX_SEARCH_NESTING
+    {
+        return true;
+    }
+    reaches_network(&VirtualPath::from_string(location))
 }
 
 /// The judgment is **"not on a local drive"** rather than "is UNC": a file-system path has more
@@ -204,7 +306,8 @@ fn is_network_location(location: &str) -> bool {
 /// parses as a device namespace in Rust, yet Win32 opens it as UNC), and a list of the network
 /// spellings would let a new one slip by unlisted.
 ///
-/// - An archive is judged by the file it is in; a search by its base and its `in=` roots — the
+/// - An archive is judged by the file it is in (walked iteratively: archive levels are not bounded
+///   by the guard in [`is_network_location`]); a search by its base and its `in=` roots — the
 ///   restore lists those at startup.
 /// - Cloud and pseudo locations are not listed: they reach the provider of a token already held,
 ///   never a host the archive chooses. The connection schemes (`sftp://`, `ftp://`, `webdav://`,
@@ -214,6 +317,10 @@ fn is_network_location(location: &str) -> bool {
 ///   (`GetDriveTypeW`), and the mapping itself is not part of the settings.
 fn reaches_network(path: &VirtualPath) -> bool {
     use std::path::{Component, Prefix};
+    let mut path = path;
+    while let VirtualPath::Archive { archive_path, .. } = path {
+        path = archive_path;
+    }
     match path {
         VirtualPath::Physical(p) => match p.components().next() {
             Some(Component::Prefix(prefix)) => {
@@ -222,7 +329,6 @@ fn reaches_network(path: &VirtualPath) -> bool {
             // Relative or rooted without a drive: on the current drive.
             _ => false,
         },
-        VirtualPath::Archive { archive_path, .. } => reaches_network(archive_path),
         VirtualPath::Search { base, query } => {
             reaches_network(base)
                 || query
@@ -308,7 +414,7 @@ mod tests {
                 "diff.exe /u",
                 "Run: tool.exe $F",
                 r"C:\dict\migemo-dict",
-                r"\\start\share",
+                // `\\start\share` is not listed: the mode is Restore, so it is never opened.
                 r"\\left\share",
                 r"\\right\share",
                 r"\\ltab\share",
@@ -336,6 +442,127 @@ mod tests {
         assert_eq!(listed[0].target, "evil.exe");
         assert_eq!(listed[0].context.as_deref(), Some(long.as_str()));
         assert_eq!(listed[1].target, "tool.exe");
+    }
+
+    /// Switching only the startup mode so that a saved share starts being opened is reported,
+    /// and a share saved for a mode not in use is not.
+    #[test]
+    fn startup_mode_switch_to_a_saved_share_is_reported() {
+        use crate::domain::config::{STARTUP_LOCATION_FOLDER, STARTUP_LOCATION_HOME};
+        let mut current = AppConfig::default();
+        current.window.startup_location = Some(STARTUP_LOCATION_HOME.into());
+        current.window.startup_folder = Some(r"\\nas\share".into());
+        current.window.left_tabs = Some(vec![r"\\tab\share".into()]);
+        assert!(runnable_values(&current).is_empty(), "Home opens nothing");
+
+        let mut imported = current.clone();
+        imported.window.startup_location = Some(STARTUP_LOCATION_FOLDER.into());
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![RunnableValue::new(
+                RunnableKind::NetworkLocation,
+                r"\\nas\share"
+            )]
+        );
+    }
+
+    /// Moving an existing rule ahead of one it followed changes which program opens a file, so
+    /// it is reported although no row is new; an unchanged order is not.
+    #[test]
+    fn rule_moved_ahead_is_reported() {
+        let current = AppConfig {
+            open_rules: Some(vec![
+                rule("*.txt", "notepad.exe", &[]),
+                rule("*", "any.exe", &[]),
+            ]),
+            ..Default::default()
+        };
+        assert!(introduced_by(&current, &current.clone()).is_empty());
+
+        let imported = AppConfig {
+            open_rules: Some(vec![
+                rule("*", "any.exe", &[]),
+                rule("*.txt", "notepad.exe", &[]),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![RunnableValue::with_context(
+                RunnableKind::OpenRule,
+                "any.exe",
+                "*"
+            )]
+        );
+    }
+
+    /// The boundary between program and arguments is kept: a program path with a space does not
+    /// compare equal to a shorter program plus an argument.
+    #[test]
+    fn program_and_args_boundary_is_kept() {
+        let command = |program: &str, args: &str| AppConfig {
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("Run".into()),
+                program: Some(program.into()),
+                args: (!args.is_empty()).then(|| args.to_string()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let current = command(r"C:\a", "b.exe");
+        let imported = command(r"C:\a b.exe", "");
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![RunnableValue::with_context(
+                RunnableKind::UserCommand,
+                r#""C:\a b.exe""#,
+                "Run"
+            )]
+        );
+    }
+
+    /// A location nested deeper than a real one is listed without being parsed, so judging it
+    /// cannot exhaust the stack before the confirmation appears. Archive levels are walked
+    /// without recursion.
+    #[test]
+    fn deeply_nested_locations_are_listed_without_parsing() {
+        let nested_search = "search://".repeat(100_000) + r"C:\x";
+        let nested_archive = format!("archive:///C:/a.zip{}", "!/b.zip".repeat(500));
+        assert!(
+            nested_archive.len() <= MAX_PARSED_LOCATION_LEN,
+            "premise: parsed"
+        );
+        let mut config = AppConfig::default();
+        config.window.left_tabs = Some(vec![nested_search.clone(), nested_archive]);
+        let listed = runnable_values(&config);
+        // The deep search is listed unparsed; the archive on `C:` is parsed (within the length
+        // cap) and is local.
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].target == nested_search,
+            "the deep search was not listed"
+        );
+    }
+
+    /// Many distinct rows are collected in linear time (a quadratic de-duplication would take
+    /// minutes here and freeze the UI before the confirmation).
+    #[test]
+    fn many_rows_are_collected_in_linear_time() {
+        let rows: Vec<LaunchRuleConfig> = (0..200_000)
+            .map(|i| rule(&format!("*.e{i}"), &format!("p{i}.exe"), &[]))
+            .collect();
+        let config = AppConfig {
+            open_rules: Some(rows),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let listed = introduced_by(&config, &AppConfig::default());
+        assert_eq!(listed.len(), 200_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     /// A user command made only of built-in commands launches nothing outside NextFiler.

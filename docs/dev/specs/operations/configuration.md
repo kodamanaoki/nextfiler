@@ -4060,14 +4060,21 @@ the values of the archive's `config.toml` that **are not already in the current 
 changed):
 
 - commands and programs: `[[open_rules]]`, `[viewer]` / `[[viewer.rules]]`, `[editor]`, `[diff]`,
-  `[[user_commands]]` (`program` and `args`) — only the rows the launch paths would actually use;
+  `[[user_commands]]` (`program` and `args`; the program is quoted when it contains whitespace, so
+  the boundary stays visible and comparable) — only the rows the launch paths would actually use.
+  A rule row present on both sides is listed too when it **moved ahead of a row it followed**, since
+  the first matching row wins;
 - `[migemo] dict_path` (read at every start);
-- locations off the local drives among `window.startup_folder`, the pane paths, the tabs,
-  `pinned_folders` and the user commands' `working_dir`. The test is "not on a drive letter", so
+- locations off the local drives that the startup **actually opens under the archive's startup
+  mode** (the fixed folder in folder mode, the pane paths and tabs when restoring, nothing for
+  Home — so switching only the mode to open a saved share is listed), `pinned_folders` and the user
+  commands' `working_dir`. The test is "not on a drive letter", so
   every spelling Windows opens over the network counts (`\\server\share`, `\\?\UNC\…`,
   `\\.\UNC\…`), as does an archive on a share and a search whose base or `in=` root is on one.
   Cloud and connection-scheme locations are not listed — they reach only providers and hosts
   already registered outside the archive — and neither is a mapped drive letter (that needs I/O).
+  A location longer than 4096 characters or nesting more than 16 `search` levels is listed as it
+  is, without being parsed (parsing recurses per nested search base).
 
 When the list is not empty the default button is **No**. The list shows at most 20 rows (the rest as
 one "…and N more" row); in each row the command or path comes first (up to 200 characters) and the
