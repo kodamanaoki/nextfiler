@@ -185,6 +185,24 @@ pub fn check_transfer_child_name(
     dest_dir: &Path,
     composes_paths: bool,
 ) -> Result<(), crate::domain::error::AppError> {
+    let windows_dest = matches!(
+        dest_dir.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    check_child_name(name, composes_paths, windows_dest)
+}
+
+/// [`is_plain_child_name`] with the reason (#3211). For an FS whose own paths are Windows paths
+/// (the local FS), which rejects every spelling that would not stay directly under the parent.
+pub fn check_plain_child_name(name: &str) -> Result<(), crate::domain::error::AppError> {
+    check_child_name(name, true, true)
+}
+
+fn check_child_name(
+    name: &str,
+    reject_separators: bool,
+    reject_colon: bool,
+) -> Result<(), crate::domain::error::AppError> {
     use crate::domain::error::{AppError, ErrorDetail};
     if name.is_empty() {
         return Err(AppError::InvalidFileName(ErrorDetail::key(
@@ -197,12 +215,8 @@ pub fn check_transfer_child_name(
             vec![("name", name.to_string())],
         )));
     }
-    let windows_dest = matches!(
-        dest_dir.components().next(),
-        Some(std::path::Component::Prefix(_))
-    );
-    let separator = composes_paths && name.contains(['/', '\\']);
-    let colon = windows_dest && name.contains(':');
+    let separator = reject_separators && name.contains(['/', '\\']);
+    let colon = reject_colon && name.contains(':');
     if separator || colon {
         return Err(AppError::InvalidFileName(ErrorDetail::key_with(
             "error-detail-name-forbidden-chars",

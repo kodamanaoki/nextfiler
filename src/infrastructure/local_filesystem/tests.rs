@@ -4386,3 +4386,101 @@ fn fetched_copy_zone_reads_the_file_itself() {
     .unwrap();
     assert_eq!(fs.fetched_copy_zone(&path), Some(ZoneId::Internet));
 }
+
+/// Every file and folder under `root`, relative to it, sorted (#3211).
+fn entries_under(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            out.push(
+                path.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if path.is_dir() {
+                walk(&path, root, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// `create_dir` / `create_file` refuse a name that would not stay directly under the parent
+/// (#3211). The second line behind the transfer's own check: `Path::join` with `..\x` climbs out
+/// and with `C:x` lands in the current directory of drive C.
+#[test]
+fn create_dir_and_create_file_reject_names_that_leave_the_parent() {
+    let temp = TempDir::new().unwrap();
+    let parent = temp.path().join("a").join("parent");
+    std::fs::create_dir_all(&parent).unwrap();
+    let fs = LocalFileSystem::new();
+    let w = fs.as_writable().unwrap();
+    for name in [
+        "..",
+        ".",
+        "..\\escaped3211",
+        "x/../../escaped3211",
+        "C:escaped3211",
+    ] {
+        assert!(
+            w.create_dir(&parent, name, None).is_err(),
+            "create_dir must refuse {name:?}"
+        );
+        assert!(
+            w.create_file(&parent, name, None).is_err(),
+            "create_file must refuse {name:?}"
+        );
+    }
+    assert_eq!(
+        entries_under(temp.path()),
+        vec!["a".to_string(), "a\\parent".to_string()],
+        "nothing may be created anywhere"
+    );
+    assert!(
+        !std::env::current_dir()
+            .unwrap()
+            .join("escaped3211")
+            .exists()
+    );
+}
+
+/// `open_write` refuses a path with a `..` segment and a drive-relative path (#3211) — the two
+/// spellings a joined source name leaves behind.
+#[test]
+fn open_write_rejects_dot_dot_segments_and_drive_relative_paths() {
+    let temp = TempDir::new().unwrap();
+    let dest = temp.path().join("a").join("out");
+    std::fs::create_dir_all(dest.join("x")).unwrap();
+    let fs = LocalFileSystem::new();
+    let w = fs.as_writable().unwrap();
+
+    let climbing = dest.join("x").join("..").join("..").join("escaped3211.txt");
+    assert!(w.open_write(&climbing, None, None, None).is_err());
+    let drive_relative = dest.join("x").join("C:escaped3211.txt");
+    assert_eq!(drive_relative, PathBuf::from("C:escaped3211.txt"));
+    assert!(w.open_write(&drive_relative, None, None, None).is_err());
+
+    assert_eq!(
+        entries_under(temp.path()),
+        vec![
+            "a".to_string(),
+            "a\\out".to_string(),
+            "a\\out\\x".to_string()
+        ]
+    );
+    assert!(
+        !std::env::current_dir()
+            .unwrap()
+            .join("escaped3211.txt")
+            .exists()
+    );
+    // An ordinary absolute path still opens.
+    assert!(
+        w.open_write(&dest.join("x").join("ok.txt"), None, None, None)
+            .is_ok()
+    );
+}

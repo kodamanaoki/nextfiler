@@ -97,6 +97,39 @@ pub struct LocalFileSystem {
     zip_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
 }
 
+/// Rejects a write path that may not point where it reads (#3211).
+///
+/// `open_write` is given one composed path, so it cannot check "directly under the parent"; what
+/// it can see is the two spellings by which a name taken from a source escapes the destination:
+///
+/// - **a `..` segment** — `dest\x\..\..\escaped.txt` is normalized before `File::create`, so it
+///   lands two levels above `dest`;
+/// - **a drive-relative path** (`C:name`) — what `Path::join` leaves when the joined name carried a
+///   drive (`dest.join("C:name")`), resolved against the current directory of that drive.
+///
+/// The transfer rejects such names before they are joined (`check_transfer_child_name`); this is
+/// the second line, for a caller that does not.
+fn ensure_contained_write_path(path: &Path) -> Result<(), AppError> {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    if let Some(Component::Prefix(prefix)) = components.next()
+        && matches!(prefix.kind(), Prefix::Disk(_))
+        && !matches!(components.next(), Some(Component::RootDir))
+    {
+        return Err(AppError::InvalidPath(ErrorDetail::key_with(
+            "error-detail-name-forbidden-chars",
+            vec![("name", path.to_string_lossy().into_owned())],
+        )));
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(AppError::InvalidPath(ErrorDetail::key_with(
+            "error-detail-name-dots",
+            vec![("name", "..".to_string())],
+        )));
+    }
+    Ok(())
+}
+
 impl Default for LocalFileSystem {
     fn default() -> Self {
         Self::new()
@@ -508,6 +541,12 @@ impl WritableFileSystem for LocalFileSystem {
         // directory of X) turns into a different place, `X:/new` (the absolute path of X).
         // For an access denial, if there is an owner, it is recreated with the shell's elevation
         // (#2344). An access denial that still remains goes to the dedicated wording (#2343).
+        //
+        // **The name must stay directly under the parent** (#3211). `Path::join` with `..\x`
+        // climbs out and with `C:x` replaces the whole path, and `crud::create_dir` normalizes
+        // what it is given. The transfer checks the names it takes from a source before they get
+        // here; this is the second line for any caller that does not.
+        crate::domain::fs_boundary_path::check_plain_child_name(name)?;
         let child = parent_path.join(name);
         crud::create_dir(&child, owner).map_err(|e| write_denied::admin_required_or(e, &child))
     }
@@ -518,7 +557,8 @@ impl WritableFileSystem for LocalFileSystem {
         base_name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        // Same as `create_dir_impl` (#2344 / #2343).
+        // Same as `create_dir_impl` (#2344 / #2343), including the name check (#3211).
+        crate::domain::fs_boundary_path::check_plain_child_name(base_name)?;
         crud::create_file(parent_path, base_name, owner)
             .map_err(|e| write_denied::admin_required_or(e, parent_path))
     }
@@ -881,6 +921,7 @@ impl WritableFileSystem for LocalFileSystem {
         // the ordinary form, when the destination is `dot.` it **truncates the neighbor `dot` and
         // writes to it** — the place written to is different, so the transfer looks successful
         // while one of the user's files is destroyed.
+        ensure_contained_write_path(path)?;
         let resolved = crud::resolved_item_path(path);
         let file = std::fs::File::create(&resolved).map_err(|e| {
             // If it can be named as in use, a dedicated type (#1348). The remaining access denial
