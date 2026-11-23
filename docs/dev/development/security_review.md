@@ -1,0 +1,351 @@
+# Source Security Review
+
+A manual, threat-driven review of the source before the repository is made public (#3201, part of
+#3205). NextFiler stores credentials, talks to many remote services, unpacks archives from
+untrusted sources and runs external programs, so the review is organised by **threat area**
+rather than by module. The dependencies and the vendored C code are covered separately in
+[Supply-Chain Audit](supply_chain.md).
+
+Each area lists the entry points that were actually read, the verdict, the findings that were
+filed (one Issue per finding), what was looked at and accepted with its reason, and the hardening
+that is already in place and must not be lost.
+
+## 1. Summary (2026-11-23)
+
+| # | Area | Verdict | Filed |
+| --- | --- | --- | --- |
+| 1 | Credentials | No exploitable issue; one defensive gap | #3225 |
+| 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues | #3222, #3223 |
+| 3 | OAuth flows | Issues in the loopback callback | #3218, #3219, #3220 |
+| 4 | Untrusted names | **Path traversal on copy-out (high)** | #3211, #3212 |
+| 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
+| 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
+| 7 | DLL loading | No search-path hardening | #3216 |
+| 8 | Mark of the Web | Not propagated on extraction, copy-out or download | #3213 |
+| 9 | `unsafe` and FFI | No memory-safety defect found in the reviewed scope; one unchecked length | #3224 |
+| 10 | Config parsing | Robust against malformed files; settings import can install commands silently | #3217 |
+
+Severity as judged at review time: **high** — #3211, #3214; **medium** — #3213, #3215, #3216,
+#3217; **medium to low** — #3212, #3218, #3221, #3223; **low** — #3219, #3220, #3222, #3224,
+#3225.
+
+### How it was done
+
+- Each area was read by an independent read-only reviewer with a written brief; every candidate
+  was then re-read at the cited lines before anything was filed.
+- Reachability was measured where it could be done without touching user state: #3211 with a
+  temporary test that copied a crafted zip into a temporary folder (the file landed outside the
+  destination), #3218 with a socket test (`[::1]:P` and `127.0.0.1:P` bind independently, and
+  `localhost` resolves to `::1` first). The other findings are confirmed by reading, and each
+  Issue says what is still to be measured.
+- The attacker model: a hostile archive, a hostile remote server or shared cloud folder, a network
+  attacker between NextFiler and a server, and **another account** on the same machine. A process
+  running as the same user is not counted as an attacker, because it can already read the DPAPI
+  store and replace the executable.
+
+## 2. Credentials
+
+Entry points read:
+
+- `src/infrastructure/dpapi_crypto.rs`: `encrypt`, `decrypt`
+- `src/infrastructure/auth/dpapi_secret_store.rs`: `save`, `load`, `clear`, `resolve_or_migrate`;
+  `src/infrastructure/auth/dpapi_token_storage.rs`: `DpapiTokenStorage`, `SignOutMarker`,
+  `StorageLock`
+- `src/infrastructure/credential/dpapi_credential_store.rs`, `json_connection_profile_store.rs`
+- `Debug` of `Credential` (`src/domain/credential.rs`), `AuthToken` / `AuthConfig`
+  (`src/domain/auth.rs`), `GoogleDriveConfig` / `BoxConfig` (`src/domain/config.rs`)
+- The secret migration in `src/main.rs`, the settings panels for Google Drive and Box,
+  `src/infrastructure/settings_archive.rs` (`ARCHIVED_FILES`)
+- `src/logging.rs` (`init`, `install_panic_hook`), `src/infrastructure/app_paths.rs`
+- URLs that carry secrets: `mega_filesystem/client.rs` (`sid` in the query) and
+  `mega_filesystem/error.rs:map_reqwest_error`; `google_drive_filesystem/reader.rs`
+  (`may_carry_token`)
+- `src/infrastructure/s3_filesystem/sigv4.rs`
+- Repository-wide: `log::*!` with token / secret / password / URL, `format!` of secret variables,
+  `ES_PASSWORD` on every secret field, and `git log -G` for key formats
+
+Filed: **#3225** — `SigningCredentials` and `SignedRequest` derive `Debug` with the S3 secret and
+the signature. Not formatted anywhere today.
+
+Accepted:
+
+- A plain `client_secret` stays in `config.toml` (and so in a settings export) only while the
+  DPAPI migration has not succeeded (#3107 keeps it so the user does not lose it). It is the user's
+  own OAuth client secret, not an account token.
+- DPAPI is `CurrentUser` with no extra entropy: entropy would not stop a same-user process, and
+  another account cannot decrypt.
+- The sign-in log line records the account's e-mail address in the local log (personal data, not
+  a secret).
+- `StorageLock` waits without a timeout on a session-local mutex; only a process in the same
+  session can hold it.
+
+Hardening in place:
+
+- Every secret-holding type has a hand-written redacting `Debug` with a test, and `Credential` is
+  destructured without `..` so a new field does not compile until it is decided.
+- Tokens and secrets live in `%APPDATA%\nextfiler\*.dat` under DPAPI, outside the portable folder,
+  and are excluded from settings export. Connection profiles hold no secrets. The sign-out marker
+  stores a SHA-256, not the token.
+- MEGA errors drop the URL (`without_url()`) so the `sid` never reaches a message; the Google Drive
+  bearer is attached only for Google hosts.
+- Only public client identifiers are embedded (the Microsoft public client with PKCE, the pCloud
+  token-flow client id).
+- The debug-only token-refresh override is loopback-only, without proxy or redirects, and sends a
+  dummy token.
+
+## 3. Transport identity
+
+| Client | TLS stack | Validation | Opt-out |
+| --- | --- | --- | --- |
+| REST clouds, OAuth token endpoints | reqwest + rustls (ring), `rustls-platform-verifier` | Windows chain and host name | none |
+| S3, Seafile | same | same | plain `http` when the user clears "HTTPS" (warning label) |
+| MEGA | same | same; transfer URLs requested with `ssl: 2` | none |
+| WebDAV `davs://` | reqwest with its own rustls `ClientConfig` | TOFU on the leaf SHA-256 per host:port | plain `webdav://` (warning label) |
+| FTPS (explicit `AUTH TLS`) | suppaftp `RustlsFtpStream` with the same config | TOFU; the data channel is checked against the same pin (`PROT P`) | plain `ftp://` (warning label) |
+| SFTP | russh 0.65 (ring) | host-key TOFU on the SHA-256 fingerprint per host:port | none |
+
+Entry points read: `src/infrastructure/http_client.rs` (`builder`, the three cloud builders);
+the client constructors of S3, Seafile and MEGA; `src/infrastructure/cert_tofu.rs`
+(`TofuCertVerifier`, `build_tofu_tls_config`, `TrustedCertsStore`) and
+`cert_tofu/platform_trust.rs`; `fingerprint_store.rs`; `webdav_filesystem/client.rs` and
+`connections.rs`; `ftp_filesystem/session.rs` and `provider.rs` with suppaftp's `into_secure` and
+data-stream setup; `sftp_filesystem/session.rs` (`check_server_key`, `probe_host_key`,
+`establish`), `host_key.rs`, `provider.rs` with russh's negotiation defaults;
+`src/presentation/dialogs/connect_flow.rs` (`connect_sftp`, `connect_ftp`, `connect_webdav`) and
+`dialog_helper.rs:confirm_yes_no`. `danger_accept_invalid_certs`, `add_root_certificate` and any
+setting that disables validation: zero hits.
+
+Filed:
+
+- **#3222** — the "key / certificate changed" warning is a Yes/No box whose default is Yes; one
+  Enter replaces the pin and the next step sends the password.
+- **#3223** — for `davs://` and `ftps://` the TOFU pin replaces CA and host-name validation, and
+  the prompt looks the same for a certificate Windows validates and for an unknown self-signed one;
+  pinning the leaf makes every renewal warn.
+
+Accepted: russh still offers `ssh-rsa` (SHA-1) last; with a pinned key an attacker would have to
+forge a signature in real time. `endpoint_key` does not normalise host spelling, which can only
+cause a spurious "new host" prompt.
+
+Hardening in place: credentials are sent only after the TOFU decision (SFTP rejects in key
+exchange, FTPS runs `AUTH TLS` before `USER`, probes carry no credentials); no fallback from
+`AUTH TLS` to plaintext; saved, lazy and transfer connections are strict and fail closed; no
+cross-host redirects; rustls safe defaults (TLS 1.2 / 1.3), russh strict kex; SSH host
+certificates are refused rather than accepted unchecked.
+
+## 4. OAuth flows
+
+Entry points read: `src/infrastructure/auth/oauth_token_provider.rs` (`generate_code_verifier`,
+`generate_code_challenge`, `interpret_callback`, `serve_callback`, `classify_implicit_request`,
+`serve_implicit_connection`, `await_implicit_token`, `login_pcloud`, `exchange_code_for_token`,
+`refresh_token_async`, `open_browser`, `login`); `src/infrastructure/auth/oauth_callback_page.rs`
+(`response_for`, `relay_response`, `escape_html`); the call chain from
+`auth_orchestrator.rs:run_login` through `auth_service.rs:start_login`.
+
+Filed:
+
+- **#3218** — the redirect URI says `localhost` but the listener binds `127.0.0.1` only; another
+  account can listen on `[::1]` on the same port and receive the pCloud token. The code flow also
+  reads its one connection with no timeout.
+- **#3219** — the pCloud relay page navigates to `/cb?access_token=…`, which stays in the browser
+  history.
+- **#3220** — the code flow sends no `state`; Box has no PKCE, so a login CSRF is possible.
+
+Hardening in place: the PKCE verifier is 32 bytes from the OS-seeded RNG with `S256`; the pCloud
+`state` is checked on every token-bearing response; listeners bind loopback only with a 120 s
+limit and a 4 KiB read; the callback pages put no server-provided detail into the HTML and escape
+catalogue text; token endpoints are fixed `https://` URLs; the authorization URL is opened with a
+fixed scheme and host.
+
+## 5. Untrusted names
+
+| Consumer (name → local path) | Check | Result |
+| --- | --- | --- |
+| Extraction `local_filesystem/archive.rs:extract_items` → `extract_entry` → `safe_out_path` | lexical check plus real-path containment | Safe; tar links are skipped, zip / 7z links are written as files |
+| Copy / move / drag-and-drop out of an archive or a remote FS, `job_manager.rs:copy_one_item` | none (`join_child`) | **Escapes the destination → #3211** |
+| Nested-archive spill, `scheme_provider.rs:spill_to_temp` | `file_name()` only | **Escapes on a `C:` leaf → #3212** |
+| Open / edit / diff temporary copies, `diff_temp::sanitize_file_name` | leaf only, reserved characters and device names neutralised | Safe |
+| Preview and shortcut spill, `temp_spill` | fixed names | Safe |
+| Incoming virtual drag-and-drop, `clipboard/file_group.rs:sanitize_rel_path` | rejects empty, `.`, `..`, `:` | Safe |
+
+Providers read: tar, 7z, rar (`normalize_entry_path`), zip (`zip_utils::normalize_path`), cab,
+lzh (`decode_path_bytes` drops `.` and `..`), iso / udf, SFTP and FTP listings, Google Drive
+`to_file_item`. Archive providers keep `..` and `C:` in names on purpose (the listing shows what
+the archive says); the consumers are where names must be checked.
+
+Accepted: a recursive SFTP copy follows server-side symlinks (a loop ends with the server's
+error; nothing is written outside the destination). Names given to outgoing virtual
+drag-and-drop are passed to the receiving application as they are.
+
+Hardening in place: two-stage containment on extraction, including dangling links; single-root
+stripping before the check; `suspicious_name::display_safe` for RTLO and similar characters.
+`domain::file_name::is_reserved_device_name` and `diff_temp`'s copy differ (`CONIN$`, `CONOUT$`,
+superscript `COM` digits); unify them when either is touched.
+
+## 6. Process launch
+
+| Launch site | API | Program resolution | Untrusted data |
+| --- | --- | --- | --- |
+| `process_launch.rs:create_process` (common path) | `CreateProcessW`, no handle inheritance | caller's | — |
+| `terminal_launch.rs:launch` / `launch_elevated` | `CreateProcessW` / `ShellExecuteExW runas` | `resolve_program` (System32, Windows, absolute `PATH` entries; never the current directory) plus `elevation_trust` for runas | folder path in `-d` → **#3215** |
+| `explorer_launch.rs:open_in_explorer` | `CreateProcessW` | `resolve_program` | folder path, quoted |
+| `external_app_launch.rs`, `diff_tool.rs`, `user_command_launch.rs` | `CreateProcessW` | the user's own setting | file paths, each `push_quoted` |
+| `overlay/git_status.rs:run_git` | `Command::new("git")` | bare name | the browsed folder and its repository config → **#3214** |
+| `local_filesystem/shell_action.rs`, `shell_filesystem.rs` | `ShellExecuteExW` (default verb, `edit`, `properties`) | absolute path | the file itself |
+| `external_open.rs:open_uri` | `ShellExecuteW` | URI | cloud web URLs, http/https-only `.url` |
+| `oauth_token_provider.rs:open_browser` | `ShellExecuteW open` | fixed endpoint | URL-encoded parameters |
+
+Launches inside `#[cfg(test)]` modules and the license generator are out of scope.
+
+Filed:
+
+- **#3214** — the git overlay (on by default) runs `git status` in every listed local folder, so a
+  hostile `.git/config` (`core.fsmonitor`, clean filters) runs a command when the folder is
+  opened; `git` is also resolved from the executable's folder.
+- **#3215** — `wt -d "<dir>"` does not escape `;`, which Windows Terminal uses to split
+  subcommands (to be measured).
+
+Accepted:
+
+- A user command or open rule that the user points at `cmd /c` or a `.bat` with a file-name macro
+  lets `&` in a file name reach `cmd`. Neither the defaults nor the documented examples do this.
+- Opening a `.lnk` from an archive or a remote folder resolves and runs its target with no
+  arguments; a UNC target makes Windows contact that server, as Explorer does.
+- `open_uri` has no scheme allowlist; today its URLs come from fixed builders or authenticated
+  first-party APIs. Add one if a new caller passes server-provided URLs.
+
+Hardening in place: one quoting routine (`push_quoted`) with `CommandLineToArgvW` round-trip
+tests; fixed programs resolved without the current directory; elevation only of binaries whose
+owner and DACL chain admit only administrators; no `SEE_MASK_NOZONECHECKS`; NextFiler never
+changes its own current directory.
+
+## 7. IPC and argv
+
+Entry points read: `src/infrastructure/single_instance/pipe.rs` (`pipe_name`, `acquire`,
+`accept_one`, `serve`, `read_command`, `send_json`), `single_instance/protocol.rs`,
+`single_instance.rs` (`split_switches`, `command_from_args`), `src/main.rs` (forwarding),
+`explorer_verb.rs` (registered verbs). The receiving instance can only show folders or items,
+open properties, open a new window, activate, and record unreachable hosts — no command and no
+URL. There is no URL protocol or file association that feeds arguments from outside.
+
+Filed: **#3221** — the pipe name is predictable, the pipe has the default security descriptor and
+accepts remote clients, and a read blocks until EOF with no size limit, so another account can
+squat the name (the victim's launches send their paths there and exit) or hold the pipe open.
+
+Hardening in place: `FILE_FLAG_FIRST_PIPE_INSTANCE`; typed JSON messages, unknown ones dropped; an
+undecided state starts standalone.
+
+## 8. DLL loading
+
+Checked: `build.rs`, `.cargo/config.toml`, `Cargo.toml`, `nextfiler.exe.manifest`, `packaging/`,
+`src/main.rs`; the import table and load configuration of a release build (`llvm-readobj`); the
+machine's KnownDLLs; `LoadLibrary*` in our code and in dependency sources.
+
+Filed: **#3216** — no `SetDefaultDllDirectories` and `DependentLoadFlags` is 0, so fifteen static
+imports that are not KnownDLLs (`uxtheme`, `dwmapi`, `propsys`, `crypt32`, …) are searched in the
+executable's folder first; `dark_mode.rs` loads `uxtheme.dll` by relative name; `windows-core`'s
+factory fallback uses `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+
+Out of our control (recorded only): COM in-process servers and shell extensions the shell loads
+into the process by registered absolute paths.
+
+Hardening in place: static CRT (no `VCRUNTIME140.dll`); no delay-load imports; Common Controls v6
+through the manifest; `synced_folders_filesystem.rs` loads `winsqlite3.dll` with
+`LOAD_LIBRARY_SEARCH_SYSTEM32`; `unrar_sys` loads system libraries by absolute path.
+
+## 9. Mark of the Web
+
+| Route | Mark written? |
+| --- | --- |
+| Open of a remote or archived file (`diff_fetch.rs`, `FetchPurpose::Open`) | Yes — the root archive's zone, or Internet; a failure to write it fails the open |
+| Edit of a remote or archived file (`FetchPurpose::Edit`) | No, on purpose (Protected View would block editing) — revisited in #3213 |
+| Diff (`FetchPurpose::Diff`) | No; the copy is read-only and not run |
+| Extraction (`extract_items`) | **No → #3213** |
+| Copy / move / drag-and-drop out of an archive (`copy_one_item`) | **No → #3213** |
+| Copy from SFTP, FTP, WebDAV, S3 and the clouds to a local folder | **No → #3213** |
+| Local-to-local copy (`IFileOperation`) | Kept by the OS |
+
+No `IAttachmentExecute` call; the Open route relies on the mark it writes so SmartScreen and the
+attachment warnings apply.
+
+## 10. `unsafe` and FFI
+
+Scope (agreed for #3201): not every `unsafe` block — 5,115 occurrences in 376 files — but every
+place where a length, offset or pointer comes from **external data**.
+
+| Search | Hits | Read |
+| --- | --- | --- |
+| `from_raw_parts(_mut)`, `slice_from_raw_parts`, `set_len`, `copy_nonoverlapping`, `ptr::read`, `read_unaligned`, `transmute`, `from_utf16_unchecked`, `from_utf8_unchecked`, `CStr::from_ptr` | 77 in 40 files | every one that touches external data |
+| `GlobalLock(` | 19 | the 12 that read another process's HGLOBAL |
+| `DragQueryFileW`, `WM_COPYDATA` / `COPYDATASTRUCT`, `DeviceIoControl`, `REPARSE_DATA_BUFFER`, `GetFileInformationByHandleEx`, `NtQuery*`, `WNet*`, `STRRET`, `SHGetDataFromIDList`, `ILNext` / `mkid` / `abID`, `FindFirstStreamW` | about 90 | the external-data ones |
+| `unsafe impl Send` / `Sync` | 7 | `PipeServer`, `WicDib` |
+| direct calls into `-sys` crates / `extern "C"` | 0 | — (all through safe wrappers) |
+
+Read: clipboard and drag-and-drop (`clipboard.rs`, `clipboard/file_group.rs`, `shell_binding.rs`,
+`drop_description.rs`, `drag_source.rs`, `virtual_data_object.rs`, `smart_paste.rs:dib_to_rgba`);
+IPC (`everything_search/ipc.rs`, `everything_search/coverage.rs`, `single_instance/pipe.rs`);
+OS-filled buffers (`directory_watcher.rs`, `server_share_filesystem.rs`, `wpd_filesystem/com.rs`
+enumeration and names, `local_filesystem/query.rs`, `device_eject.rs`, `shell_filesystem.rs`,
+`synced_folders_filesystem.rs`, `cert_tofu/platform_trust.rs`, the `WM_SETTINGCHANGE` handler);
+images and archives (`wic_image.rs`, `preview_host.rs`, `extract_output.rs`, `iso_provider/udf.rs`,
+`iso_provider.rs`, `cab_provider.rs`, `rar_provider.rs`); shortcuts (`shortcut.rs`).
+
+Not read, deliberately: GDI / DIB drawing on buffers we allocate with fixed sizes; function-pointer
+`transmute`s of OS exports; file-dialog `PWSTR`s; tests; unsafe code inside third-party crates
+(dependency audit); the remaining WPD calls.
+
+Filed: **#3224** — `parse_raw_events` does not bound `FileNameLength` to the bytes returned, and
+network shares are watched too.
+
+Accepted (memory-safe, noted for whoever touches the code next): `from_raw_parts(NULL, 0)` is
+possible for an empty `WM_COPYDATA` in the Everything reply handler; four places read a `u32` from
+another process's HGLOBAL without checking `tymed` / `GlobalSize` (the clipboard reader shows the
+checked form); a same-desktop process can impersonate the Everything window or put NextFiler's PID
+into its own data object.
+
+Hardening in place: every HGLOBAL read is bounded by `GlobalSize`; `parse_group_descriptor` checks
+`count × size` against the real size; WIC decoding caps pixels and uses checked arithmetic; UDF
+rejects out-of-range descriptors and allocation-extent loops; the Everything reply parser bounds
+every read; remote `.lnk` / `.url` reads are capped; `unsafe impl Send` is held to an allowlist by
+`tests/unsafe_send_sync_test.rs`.
+
+## 11. Config parsing
+
+Entry points read: `src/infrastructure/app_paths.rs`; `config_repository.rs` (`load`, `save`,
+`load_outcome`, `preserve_if_unreadable`); the fields of `src/domain/config.rs` that launch
+programs or touch paths; `settings_archive.rs` (`export`, `inspect`, `import`,
+`read_validated_from`, `ensure_readable`, `back_up_before_replace`, `write_atomically`) and
+`settings_transfer.rs:run_import`; the repositories for tags, tab sets, folder sizes and the
+operation log; `domain/virtual_trash.rs`; `dpapi_secret_store.rs:load`; `migemo_dict_loader.rs`
+and `migemo_state.rs`; `i18n.rs`; `internet_shortcut.rs`. `desktop.ini` is not parsed by us.
+
+Filed: **#3217** — settings import replaces `config.toml` wholesale and the confirmation shows
+only file names and two free-text fields from the archive, not the commands, programs and
+automatically contacted paths (open rules, user commands, viewer / editor / diff, the Migemo
+dictionary, UNC tabs) it will install. The Migemo dictionary is read with no size limit.
+
+Accepted: the configuration files live next to the executable; whoever can write them can replace
+the executable too, so they are not a separate trust boundary. Running the portable folder from a
+location other accounts can write to is unsafe for that reason (to be said in the distribution
+documentation together with #3216).
+
+Not read: the contents of `config_migration.rs`; the `%APPDATA%` JSON stores (`known_hosts.json`,
+`*_trusted_certs.json`, `connections/*.json`); name validation when a virtual-trash manifest is
+restored (only the same user can write it).
+
+Hardening in place: an unreadable `config.toml` falls back to defaults, is preserved as
+`.invalid` and blocks saving rather than overwriting it — no crash loop at startup; the other
+stores fall back or skip broken lines; numeric settings are clamped; window placement is clamped to
+the work area; the settings archive accepts only exact entry names, judges sizes by bytes actually
+read, matches the manifest against the entries, refuses a newer `format_version`, validates with
+the real repository before replacing, backs up to `.preimport` and writes atomically; i18n
+catalogues are embedded at build time.
+
+## 12. Re-running the review
+
+1. Re-run the searches in each section and compare the entry-point lists; a new launch site, a
+   new network client, a new consumer of remote names or a new parser is a new entry point.
+2. For each one, ask the area's questions: who controls the input, where it becomes a path, a
+   command line, a URL or a length, and what check stands in between.
+3. Measure reachability before filing, and record here what was read and what was not.
+4. Update the tables above and the Issue numbers in the same PR.
