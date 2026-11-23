@@ -1401,20 +1401,28 @@ fn spill_to_temp(
 
 /// Refuses an archive-internal path that names an entry Windows cannot spell (#3212).
 ///
-/// An archive may hold `d/C:x` or `a:b`, but an internal path is a Windows `Path`: joining the
-/// row `C:x` onto `d` replaces the whole path (`Path::join` treats a leading drive prefix as a new
-/// root), and `normalize()` rebuilds paths by pushing components, with the same effect. What
-/// arrives here is then `C:x` — a different entry, reported as "not found". Such an entry cannot
-/// be extracted or copied either (both refuse a `:` in a name), so instead of reaching it through
-/// a path that has lost its parent, the location is refused with the reason: a drive prefix or a
-/// `:` in any component.
+/// An archive may hold `d/C:x`, but an internal path is a Windows `Path`: joining the row `C:x`
+/// onto `d` replaces the whole path (`Path::join` reads a leading letter and `:` as a drive
+/// prefix and a new root), and `normalize()` rebuilds paths by pushing components, with the same
+/// effect. What arrives here is then `C:x` — a different entry, reported as "not found". Such an
+/// entry cannot be extracted or copied either, so instead of reaching it through a path that has
+/// lost its parent, the location is refused with the reason.
+///
+/// **Only a component that parses as a drive prefix is refused.** Any other `:` (`File::Spec.3pm`,
+/// `2024-01-01T10:00:00` in a tar made on Linux) survives `join` and `normalize()` and is looked
+/// up by its spelling, so browsing it keeps working; what cannot be written locally is handled
+/// where something is written (`spill_to_temp`, extraction, copying).
 fn check_usable_internal_path(internal_path: &Path) -> Result<(), AppError> {
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Component;
 
     let unusable = internal_path.components().any(|c| match c {
         Component::Prefix(_) => true,
-        Component::Normal(part) => part.encode_wide().any(|unit| unit == u16::from(b':')),
+        // `d/C:x` spelled whole (as a URL gives it): `C:x` is a `Normal` here, but the next
+        // rebuild by `push` would read it as a prefix.
+        Component::Normal(part) => matches!(
+            Path::new(part).components().next(),
+            Some(Component::Prefix(_))
+        ),
         _ => false,
     });
     if unusable {
@@ -2588,10 +2596,6 @@ mod tests {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
 
-        /// A drive-relative last segment that is unique to these tests, so that a regression is
-        /// seen as a stray file and cannot collide with anything else in the current directory.
-        const LEAF: &str = "C:nf3212-inner.zip";
-
         fn provider() -> ArchiveSchemeProvider {
             let (providers, archive_fs_factory) =
                 crate::infrastructure::archive_wiring::archive_wiring(
@@ -2623,13 +2627,17 @@ mod tests {
             }
         }
 
-        /// Resolves `path` and lists its root, recording whether `LEAF` appeared in the current
-        /// directory of drive C on the way (and removing it again).
+        /// Resolves `path` and lists its root, recording whether the drive-relative `leaf`
+        /// appeared in the current directory of drive C on the way (and removing it again).
+        ///
+        /// Each test passes a leaf of its own: the tests run in parallel, and with a shared name
+        /// one test could remove another's stray file before that one looks for it.
         fn list_and_check_escape(
             provider: &ArchiveSchemeProvider,
             path: &VirtualPath,
+            leaf: &str,
         ) -> (Result<Vec<crate::domain::FileItem>, AppError>, bool) {
-            let escape_target = std::path::absolute(LEAF).unwrap();
+            let escape_target = std::path::absolute(leaf).unwrap();
             // A leftover from an earlier failing run would make the check meaningless.
             let _ = std::fs::remove_file(&escape_target);
             let listed = provider
@@ -2660,13 +2668,14 @@ mod tests {
         /// arrived — not "entry not found" — and nothing may be written on the way.
         #[test]
         fn a_nested_archive_entered_from_its_row_is_refused_with_its_name() {
+            const LEAF: &str = "C:nf3212-row.zip";
             let dir = tempfile::tempdir().unwrap();
             let outer = outer_with(dir.path(), &[&format!("d/{LEAF}")]);
             let row = VirtualPath::from_archive(outer, PathBuf::from("d"))
                 .join(LEAF)
                 .unwrap();
 
-            let (listed, escaped) = list_and_check_escape(&provider(), &root_of(row));
+            let (listed, escaped) = list_and_check_escape(&provider(), &root_of(row), LEAF);
 
             assert!(
                 !escaped,
@@ -2685,12 +2694,13 @@ mod tests {
         /// same way, before anything is read or spilled.
         #[test]
         fn a_nested_archive_spelled_with_its_full_path_is_refused_too() {
+            const LEAF: &str = "C:nf3212-full.zip";
             let dir = tempfile::tempdir().unwrap();
             let full = format!("d/{LEAF}");
             let outer = outer_with(dir.path(), &[&full]);
             let archive = VirtualPath::from_archive(outer, PathBuf::from(&full));
 
-            let (listed, escaped) = list_and_check_escape(&provider(), &root_of(archive));
+            let (listed, escaped) = list_and_check_escape(&provider(), &root_of(archive), LEAF);
 
             assert!(
                 !escaped,
@@ -2705,44 +2715,46 @@ mod tests {
             );
         }
 
-        /// A folder whose name holds a `:` that is not a drive prefix (`ab:c`) survives the join
-        /// but names an alternate data stream on Windows; it is refused as well.
+        /// A `:` that is not a drive prefix (`File::Spec`, a time-named folder of a tar made on
+        /// Linux) survives the join and is looked up by its spelling, so the folder stays
+        /// browsable — the refusal is only for what loses its parent.
         #[test]
-        fn a_folder_named_with_a_colon_is_refused_with_its_name() {
+        fn a_folder_with_a_colon_that_is_not_a_drive_prefix_still_opens() {
             let dir = tempfile::tempdir().unwrap();
-            let outer = outer_with(dir.path(), &["d/ab:c/inner.zip"]);
+            let outer = outer_with(dir.path(), &["d/10:30/inner.zip"]);
             let folder = VirtualPath::from_archive(outer, PathBuf::from("d"))
-                .join("ab:c")
+                .join("10:30")
                 .unwrap();
+
+            let fs = provider()
+                .resolve(&folder, &ResolveContext { current: None })
+                .expect("the folder should open");
             let VirtualPath::Archive { internal_path, .. } = &folder else {
                 unreachable!()
             };
-
-            let resolved = provider()
-                .resolve(&folder, &ResolveContext { current: None })
-                .map(|_| ());
-
-            assert_eq!(
-                format!("{resolved:?}"),
-                format!(
-                    "{:?}",
-                    Err::<(), _>(unusable_internal_name_error(internal_path))
-                ),
+            let items = collect_directory(fs.as_ref(), internal_path).unwrap();
+            assert!(
+                items.iter().any(|item| item.name == "inner.zip"),
+                "the folder's content did not appear: {:?}",
+                items.iter().map(|i| &i.name).collect::<Vec<_>>()
             );
         }
 
-        /// The refusal is only for those names: a plain nested archive next to them still opens.
+        /// A nested archive with such a `:` opens too: its temporary copy is written under a
+        /// name with the `:` replaced (`File::Spec.zip` as a Windows name is a stream of `File`
+        /// and cannot be created).
         #[test]
-        fn a_plain_nested_archive_beside_them_still_opens() {
+        fn a_nested_archive_with_a_colon_that_is_not_a_drive_prefix_opens() {
             let dir = tempfile::tempdir().unwrap();
-            let outer = outer_with(dir.path(), &[&format!("d/{LEAF}"), "d/inner.zip"]);
+            let outer = outer_with(dir.path(), &["d/File::Spec.zip"]);
             let row = VirtualPath::from_archive(outer, PathBuf::from("d"))
-                .join("inner.zip")
+                .join("File::Spec.zip")
                 .unwrap();
 
-            let (listed, _) = list_and_check_escape(&provider(), &root_of(row));
+            let (listed, _) =
+                list_and_check_escape(&provider(), &root_of(row), "C:nf3212-unused.zip");
 
-            let items = listed.expect("the plain inner archive should open");
+            let items = listed.expect("the inner archive should open");
             assert!(
                 items.iter().any(|item| item.name == "hello.txt"),
                 "the inner archive's content did not appear: {:?}",
