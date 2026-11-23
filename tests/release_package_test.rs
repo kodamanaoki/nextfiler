@@ -497,10 +497,10 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
 ///
 /// Without the remap, panic locations carry `<CARGO_HOME>\registry\src\...` and
 /// `<sysroot>\lib\rustlib\src\rust\...`, which publish the releaser's user name (492 places in
-/// v0.1.1). The script checks the executable only for the paths this remap removes (the wider gate
-/// is #3242), and this test is the only thing that runs on every PR: dropping the `--config` from
-/// the build, or moving the flags into `RUSTFLAGS` (which replaces the rustflags of
-/// .cargo/config.toml, CFG and CET included), would otherwise surface only at release time.
+/// v0.1.1). The script has the executable checked for those paths (and %USERPROFILE%, #3242), and
+/// this test is the only thing that runs on every PR: dropping the `--config` from the build, or
+/// moving the flags into `RUSTFLAGS` (which replaces the rustflags of .cargo/config.toml, CFG and
+/// CET included), would otherwise surface only at release time.
 #[test]
 fn the_packaging_script_remaps_the_build_machine_paths() {
     let root = common::repo_root();
@@ -557,10 +557,77 @@ fn the_packaging_script_remaps_the_build_machine_paths() {
         "package_release.ps1 no longer trims CARGO_HOME from __FILE__ in the C/C++ dependencies"
     );
     // A compiler other than the one whose sysroot was remapped (`build.rustc`) leaves rust-src
-    // paths behind, so the script checks the executable afterwards.
+    // paths behind, and a path under the profile can be neither CARGO_HOME nor the sysroot, so the
+    // script hands all of them to the executable gate (check_release_exe.ps1 does the scan).
     assert!(
-        has(&["foreach ($leak in @($cargoHome, $sysroot, 'lib\\rustlib\\src\\rust'))"]),
+        has(&[
+            "check_release_exe.ps1",
+            "-ForbiddenPath",
+            "$cargoHome",
+            "$sysroot",
+            r"lib\rustlib\src\rust",
+            "$env:USERPROFILE"
+        ]),
         "package_release.ps1 no longer checks the executable for unremapped build-machine paths"
+    );
+}
+
+/// The packaging script runs the executable gate after the build and before packing (#3242).
+///
+/// The gate refuses an exe without the exploit mitigations, with a wrong DependentLoadFlags, with
+/// a manifest that does not declare `asInvoker`, or that still holds a build-machine path. After
+/// `Compress-Archive` it would leave the zip behind for whoever uploads by hand; before the build
+/// it would check the previous build's exe. tests/release_exe_gate_test.rs proves that each check
+/// fails on a broken input; this proves the script actually calls them.
+#[test]
+fn the_packaging_script_gates_the_executable_before_packing() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    let position = |needle: &str| {
+        script.lines().position(|line| {
+            let line = line.trim_start();
+            !line.starts_with('#') && line.contains(needle)
+        })
+    };
+    let gate = position("& (Join-Path $PSScriptRoot 'check_release_exe.ps1')")
+        .expect("package_release.ps1 no longer calls check_release_exe.ps1");
+    let build = position("& cargo build").expect("package_release.ps1 no longer builds");
+    let pack = position("Compress-Archive").expect("package_release.ps1 no longer packs");
+    assert!(
+        build < gate && gate < pack,
+        "package_release.ps1 must build, then run the executable gate, then pack"
+    );
+    assert!(
+        script
+            .lines()
+            .nth(gate)
+            .is_some_and(|line| line.contains("-ExePath $ExePath")),
+        "the executable gate is not run on the exe of this build"
+    );
+}
+
+/// The packaging script prints the SHA-256 of both assets (#3242), so the releaser can compare
+/// them with the digests GitHub shows after the upload (release.md §4).
+#[test]
+fn the_packaging_script_prints_the_sha256_of_both_assets() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    let code: Vec<&str> = script
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    assert!(
+        code.iter()
+            .any(|line| line.contains("Get-FileHash") && line.contains("SHA256")),
+        "package_release.ps1 no longer computes a SHA-256"
+    );
+    assert!(
+        code.iter()
+            .any(|line| line.contains("$zipPath") && line.contains("$standaloneExe")),
+        "package_release.ps1 does not print the SHA-256 of both the zip and the standalone exe"
     );
 }
 
@@ -574,12 +641,21 @@ fn the_packaging_script_requires_an_x64_executable() {
     let root = common::repo_root();
     let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
         .expect("cannot read package_release.ps1");
+    let gate = fs::read_to_string(root.join("packaging/check_release_exe.ps1"))
+        .expect("cannot read check_release_exe.ps1");
+    let is_code = |line: &&str| !line.trim_start().starts_with('#');
     assert!(
-        script.lines().any(|line| {
-            let line = line.trim_start();
-            !line.starts_with('#') && line.contains("$machine -ne 0x8664")
-        }),
-        "package_release.ps1 no longer checks that the executable is x64 (COFF Machine 0x8664)"
+        gate.lines()
+            .filter(is_code)
+            .any(|line| line.contains("$machine -ne 0x8664")),
+        "check_release_exe.ps1 no longer checks that the executable is x64 (COFF Machine 0x8664)"
+    );
+    assert!(
+        script
+            .lines()
+            .filter(is_code)
+            .any(|line| line.contains("check_release_exe.ps1")),
+        "package_release.ps1 no longer runs the executable gate, which holds the x64 check"
     );
 }
 

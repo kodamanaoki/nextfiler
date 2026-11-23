@@ -16,7 +16,8 @@
     access (for the advisory database) are required, and no zip is made while the gate fails.
     It then builds the release itself (`cargo build --release --locked`) from the same checkout and
     packs only what that build produced, so the zip cannot carry an executable built from a
-    different Cargo.lock than the one that was checked.
+    different Cargo.lock than the one that was checked. Before packing, the executable goes
+    through packaging/check_release_exe.ps1 (mitigations, manifest, build-machine paths, #3242).
 
 .PARAMETER Version
     The version that goes into the name of the zip. When omitted, the version in Cargo.toml
@@ -187,109 +188,23 @@ $GeneratorPath = $executables['gen_third_party_licenses']
 Write-Host "packing the executable of this build: $ExePath"
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 
-# --- The C runtime must be statically linked (#2824) ----------------------------
+# --- Gate on the executable before anything is packed (#3242) -----------------------
 #
-# An exe that links it dynamically does not start on a machine without the Visual C++
-# Redistributable. Development machines usually have it, so this is the only chance to notice
-# before it is handed out. The exe inside the zip and the exe attached on its own are the same
-# file (release.yml), so checking once protects both.
-# The rule of the check is the same as tests/crt_static_test.rs.
-
-function Get-ImportedDlls {
-    param([byte[]]$Bytes)
-    $pe = [BitConverter]::ToInt32($Bytes, 0x3C)
-    if ([BitConverter]::ToUInt32($Bytes, $pe) -ne 0x00004550) { throw 'no PE signature' }
-    $coff = $pe + 4
-    $sectionCount = [BitConverter]::ToUInt16($Bytes, $coff + 2)
-    $optional = $coff + 20
-    if ([BitConverter]::ToUInt16($Bytes, $optional) -ne 0x20B) { throw 'not PE32+' }
-    $sections = $optional + [BitConverter]::ToUInt16($Bytes, $coff + 16)
-    $dataDirectory = $optional + 112
-
-    $toOffset = {
-        param([long]$Rva)
-        for ($i = 0; $i -lt $sectionCount; $i++) {
-            $header = $sections + $i * 40
-            $virtualSize = [BitConverter]::ToUInt32($Bytes, $header + 8)
-            $virtualAddress = [BitConverter]::ToUInt32($Bytes, $header + 12)
-            $rawSize = [BitConverter]::ToUInt32($Bytes, $header + 16)
-            $rawPointer = [BitConverter]::ToUInt32($Bytes, $header + 20)
-            if ($Rva -ge $virtualAddress -and $Rva -lt $virtualAddress + [Math]::Max($virtualSize, $rawSize)) {
-                return [int]($Rva - $virtualAddress + $rawPointer)
-            }
-        }
-        throw "RVA $Rva is not inside any section"
-    }
-
-    $names = @()
-    # (index of the data directory, size of a descriptor, position of the name RVA inside a
-    # descriptor). Import and delay import.
-    foreach ($kind in @(@(1, 20, 12), @(13, 32, 4))) {
-        $rva = [BitConverter]::ToUInt32($Bytes, $dataDirectory + $kind[0] * 8)
-        if ($rva -eq 0) { continue }
-        $descriptor = & $toOffset $rva
-        while ($true) {
-            $nameRva = [BitConverter]::ToUInt32($Bytes, $descriptor + $kind[2])
-            if ($nameRva -eq 0) { break }
-            $start = & $toOffset $nameRva
-            $end = [Array]::IndexOf($Bytes, [byte]0, $start)
-            $names += [Text.Encoding]::ASCII.GetString($Bytes, $start, $end - $start).ToLowerInvariant()
-            $descriptor += $kind[1]
-        }
-    }
-    return $names
-}
-
-$exeBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ExePath).Path)
-
-# --- The executable must be x64 (PR#3210 review) ------------------------------------
+# The exe that is handed out is checked for what the tests of every PR check on the debug build:
+# x64 (PR#3210 review), a statically linked C runtime (#2824), ASLR / high-entropy ASLR / DEP /
+# CFG / CET shadow stack and a populated CFG function table (#3204), DependentLoadFlags 0x800
+# (#3216), and `asInvoker` in the embedded manifest (#3240). It is checked here because this build
+# has its own command line (`--release`, `--config` remap) and a RUSTFLAGS or a config change can
+# drop any of those without a build error.
 #
-# The zip is named `-x64`, but the artifact paths come from Cargo, so a `build.target` in the
-# releasing machine's Cargo config (an ARM64 Windows machine with aarch64-pc-windows-msvc, say)
-# would hand over an ARM64 build. PE32+ and the CRT check below accept ARM64 as well, so look at
-# the COFF `Machine` field: IMAGE_FILE_MACHINE_AMD64 = 0x8664.
-$peOffset = [BitConverter]::ToInt32($exeBytes, 0x3C)
-$machine = [BitConverter]::ToUInt16($exeBytes, $peOffset + 4)
-if ($machine -ne 0x8664) {
-    throw ("the executable is not x64 (COFF Machine 0x{0:X4}, expected 0x8664): $ExePath — check build.target in the Cargo config" -f $machine)
-}
-Write-Host 'confirmed that the executable is x64 (COFF Machine 0x8664)'
-
-$imports = @(Get-ImportedDlls -Bytes $exeBytes)
-# If the reading breaks and yields 0 entries, the check below passes vacuously.
-if ($imports -notcontains 'kernel32.dll') {
-    throw "cannot read the import table of the executable (kernel32.dll was not found): $ExePath"
-}
-$dynamicCrt = @($imports | Where-Object { $_ -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)' })
-if ($dynamicCrt.Count -gt 0) {
-    throw "the C runtime is linked dynamically: $($dynamicCrt -join ', ') (either +crt-static in .cargo/config.toml was dropped, or the environment variable RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS overrides it)"
-}
-Write-Host "confirmed that the C runtime is statically linked (no CRT DLL among the $($imports.Count) imports)"
-
-# --- The remap must have taken effect (#3239) ---------------------------------------
-#
-# Only what this build's remap was meant to remove: the CARGO_HOME path, this sysroot, and any
+# It also checks that the path remap took effect (#3239): the CARGO_HOME path, this sysroot, any
 # rust-src path at all (`lib\rustlib\src\rust` stays in the image only when the compiler Cargo used
-# is not the one whose sysroot was remapped above, e.g. a `build.rustc` in a Cargo config file).
-# ASCII and UTF-16, ignoring case. The wider gate on path strings is #3242.
-$exeText = @(
-    [Text.Encoding]::Latin1.GetString($exeBytes),
-    [Text.Encoding]::Unicode.GetString($exeBytes),
-    [Text.Encoding]::Unicode.GetString($exeBytes, 1, $exeBytes.Length - 1)
-)
-foreach ($leak in @($cargoHome, $sysroot, 'lib\rustlib\src\rust')) {
-    # rustc joins the sysroot with `lib/rustlib/src/rust` (measured:
-    # `...\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\...`), so both separators.
-    foreach ($text in $exeText) {
-        if ($text.IndexOf(($leak -replace '\\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            throw "the executable still contains a build-machine path ($leak): the path remap did not take effect — check RUSTC / build.rustc against the rustc on PATH"
-        }
-        if ($text.IndexOf($leak, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            throw "the executable still contains a build-machine path ($leak): the path remap did not take effect — check RUSTC / build.rustc against the rustc on PATH"
-        }
-    }
-}
-Write-Host 'confirmed that the executable holds no CARGO_HOME, sysroot or rust-src path'
+# is not the one whose sysroot was remapped above, e.g. a `build.rustc` in a Cargo config file)
+# and %USERPROFILE%, which covers a path under the profile that is neither CARGO_HOME nor the
+# sysroot. The exe inside the zip and the exe attached on its own are the same file (release.yml),
+# so checking once protects both. The rules live in check_release_exe.ps1 so that
+# tests/release_exe_gate_test.rs can run them against deliberately broken copies.
+& (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE)
 
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
@@ -475,3 +390,9 @@ Write-Host "the check of the bundled items passed ($($actual.Count) entries, of 
 Copy-Item -LiteralPath $ExePath -Destination $standaloneExe -Force
 Write-Host "Done: $zipPath"
 Write-Host "Done: $standaloneExe"
+
+# The digests of what is handed out. The releaser compares them with the ones GitHub shows for the
+# assets after the upload (release.md §4), which is how a swapped or truncated upload is noticed.
+foreach ($asset in @($zipPath, $standaloneExe)) {
+    Write-Host ("SHA-256 {0}  {1}" -f (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant(), $asset)
+}
