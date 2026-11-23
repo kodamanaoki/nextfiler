@@ -7582,3 +7582,80 @@ fn with_connection_user_rewrites_the_base_of_a_search() {
     };
     assert_eq!(local.with_connection_user("bob"), None);
 }
+
+/// The number of `Search` levels from the outside in.
+fn search_depth(vp: &VirtualPath) -> usize {
+    let mut depth = 0;
+    let mut vp = vp;
+    while let VirtualPath::Search { base, .. } = vp {
+        depth += 1;
+        vp = base;
+    }
+    depth
+}
+
+/// The number of `Archive` levels from the outside in.
+fn archive_depth(vp: &VirtualPath) -> usize {
+    let mut depth = 0;
+    let mut vp = vp;
+    while let VirtualPath::Archive { archive_path, .. } = vp {
+        depth += 1;
+        vp = archive_path;
+    }
+    depth
+}
+
+/// A `search://` nested far past any real one is left unparsed instead of recursing once per
+/// level (#3247). Without the limit this exhausts the stack and takes the test binary down.
+#[test]
+fn deeply_nested_search_is_left_unparsed() {
+    let nested = "search://".repeat(100_000) + r"C:\x";
+    assert_eq!(
+        VirtualPath::from_string(&nested),
+        VirtualPath::Physical(PathBuf::from(&nested))
+    );
+}
+
+/// The limit counts levels reached through the `base=` escape form too, and the whole location is
+/// left unparsed, not only its innermost base (#3247).
+#[test]
+fn search_nesting_counts_levels_through_the_base_key() {
+    let limit = super::parser::MAX_LOCATION_NESTING;
+    let positional = |levels: usize| "search://".repeat(levels) + r"C:\x";
+    let wrapped = |inner: &str| format!("search://?base={}&q=a", urlencoding::encode(inner));
+
+    let at_limit = VirtualPath::from_string(&wrapped(&positional(limit - 1)));
+    assert_eq!(search_depth(&at_limit), limit, "{at_limit:?}");
+    assert_eq!(
+        search_depth(&VirtualPath::from_string(&positional(limit))),
+        limit
+    );
+
+    for past_limit in [wrapped(&positional(limit)), positional(limit + 1)] {
+        assert_eq!(
+            VirtualPath::from_string(&past_limit),
+            VirtualPath::Physical(PathBuf::from(&past_limit)),
+            "{past_limit}"
+        );
+    }
+}
+
+/// An `archive://` with more `!/` levels than the limit is left unparsed, so no box chain deep
+/// enough to exhaust the stack on drop is built (#3247). Up to the limit it parses as before.
+#[test]
+fn deeply_nested_archive_is_left_unparsed() {
+    let limit = super::parser::MAX_LOCATION_NESTING;
+    let archive = |levels: usize| format!("archive:///C:/a.zip{}", "!/b.zip".repeat(levels));
+
+    let at_limit = VirtualPath::from_string(&archive(limit));
+    assert_eq!(archive_depth(&at_limit), limit, "{at_limit:?}");
+
+    for levels in [limit + 1, 100_000] {
+        let past_limit = archive(levels);
+        assert_eq!(
+            VirtualPath::from_string(&past_limit),
+            VirtualPath::Physical(PathBuf::from(&past_limit)),
+            "{levels} levels"
+        );
+    }
+}

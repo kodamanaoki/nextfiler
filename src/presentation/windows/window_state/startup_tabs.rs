@@ -333,6 +333,29 @@ mod tests {
         );
     }
 
+    /// Saved locations nested far past any real one (a shared settings archive can carry them)
+    /// open as unparsed locations instead of exhausting the stack at every start (#3247). The
+    /// router then stops them as an unsupported scheme, like any other unusable location.
+    #[test]
+    fn deeply_nested_saved_locations_start_as_unparsed_locations() {
+        let search = "search://".repeat(100_000) + r"C:\x";
+        let archive = format!("archive:///C:/a.zip{}", "!/b.zip".repeat(100_000));
+        let config = config_with(WindowConfig {
+            left_tabs: Some(vec![search.clone(), archive.clone()]),
+            right_pane_path: Some(search.clone()),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            startup_tabs(&config, PaneSide::Left, &all_exist).tabs,
+            vec![unlocked_tab(&search), unlocked_tab(&archive)]
+        );
+        assert_eq!(
+            startup_tabs(&config, PaneSide::Right, &none_exist).tabs,
+            vec![unlocked_tab(&search)]
+        );
+    }
+
     /// A restored path that does not exist falls back to `C:\` (via the probe of #1198). The tab
     /// list side is not probed.
     #[test]
