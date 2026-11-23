@@ -129,7 +129,7 @@ $remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Obje
 #
 # How `cc` reads these variables decides the spelling. By default it splits on spaces, so a
 # CARGO_HOME with a space cannot pass. With CC_SHELL_ESCAPED_FLAGS (true unless empty, `0`,
-# `false` or `no`, as cc's `env_value_is_true`) it parses them as shell words, where a bare `\` is
+# `false` or `no`, compared case-sensitively as cc's `env_value_is_true` does — so `False` is true) it parses them as shell words, where a bare `\` is
 # an escape — so the flag is single-quoted (no escape processing inside) whenever that mode is on,
 # inherited or not (PR#3253 review). The script turns the mode on itself only for a CARGO_HOME with
 # a space and only when the releaser's CFLAGS / CXXFLAGS are empty: their backslashes would
@@ -140,7 +140,7 @@ $savedCcEnv = @{}
 foreach ($name in @('CFLAGS', 'CXXFLAGS', 'CC_SHELL_ESCAPED_FLAGS')) {
     $savedCcEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
-$shellEscaped = $savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -and ($savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -notin @('0', 'false', 'no'))
+$shellEscaped = $savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -and ($savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -cnotin @('0', 'false', 'no'))
 $enableShellEscaped = $false
 if (-not $shellEscaped -and $trimFlag -match '\s') {
     if ($savedCcEnv['CFLAGS'] -or $savedCcEnv['CXXFLAGS']) {
