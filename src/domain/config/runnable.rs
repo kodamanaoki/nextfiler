@@ -268,15 +268,22 @@ fn rule_rows(rules: &[&super::LaunchRuleConfig]) -> Vec<RuleRow> {
 /// old precedence only when every `current` position before its own has been seen already (tracked
 /// as the length of the fully seen prefix).
 fn rows_gaining_matches<'a>(imported: &'a [RuleRow], current: &[RuleRow]) -> Vec<&'a RuleRow> {
-    let mut positions: HashMap<&RuleRow, Vec<usize>> = HashMap::new();
+    // Per distinct row: its first position in `current`, and the positions still to mark. The
+    // positions are taken out the first time the row is met in `imported`, so each `current`
+    // position is marked once in total — repeated identical rows on both sides stay linear.
+    let mut positions: HashMap<&RuleRow, (usize, Vec<usize>)> = HashMap::new();
     for (index, row) in current.iter().enumerate() {
-        positions.entry(row).or_default().push(index);
+        positions
+            .entry(row)
+            .or_insert_with(|| (index, Vec::new()))
+            .1
+            .push(index);
     }
     let mut seen = vec![false; current.len()];
     let mut seen_prefix = 0;
     let mut gaining = Vec::new();
     for row in imported {
-        let Some(at) = positions.get(row) else {
+        let Some((first, unmarked)) = positions.get_mut(row) else {
             // A row not present as it is — new, or rows merged / split. Every command of it is
             // listed even when each (pattern, command) pair existed before: merging two rows
             // with the same pattern makes the later row's commands appear in the first row's
@@ -284,11 +291,10 @@ fn rows_gaining_matches<'a>(imported: &'a [RuleRow], current: &[RuleRow]) -> Vec
             gaining.push(row);
             continue;
         };
-        let first = at[0];
-        if seen_prefix < first {
+        if seen_prefix < *first {
             gaining.push(row);
         }
-        for &index in at {
+        for index in std::mem::take(unmarked) {
             seen[index] = true;
         }
         while seen_prefix < seen.len() && seen[seen_prefix] {
@@ -569,6 +575,26 @@ mod tests {
         assert_eq!(
             RunnableValue::user_command(r"C:\a b.exe", "-n", "Run").command_line(),
             r#""C:\a b.exe" -n"#
+        );
+    }
+
+    /// Many identical rows on both sides are handled in linear time (each old position is marked
+    /// once, not once per repeat) and an unchanged list of them lists nothing.
+    #[test]
+    fn many_identical_rows_are_handled_in_linear_time() {
+        let rows: Vec<LaunchRuleConfig> = (0..100_000)
+            .map(|_| rule("*.txt", "notepad.exe", &[]))
+            .collect();
+        let config = AppConfig {
+            open_rules: Some(rows),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        assert!(introduced_by(&config, &config.clone()).is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
         );
     }
 
