@@ -56,6 +56,7 @@ There are three routes. Each step of a write goes through one of them, and some 
 | Attributes | `set_attributes` / `set_attributes_masked` | `crud::set_attributes_masked` | `SetFileAttributesW`, `FSCTL_SET_COMPRESSION`, `EncryptFileW` / `DecryptFileW` | No |
 | Timestamps | `update_timestamps` / `read_timestamps` | `crud::update_timestamps` / `crud::read_timestamps` | `SetFileTime` on the item itself | No |
 | Unblock (Mark of the Web) | `remove_zone_identifier` | `crud::remove_zone_identifier` | Deletes the `Zone.Identifier` stream | No |
+| Mark a received file (Mark of the Web) | `write_zone_identifier` | `crud::write_zone_identifier` | Writes the `Zone.Identifier` stream on a file a streaming copy landed (#3213) | No |
 | Create a link | `create_link` | `link::create_link` | `std::fs::hard_link`, `symlink_file` / `symlink_dir`, `FSCTL_SET_REPARSE_POINT` | No |
 | Write a file | `open_write` / `open_overwrite_existing` | `local_filesystem.rs` | `std::fs` | No |
 | Adjust the ACL after a transfer | `adjust_transfer_acl` | `acl::adjust_transfer_acl` | `SetNamedSecurityInfoW` | No |
@@ -405,8 +406,12 @@ These write to an existing item with the direct API, so they never elevate.
   link itself too, so the old values Undo writes back come from the same item.
 - **Unblock** (`remove_zone_identifier`): deletes the `Zone.Identifier` alternate data stream
   (#1373).
+- **Marking a received file** (`write_zone_identifier`): writes the `Zone.Identifier` stream on a
+  file the streaming copy just landed here, with the zone its source answers (#3213). The caller
+  treats a failure (a FAT destination) as a logged warning. Extraction writes the archive's own
+  mark on the files it creates through the same `zone_identifier::write`.
 
-All three resolve the path with `crud::resolved_target` before converting it, so an abnormal name
+All of them resolve the path with `crud::resolved_target` before converting it, so an abnormal name
 changes that item and not its neighbor (#1727).
 
 ---
