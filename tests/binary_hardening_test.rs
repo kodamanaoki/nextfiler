@@ -18,7 +18,11 @@ const IMAGE_DLLCHARACTERISTICS_NX_COMPAT: usize = 0x0100;
 const IMAGE_DLLCHARACTERISTICS_GUARD_CF: usize = 0x4000;
 const IMAGE_GUARD_CF_INSTRUMENTED: usize = 0x0100;
 const IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT: usize = 0x0400;
+// CET exists only on x86-64, so everything that reads it is compiled there only (an ARM64 build
+// would otherwise fail `clippy -D warnings` on dead code).
+#[cfg(target_arch = "x86_64")]
 const IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS: usize = 20;
+#[cfg(target_arch = "x86_64")]
 const IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT: usize = 0x0001;
 
 fn u16_at(bytes: &[u8], offset: usize) -> usize {
@@ -40,6 +44,7 @@ struct Mitigations {
     guard_flags: usize,
     guard_function_count: u64,
     /// The flags of the `EX_DLLCHARACTERISTICS` debug entry, `None` when the entry is absent.
+    #[cfg(target_arch = "x86_64")]
     ex_dll_characteristics: Option<usize>,
 }
 
@@ -88,24 +93,29 @@ fn read_mitigations(exe: &Path) -> Mitigations {
 
     // IMAGE_DEBUG_DIRECTORY entries are 28 bytes: Type at 12, SizeOfData at 16, PointerToRawData
     // at 24.
-    let debug_rva = u32_at(&bytes, data_directory + 6 * 8);
-    let debug_size = u32_at(&bytes, data_directory + 6 * 8 + 4);
-    let mut ex_dll_characteristics = None;
-    if debug_rva != 0 {
-        let debug = rva_to_offset(&bytes, sections, section_count, debug_rva);
-        for entry in (debug..debug + debug_size).step_by(28) {
-            if u32_at(&bytes, entry + 12) == IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
-                && u32_at(&bytes, entry + 16) >= 4
-            {
-                ex_dll_characteristics = Some(u32_at(&bytes, u32_at(&bytes, entry + 24)));
+    #[cfg(target_arch = "x86_64")]
+    let ex_dll_characteristics = {
+        let debug_rva = u32_at(&bytes, data_directory + 6 * 8);
+        let debug_size = u32_at(&bytes, data_directory + 6 * 8 + 4);
+        let mut found = None;
+        if debug_rva != 0 {
+            let debug = rva_to_offset(&bytes, sections, section_count, debug_rva);
+            for entry in (debug..debug + debug_size).step_by(28) {
+                if u32_at(&bytes, entry + 12) == IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+                    && u32_at(&bytes, entry + 16) >= 4
+                {
+                    found = Some(u32_at(&bytes, u32_at(&bytes, entry + 24)));
+                }
             }
         }
-    }
+        found
+    };
 
     Mitigations {
         dll_characteristics,
         guard_flags,
         guard_function_count,
+        #[cfg(target_arch = "x86_64")]
         ex_dll_characteristics,
     }
 }
@@ -153,6 +163,7 @@ fn assert_has_control_flow_guard(exe: &Path) {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 fn assert_is_cet_compatible(exe: &Path) {
     let m = read_mitigations(exe);
     let flags = m.ex_dll_characteristics.unwrap_or_else(|| {
@@ -212,12 +223,40 @@ fn the_c_code_of_the_dependencies_is_compiled_with_control_flow_guard() {
         let value = value.unwrap_or_else(|| {
             panic!("{name} is not set: the [env] entry in .cargo/config.toml was dropped")
         });
-        assert!(
-            value.split_ascii_whitespace().any(|f| f == "/guard:cf"),
-            "{name} = {value:?} has no /guard:cf: the environment overrides the [env] entry of \
-             .cargo/config.toml"
+        assert_eq!(
+            last_cfg_option(value),
+            Some(true),
+            "{name} = {value:?} does not end with /guard:cf enabled: the environment overrides \
+             the [env] entry of .cargo/config.toml"
         );
     }
+}
+
+/// Whether the last CFG option among the flags enables it: `Some(true)` for `/guard:cf`,
+/// `Some(false)` for `/guard:cf-`, `None` when there is neither. `cl` takes the last of
+/// conflicting options, so `/guard:cf /guard:cf-` compiles without CFG; `cc` puts these
+/// target-specific flags after any plain `CFLAGS`, so they decide the matter.
+#[cfg(target_arch = "x86_64")]
+fn last_cfg_option(flags: &str) -> Option<bool> {
+    flags
+        .split_ascii_whitespace()
+        .filter_map(|flag| match flag.strip_prefix(['/', '-']) {
+            Some("guard:cf") => Some(true),
+            Some("guard:cf-") => Some(false),
+            _ => None,
+        })
+        .next_back()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_last_cfg_option_decides() {
+    assert_eq!(last_cfg_option("/guard:cf"), Some(true));
+    assert_eq!(last_cfg_option("-guard:cf /O2"), Some(true));
+    assert_eq!(last_cfg_option("/guard:cf /guard:cf-"), Some(false));
+    assert_eq!(last_cfg_option("/guard:cf- /guard:cf"), Some(true));
+    assert_eq!(last_cfg_option("/O2 /guard:ehcont"), None);
+    assert_eq!(last_cfg_option(""), None);
 }
 
 #[cfg(target_arch = "x86_64")]
