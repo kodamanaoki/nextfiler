@@ -311,32 +311,45 @@ struct ValidatedArchive {
     config: Option<AppConfig>,
 }
 
-/// What [`inspect`] returns: everything the import confirmation shows.
+/// What [`inspect`] returns: everything the import confirmation shows, and the validated contents
+/// that [`import_inspected`] writes.
 pub struct ImportPreview {
     pub manifest: Manifest,
     /// The archive's `config.toml`, read by the production reader. `None` when not included.
     pub config: Option<AppConfig>,
+    /// The validated contents, held so that what is written is exactly what was shown.
+    payloads: Vec<(String, Vec<u8>)>,
 }
 
 /// Inspects the archive and returns the manifest and the config (does not rewrite any file).
 ///
 /// The same validation that [`import`] performs, split out so that it can be used for
-/// confirmation before running the import.
+/// confirmation before running the import. Pass the result to [`import_inspected`] to write it.
 pub fn inspect(archive_path: &Path) -> Result<ImportPreview> {
     read_validated(archive_path).map(|validated| ImportPreview {
         manifest: validated.manifest,
         config: validated.config,
+        payloads: validated.payloads,
     })
 }
 
-/// Extracts the contents of the archive into `data_dir`.
+/// Extracts the contents of the archive into `data_dir` (inspects and writes in one go).
+pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
+    import_inspected(inspect(archive_path)?, data_dir)
+}
+
+/// Writes the contents of an archive [`inspect`] already validated into `data_dir`.
+///
+/// **The file is not read again.** Once the confirmation lists what the config would run, it is
+/// a gate, and reading the archive a second time would let a file on a share be replaced between
+/// the confirmation and the write (#3217).
 ///
 /// Before replacing, sets aside one generation only to [`PREIMPORT_SUFFIX`]. If the set-aside
 /// fails, aborts **without writing a single file**.
-pub fn import(archive_path: &Path, data_dir: &Path) -> Result<ImportSummary> {
-    let ValidatedArchive {
+pub fn import_inspected(preview: ImportPreview, data_dir: &Path) -> Result<ImportSummary> {
+    let ImportPreview {
         manifest, payloads, ..
-    } = read_validated(archive_path)?;
+    } = preview;
 
     // Do all the set-asides first. If even one cannot be made, return while nothing has been
     // written yet.
@@ -702,6 +715,36 @@ command = \"evil.exe\"
         let archive = src.path().join("out.zip");
         export(src.path(), &archive, "1.2.3", "2026-08-13T12:00:00+09:00").unwrap();
         assert!(inspect(&archive).unwrap().config.is_none());
+    }
+
+    /// What is written is what was inspected: replacing the archive file between the confirmation
+    /// and the write does not change the result. If `import_inspected` read the file again, the
+    /// listed commands would no longer be the ones written.
+    #[test]
+    fn import_inspected_writes_what_was_inspected() {
+        let src = tempfile::tempdir().unwrap();
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3\nlanguage = \"en\"\n",
+        );
+        let archive = src.path().join("out.zip");
+        export(src.path(), &archive, "1.2.3", "t").unwrap();
+        let preview = inspect(&archive).unwrap();
+
+        // Swap the archive for one with different contents after the inspection.
+        write(
+            src.path(),
+            "config.toml",
+            "version = 3\nlanguage = \"ja\"\n",
+        );
+        export(src.path(), &archive, "1.2.3", "t").unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        import_inspected(preview, dest.path()).unwrap();
+        let written = read(dest.path(), "config.toml");
+        assert!(written.contains("\"en\""), "{written}");
+        assert!(!written.contains("\"ja\""), "{written}");
     }
 
     /// Export works even in an environment without `tags.toml`, and the `tags.toml` at the

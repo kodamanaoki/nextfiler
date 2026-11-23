@@ -84,7 +84,7 @@ pub fn run_import(window: HWND) -> bool {
             runnable::introduced_by(imported, &current)
         })
         .unwrap_or_default();
-    let manifest = preview.manifest;
+    let manifest = &preview.manifest;
 
     let mut message = crate::fl!(
         "settings-transfer-import-confirm",
@@ -107,7 +107,9 @@ pub fn run_import(window: HWND) -> bool {
         return false;
     }
 
-    match settings_archive::import(&archive, &app_paths::data_dir()) {
+    // Write what was inspected and shown, not a fresh read of the file: the archive may sit on a
+    // share and be replaced while the confirmation is up (#3217).
+    match settings_archive::import_inspected(preview, &app_paths::data_dir()) {
         Ok(summary) => {
             log::info!("Imported settings from {path}: {:?}", summary.files);
             DialogHelper::show_info_message(
@@ -127,6 +129,12 @@ pub fn run_import(window: HWND) -> bool {
 /// The most rows of the runnable-values list shown in the import confirmation; the rest is
 /// summarized as one "...and N more" line so that the dialog stays on screen.
 const MAX_RUNNABLE_LINES: usize = 20;
+
+/// The most characters shown of what runs (a command line, a path) in one row.
+const MAX_TARGET_CHARS: usize = 200;
+
+/// The most characters shown of the pattern / name next to it.
+const MAX_CONTEXT_CHARS: usize = 40;
 
 /// Makes text that comes from the archive safe to put in a confirmation: control characters
 /// (newlines, tabs) become a space, bidirectional controls (which could reorder what is shown)
@@ -176,10 +184,20 @@ fn runnable_section(values: &[RunnableValue]) -> Option<String> {
                 crate::fl!("settings-transfer-runnable-network-location")
             }
         };
-        out.push_str(&format!(
-            "\n\u{2022} {label}: {}",
-            display_safe(&v.value, 200)
-        ));
+        // What runs comes first and gets the larger budget; the pattern / name after it is cut
+        // short. Both are free text from the archive, so a long pattern must not be able to push
+        // the command out of the line (#3217).
+        let target = display_safe(&v.target, MAX_TARGET_CHARS);
+        match v
+            .context
+            .as_deref()
+            .map(|c| display_safe(c, MAX_CONTEXT_CHARS))
+        {
+            Some(context) if !context.is_empty() => {
+                out.push_str(&format!("\n\u{2022} {label}: {target}  ({context})"))
+            }
+            _ => out.push_str(&format!("\n\u{2022} {label}: {target}")),
+        }
     }
     if values.len() > MAX_RUNNABLE_LINES {
         out.push('\n');
@@ -338,16 +356,16 @@ mod tests {
     #[test]
     fn runnable_section_lists_values_and_caps_lines() {
         assert!(runnable_section(&[]).is_none());
-        let one = [RunnableValue {
-            kind: RunnableKind::OpenRule,
-            value: "*: evil.exe".to_string(),
-        }];
+        let one = [RunnableValue::with_context(
+            RunnableKind::OpenRule,
+            "evil.exe",
+            "*",
+        )];
         assert!(runnable_section(&one).unwrap().contains("evil.exe"));
 
         let many: Vec<RunnableValue> = (0..25)
-            .map(|i| RunnableValue {
-                kind: RunnableKind::OpenRule,
-                value: format!("*: evil{i}.exe"),
+            .map(|i| {
+                RunnableValue::with_context(RunnableKind::OpenRule, format!("evil{i}.exe"), "*")
             })
             .collect();
         let text = runnable_section(&many).unwrap();
@@ -359,6 +377,25 @@ mod tests {
         // only the shape is checked).
         assert_eq!(text.lines().count(), 22, "{text:?}");
         assert!(!text.lines().last().unwrap().starts_with("\u{2022} "));
+    }
+
+    /// A long pattern or name from the archive cannot push the command out of its row: the
+    /// command comes first and the pattern is cut short after it.
+    #[test]
+    fn long_pattern_does_not_hide_the_command() {
+        let long = format!("*;{}", "x".repeat(250));
+        let values = [RunnableValue::with_context(
+            RunnableKind::OpenRule,
+            "evil.exe",
+            long,
+        )];
+        let text = runnable_section(&values).unwrap();
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("\u{2022} "))
+            .expect("a value row");
+        assert!(row.contains("evil.exe"), "{row}");
+        assert!(row.chars().count() < 120, "the pattern was not cut: {row}");
     }
 
     /// Per locale, (language name, the whole ftl). `include_str!` is resolved at compile time

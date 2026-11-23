@@ -23,7 +23,7 @@ that is already in place and must not be lost.
 | 7 | DLL loading | No search-path hardening — fixed by #3216 | #3216 |
 | 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off to other applications is still to be measured (#3236) | #3213, #3236 |
 | 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
-| 10 | Config parsing | Robust against malformed files; settings import can install commands silently | #3217 |
+| 10 | Config parsing | Robust against malformed files; settings import could install commands silently — fixed by #3217 | #3217 |
 
 Severity as judged at review time: **high** — #3211, #3214; **medium** — #3213, #3215, #3216,
 #3217; **medium to low** — #3212, #3218, #3221, #3223; **low** — #3219, #3220, #3222, #3224,
@@ -397,6 +397,9 @@ Filed: **#3217** — settings import replaces `config.toml` wholesale and the co
 only file names and two free-text fields from the archive, not the commands, programs and
 automatically contacted paths (open rules, user commands, viewer / editor / diff, the Migemo
 dictionary, UNC tabs) it will install. The Migemo dictionary is read with no size limit.
+**Fixed by #3217**: the confirmation lists the new or changed values of those kinds (default
+button "No"), the manifest's free text is sanitized and cut, the confirmed contents are written
+without reading the archive again, and the dictionary read is capped at 64 MiB.
 
 Accepted: the configuration files live next to the executable; whoever can write them can replace
 the executable too, so they are not a separate trust boundary. Running the portable folder from a

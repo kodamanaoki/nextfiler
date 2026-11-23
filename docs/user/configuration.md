@@ -2308,6 +2308,10 @@ included, and importing does not change it. Turn it on again in the Settings dia
   that does not contain `tab_sets.toml`, your current tab sets remain). The contents from before the
   replacement remain for one generation in the same folder under a name with `.preimport` added
   (`config.toml.preimport`).
+- If the archive sets **programs NextFiler would run or network locations it would open on its own**
+  that your current settings do not have (open-with rules, viewer / editor / diff tool, user commands,
+  the Migemo dictionary, `\\server\share` folders at startup), the confirmation lists them and the
+  default button becomes "No". Import such an archive only if you trust where it came from.
 - Color schemes, fonts, language, bookmarks, tags, key bindings and the like **take effect
   immediately** without a restart.
 - For the window position and the tabs that were open, the current state of the screen takes priority

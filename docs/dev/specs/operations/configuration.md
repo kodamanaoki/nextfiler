@@ -1082,6 +1082,9 @@ dict_path = 'C:\tools\migemo\migemo-dict'
   180ms (debug build), and it takes longer still on a network drive. Waiting on the UI thread would
   freeze the first key input (the same type as #1198). Until loading finishes it works with ASCII
   matching (the method in the settings).
+- A dictionary file over **64 MiB** is not loaded (`error-detail-migemo-too-large`; the limit is
+  judged by the bytes actually read, not by the reported size). The path can arrive through an
+  imported settings archive, and without a cap every start would read an unbounded file (#3217).
 - Pressing OK or Apply in the settings dialog while pointing at the same dictionary does not reload it.
   However, **if the previous attempt failed it is reloaded** (a user who has put the dictionary back
   must be able to retry without changing the path).
@@ -4045,10 +4048,31 @@ names into here would silently stop protecting if only one side changed.
 #### Order of importing
 
 1. Inspect the zip and read all the included contents into memory.
-2. Set aside the targets to be replaced to `<name>.preimport`, for one generation only.
-3. Write completely to temporary files and then replace.
+2. Ask for confirmation (below). **What is written in 3 is the contents read in 1**; the file is not
+   read again after the confirmation, so an archive on a share that is replaced while the
+   confirmation is up does not change what is written (#3217).
+3. Set aside the targets to be replaced to `<name>.preimport`, for one generation only.
+4. Write completely to temporary files and then replace.
 
-If 2 fails, **it aborts without writing anything**. Importing is an operation that starts by
+**The confirmation (#3217).** A settings archive is something people share, and `config.toml` also
+holds what NextFiler runs or contacts on its own. Before anything is replaced, the confirmation lists
+the values of the archive's `config.toml` that **are not already in the current settings** (new or
+changed):
+
+- commands and programs: `[[open_rules]]`, `[viewer]` / `[[viewer.rules]]`, `[editor]`, `[diff]`,
+  `[[user_commands]]` (`program` and `args`) — only the rows the launch paths would actually use;
+- `[migemo] dict_path` (read at every start);
+- UNC locations among `window.startup_folder`, the pane paths, the tabs and `pinned_folders`
+  (an archive on a share counts too).
+
+When the list is not empty the default button is **No**. The list shows at most 20 rows (the rest as
+one "…and N more" row); in each row the command or path comes first (up to 200 characters) and the
+pattern or name follows, cut to 40 characters, so that a long pattern cannot push the command out of
+view. `exported_at` and `app_version` of the manifest are free text from the archive, so they are
+shown with control and bidirectional-control characters removed and cut to 64 characters. The
+selection of values is `domain/config/runnable.rs`; restoring one's own backup lists nothing.
+
+If 3 fails, **it aborts without writing anything**. Importing is an operation that starts by
 deciding to "throw away the current settings and replace them with something else", so if the
 set-aside cannot be taken it is safer not to start (the opposite judgment from the `.bak` of
 `ConfigRepository`, which "does not stop save" — that is an ordinary save in which the original
@@ -4056,7 +4080,7 @@ remains on disk, whereas this is the very operation that erases the original). T
 different from the `.bak` ([2.2](#22-read--write-flow)) because consuming the `.bak` at import would
 leave no generation to rescue "a launch where the settings fell to the defaults".
 
-If it fails partway through 3, there is no automatic rollback. The material for recovery is the
+If it fails partway through 4, there is no automatic rollback. The material for recovery is the
 set-aside `.preimport`, the same policy as other file operations (#543 / #544).
 
 #### Reflection

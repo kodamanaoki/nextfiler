@@ -41,16 +41,36 @@ pub enum RunnableKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RunnableValue {
     pub kind: RunnableKind,
-    /// The value as it would be used, in a single line form fit for display (`patterns: command`
-    /// for a rule, `name: program args` for a user command).
-    pub value: String,
+    /// What is run or contacted: the command line, `program args`, the dictionary path or the
+    /// location.
+    pub target: String,
+    /// What decides when it is used — the patterns of a rule, the name of a user command. `None`
+    /// when there is nothing beyond the kind.
+    ///
+    /// **Kept apart from `target`** so that the display can show `target` in full and cut only
+    /// this part: both are free text from the archive, and if they were one string cut from the
+    /// front, a long pattern or name would push the command itself out of the confirmation.
+    pub context: Option<String>,
 }
 
 impl RunnableValue {
-    fn new(kind: RunnableKind, value: impl Into<String>) -> Self {
+    pub fn new(kind: RunnableKind, target: impl Into<String>) -> Self {
         Self {
             kind,
-            value: value.into(),
+            target: target.into(),
+            context: None,
+        }
+    }
+
+    pub fn with_context(
+        kind: RunnableKind,
+        target: impl Into<String>,
+        context: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            target: target.into(),
+            context: Some(context.into()),
         }
     }
 }
@@ -69,9 +89,10 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
     for rule in config.open_rules() {
         let patterns = rule.patterns().unwrap_or_default();
         for command in rule.commands() {
-            push(RunnableValue::new(
+            push(RunnableValue::with_context(
                 RunnableKind::OpenRule,
-                format!("{patterns}: {command}"),
+                command,
+                patterns,
             ));
         }
     }
@@ -82,9 +103,10 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
     for rule in config.viewer_rules() {
         let patterns = rule.patterns().unwrap_or_default();
         for command in rule.commands() {
-            push(RunnableValue::new(
+            push(RunnableValue::with_context(
                 RunnableKind::Viewer,
-                format!("{patterns}: {command}"),
+                command,
+                patterns,
             ));
         }
     }
@@ -105,11 +127,15 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
         let name = entry.name.as_deref().map(str::trim).unwrap_or_default();
         let args = entry.args();
         let line = if args.is_empty() {
-            format!("{name}: {program}")
+            program.to_string()
         } else {
-            format!("{name}: {program} {args}")
+            format!("{program} {args}")
         };
-        push(RunnableValue::new(RunnableKind::UserCommand, line));
+        push(RunnableValue::with_context(
+            RunnableKind::UserCommand,
+            line,
+            name,
+        ));
     }
 
     if let Some(path) = config
@@ -228,7 +254,10 @@ mod tests {
 
         let values: Vec<String> = runnable_values(&config)
             .into_iter()
-            .map(|v| v.value)
+            .map(|v| match v.context {
+                Some(context) => format!("{context}: {}", v.target),
+                None => v.target,
+            })
             .collect();
         assert_eq!(
             values,
@@ -249,6 +278,26 @@ mod tests {
                 r"\\pin\share",
             ]
         );
+    }
+
+    /// The command is kept apart from the pattern / name, so that a long pattern cannot push it out
+    /// of a display that cuts the free text.
+    #[test]
+    fn command_is_kept_apart_from_its_pattern_and_name() {
+        let long = format!("*;{}", "x".repeat(250));
+        let config = AppConfig {
+            open_rules: Some(vec![rule(&long, "evil.exe", &[])]),
+            user_commands: Some(vec![UserCommandConfig {
+                name: Some("n".repeat(250)),
+                program: Some("tool.exe".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let listed = runnable_values(&config);
+        assert_eq!(listed[0].target, "evil.exe");
+        assert_eq!(listed[0].context.as_deref(), Some(long.as_str()));
+        assert_eq!(listed[1].target, "tool.exe");
     }
 
     /// A user command made only of built-in commands launches nothing outside NextFiler.
@@ -292,7 +341,11 @@ mod tests {
         };
         assert_eq!(
             introduced_by(&imported, &current),
-            vec![RunnableValue::new(RunnableKind::OpenRule, "*: evil.exe")]
+            vec![RunnableValue::with_context(
+                RunnableKind::OpenRule,
+                "evil.exe",
+                "*"
+            )]
         );
     }
 
@@ -335,7 +388,7 @@ mod tests {
             kinds(&listed),
             vec![RunnableKind::NetworkLocation, RunnableKind::NetworkLocation]
         );
-        assert_eq!(listed[0].value, r"\\server\share\dir");
+        assert_eq!(listed[0].target, r"\\server\share\dir");
     }
 
     /// Rows the launch paths drop (blank command, no pattern) are not listed — they never run.
