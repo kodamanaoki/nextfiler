@@ -60,7 +60,12 @@ code does not compile until its page is written.
 |---|---|---|---|
 | `Success` | `code` is present | ✓ green; closes automatically after 1.5 seconds | Proceeds to the token exchange with the authorization code |
 | `Denied` | `error=access_denied` (RFC 6749 §4.1.2.1) | ✕ gray; does not close | `AuthenticationCancelled` (`Notice` = informational toast) |
-| `Failed` | Anything else (`error` present / no code / unparsable) | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
+| `Failed` | `error` other than `access_denied` | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
+
+A request with neither `code` nor `error` (`/favicon.ico`, a bare `/`, an unparsable request) is not
+an authorization response: it gets 404 and the listener keeps accepting, so it never settles the
+sign-in (`is_authorization_response`, #3218). `interpret_callback` still maps it to `Failed`, to stay
+a total function.
 
 - **A refusal is separated from a failure** because showing a blocking modal for a normal action
   that the user took of their own will is poor design. The `AppError` side had been separated by

@@ -114,6 +114,12 @@ impl CallbackListener {
 
     /// Whether binding `::1` failed because the machine has no IPv6 loopback at all, rather than
     /// because someone holds the port.
+    ///
+    /// Not measured (this machine always has `::1`); it rests on the Winsock contract: a port held
+    /// by someone else is `WSAEADDRINUSE` (`AddrInUse`) or `WSAEACCES` (`PermissionDenied`, the
+    /// `SO_REUSEADDR` attempt measured in #3218), both of which abort. `WSAEADDRNOTAVAIL` says the
+    /// address is not one of this machine's and `WSAEAFNOSUPPORT` that there is no IPv6 stack, and
+    /// then no other account can listen on `::1` either.
     fn ipv6_is_unavailable(error: &std::io::Error) -> bool {
         error.kind() == std::io::ErrorKind::AddrNotAvailable
             || error.raw_os_error() == Some(WSAEAFNOSUPPORT)
@@ -129,15 +135,33 @@ impl CallbackListener {
 
     /// The next connection on either address. `TcpListener::accept` is cancel-safe, so the
     /// losing side of the `select!` loses no connection.
+    ///
+    /// A connection the peer reset or aborted before it was accepted (Windows `accept` reports it
+    /// as `WSAECONNRESET`) is skipped: like a connection that sends nothing, it must not let
+    /// someone else end the sign-in (#3218). Only a failure of the listener itself is returned.
     async fn accept(&self) -> std::io::Result<tokio::net::TcpStream> {
-        let (stream, _) = match &self.v6 {
-            Some(v6) => tokio::select! {
-                accepted = self.v4.accept() => accepted?,
-                accepted = v6.accept() => accepted?,
-            },
-            None => self.v4.accept().await?,
-        };
-        Ok(stream)
+        loop {
+            let accepted = match &self.v6 {
+                Some(v6) => tokio::select! {
+                    accepted = self.v4.accept() => accepted,
+                    accepted = v6.accept() => accepted,
+                },
+                None => self.v4.accept().await,
+            };
+            match accepted {
+                Ok((stream, _)) => return Ok(stream),
+                Err(e) if Self::is_failure_of_one_connection(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Whether an `accept` error concerns only the connection being accepted, not the listener.
+    fn is_failure_of_one_connection(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        )
     }
 }
 
@@ -1906,7 +1930,8 @@ mod tests {
         );
     }
 
-    /// A request that is not even an authorization response (neither a code nor `error`).
+    /// A request with neither a code nor `error`. `interpret_callback` stays total for it, but the
+    /// code flow never hands it one: `is_authorization_response` answers it with 404 first (#3218).
     #[test]
     fn a_callback_without_a_code_is_a_failure() {
         assert_eq!(
@@ -2039,8 +2064,8 @@ mod tests {
     /// To the `/` right after the redirect, the relay page is returned and listening continues.
     ///
     /// The token is in the fragment and does not reach the server. If the outcome were decided here
-    /// (the shape that ends with one connection, like the authorization code flow), it would become
-    /// a "failure" before the token is read.
+    /// (a shape that ends with one connection), it would become a "failure" before the token is
+    /// read.
     #[test]
     fn the_redirect_without_a_query_is_relayed() {
         assert_eq!(
@@ -2123,8 +2148,9 @@ mod tests {
     /// **Over the socket**, it receives the 3 connections `/favicon.ico` → `/` → `/cb?…` in order
     /// and returns the token.
     ///
-    /// An implementation that cuts listening off after one connection (the same shape as the
-    /// authorization code flow) would settle on the first `/favicon.ico` or `/`, and this turns red.
+    /// An implementation that cuts listening off after one connection (the authorization code
+    /// flow's shape before #3218) would settle on the first `/favicon.ico` or `/`, and this turns
+    /// red.
     /// It also checks that a response is written to each connection.
     #[tokio::test]
     async fn the_implicit_flow_accepts_until_the_token_arrives() {
@@ -2244,6 +2270,13 @@ mod tests {
             .port();
 
         match CallbackListener::bind(port).await {
+            // Something else on the machine happens to hold 127.0.0.1 on the same port: the IPv6
+            // side was never tried, so this run proves nothing either way.
+            Err(AppError::AuthenticationError(detail))
+                if detail.to_string().starts_with(&format!("127.0.0.1:{port}")) =>
+            {
+                eprintln!("skipped: 127.0.0.1:{port} is taken too ({detail})");
+            }
             Err(AppError::AuthenticationError(detail)) => assert!(
                 detail.to_string().contains(&format!("[::1]:{port}")),
                 "the error should name the taken address: {detail}"
@@ -2382,6 +2415,36 @@ mod tests {
             "{:?}",
             pages[2]
         );
+    }
+
+    /// A connection reset or aborted before `accept` took it is skipped; a failure of the listener
+    /// itself still ends the wait. Returning every `accept` error (the shape before #3218 review)
+    /// would let another account end the sign-in by resetting a connection, and this turns red.
+    #[test]
+    fn only_a_failure_of_one_connection_is_skipped_by_accept() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted] {
+            assert!(
+                CallbackListener::is_failure_of_one_connection(&Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        // WSAECONNRESET as Windows `accept` reports it.
+        assert!(CallbackListener::is_failure_of_one_connection(
+            &Error::from_raw_os_error(10054)
+        ));
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::PermissionDenied,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Other,
+        ] {
+            assert!(
+                !CallbackListener::is_failure_of_one_connection(&Error::from(kind)),
+                "{kind:?}"
+            );
+        }
     }
 
     /// Only `/` carrying `code` or `error` is the authorization response of the code flow.

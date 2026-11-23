@@ -103,7 +103,7 @@ register their own app as with Box. So we use the **token (implicit) flow, which
 3. **The token comes back in the URL fragment (`#access_token=…`)**, so it never reaches the server. For the query-less
    `GET /` right after the redirect, it returns a **relay page**, and the page's script moves the fragment into the query of `/cb?…` and has it read again.
 4. `/cb` (or `/` with a query) decides the authorization response. Connections that are not authorization responses, such as `/favicon.ico`, are
-   skipped and listening continues (unlike the authorization code flow, which ends with one connection, it receives two or more: the redirect and the relay).
+   skipped and listening continues (it receives two or more: the redirect and the relay).
 5. **A token whose `state` does not match is made a failure** (CSRF protection against someone else sending a token to the port while it is listening).
    A denial (`error=access_denied`) and an error save nothing, so `state` does not matter for them.
 6. The deadline is 120 seconds (applied from outside by the caller).
