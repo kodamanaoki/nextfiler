@@ -1465,6 +1465,7 @@ error-detail-folder-path-control-chars = 文件夹路径包含控制字符：{$p
 error-detail-folder-path-slash = 文件夹路径不能包含正斜杠 (/)：{$path}
 error-detail-folder-path-component = 路径中的第 {$part} 部分无效：{$reason}
 error-detail-migemo-no-entries = Migemo 词典没有任何条目：{$path}
+error-detail-migemo-too-large = Migemo 词典过大，无法加载（超过 {$limit} MB）：{$path}
 error-detail-remote-edit-snapshot-unreadable = 无法重新读取要写回的副本
 error-detail-upload-cancelled = 上传已取消
 error-detail-upload-interrupted = 上传意外结束（{$detail}）

@@ -1500,6 +1500,7 @@ error-detail-folder-path-control-chars = 폴더 경로에 제어 문자가 있�
 error-detail-folder-path-slash = 폴더 경로에는 슬래시(/)를 사용할 수 없습니다: {$path}
 error-detail-folder-path-component = 경로의 {$part} 부분이 올바르지 않습니다: {$reason}
 error-detail-migemo-no-entries = Migemo 사전에 항목이 없습니다: {$path}
+error-detail-migemo-too-large = Migemo 사전이 너무 커서 불러오지 않습니다({$limit}MB 초과): {$path}
 error-detail-remote-edit-snapshot-unreadable = 다시 쓸 복사본을 다시 읽을 수 없습니다
 error-detail-upload-cancelled = 업로드가 취소되었습니다
 error-detail-upload-interrupted = 업로드가 예기치 않게 종료되었습니다({$detail})

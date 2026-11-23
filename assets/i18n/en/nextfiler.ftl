@@ -1604,6 +1604,7 @@ error-detail-folder-path-control-chars = The folder path contains control charac
 error-detail-folder-path-slash = The folder path cannot contain a forward slash (/): {$path}
 error-detail-folder-path-component = Invalid part {$part} in the path: {$reason}
 error-detail-migemo-no-entries = The Migemo dictionary has no entries: {$path}
+error-detail-migemo-too-large = The Migemo dictionary is too large to load (over {$limit} MB): {$path}
 error-detail-remote-edit-snapshot-unreadable = The copy to write back could not be read again
 error-detail-upload-cancelled = The upload was cancelled
 error-detail-upload-interrupted = The upload ended unexpectedly ({$detail})

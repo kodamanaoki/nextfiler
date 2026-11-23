@@ -1569,6 +1569,7 @@ error-detail-folder-path-control-chars = 制御文字がフォルダーのパス
 error-detail-folder-path-slash = フォルダーのパスにスラッシュ (/) は使用できません: {$path}
 error-detail-folder-path-component = パスの {$part} の部分が無効です: {$reason}
 error-detail-migemo-no-entries = Migemo 辞書に項目がありません: {$path}
+error-detail-migemo-too-large = Migemo 辞書が大きすぎるため読み込みません（{$limit} MB 超）: {$path}
 error-detail-remote-edit-snapshot-unreadable = 書き戻すコピーを読み直せませんでした
 error-detail-upload-cancelled = アップロードをキャンセルしました
 error-detail-upload-interrupted = アップロードが途中で終了しました ({$detail})

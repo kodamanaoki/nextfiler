@@ -1604,6 +1604,7 @@ error-detail-folder-path-control-chars = Der Ordnerpfad enthält Steuerzeichen: 
 error-detail-folder-path-slash = Der Ordnerpfad darf keinen Schrägstrich (/) enthalten: {$path}
 error-detail-folder-path-component = Ungültiger Teil {$part} im Pfad: {$reason}
 error-detail-migemo-no-entries = Das Migemo-Wörterbuch enthält keine Einträge: {$path}
+error-detail-migemo-too-large = Das Migemo-Wörterbuch ist zu groß zum Laden (über {$limit} MB): {$path}
 error-detail-remote-edit-snapshot-unreadable = Die zurückzuschreibende Kopie konnte nicht erneut gelesen werden
 error-detail-upload-cancelled = Das Hochladen wurde abgebrochen
 error-detail-upload-interrupted = Das Hochladen wurde unerwartet beendet ({$detail})

@@ -1647,6 +1647,7 @@ error-detail-folder-path-control-chars = O caminho da pasta contém caracteres d
 error-detail-folder-path-slash = O caminho da pasta não pode conter barra (/): {$path}
 error-detail-folder-path-component = Parte {$part} inválida no caminho: {$reason}
 error-detail-migemo-no-entries = O dicionário do Migemo não tem entradas: {$path}
+error-detail-migemo-too-large = O dicionário do Migemo é grande demais para ser carregado (mais de {$limit} MB): {$path}
 error-detail-remote-edit-snapshot-unreadable = Não foi possível ler novamente a cópia a ser gravada de volta
 error-detail-upload-cancelled = O carregamento foi cancelado
 error-detail-upload-interrupted = O carregamento terminou inesperadamente ({$detail})

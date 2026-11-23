@@ -1619,6 +1619,7 @@ error-detail-folder-path-control-chars = Le chemin du dossier contient des carac
 error-detail-folder-path-slash = Le chemin du dossier ne peut pas contenir de barre oblique (/) : {$path}
 error-detail-folder-path-component = Partie {$part} non valide dans le chemin : {$reason}
 error-detail-migemo-no-entries = Le dictionnaire Migemo ne contient aucune entrée : {$path}
+error-detail-migemo-too-large = Le dictionnaire Migemo est trop volumineux pour être chargé (plus de {$limit} Mo) : {$path}
 error-detail-remote-edit-snapshot-unreadable = La copie à réécrire n'a pas pu être relue
 error-detail-upload-cancelled = Le chargement a été annulé
 error-detail-upload-interrupted = Le chargement s'est terminé de façon inattendue ({$detail})

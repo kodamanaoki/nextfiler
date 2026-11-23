@@ -1611,6 +1611,7 @@ error-detail-folder-path-control-chars = La ruta de la carpeta contiene caracter
 error-detail-folder-path-slash = La ruta de la carpeta no puede contener una barra diagonal (/): {$path}
 error-detail-folder-path-component = Parte {$part} no válida en la ruta: {$reason}
 error-detail-migemo-no-entries = El diccionario de Migemo no tiene entradas: {$path}
+error-detail-migemo-too-large = El diccionario de Migemo es demasiado grande para cargarlo (más de {$limit} MB): {$path}
 error-detail-remote-edit-snapshot-unreadable = No se pudo volver a leer la copia que se iba a escribir de nuevo
 error-detail-upload-cancelled = Se canceló la carga
 error-detail-upload-interrupted = La carga terminó de forma inesperada ({$detail})

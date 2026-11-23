@@ -13,13 +13,45 @@ use crate::application::migemo::MigemoDictionary;
 use crate::domain::error::{AppError, ErrorDetail};
 use std::path::Path;
 
+/// The largest dictionary file that is loaded (64 MiB).
+///
+/// The C/Migemo dictionary is about 2.6 MB, so this leaves a wide margin for larger
+/// distributions. The path comes from `config.toml`, which can arrive through a shared settings
+/// archive (#3217); without a cap, pointing it at a huge file would make every start read the
+/// whole file into memory (and then decode it into a second copy).
+const MAX_DICTIONARY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Loads a dictionary file.
 ///
 /// If it could be read but not a single entry could be registered (it pointed at a file of another
 /// format, etc.), it is an error. If an empty dictionary were treated as "loaded", nothing would
 /// happen even with a wrong setting and the cause would not be known.
+///
+/// A file larger than [`MAX_DICTIONARY_BYTES`] is an error without being read to the end.
 pub fn load(path: &Path) -> Result<MigemoDictionary, AppError> {
-    let bytes = std::fs::read(path)?;
+    load_capped(path, MAX_DICTIONARY_BYTES)
+}
+
+/// The body of [`load`] with the cap as a parameter, so that a test can exceed it with a small
+/// file.
+fn load_capped(path: &Path, max_bytes: u64) -> Result<MigemoDictionary, AppError> {
+    use std::io::Read;
+
+    // The cap is judged by the amount actually read, not by the size the file system reports:
+    // `take` stops one byte past the cap whatever the metadata says.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(AppError::ConfigError(ErrorDetail::key_with(
+            "error-detail-migemo-too-large",
+            vec![
+                ("limit", (max_bytes / (1024 * 1024)).to_string()),
+                ("path", path.display().to_string()),
+            ],
+        )));
+    }
     let text = decode(&bytes);
     let dict = MigemoDictionary::parse(&text);
 
@@ -111,6 +143,27 @@ mod tests {
         // When pointed at a file that is not a dictionary, it does not answer "loaded".
         let file = write_temp(b"not a dictionary at all\n");
         assert!(matches!(load(file.path()), Err(AppError::ConfigError(_)),));
+    }
+
+    /// A file over the cap is refused without being loaded, and one exactly at the cap is read.
+    /// If the cap is removed or judged off by one, a dictionary path planted through an imported
+    /// config (#3217) would make every start read an unbounded file.
+    #[test]
+    fn oversized_dictionary_is_rejected() {
+        let entry = "けっさん\t決算\n".as_bytes();
+        let file = write_temp(entry);
+        let cap = entry.len() as u64;
+
+        assert!(load_capped(file.path(), cap).is_ok(), "exactly at the cap");
+        let err = load_capped(file.path(), cap - 1).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                AppError::ConfigError(ErrorDetail::Localized { key, .. })
+                    if *key == "error-detail-migemo-too-large"
+            ),
+            "actual error: {err:?}"
+        );
     }
 
     #[test]
