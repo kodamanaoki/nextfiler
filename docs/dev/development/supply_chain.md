@@ -54,8 +54,8 @@ a second view of the same RustSec database and is optional.
 
 | Crate | Advisory | Kind | Reached? | Decision |
 | --- | --- | --- | --- | --- |
-| `url` 2.5.8 | RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs | vulnerability | Yes: `may_carry_token` (`google_drive_filesystem/reader.rs`) calls `origin()` on the `downloadUri` of a Google API response. A crash, and only the API endpoint can send such a URL | Fix: 2.5.9 → #3207 |
-| `heapless` 0.9.3 (via `hadris-common`) | RUSTSEC-2026-0574 … 0582 | unsound (9) | Not analysed; the fix is a lock-only update | Fix: 0.9.4 → #3207 |
+| `url` 2.5.8 | RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs | vulnerability | Yes: `may_carry_token` (`google_drive_filesystem/reader.rs`) calls `origin()` on the `downloadUri` of a Google API response. A crash, and only the API endpoint can send such a URL | Fixed: updated to 2.5.9 (#3207) |
+| `heapless` 0.9.3 (via `hadris-common`) | RUSTSEC-2026-0574 … 0582 | unsound (9) | Not analysed; the fix is a lock-only update | Fixed: updated to 0.9.4 (#3207) |
 | `chrono` 0.4.45 | RUSTSEC-2026-0543 | unmaintained | — | Accepted: `delharc` and `hadris` require it; the migration waits for them (#3126) |
 | `basic-toml` 0.1.10 (via `i18n-config`) | RUSTSEC-2026-0374 | unmaintained | Build time only: the proc-macros `i18n-embed-fl` and `i18n-embed-impl` read our own `i18n.toml` through it. Not linked into the executable | Accepted |
 
