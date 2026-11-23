@@ -391,6 +391,29 @@ mod tests {
         assert_eq!(listed[0].target, r"\\server\share\dir");
     }
 
+    /// Tabs and pins are saved as canonical URLs (`file://…`, `archive://…`), not as `\\server`
+    /// paths. A UNC location in that form, and an archive on a share, are still recognized.
+    #[test]
+    fn unc_locations_in_canonical_url_form_are_listed() {
+        use std::path::PathBuf;
+        let unc_dir = VirtualPath::Physical(PathBuf::from(r"\\srv\share\dir")).to_canonical_url();
+        let in_archive = VirtualPath::Archive {
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"\\srv\share\a.zip"))),
+            internal_path: PathBuf::from("inner"),
+        }
+        .to_canonical_url();
+        let local = VirtualPath::Physical(PathBuf::from(r"C:\Users")).to_canonical_url();
+        let config = AppConfig {
+            pinned_folders: Some(vec![unc_dir.clone(), in_archive.clone(), local]),
+            ..Default::default()
+        };
+        let targets: Vec<String> = runnable_values(&config)
+            .into_iter()
+            .map(|v| v.target)
+            .collect();
+        assert_eq!(targets, vec![unc_dir, in_archive]);
+    }
+
     /// Rows the launch paths drop (blank command, no pattern) are not listed — they never run.
     #[test]
     fn rows_that_never_run_are_not_listed() {
