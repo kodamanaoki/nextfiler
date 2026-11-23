@@ -1357,24 +1357,37 @@ fn nested_too_large_error(internal_path: &Path, limit: u64) -> AppError {
 /// of `open_read_bounded()` with the limit passed, so normally it is not cut off here, but even if
 /// an FS that does not keep the contract is mixed in, the writing too applies it independently so
 /// as not to create exposure on the disk side.
+///
+/// `file_name` comes from inside an archive and is not trusted (#3212). `Path::file_name()` parses
+/// a prefix only at the start of a path, so `d/C:evil.zip` yields `C:evil.zip`, and joining that
+/// replaces the whole temporary path with the current directory of drive C. The name is reduced to
+/// a plain leaf by [`temp_leaf_name`] first, and the joined path is checked to sit directly in the
+/// temporary directory before anything is created.
 fn spill_to_temp(
     reader: impl Read,
     file_name: &std::ffi::OsStr,
     max_bytes: u64,
 ) -> Result<(tempfile::TempDir, PathBuf, u64), AppError> {
+    let temp_file_error = |message: String| {
+        AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-temp-file-create-failed",
+            vec![("message", message)],
+        ))
+    };
     let dir = tempfile::tempdir().map_err(|e| {
         AppError::ArchiveError(ErrorDetail::key_with(
             "error-detail-temp-dir-create-failed",
             vec![("message", e.to_string())],
         ))
     })?;
-    let file_path = dir.path().join(file_name);
-    let mut out = std::fs::File::create(&file_path).map_err(|e| {
-        AppError::ArchiveError(ErrorDetail::key_with(
-            "error-detail-temp-file-create-failed",
-            vec![("message", e.to_string())],
-        ))
-    })?;
+    let file_path = dir.path().join(temp_leaf_name(file_name));
+    if file_path.parent() != Some(dir.path()) {
+        return Err(temp_file_error(format!(
+            "The name does not stay inside the temporary folder: {}",
+            file_name.to_string_lossy()
+        )));
+    }
+    let mut out = std::fs::File::create(&file_path).map_err(|e| temp_file_error(e.to_string()))?;
     let written = std::io::copy(&mut reader.take(max_bytes), &mut out).map_err(|e| {
         AppError::ArchiveError(ErrorDetail::Localized {
             key: "error-detail-nested-archive-extract-failed",
@@ -1382,6 +1395,36 @@ fn spill_to_temp(
         })
     })?;
     Ok((dir, file_path, written))
+}
+
+/// Turns a name taken from inside an archive into a single plain file-name component (#3212).
+///
+/// Separators, the drive / stream separator `:`, the other characters Windows does not allow in a
+/// file name, and control characters become `_`. Nothing else changes: the length and the
+/// extension are kept as they are, because the provider for the spilled file is chosen by its
+/// extension (`diff_temp::sanitize_file_name` is not used for that reason — it shortens long names
+/// down to the last extension only, which turns `….tar.gz` into `….gz`).
+fn temp_leaf_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let units: Vec<u16> = name
+        .encode_wide()
+        .map(|unit| match unit {
+            0..=0x1f
+            | 0x7f
+            | 0x5c // '\'
+            | 0x2f // '/'
+            | 0x3a // ':'
+            | 0x3c // '<'
+            | 0x3e // '>'
+            | 0x22 // '"'
+            | 0x7c // '|'
+            | 0x3f // '?'
+            | 0x2a /* '*' */ => u16::from(b'_'),
+            unit => unit,
+        })
+        .collect();
+    std::ffi::OsString::from_wide(&units)
 }
 
 #[cfg(test)]
@@ -1841,6 +1884,47 @@ mod tests {
         assert_eq!(written, 10);
         assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 10]);
         assert!(path.starts_with(dir.path()));
+    }
+
+    /// **A drive-relative name stays inside the temporary directory** (#3212).
+    ///
+    /// `Path::join` with `C:x.zip` replaces the whole temporary path, so without reducing the name
+    /// to a plain leaf the file lands in the current directory of drive C. The extension has to
+    /// survive, because the provider is chosen by it.
+    #[test]
+    fn spill_to_temp_keeps_a_drive_relative_name_inside_the_temp_dir() {
+        // A name unique to this test, removed again so that a regression leaves nothing behind.
+        let escape_target = std::path::absolute("C:nf3212-spill.zip").unwrap();
+        let spilled = spill_to_temp(
+            &b"x"[..],
+            std::ffi::OsStr::new("C:nf3212-spill.zip"),
+            10,
+        );
+        let escaped = escape_target.exists();
+        let _ = std::fs::remove_file(&escape_target);
+        let (dir, path, _) = spilled.expect("it should be writable");
+
+        assert!(!escaped, "the spilled file was written to {escape_target:?}");
+        assert_eq!(
+            path.parent(),
+            Some(dir.path()),
+            "the spilled file left the temporary directory: {path:?}"
+        );
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("zip")));
+        assert!(path.is_file());
+    }
+
+    /// Only the characters that change where the name points (or that Windows rejects) are
+    /// replaced; the rest of the name, including a long double extension, is kept (#3212).
+    #[test]
+    fn temp_leaf_name_replaces_only_unsafe_characters() {
+        let name = |s: &str| temp_leaf_name(std::ffi::OsStr::new(s));
+
+        assert_eq!(name("C:evil.zip"), "C_evil.zip");
+        assert_eq!(name("a.txt:stream"), "a.txt_stream");
+        assert_eq!(name("a\\b/c<>\"|?*\u{1}.7z"), "a_b_c_______.7z");
+        let long = format!("{}.tar.gz", "n".repeat(200));
+        assert_eq!(name(&long), long.as_str());
     }
 
     /// A minimal FS with a fixed existence-check answer (for probing the branches of `resolve`).
@@ -2440,6 +2524,83 @@ mod tests {
                 store.alias_count(),
                 0,
                 "the alias remains although the FS is gone"
+            );
+        }
+    }
+
+    /// The name of a nested archive cannot move its temporary copy out of the temporary folder
+    /// (#3212). Driven through the production wiring with real archives, so that the whole route
+    /// — the outer listing, the bounded read, the spill and the provider chosen by extension — is
+    /// the one the app takes.
+    mod nested_spill_name {
+        use super::*;
+        use crate::application::archive_password::ArchivePassword;
+        use crate::domain::file_system::collect_directory;
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        /// A drive-relative last segment that is unique to this test, so that a regression is
+        /// seen as a stray file and cannot collide with anything else in the current directory.
+        const INNER: &str = "d/C:nf3212-inner.zip";
+
+        fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                writer
+                    .start_file(
+                        *name,
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .unwrap();
+                writer.write_all(body).unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        }
+
+        #[test]
+        fn nested_archive_with_a_drive_relative_name_opens_from_the_temp_dir() {
+            let escape_target = std::path::absolute("C:nf3212-inner.zip").unwrap();
+            // A leftover from an earlier failing run would make the assertion below meaningless.
+            let _ = std::fs::remove_file(&escape_target);
+
+            let dir = tempfile::tempdir().unwrap();
+            let outer = dir.path().join("outer.zip");
+            let inner = zip_bytes(&[("hello.txt", b"hello")]);
+            std::fs::write(&outer, zip_bytes(&[(INNER, &inner)])).unwrap();
+
+            let (providers, archive_fs_factory) =
+                crate::infrastructure::archive_wiring::archive_wiring(
+                    Arc::new(crate::application::archive_encoding::ArchiveEncoding::default()),
+                    Arc::new(ArchivePassword::new()),
+                );
+            let provider = ArchiveSchemeProvider {
+                providers,
+                archive_fs_factory,
+            };
+            let inner_root = VirtualPath::Archive {
+                archive_path: Box::new(VirtualPath::from_archive(
+                    outer.clone(),
+                    PathBuf::from(INNER),
+                )),
+                internal_path: PathBuf::new(),
+            };
+
+            let listed = provider
+                .resolve(&inner_root, &ResolveContext { current: None })
+                .and_then(|fs| collect_directory(fs.as_ref(), Path::new("")));
+            let escaped = escape_target.exists();
+            let _ = std::fs::remove_file(&escape_target);
+
+            assert!(
+                !escaped,
+                "the inner archive was written outside the temporary folder: {escape_target:?}"
+            );
+            let items = listed.expect("the inner archive should open");
+            assert!(
+                items.iter().any(|item| item.name == "hello.txt"),
+                "the inner archive's content did not appear: {:?}",
+                items.iter().map(|i| &i.name).collect::<Vec<_>>()
             );
         }
     }
