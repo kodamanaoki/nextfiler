@@ -2467,6 +2467,15 @@ settings-transfer-import-confirm = Vos paramètres actuels seront remplacés par
     Exportés : { $exported } (NextFiler { $version })
 
     Une génération du contenu précédent est conservée à côté, avec le suffixe .preimport. Continuer ?
+settings-transfer-import-runnable-header = L'archive définit aussi ces programmes et emplacements. NextFiler les exécute ou les ouvre de lui-même ; n'importez l'archive que si vous faites confiance à son origine :
+settings-transfer-runnable-open-rule = Ouvrir avec
+settings-transfer-runnable-viewer = Visionneuse
+settings-transfer-runnable-editor = Éditeur
+settings-transfer-runnable-diff = Outil de comparaison
+settings-transfer-runnable-user-command = Commande personnalisée
+settings-transfer-runnable-migemo-dictionary = Dictionnaire Migemo (lu au démarrage)
+settings-transfer-runnable-network-location = Emplacement réseau (ouvert au démarrage)
+settings-transfer-import-runnable-more = …et { $count } de plus
 settings-transfer-import-done = Paramètres importés. Ils prennent effet immédiatement, sans redémarrer NextFiler.
 settings-transfer-error-title = Exporter / importer les paramètres
 settings-transfer-error-nothing-to-export = Aucun fichier de paramètres à exporter n'a été trouvé.

@@ -18,7 +18,9 @@
 use windows::Win32::Foundation::HWND;
 use windows::core::w;
 
+use crate::domain::config::runnable::{self, RunnableKind, RunnableValue};
 use crate::infrastructure::app_paths;
+use crate::infrastructure::config_repository::ConfigRepository;
 use crate::infrastructure::settings_archive::{self, SettingsArchiveError};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
@@ -62,24 +64,45 @@ pub fn run_import(window: HWND) -> bool {
 
     // Check the contents first, then ask. Letting the user pick again is faster than showing only
     // "Do you want to replace?" and following it with "could not read it" after they press OK.
-    let manifest = match settings_archive::inspect(&archive) {
-        Ok(m) => m,
+    let preview = match settings_archive::inspect(&archive) {
+        Ok(p) => p,
         Err(e) => {
             report_error(window, &e);
             return false;
         }
     };
 
-    let confirmed = DialogHelper::confirm_yes_no(
-        window,
-        &crate::fl!("settings-transfer-import-title"),
-        &crate::fl!(
-            "settings-transfer-import-confirm",
-            files = manifest.files.join(", "),
-            exported = manifest.exported_at.clone(),
-            version = manifest.app_version.clone()
-        ),
+    // The values the archive's config would add that run programs or contact shares (#3217). They
+    // are listed in the confirmation, and then the default button is "No".
+    let introduced = preview
+        .config
+        .as_ref()
+        .map(|imported| {
+            let current = ConfigRepository::new(app_paths::config_file())
+                .load_reporting()
+                .0;
+            runnable::introduced_by(imported, &current)
+        })
+        .unwrap_or_default();
+    let manifest = preview.manifest;
+
+    let mut message = crate::fl!(
+        "settings-transfer-import-confirm",
+        files = manifest.files.join(", "),
+        exported = display_safe(&manifest.exported_at, 64),
+        version = display_safe(&manifest.app_version, 64)
     );
+    let section = runnable_section(&introduced);
+    if let Some(section) = &section {
+        message.push_str("\n\n");
+        message.push_str(section);
+    }
+    let title = crate::fl!("settings-transfer-import-title");
+    let confirmed = if section.is_some() {
+        DialogHelper::confirm_yes_no_default_no(window, &title, &message)
+    } else {
+        DialogHelper::confirm_yes_no(window, &title, &message)
+    };
     if !confirmed {
         return false;
     }
@@ -99,6 +122,73 @@ pub fn run_import(window: HWND) -> bool {
             false
         }
     }
+}
+
+/// The most rows of the runnable-values list shown in the import confirmation; the rest is
+/// summarized as one "...and N more" line so that the dialog stays on screen.
+const MAX_RUNNABLE_LINES: usize = 20;
+
+/// Makes text that comes from the archive safe to put in a confirmation: control characters
+/// (newlines, tabs) become a space, bidirectional controls (which could reorder what is shown)
+/// are dropped, whitespace is collapsed and trimmed, and the result is cut to `max_chars`
+/// characters with an ellipsis.
+fn display_safe(s: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061C}' => {}
+            c if c.is_control() => cleaned.push(' '),
+            c => cleaned.push(c),
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > max_chars {
+        let mut cut: String = collapsed.chars().take(max_chars).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        collapsed
+    }
+}
+
+/// The text appended to the import confirmation for the values that run programs or contact
+/// shares. `None` when there are none. Pure, so that it can be tested without a window.
+fn runnable_section(values: &[RunnableValue]) -> Option<String> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut out = crate::fl!("settings-transfer-import-runnable-header");
+    for v in values.iter().take(MAX_RUNNABLE_LINES) {
+        let label = match v.kind {
+            RunnableKind::OpenRule => crate::fl!("settings-transfer-runnable-open-rule"),
+            RunnableKind::Viewer => crate::fl!("settings-transfer-runnable-viewer"),
+            RunnableKind::Editor => crate::fl!("settings-transfer-runnable-editor"),
+            RunnableKind::Diff => crate::fl!("settings-transfer-runnable-diff"),
+            RunnableKind::UserCommand => crate::fl!("settings-transfer-runnable-user-command"),
+            RunnableKind::MigemoDictionary => {
+                crate::fl!("settings-transfer-runnable-migemo-dictionary")
+            }
+            RunnableKind::NetworkLocation => {
+                crate::fl!("settings-transfer-runnable-network-location")
+            }
+        };
+        out.push_str(&format!(
+            "\n\u{2022} {label}: {}",
+            display_safe(&v.value, 200)
+        ));
+    }
+    if values.len() > MAX_RUNNABLE_LINES {
+        out.push('\n');
+        out.push_str(&crate::fl!(
+            "settings-transfer-import-runnable-more",
+            count = (values.len() - MAX_RUNNABLE_LINES).to_string()
+        ));
+    }
+    Some(out)
 }
 
 /// Reports a failure in user-facing text. The details of the cause go to the log.
@@ -233,6 +323,44 @@ fn choose_archive_path(parent: HWND, kind: ArchiveDialogKind) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn display_safe_strips_controls_and_truncates() {
+        assert_eq!(display_safe("2026\n\u{202E}evil\tx", 64), "2026 evil x");
+        let long = "a".repeat(300);
+        let cut = display_safe(&long, 64);
+        assert_eq!(cut.chars().count(), 65);
+        assert!(cut.ends_with('\u{2026}'));
+        assert_eq!(display_safe(&"a".repeat(64), 64), "a".repeat(64));
+    }
+
+    #[test]
+    fn runnable_section_lists_values_and_caps_lines() {
+        assert!(runnable_section(&[]).is_none());
+        let one = [RunnableValue {
+            kind: RunnableKind::OpenRule,
+            value: "*: evil.exe".to_string(),
+        }];
+        assert!(runnable_section(&one).unwrap().contains("evil.exe"));
+
+        let many: Vec<RunnableValue> = (0..25)
+            .map(|i| RunnableValue {
+                kind: RunnableKind::OpenRule,
+                value: format!("*: evil{i}.exe"),
+            })
+            .collect();
+        let text = runnable_section(&many).unwrap();
+        let bullets = text.lines().filter(|l| l.starts_with("\u{2022} ")).count();
+        assert_eq!(bullets, 20);
+        assert!(text.contains("evil19.exe"));
+        assert!(!text.contains("evil20.exe"));
+        // header + 20 value rows + one "...and N more" row (the text itself is a translation, so
+        // only the shape is checked).
+        assert_eq!(text.lines().count(), 22, "{text:?}");
+        assert!(!text.lines().last().unwrap().starts_with("\u{2022} "));
+    }
+
     /// Per locale, (language name, the whole ftl). `include_str!` is resolved at compile time
     /// relative to this source file.
     fn catalogs() -> [(&'static str, &'static str); 2] {
@@ -266,6 +394,15 @@ mod tests {
             "settings-transfer-export-done",
             "settings-transfer-import-confirm",
             "settings-transfer-import-done",
+            "settings-transfer-import-runnable-header",
+            "settings-transfer-runnable-open-rule",
+            "settings-transfer-runnable-viewer",
+            "settings-transfer-runnable-editor",
+            "settings-transfer-runnable-diff",
+            "settings-transfer-runnable-user-command",
+            "settings-transfer-runnable-migemo-dictionary",
+            "settings-transfer-runnable-network-location",
+            "settings-transfer-import-runnable-more",
             "settings-transfer-error-title",
             "settings-transfer-error-nothing-to-export",
             "settings-transfer-error-destination-is-settings",

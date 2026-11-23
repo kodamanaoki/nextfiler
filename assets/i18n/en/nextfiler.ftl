@@ -2561,6 +2561,15 @@ settings-transfer-import-confirm = Your current settings will be replaced with t
     Exported: { $exported } (NextFiler { $version })
 
     One generation of the previous contents is kept next to them with a .preimport suffix. Continue?
+settings-transfer-import-runnable-header = The archive also sets these programs and locations. NextFiler runs or opens them on its own, so import only if you trust where the archive came from:
+settings-transfer-runnable-open-rule = Open with
+settings-transfer-runnable-viewer = Viewer
+settings-transfer-runnable-editor = Editor
+settings-transfer-runnable-diff = Diff tool
+settings-transfer-runnable-user-command = User command
+settings-transfer-runnable-migemo-dictionary = Migemo dictionary (read at startup)
+settings-transfer-runnable-network-location = Network location (opened at startup)
+settings-transfer-import-runnable-more = …and { $count } more
 settings-transfer-import-done = Settings imported. They take effect right away, without restarting NextFiler.
 settings-transfer-error-title = Export / Import Settings
 settings-transfer-error-nothing-to-export = No settings files were found to export.

@@ -2462,6 +2462,15 @@ settings-transfer-import-confirm = Su configuración actual se reemplazará con 
     Exportado: { $exported } (NextFiler { $version })
 
     Se conserva una generación del contenido anterior junto a él con el sufijo .preimport. ¿Continuar?
+settings-transfer-import-runnable-header = El archivo también define estos programas y ubicaciones. NextFiler los ejecuta o los abre por sí mismo, así que importa el archivo solo si confías en su procedencia:
+settings-transfer-runnable-open-rule = Abrir con
+settings-transfer-runnable-viewer = Visor
+settings-transfer-runnable-editor = Editor de texto
+settings-transfer-runnable-diff = Comparación
+settings-transfer-runnable-user-command = Comando de usuario
+settings-transfer-runnable-migemo-dictionary = Diccionario de Migemo (se lee al iniciar)
+settings-transfer-runnable-network-location = Ubicación de red (se abre al iniciar)
+settings-transfer-import-runnable-more = …y { $count } más
 settings-transfer-import-done = Se importó la configuración. Surte efecto de inmediato, sin reiniciar NextFiler.
 settings-transfer-error-title = Exportar / importar configuración
 settings-transfer-error-nothing-to-export = No se encontraron archivos de configuración para exportar.

@@ -2336,6 +2336,15 @@ settings-transfer-import-confirm = 현재 설정이 선택한 압축 파일의 �
     내보낸 시점: { $exported } (NextFiler { $version })
 
     이전 내용은 .preimport 확장명을 붙여 한 세대만 옆에 보관됩니다. 계속하시겠습니까?
+settings-transfer-import-runnable-header = 이 아카이브는 다음 프로그램과 위치도 설정합니다. NextFiler가 이를 자동으로 실행하거나 열기 때문에, 출처를 신뢰할 수 있는 경우에만 가져오세요:
+settings-transfer-runnable-open-rule = 연결 프로그램
+settings-transfer-runnable-viewer = 뷰어
+settings-transfer-runnable-editor = 편집기
+settings-transfer-runnable-diff = 비교 도구
+settings-transfer-runnable-user-command = 사용자 명령
+settings-transfer-runnable-migemo-dictionary = Migemo 사전(시작할 때 읽음)
+settings-transfer-runnable-network-location = 네트워크 위치(시작할 때 열림)
+settings-transfer-import-runnable-more = …외 { $count }개
 settings-transfer-import-done = 설정을 가져왔습니다. NextFiler를 다시 시작하지 않아도 바로 적용됩니다.
 settings-transfer-error-title = 설정 내보내기 / 가져오기
 settings-transfer-error-nothing-to-export = 내보낼 설정 파일이 없습니다.
