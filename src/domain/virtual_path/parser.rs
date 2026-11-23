@@ -12,8 +12,42 @@ impl VirtualPath {
 
     /// Creates a path from a string (and decides whether it is a Shell parsing name).
     /// Accepts both encoded and unencoded https:// URLs typed by the user.
+    ///
+    /// **A location nested deeper than [`MAX_LOCATION_NESTING`] is left unparsed** (#3247): it
+    /// becomes `Physical` with its spelling as it is, the same as any other string no branch
+    /// accepts, and the router stops it as an unsupported scheme. A `search://` base is parsed
+    /// recursively and an `archive://` level becomes one more box in a chain whose drop recurses,
+    /// so a saved location (a restored tab, the startup folder, a pin — all of which an imported
+    /// settings archive can carry) nested deep enough would otherwise exhaust the main thread's
+    /// stack at every start.
     pub fn from_string(path_str: &str) -> Self {
         debug!("[VirtualPath::from_string] input: {:?}", path_str);
+        Self::parse_within(path_str, MAX_LOCATION_NESTING).unwrap_or_else(|| {
+            debug!("[VirtualPath::from_string] → nested too deep, left unparsed");
+            Self::Physical(std::path::PathBuf::from(path_str))
+        })
+    }
+
+    /// The nesting kinds (`archive://`, `search://`), then everything else. `None` when the
+    /// nesting goes past the limit; the `?` on the recursion carries that out to the outermost
+    /// level, so the whole location is left unparsed rather than only its innermost base.
+    ///
+    /// The two prefixes share no beginning with any branch of [`Self::parse_flat`], so taking
+    /// them first does not change what any other string becomes.
+    fn parse_within(path_str: &str, search_levels_left: usize) -> Option<Self> {
+        if let Some(rest) = path_str.strip_prefix(super::ARCHIVE_URL_PREFIX) {
+            debug!("[VirtualPath::from_string] → archive://");
+            return parse_archive(rest);
+        }
+        if let Some(rest) = path_str.strip_prefix("search://") {
+            debug!("[VirtualPath::from_string] → search://");
+            return parse_search(rest, search_levels_left);
+        }
+        Some(Self::parse_flat(path_str))
+    }
+
+    /// Every kind that does not nest another location.
+    fn parse_flat(path_str: &str) -> Self {
         if let Some(path_part) = path_str.strip_prefix("gdrive://") {
             debug!("[VirtualPath::from_string] → GoogleDrive branch");
             let ids: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
@@ -142,31 +176,6 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));
         }
-        if let Some(rest) = path_str.strip_prefix(super::ARCHIVE_URL_PREFIX) {
-            debug!("[VirtualPath::from_string] → archive://");
-            // The segments are already percent-encoded and contain no `!`, so `!/` is always a
-            // level boundary.
-            // Multi-level nesting: the first is the outermost physical path, and the rest are the
-            // internal_path of each level, from the shallowest.
-            // Example: "/C:/outer.zip!/dir/inner.zip!/foo"
-            //     → Archive{ Archive{ Physical(outer.zip), "dir\inner.zip" }, "foo" }
-            let mut parts = rest.split("!/");
-            let body = parts.next().unwrap_or("");
-            let mut vp = Self::Physical(url_body_to_physical(body));
-            for internal in parts {
-                let internal_decoded = internal
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(decode_segment)
-                    .collect::<Vec<_>>()
-                    .join("\\");
-                vp = Self::Archive {
-                    archive_path: Box::new(vp),
-                    internal_path: std::path::PathBuf::from(internal_decoded),
-                };
-            }
-            return vp;
-        }
         if let Some(rest) = path_str.strip_prefix("shell://") {
             debug!("[VirtualPath::from_string] → shell://");
             return Self::Shell(rest.to_string());
@@ -182,108 +191,6 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → tag://");
             return Self::TagQuery {
                 id: rest.to_string(),
-            };
-        }
-        if let Some(rest) = path_str.strip_prefix("search://") {
-            debug!("[VirtualPath::from_string] → search://");
-            // Format: search://{base}?q={term}[&type={kind}][&modified_since={YYYY-MM-DD}]
-            //       [&modified_before={YYYY-MM-DD}][&size={size}][&attr={attributes,...}]
-            //       [&content={content term}][&empty=folders][&in={start}...][&exclude={exclude pattern}]
-            //       [&flatten=1][&width=..][&height=..][&pages=..][&taken=..]
-            //       [&title=..][&artist=..][&album=..] (metadata conditions, #2572)
-            //       or search://?base={encoded base}&q={term}[&...] (#1026)
-            // base is an arbitrary canonical URL / native path (restored recursively with
-            // from_string).
-            // The first `?` is the query boundary. In most bases the segments are already
-            // percent-encoded and contain no raw `?`, but sharing links (SharePoint / OneDrive,
-            // which keep their `?e=xxxx`), Dropbox URLs with a query and nested search:// are
-            // exceptions, and their raw `?` collides with this boundary. So the writing side
-            // (display.rs) encodes those bases under the `base=` key and sets them aside.
-            let (base_str, query_str) = match rest.find('?') {
-                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-                None => (rest, ""),
-            };
-            // Unknown keys and invalid values are silently discarded (so that even a hand-typed
-            // URL does not stop resolution).
-            let mut query = super::SearchQuery::default();
-            // `base=` is adopted only when the positional base is empty. This is the condition
-            // that keeps a hand-typed `search://file:///C:/foo?base=x&q=a` from being hijacked by
-            // mistake.
-            let mut encoded_base: Option<String> = None;
-            for kv in query_str.split('&') {
-                let Some((key, value)) = kv.split_once('=') else {
-                    continue;
-                };
-                match key {
-                    "q" => query.term = decode_segment(value),
-                    "type" => query.file_type = super::TypeFilter::parse(&decode_segment(value)),
-                    "modified_since" => {
-                        query.modified_since =
-                            super::search_query::parse_date(&decode_segment(value))
-                    }
-                    "modified_before" => {
-                        query.modified_before =
-                            super::search_query::parse_date(&decode_segment(value))
-                    }
-                    "size" => query.size = super::SizeFilter::parse(&decode_segment(value)),
-                    // Attributes (#1356), like tag, express AND by **repeating the same key**.
-                    // Within a group, comma-separated values are OR.
-                    "attr" => {
-                        if let Some(group) =
-                            super::search_query::parse_attr_group(&decode_segment(value))
-                        {
-                            query.attributes.push(group);
-                        }
-                    }
-                    "content" => query.content = decode_segment(value),
-                    "empty" => {
-                        query.empty_folders =
-                            super::search_query::parse_empty(&decode_segment(value))
-                    }
-                    // Tags (#1319) express AND by **repeating the same key** (`&tag=a,b&tag=c`).
-                    // Within a group, comma-separated values are OR.
-                    "tag" => {
-                        if let Some(group) =
-                            super::search_query::parse_tag_group(&decode_segment(value))
-                        {
-                            query.tags.push(group);
-                        }
-                    }
-                    // Multiple folder roots (#1400) are added by **repeating the same key** (the same
-                    // form as tag). Empty values are discarded.
-                    "in" => {
-                        query
-                            .roots
-                            .extend(super::search_query::parse_root_group(&decode_segment(
-                                value,
-                            )));
-                    }
-                    // The exclude pattern (#1400) is a single value (the same grammar as the exclude
-                    // of copy / move, #1406).
-                    // An unreadable value (`Err` / the `Ok(None)` of an empty value) is treated as
-                    // no condition.
-                    "exclude" => {
-                        let decoded = decode_segment(value);
-                        if let Ok(Some(_)) =
-                            crate::domain::exclude_patterns::ExcludePatterns::parse(&decoded)
-                        {
-                            query.exclude = decoded;
-                        }
-                    }
-                    // Subfolder flattening (#1424). True only when the value is `1`; anything else is
-                    // the same as unspecified (false).
-                    "flatten" => query.flatten = decode_segment(value) == "1",
-                    "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
-                    // Metadata conditions (#2572). The key names are the same as the Omnibar tokens.
-                    other => {
-                        query.metadata.apply_token(other, &decode_segment(value));
-                    }
-                }
-            }
-            let base = encoded_base.as_deref().unwrap_or(base_str);
-            return Self::Search {
-                base: Box::new(Self::from_string(base)),
-                query: Box::new(query),
             };
         }
         // Only what is under `/home` (and the alternative spellings of the root) is a Dropbox
@@ -580,6 +487,140 @@ impl VirtualPath {
             .map(|s| s.to_string())
             .collect()
     }
+}
+
+/// The most levels a location may nest, counted separately for `search://` bases and for
+/// `archive://` levels (`!/`). Real locations nest a few levels; anything deeper is left unparsed
+/// by [`VirtualPath::from_string`] (#3247).
+pub(crate) const MAX_LOCATION_NESTING: usize = 16;
+
+/// The body of an `archive://` URL. `None` when it has more than [`MAX_LOCATION_NESTING`] levels.
+fn parse_archive(rest: &str) -> Option<VirtualPath> {
+    // The segments are already percent-encoded and contain no `!`, so `!/` is always a
+    // level boundary.
+    // Multi-level nesting: the first is the outermost physical path, and the rest are the
+    // internal_path of each level, from the shallowest.
+    // Example: "/C:/outer.zip!/dir/inner.zip!/foo"
+    //     → Archive{ Archive{ Physical(outer.zip), "dir\inner.zip" }, "foo" }
+    if rest.matches("!/").count() > MAX_LOCATION_NESTING {
+        return None;
+    }
+    let mut parts = rest.split("!/");
+    let body = parts.next().unwrap_or("");
+    let mut vp = VirtualPath::Physical(url_body_to_physical(body));
+    for internal in parts {
+        let internal_decoded = internal
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("\\");
+        vp = VirtualPath::Archive {
+            archive_path: Box::new(vp),
+            internal_path: std::path::PathBuf::from(internal_decoded),
+        };
+    }
+    Some(vp)
+}
+
+/// The body of a `search://` URL. `None` when the search, counting itself, nests more levels than
+/// `search_levels_left`.
+fn parse_search(rest: &str, search_levels_left: usize) -> Option<VirtualPath> {
+    if search_levels_left == 0 {
+        return None;
+    }
+    // Format: search://{base}?q={term}[&type={kind}][&modified_since={YYYY-MM-DD}]
+    //       [&modified_before={YYYY-MM-DD}][&size={size}][&attr={attributes,...}]
+    //       [&content={content term}][&empty=folders][&in={start}...][&exclude={exclude pattern}]
+    //       [&flatten=1][&width=..][&height=..][&pages=..][&taken=..]
+    //       [&title=..][&artist=..][&album=..] (metadata conditions, #2572)
+    //       or search://?base={encoded base}&q={term}[&...] (#1026)
+    // base is an arbitrary canonical URL / native path (restored recursively with
+    // from_string).
+    // The first `?` is the query boundary. In most bases the segments are already
+    // percent-encoded and contain no raw `?`, but sharing links (SharePoint / OneDrive,
+    // which keep their `?e=xxxx`), Dropbox URLs with a query and nested search:// are
+    // exceptions, and their raw `?` collides with this boundary. So the writing side
+    // (display.rs) encodes those bases under the `base=` key and sets them aside.
+    let (base_str, query_str) = match rest.find('?') {
+        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+        None => (rest, ""),
+    };
+    // Unknown keys and invalid values are silently discarded (so that even a hand-typed
+    // URL does not stop resolution).
+    let mut query = super::SearchQuery::default();
+    // `base=` is adopted only when the positional base is empty. This is the condition
+    // that keeps a hand-typed `search://file:///C:/foo?base=x&q=a` from being hijacked by
+    // mistake.
+    let mut encoded_base: Option<String> = None;
+    for kv in query_str.split('&') {
+        let Some((key, value)) = kv.split_once('=') else {
+            continue;
+        };
+        match key {
+            "q" => query.term = decode_segment(value),
+            "type" => query.file_type = super::TypeFilter::parse(&decode_segment(value)),
+            "modified_since" => {
+                query.modified_since = super::search_query::parse_date(&decode_segment(value))
+            }
+            "modified_before" => {
+                query.modified_before = super::search_query::parse_date(&decode_segment(value))
+            }
+            "size" => query.size = super::SizeFilter::parse(&decode_segment(value)),
+            // Attributes (#1356), like tag, express AND by **repeating the same key**.
+            // Within a group, comma-separated values are OR.
+            "attr" => {
+                if let Some(group) = super::search_query::parse_attr_group(&decode_segment(value)) {
+                    query.attributes.push(group);
+                }
+            }
+            "content" => query.content = decode_segment(value),
+            "empty" => {
+                query.empty_folders = super::search_query::parse_empty(&decode_segment(value))
+            }
+            // Tags (#1319) express AND by **repeating the same key** (`&tag=a,b&tag=c`).
+            // Within a group, comma-separated values are OR.
+            "tag" => {
+                if let Some(group) = super::search_query::parse_tag_group(&decode_segment(value)) {
+                    query.tags.push(group);
+                }
+            }
+            // Multiple folder roots (#1400) are added by **repeating the same key** (the same
+            // form as tag). Empty values are discarded.
+            "in" => {
+                query
+                    .roots
+                    .extend(super::search_query::parse_root_group(&decode_segment(
+                        value,
+                    )));
+            }
+            // The exclude pattern (#1400) is a single value (the same grammar as the exclude
+            // of copy / move, #1406).
+            // An unreadable value (`Err` / the `Ok(None)` of an empty value) is treated as
+            // no condition.
+            "exclude" => {
+                let decoded = decode_segment(value);
+                if let Ok(Some(_)) =
+                    crate::domain::exclude_patterns::ExcludePatterns::parse(&decoded)
+                {
+                    query.exclude = decoded;
+                }
+            }
+            // Subfolder flattening (#1424). True only when the value is `1`; anything else is
+            // the same as unspecified (false).
+            "flatten" => query.flatten = decode_segment(value) == "1",
+            "base" if base_str.is_empty() => encoded_base = Some(decode_segment(value)),
+            // Metadata conditions (#2572). The key names are the same as the Omnibar tokens.
+            other => {
+                query.metadata.apply_token(other, &decode_segment(value));
+            }
+        }
+    }
+    let base = encoded_base.as_deref().unwrap_or(base_str);
+    Some(VirtualPath::Search {
+        base: Box::new(VirtualPath::parse_within(base, search_levels_left - 1)?),
+        query: Box::new(query),
+    })
 }
 
 /// Parses the body `[user@]host[:port][/path]`, with the `sftp://` removed, into
