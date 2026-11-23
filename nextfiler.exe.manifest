@@ -7,7 +7,21 @@
     type="win32"
   />
   <description>NextFiler - File Manager</description>
-  
+
+  <!--
+    Requested execution level (#3240): run with the caller's token, never ask for elevation.
+    On an x64 image neither installer detection nor UAC file/registry virtualization applies, so
+    this does not change behavior; it states the intent
+    (docs/dev/development/release_hardening.md). Pinned by tests/app_manifest_test.rs.
+  -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
   <!-- Windows 10/11 compatibility -->
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
