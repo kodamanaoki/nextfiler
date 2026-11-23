@@ -137,8 +137,10 @@ Install cargo-deny (pinned version) on a windows-latest runner
 packaging/package_release.ps1
   ├ Run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
   ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  │ (with --remap-path-prefix for CARGO_HOME and the sysroot's rust-src, and /d1trimfile for C/C++, #3239)
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
   ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
+  ├ Fail if nextfiler.exe still holds the CARGO_HOME, sysroot or rust-src path (#3239)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
   └ List and inspect the contents of the zip (fail if developer-only files are mixed in)
@@ -170,6 +172,20 @@ of the dependencies) and, on x86-64, CET shadow stack compatibility (`-C link-ar
 `CFLAGS` / `CXXFLAGS` in the environment adds to these; a variable of the same target-specific name replaces
 them, and `tests/binary_hardening_test.rs` then fails. The measurements, what is accepted and how to
 re-measure are in [Release Binary Hardening](release_hardening.md).
+
+### Build-machine paths (#3239)
+
+Panic locations of the dependencies and of std generics carry the absolute path of their source,
+which on a releaser's machine is under `%USERPROFILE%\.cargo` and `%USERPROFILE%\.rustup`. The
+packaging script therefore builds with `--remap-path-prefix` (CARGO_HOME → `/cargo`, the
+sysroot's `lib\rustlib\src\rust` → `/rustc/<commit-hash>`), passed through `cargo build --config`
+so that the rustflags of `.cargo/config.toml` are kept. The C/C++ dependencies get MSVC's
+`/d1trimfile:<CARGO_HOME>\` through `CFLAGS` / `CXXFLAGS`, because `assert` in `lzma-sys` embeds
+`__FILE__` as UTF-16. It stops if `RUSTFLAGS` /
+`CARGO_ENCODED_RUSTFLAGS` is set (remove it and run again), and if the built exe still contains
+the CARGO_HOME path, the sysroot or a rust-src path. **Build the release with the script, not
+with a plain `cargo build --release`**: only the script's build is remapped. Details and the
+measurement are in [Release Binary Hardening](release_hardening.md) section 2.
 
 ### Contents of the distribution (#1513)
 

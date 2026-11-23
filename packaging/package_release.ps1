@@ -75,7 +75,99 @@ Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passe
 # and then a guessed path would find the previous build's exe still sitting there (PR#3210
 # review). Cargo prints a `compiler-artifact` message for every unit, fresh or rebuilt, so the
 # paths are there even when nothing had to be compiled.
-$buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --message-format=json-render-diagnostics
+#
+# **The build machine's paths are remapped out of the executable (#3239).** Panic locations of the
+# dependencies and of std generics monomorphized in our crate carry the absolute path of their
+# source: `<CARGO_HOME>\registry\src\...` and `<sysroot>\lib\rustlib\src\rust\library\...`. Both
+# usually sit under %USERPROFILE%, so a release built by hand (release.md §6) would publish the
+# releaser's user name and directory layout (492 places in v0.1.1). Our own sources are already
+# relative. CARGO_HOME becomes `/cargo`, and rust-src becomes `/rustc/<commit-hash>` — the
+# spelling the precompiled std already uses for the same files.
+#
+# The flags go through `--config` into a `target.'cfg(windows)'` table, not through RUSTFLAGS:
+# Cargo joins the rustflags of every matching `target` table, so `+crt-static` and the mitigations
+# of .cargo/config.toml are kept, whereas the environment variable would replace them all. For the
+# same reason a RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS already in the environment stops the release:
+# Cargo would ignore every table, this remap included, and an inherited `+crt-static` would still
+# satisfy the CRT check below (PR#3253 review).
+foreach ($name in @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')) {
+    if (Test-Path -LiteralPath "Env:$name") {
+        throw "the environment variable $name is set, which makes Cargo ignore the rustflags of .cargo/config.toml and the path remap; remove it (Remove-Item Env:$name) and run again"
+    }
+}
+# The sysroot comes from the compiler Cargo builds with: RUSTC or CARGO_BUILD_RUSTC when set
+# (PR#3253 review). A `build.rustc` in a Cargo config file cannot be read on stable; a toolchain
+# that differs from this one leaves its rust-src paths unremapped, and the check of the executable
+# below stops the release in that case.
+$rustc = if ($env:RUSTC) { $env:RUSTC } elseif ($env:CARGO_BUILD_RUSTC) { $env:CARGO_BUILD_RUSTC } else { 'rustc' }
+# A trailing separator would leave the next component glued to `/cargo`, and a relative
+# CARGO_HOME is relative to the current location, as Cargo resolves it.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$cargoHome = [IO.Path]::GetFullPath($cargoHome, (Get-Location).ProviderPath).TrimEnd('\', '/')
+$sysroot = (& $rustc --print sysroot | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw "cannot read the sysroot from $rustc --print sysroot" }
+$sysroot = $sysroot.TrimEnd('\', '/')
+$commitLine = & $rustc -vV | Where-Object { $_ -match '^commit-hash:\s*(\S+)' } | Select-Object -First 1
+if (-not $commitLine) { throw "cannot read the commit hash from $rustc -vV" }
+$commitHash = ($commitLine -replace '^commit-hash:\s*', '').Trim()
+$remaps = @(
+    "--remap-path-prefix=$cargoHome=/cargo",
+    "--remap-path-prefix=$(Join-Path $sysroot 'lib\rustlib\src\rust')=/rustc/$commitHash"
+)
+# The table is written to a temporary .toml file and `--config` gets its path, so no quote has to
+# survive native argument passing (it does not under PowerShell's Legacy mode, PR#3253 review).
+# The values are TOML basic strings made by ConvertTo-Json (whose escapes are valid TOML), so a
+# path with a quote or a backslash cannot break the file.
+$remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ', ') + "]`n"
+# The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in lzma-sys puts
+# `__FILE__` into the image as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h` and
+# `...\index.h` (measured; the trial of #3204 looked at ASCII only). MSVC's `/d1trimfile:<prefix>`
+# strips the prefix from `__FILE__`, leaving `registry\src\...`. It is undocumented but long-lived
+# (Chromium uses it); if a toolset dropped it, the check of the executable below fails. `cc` adds a
+# plain CFLAGS / CXXFLAGS to the target-specific `/guard:cf` of .cargo/config.toml, so the
+# releaser's own flags are kept: the value is appended, and restored after the build.
+#
+# How `cc` reads these variables decides the spelling. By default it splits on spaces, so a
+# CARGO_HOME with a space cannot pass. With CC_SHELL_ESCAPED_FLAGS (true unless empty, `0`,
+# `false` or `no`, compared case-sensitively as cc's `env_value_is_true` does — so `False` is true) it parses them as shell words, where a bare `\` is
+# an escape — so the flag is single-quoted (no escape processing inside) whenever that mode is on,
+# inherited or not (PR#3253 review). The script turns the mode on itself only for a CARGO_HOME with
+# a space and only when the releaser's CFLAGS / CXXFLAGS are empty: their backslashes would
+# otherwise be read as escapes. Everything here is decided before the temporary file is written
+# or the environment is touched, so a refusal leaves nothing behind.
+$trimFlag = "/d1trimfile:$cargoHome\"
+$savedCcEnv = @{}
+foreach ($name in @('CFLAGS', 'CXXFLAGS', 'CC_SHELL_ESCAPED_FLAGS')) {
+    $savedCcEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+$shellEscaped = $savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -and ($savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -cnotin @('0', 'false', 'no'))
+$enableShellEscaped = $false
+if (-not $shellEscaped -and $trimFlag -match '\s') {
+    if ($savedCcEnv['CFLAGS'] -or $savedCcEnv['CXXFLAGS']) {
+        throw "CARGO_HOME contains a space ($cargoHome) and CFLAGS / CXXFLAGS is set, so /d1trimfile cannot be passed to the C compiler; clear those variables or use a CARGO_HOME without spaces"
+    }
+    $enableShellEscaped = $true
+}
+if ($shellEscaped -or $enableShellEscaped) {
+    if ($trimFlag.Contains("'")) {
+        throw "CARGO_HOME contains a single quote ($cargoHome), which cannot be passed to the C compiler as a shell-escaped flag; use a CARGO_HOME without one"
+    }
+    $trimFlag = "'$trimFlag'"
+}
+$remapConfig = Join-Path ([IO.Path]::GetTempPath()) "nextfiler-remap-$([guid]::NewGuid().ToString('N')).toml"
+try {
+    [IO.File]::WriteAllText($remapConfig, $remapToml, [Text.UTF8Encoding]::new($false))
+    if ($enableShellEscaped) { $env:CC_SHELL_ESCAPED_FLAGS = '1' }
+    $env:CFLAGS = (@($savedCcEnv['CFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
+    $env:CXXFLAGS = (@($savedCcEnv['CXXFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
+    $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
+}
+finally {
+    Remove-Item -LiteralPath $remapConfig -Force -ErrorAction SilentlyContinue
+    foreach ($name in $savedCcEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedCcEnv[$name])
+    }
+}
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
 }
@@ -173,6 +265,31 @@ if ($dynamicCrt.Count -gt 0) {
     throw "the C runtime is linked dynamically: $($dynamicCrt -join ', ') (either +crt-static in .cargo/config.toml was dropped, or the environment variable RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS overrides it)"
 }
 Write-Host "confirmed that the C runtime is statically linked (no CRT DLL among the $($imports.Count) imports)"
+
+# --- The remap must have taken effect (#3239) ---------------------------------------
+#
+# Only what this build's remap was meant to remove: the CARGO_HOME path, this sysroot, and any
+# rust-src path at all (`lib\rustlib\src\rust` stays in the image only when the compiler Cargo used
+# is not the one whose sysroot was remapped above, e.g. a `build.rustc` in a Cargo config file).
+# ASCII and UTF-16, ignoring case. The wider gate on path strings is #3242.
+$exeText = @(
+    [Text.Encoding]::Latin1.GetString($exeBytes),
+    [Text.Encoding]::Unicode.GetString($exeBytes),
+    [Text.Encoding]::Unicode.GetString($exeBytes, 1, $exeBytes.Length - 1)
+)
+foreach ($leak in @($cargoHome, $sysroot, 'lib\rustlib\src\rust')) {
+    # rustc joins the sysroot with `lib/rustlib/src/rust` (measured:
+    # `...\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\...`), so both separators.
+    foreach ($text in $exeText) {
+        if ($text.IndexOf(($leak -replace '\\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "the executable still contains a build-machine path ($leak): the path remap did not take effect — check RUSTC / build.rustc against the rustc on PATH"
+        }
+        if ($text.IndexOf($leak, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "the executable still contains a build-machine path ($leak): the path remap did not take effect — check RUSTC / build.rustc against the rustc on PATH"
+        }
+    }
+}
+Write-Host 'confirmed that the executable holds no CARGO_HOME, sysroot or rust-src path'
 
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
