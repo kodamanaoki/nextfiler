@@ -1404,10 +1404,13 @@ fn spill_to_temp(
 /// extension are kept as they are, because the provider for the spilled file is chosen by its
 /// extension (`diff_temp::sanitize_file_name` is not used for that reason — it shortens long names
 /// down to the last extension only, which turns `….tar.gz` into `….gz`).
+///
+/// A reserved device name (`LPT1.zip`, `COM1.7z`) gets `_` in front, so that the write goes to a
+/// file in the temporary folder rather than to the device; the extension is still kept.
 fn temp_leaf_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-    let units: Vec<u16> = name
+    let mut units: Vec<u16> = name
         .encode_wide()
         .map(|unit| match unit {
             0..=0x1f
@@ -1424,6 +1427,9 @@ fn temp_leaf_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
             unit => unit,
         })
         .collect();
+    if crate::domain::file_name::is_reserved_device_name(&String::from_utf16_lossy(&units)) {
+        units.insert(0, u16::from(b'_'));
+    }
     std::ffi::OsString::from_wide(&units)
 }
 
@@ -1895,6 +1901,8 @@ mod tests {
     fn spill_to_temp_keeps_a_drive_relative_name_inside_the_temp_dir() {
         // A name unique to this test, removed again so that a regression leaves nothing behind.
         let escape_target = std::path::absolute("C:nf3212-spill.zip").unwrap();
+        // A leftover from an earlier failing run would make the assertion below meaningless.
+        let _ = std::fs::remove_file(&escape_target);
         let spilled = spill_to_temp(&b"x"[..], std::ffi::OsStr::new("C:nf3212-spill.zip"), 10);
         let escaped = escape_target.exists();
         let _ = std::fs::remove_file(&escape_target);
@@ -1924,6 +1932,13 @@ mod tests {
         assert_eq!(name("a\\b/c<>\"|?*\u{1}.7z"), "a_b_c_______.7z");
         let long = format!("{}.tar.gz", "n".repeat(200));
         assert_eq!(name(&long), long.as_str());
+        assert_eq!(
+            name("LPT1.zip"),
+            "_LPT1.zip",
+            "a device name must not reach the device"
+        );
+        assert_eq!(name("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(name("CONSOLE.zip"), "CONSOLE.zip");
     }
 
     /// A minimal FS with a fixed existence-check answer (for probing the branches of `resolve`).
