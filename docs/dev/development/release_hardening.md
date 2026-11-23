@@ -86,7 +86,16 @@ set, else from the `rustc` on PATH. The script stops before building when `RUSTF
 `CARGO_ENCODED_RUSTFLAGS` is set (Cargo would ignore the remap, and an inherited `+crt-static`
 would still pass the CRT check), and after building when the exe still contains the CARGO_HOME
 path, the sysroot or any `lib\rustlib\src\rust` path (a `build.rustc` in a Cargo config file,
-which stable Cargo cannot report, picks another toolchain). Measured on
+which stable Cargo cannot report, picks another toolchain).
+
+The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in `lzma-sys` embeds
+`__FILE__` as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h` and `...\index.h`
+(the trial in #3204 counted ASCII only and missed them). The script appends MSVC's
+`/d1trimfile:<CARGO_HOME>\` to `CFLAGS` / `CXXFLAGS` for its build (`cc` joins them with the
+target-specific `/guard:cf`), which leaves `registry\src\...`. The switch is undocumented but
+long-lived; if a toolset dropped it, the check of the exe stops the release. A CARGO_HOME with a
+space goes through `CC_SHELL_ESCAPED_FLAGS` and is refused when the releaser's own `CFLAGS` /
+`CXXFLAGS` are set (their backslashes would be read as escapes). Measured on
 2026-11-23 with the exe the script produced: 0 occurrences of the CARGO_HOME path, the sysroot
 and `%USERPROFILE%` (ASCII and UTF-16); the two remaining hits of the user name are the public
 repository URL. The control, a plain `cargo build --release` of `main` (2026-11-09) scanned the

@@ -121,11 +121,38 @@ $remaps = @(
 $remapConfig = Join-Path ([IO.Path]::GetTempPath()) "nextfiler-remap-$([guid]::NewGuid().ToString('N')).toml"
 $remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ', ') + "]`n"
 [IO.File]::WriteAllText($remapConfig, $remapToml, [Text.UTF8Encoding]::new($false))
+# The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in lzma-sys puts
+# `__FILE__` into the image as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h` and
+# `...\index.h` (measured; the trial of #3204 looked at ASCII only). MSVC's `/d1trimfile:<prefix>`
+# strips the prefix from `__FILE__`, leaving `registry\src\...`. It is undocumented but long-lived
+# (Chromium uses it); if a toolset dropped it, the check of the executable below fails. `cc` adds a
+# plain CFLAGS / CXXFLAGS to the target-specific `/guard:cf` of .cargo/config.toml, so the
+# releaser's own flags are kept: the value is appended, and restored after the build. `cc` splits
+# these variables on spaces, so a CARGO_HOME with a space goes through CC_SHELL_ESCAPED_FLAGS with
+# single quotes (no escape processing inside them), which is only safe when the releaser's flags
+# are empty — otherwise their backslashes would be read as escapes.
+$trimFlag = "/d1trimfile:$cargoHome\"
+$savedCcEnv = @{}
+foreach ($name in @('CFLAGS', 'CXXFLAGS', 'CC_SHELL_ESCAPED_FLAGS')) {
+    $savedCcEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+if ($trimFlag -match '\s') {
+    if ($trimFlag.Contains("'") -or $savedCcEnv['CFLAGS'] -or $savedCcEnv['CXXFLAGS'] -or $savedCcEnv['CC_SHELL_ESCAPED_FLAGS']) {
+        throw "CARGO_HOME contains a space ($cargoHome) and CFLAGS / CXXFLAGS / CC_SHELL_ESCAPED_FLAGS is set or the path holds a quote, so /d1trimfile cannot be passed to the C compiler; clear those variables or use a CARGO_HOME without spaces"
+    }
+    $env:CC_SHELL_ESCAPED_FLAGS = '1'
+    $trimFlag = "'$trimFlag'"
+}
+$env:CFLAGS = (@($savedCcEnv['CFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
+$env:CXXFLAGS = (@($savedCcEnv['CXXFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
 try {
     $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
 }
 finally {
     Remove-Item -LiteralPath $remapConfig -Force -ErrorAction SilentlyContinue
+    foreach ($name in $savedCcEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedCcEnv[$name])
+    }
 }
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
