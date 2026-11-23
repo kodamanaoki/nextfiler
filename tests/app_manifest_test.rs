@@ -143,20 +143,30 @@ fn app_exe_requests_as_invoker() {
         "requestedExecutionLevel is in namespace {namespace:?}, not asm.v3/asm.v2, so the \
          loader ignores it: {declared:#?}"
     );
-    let expected_path: Vec<(String, String)> = [
-        (ASM_V1, "assembly"),
-        (namespace, "trustInfo"),
-        (namespace, "security"),
-        (namespace, "requestedPrivileges"),
-    ]
-    .iter()
-    .map(|(ns, name)| (ns.to_string(), name.to_string()))
-    .collect();
+    // Each ancestor may be in asm.v3 or asm.v2 on its own: Microsoft's own example puts
+    // trustInfo/security in asm.v2 and requestedPrivileges/requestedExecutionLevel in asm.v3.
+    let names: Vec<&str> = declared
+        .ancestors
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
     assert_eq!(
-        declared.ancestors, expected_path,
-        "requestedExecutionLevel must sit in assembly/trustInfo/security/requestedPrivileges, \
-         all in its own namespace"
+        names,
+        ["assembly", "trustInfo", "security", "requestedPrivileges"],
+        "requestedExecutionLevel must sit in assembly/trustInfo/security/requestedPrivileges: \
+         {declared:#?}"
     );
+    assert_eq!(
+        declared.ancestors[0].0, ASM_V1,
+        "the root assembly is not in asm.v1: {declared:#?}"
+    );
+    for (ancestor_namespace, name) in &declared.ancestors[1..] {
+        assert!(
+            TRUST_INFO_NAMESPACES.contains(&ancestor_namespace.as_str()),
+            "{name} is in namespace {ancestor_namespace:?}, not asm.v3/asm.v2, so the loader \
+             ignores the declaration: {declared:#?}"
+        );
+    }
     assert_eq!(
         declared.level.as_deref(),
         Some("asInvoker"),
