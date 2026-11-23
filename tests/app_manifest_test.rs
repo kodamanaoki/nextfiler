@@ -111,30 +111,36 @@ fn app_exe_requests_as_invoker() {
     assert_eq!(attribute(tag, "level"), Some("asInvoker"), "{tag}");
     assert_eq!(attribute(tag, "uiAccess"), Some("false"), "{tag}");
 
-    // The loader reads it only inside trustInfo/security/requestedPrivileges.
-    let position = manifest.find("<requestedExecutionLevel").unwrap();
-    let trust_start = manifest
-        .find("<trustInfo")
-        .expect("requestedExecutionLevel is not inside a trustInfo element");
-    let trust_end = manifest
-        .find("</trustInfo>")
-        .expect("unterminated trustInfo");
-    assert!(
-        trust_start < position && position < trust_end,
-        "requestedExecutionLevel is outside trustInfo"
-    );
-    let trust = &manifest[trust_start..trust_end];
+    // The loader reads it only inside trustInfo/security/requestedPrivileges: each opening tag
+    // must come before the next one and each closing tag after it, in that nesting order.
+    let at = |needle: &str| {
+        manifest
+            .find(needle)
+            .unwrap_or_else(|| panic!("no `{needle}` in the manifest:\n{manifest}"))
+    };
+    let order = [
+        ("<trustInfo", at("<trustInfo")),
+        ("<security", at("<security")),
+        ("<requestedPrivileges", at("<requestedPrivileges")),
+        ("<requestedExecutionLevel", at("<requestedExecutionLevel")),
+        ("</requestedPrivileges>", at("</requestedPrivileges>")),
+        ("</security>", at("</security>")),
+        ("</trustInfo>", at("</trustInfo>")),
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "`{}` must come before `{}`: requestedExecutionLevel must sit in \
+             trustInfo/security/requestedPrivileges",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    let trust = &manifest[order[0].1..order[6].1];
     assert!(
         trust.contains("urn:schemas-microsoft-com:asm.v3")
             || trust.contains("urn:schemas-microsoft-com:asm.v2"),
         "trustInfo is not in the asm.v2/asm.v3 namespace, so the loader ignores it: {trust}"
-    );
-    let privileges = &trust[trust
-        .find("<requestedPrivileges")
-        .expect("no requestedPrivileges")..];
-    assert!(
-        trust.contains("<security") && privileges.contains("<requestedExecutionLevel"),
-        "requestedExecutionLevel must sit in security/requestedPrivileges: {trust}"
     );
 }
 
