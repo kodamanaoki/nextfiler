@@ -406,8 +406,10 @@ dictionary, UNC tabs) it will install. The Migemo dictionary is read with no siz
 **Fixed by #3217** (the measures are listed under "Hardening in place" below). Left out by
 decision: a mapped network drive letter (`Z:\`) is not recognized as a network location (it needs
 I/O, and the mapping is not part of the settings); connection-scheme locations (`sftp://` …) are
-not listed because they resolve only hosts registered outside the archive; the cloud client
-identifiers in `config.toml` are not listed.
+not listed because they resolve only hosts registered outside the archive. The cloud client
+identifiers in `config.toml` were not listed either; **#3246 lists them** (the `[onedrive]`
+`tenant_id` is not shown because it is unused, nor is a `client_secret`, which is a secret and
+loses to the DPAPI copy).
 
 Accepted: the configuration files live next to the executable; whoever can write them can replace
 the executable too, so they are not a separate trust boundary. Running the portable folder from a
@@ -427,9 +429,10 @@ read, matches the manifest against the entries, refuses a newer `format_version`
 the real repository before replacing, backs up to `.preimport` and writes atomically; the import
 confirmation lists the commands, programs, the Migemo dictionary and the locations off the local
 drives (any non-drive path spelling, archives and searches on them, user-command working
-directories) that the archive adds or changes, with the default button "No"
-(`domain/config/runnable.rs`, #3217); the manifest's free text is shown with control and
-bidirectional characters removed and cut to 64 characters; the confirmed contents are written
+directories) that the archive adds or changes, and the cloud sign-in app identifiers it changes
+(except the embedded defaults and values equal to the current ones), with the default button "No"
+(`domain/config/runnable.rs`, #3217; `domain/config/sign_in_apps.rs`, #3246); the manifest's free
+text is shown with control and bidirectional characters removed and cut to 64 characters; the confirmed contents are written
 without reading the archive again; the Migemo dictionary read is capped at 64 MiB by bytes actually
 read; i18n catalogues are embedded at build time.
 

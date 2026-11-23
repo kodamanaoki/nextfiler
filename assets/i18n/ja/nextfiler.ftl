@@ -2512,6 +2512,7 @@ settings-transfer-runnable-user-command = ユーザーコマンド
 settings-transfer-runnable-migemo-dictionary = Migemo 辞書（起動時に読み込み）
 settings-transfer-runnable-network-location = ネットワーク上の場所（起動時に開く）
 settings-transfer-import-runnable-more = …ほか { $count } 件
+settings-transfer-import-sign-in-header = このアーカイブはクラウドのサインイン先のアプリも変更します。この後サインインすると、そのアプリにストレージへのアクセスを許可することになります。次の一覧に Google Drive や Box があれば、そのサービスは読み込み直後にサインアウトされます。ほかのサービスは次回起動時に切り替わり、サインインし直しが必要になることがあります。入手元を信頼できる場合だけ読み込んでください：
 settings-transfer-import-done = 設定を読み込みました。再起動しなくても、すぐ反映されます。
 settings-transfer-error-title = 設定の書き出し / 読み込み
 settings-transfer-error-nothing-to-export = 書き出せる設定ファイルが見つかりませんでした。

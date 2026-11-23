@@ -2311,6 +2311,7 @@ settings-transfer-runnable-user-command = 用户命令
 settings-transfer-runnable-migemo-dictionary = Migemo 词典（启动时读取）
 settings-transfer-runnable-network-location = 网络位置（启动时打开）
 settings-transfer-import-runnable-more = …另有 { $count } 项
+settings-transfer-import-sign-in-header = 此归档还会更改云登录所指向的应用。之后登录时，该应用将获得访问您存储空间的权限。如果下方列表中有 Google Drive 或 Box 的应用，该服务会在导入完成后立即退出登录；其他服务会在下次启动时切换，可能需要重新登录。请仅在信任归档来源时才导入：
 settings-transfer-import-done = 设置已导入，无需重启 NextFiler 即可立即生效。
 settings-transfer-error-title = 导出/导入设置
 settings-transfer-error-nothing-to-export = 未找到可导出的设置文件。

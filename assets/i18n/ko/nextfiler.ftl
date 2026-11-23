@@ -2346,6 +2346,7 @@ settings-transfer-runnable-user-command = 사용자 명령
 settings-transfer-runnable-migemo-dictionary = Migemo 사전(시작할 때 읽음)
 settings-transfer-runnable-network-location = 네트워크 위치(시작할 때 열림)
 settings-transfer-import-runnable-more = …외 { $count }개
+settings-transfer-import-sign-in-header = 이 아카이브는 클라우드 로그인이 향하는 앱도 변경합니다. 이후 로그인하면 그 앱이 스토리지에 접근할 수 있게 됩니다. 아래 목록에 Google Drive나 Box 앱이 있으면 해당 서비스는 가져오기가 끝나는 즉시 로그아웃됩니다. 다른 서비스는 다음 시작 때 전환되며 다시 로그인해야 할 수 있습니다. 출처를 신뢰할 수 있는 경우에만 가져오세요:
 settings-transfer-import-done = 설정을 가져왔습니다. NextFiler를 다시 시작하지 않아도 바로 적용됩니다.
 settings-transfer-error-title = 설정 내보내기 / 가져오기
 settings-transfer-error-nothing-to-export = 내보낼 설정 파일이 없습니다.

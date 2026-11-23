@@ -2472,6 +2472,7 @@ settings-transfer-runnable-user-command = Comando de usuario
 settings-transfer-runnable-migemo-dictionary = Diccionario de Migemo (se lee al iniciar)
 settings-transfer-runnable-network-location = Ubicación de red (se abre al iniciar)
 settings-transfer-import-runnable-more = …y { $count } más
+settings-transfer-import-sign-in-header = El archivo también cambia la aplicación a la que se dirige el inicio de sesión en la nube. Si inicias sesión después, esa aplicación obtiene acceso a tu almacenamiento. Si en la lista de abajo aparece una aplicación de Google Drive o Box, ese servicio se desconecta en cuanto termina la importación; los demás servicios cambian en el siguiente inicio y puede que tengas que volver a iniciar sesión. Importa el archivo solo si confías en su procedencia:
 settings-transfer-import-done = Se importó la configuración. Surte efecto de inmediato, sin reiniciar NextFiler.
 settings-transfer-error-title = Exportar / importar configuración
 settings-transfer-error-nothing-to-export = No se encontraron archivos de configuración para exportar.

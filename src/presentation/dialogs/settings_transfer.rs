@@ -19,6 +19,7 @@ use windows::Win32::Foundation::HWND;
 use windows::core::w;
 
 use crate::domain::config::runnable::{self, RunnableKind, RunnableValue};
+use crate::domain::config::sign_in_apps::{self, SignInAppValue};
 use crate::infrastructure::app_paths;
 use crate::infrastructure::config_repository::ConfigRepository;
 use crate::infrastructure::settings_archive::{self, SettingsArchiveError};
@@ -72,33 +73,33 @@ pub fn run_import(window: HWND) -> bool {
         }
     };
 
-    // The values the archive's config would add that run programs or contact shares (#3217). They
-    // are listed in the confirmation, and then the default button is "No".
-    let introduced = preview
+    // The values the archive's config would add that run programs or contact shares (#3217), and
+    // the cloud sign-in apps it would change (#3246). They are listed in the confirmation, and then
+    // the default button is "No".
+    let (introduced, sign_in) = preview
         .config
         .as_ref()
         .map(|imported| {
             let current = ConfigRepository::new(app_paths::config_file())
                 .load_reporting()
                 .0;
-            runnable::introduced_by(imported, &current)
+            (
+                runnable::introduced_by(imported, &current),
+                sign_in_apps::changed_by(imported, &current),
+            )
         })
         .unwrap_or_default();
     let manifest = &preview.manifest;
 
-    let mut message = crate::fl!(
+    let base = crate::fl!(
         "settings-transfer-import-confirm",
         files = manifest.files.join(", "),
         exported = display_safe(&manifest.exported_at, 64),
         version = display_safe(&manifest.app_version, 64)
     );
-    let section = runnable_section(&introduced);
-    if let Some(section) = &section {
-        message.push_str("\n\n");
-        message.push_str(section);
-    }
+    let (message, default_no) = import_confirmation(base, &introduced, &sign_in);
     let title = crate::fl!("settings-transfer-import-title");
-    let confirmed = if section.is_some() {
+    let confirmed = if default_no {
         DialogHelper::confirm_yes_no_default_no(window, &title, &message)
     } else {
         DialogHelper::confirm_yes_no(window, &title, &message)
@@ -204,6 +205,46 @@ fn runnable_section(values: &[RunnableValue]) -> Option<String> {
         out.push_str(&crate::fl!(
             "settings-transfer-import-runnable-more",
             count = (values.len() - MAX_RUNNABLE_LINES).to_string()
+        ));
+    }
+    Some(out)
+}
+
+/// Builds the import confirmation text from the manifest part and the sections for the values
+/// that need a second look, and says whether the default button must be "No" (any section
+/// present). Pure, so that it can be tested without a window.
+fn import_confirmation(
+    base: String,
+    runnable: &[RunnableValue],
+    sign_in: &[SignInAppValue],
+) -> (String, bool) {
+    let mut message = base;
+    let sections = [runnable_section(runnable), sign_in_section(sign_in)];
+    let mut default_no = false;
+    for section in sections.into_iter().flatten() {
+        message.push_str("\n\n");
+        message.push_str(&section);
+        default_no = true;
+    }
+    (message, default_no)
+}
+
+/// The most characters shown of an app identifier in one row.
+const MAX_SIGN_IN_VALUE_CHARS: usize = 100;
+
+/// The text appended to the import confirmation for the cloud sign-in app identifiers the archive
+/// changes (#3246). `None` when there are none.
+fn sign_in_section(values: &[SignInAppValue]) -> Option<String> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut out = crate::fl!("settings-transfer-import-sign-in-header");
+    for v in values {
+        out.push_str(&format!(
+            "\n\u{2022} {} {}: {}",
+            v.service,
+            v.field,
+            display_safe(&v.value, MAX_SIGN_IN_VALUE_CHARS)
         ));
     }
     Some(out)
@@ -398,6 +439,41 @@ mod tests {
         assert!(row.chars().count() < 120, "the pattern was not cut: {row}");
     }
 
+    #[test]
+    fn sign_in_section_lists_service_and_field() {
+        assert!(sign_in_section(&[]).is_none());
+        let values = [SignInAppValue {
+            service: "Dropbox",
+            field: "client_id",
+            value: format!("ab\u{202E}c\nd{}", "x".repeat(300)),
+        }];
+        let text = sign_in_section(&values).unwrap();
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("\u{2022} "))
+            .expect("a value row");
+        assert!(row.contains("Dropbox client_id: abc d"), "{row}");
+        assert!(!row.contains('\u{202E}'));
+        assert!(row.chars().count() < 160, "the value was not cut: {row}");
+        assert!(row.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn sign_in_change_alone_defaults_to_no() {
+        let sign_in = [SignInAppValue {
+            service: "Box",
+            field: "client_id",
+            value: "abc".to_string(),
+        }];
+        let (message, default_no) = import_confirmation("base".to_string(), &[], &sign_in);
+        assert!(default_no);
+        assert!(message.starts_with("base\n\n"));
+        assert!(message.contains("Box client_id: abc"));
+        let (message, default_no) = import_confirmation("base".to_string(), &[], &[]);
+        assert!(!default_no);
+        assert_eq!(message, "base");
+    }
+
     /// Per locale, (language name, the whole ftl). `include_str!` is resolved at compile time
     /// relative to this source file.
     fn catalogs() -> [(&'static str, &'static str); 2] {
@@ -440,6 +516,7 @@ mod tests {
             "settings-transfer-runnable-migemo-dictionary",
             "settings-transfer-runnable-network-location",
             "settings-transfer-import-runnable-more",
+            "settings-transfer-import-sign-in-header",
             "settings-transfer-error-title",
             "settings-transfer-error-nothing-to-export",
             "settings-transfer-error-destination-is-settings",
