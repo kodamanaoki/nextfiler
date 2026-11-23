@@ -517,6 +517,17 @@ impl FileSystem for TagAggregateFileSystem {
         fs.open_read(&target)
     }
 
+    /// Forwards to the item's own FS (#3213). A tag row points at the delegate's real entity, so the
+    /// origin is whatever that FS answers — the default (Internet) would put a false mark on a local
+    /// file copied out of a tag view. When the delegate cannot be resolved the origin cannot be told,
+    /// so it is treated as Internet.
+    fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        match self.delegate(path) {
+            Ok((fs, target)) => fs.fetched_copy_zone(&target),
+            Err(_) => Some(crate::domain::zone_identifier::ZoneId::Internet),
+        }
+    }
+
     /// Forwards to the delegate as it is (#1387; the same reason as `open_read_bounded`).
     fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let (fs, target) = self.delegate(path)?;
@@ -1055,6 +1066,23 @@ mod tests {
         // would give a 404.
         assert!(collect_directory(&fs, Path::new("gdrive://abc123")).is_ok());
         assert_eq!(cloud.listed(), vec!["abc123".to_string()]);
+    }
+
+    /// `fetched_copy_zone` is the item's own FS's answer (#3213). Fails when it falls back to the
+    /// trait default (Internet): the item FS answers `None` here.
+    #[test]
+    fn fetched_copy_zone_delegates_to_the_item_fs() {
+        use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+        let local = Arc::new(MockFileSystem::new(vec![]).with_fetched_copy_zone(None));
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("file://", local)),
+        );
+
+        assert_eq!(fs.fetched_copy_zone(Path::new(r"C:\work\a.txt")), None);
     }
 
     /// **The delegate's failure is passed on as it is to `try_exists`, and `exists` folds it into

@@ -4249,6 +4249,21 @@ fn copy_one_item(
             // can build the destination key from it. It is resolved **before the next write** (the
             // file system notes only the immediately preceding write per thread).
             let landed_at = landed_dest(ctx.w_dest_fs, &write_target);
+            // Mark the landed file with the source's zone (#3213). Without it, a program or macro
+            // document carried out of an archive / remote / cloud FS would open without SmartScreen
+            // or Office's block, as the Open fetch's copy (#2896) already does.
+            //
+            // **It must come before restoring the modification time**: writing a named stream
+            // updates the file's LastWriteTime (measured on NTFS, 2026-11-23), which would undo the
+            // restore below.
+            //
+            // Best effort: a failure (a FAT / non-ADS destination, a denied write) is only logged and
+            // must not fail the copy, as in Explorer.
+            if let Some(zone) = ctx.src_fs.fetched_copy_zone(&src_path)
+                && let Err(e) = ctx.w_dest_fs.write_zone_identifier(&write_target, zone)
+            {
+                log::warn!("copy: could not write the Mark of the Web on {write_target:?}: {e}");
+            }
             // Restore the source's modification time to the destination (#1827). The value is what
             // `get_item` returned before carrying, so no round trip is added on the source side.
             //

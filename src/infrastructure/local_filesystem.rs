@@ -885,6 +885,14 @@ impl WritableFileSystem for LocalFileSystem {
         crud::remove_zone_identifier(path)
     }
 
+    fn write_zone_identifier(
+        &self,
+        path: &Path,
+        zone: crate::domain::zone_identifier::ZoneId,
+    ) -> Result<(), AppError> {
+        crud::write_zone_identifier(path, zone)
+    }
+
     fn supports_link_creation(&self) -> bool {
         true
     }

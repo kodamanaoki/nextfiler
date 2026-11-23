@@ -3980,6 +3980,18 @@ pub trait WritableFileSystem: Send + Sync {
         Err(AppError::Unsupported)
     }
 
+    /// Writes the Mark of the Web of a file this FS just received from a transfer (#3213).
+    ///
+    /// The default does nothing (an FS with no such mark). **Do not list FS names here** (the same
+    /// convention as [`supports_zone_identifier_removal`](Self::supports_zone_identifier_removal)).
+    fn write_zone_identifier(
+        &self,
+        _path: &Path,
+        _zone: crate::domain::zone_identifier::ZoneId,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
     /// Whether links (symbolic links / hard links / junctions) can be created (#1342). The default is
     /// false. An FS that returns true implements [`create_link`](Self::create_link).
     fn supports_link_creation(&self) -> bool {
