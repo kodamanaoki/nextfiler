@@ -4087,9 +4087,11 @@ app the browser sign-in goes to gains access to the user's storage once they sig
 `client_secret` (the DPAPI copy wins, and it is a secret). The values are resolved with the same
 rules the sign-in uses and compared with the current ones; a value equal to the current one or to
 the embedded default (unset, for the bring-your-own services) is not listed. When this list is not
-empty the default button is **No**. Google Drive and Box sign out right after the import when
-they are listed (their `client_id` changed); the other services switch to the new app at the next
-start. The selection is `domain/config/sign_in_apps.rs`.
+empty the default button is **No**. Google Drive and Box sign out right after the import whenever
+their effective `client_id` changes (`apply_byo_credentials`) — that includes a change to unset,
+which is not listed because it cannot redirect the sign-in, so such an import can sign them out
+with "Yes" still the default; the other services switch to the new app at the next start. The
+selection is `domain/config/sign_in_apps.rs`.
 
 When the list is not empty the default button is **No**. The list shows at most 20 rows (the rest as
 one "…and N more" row); in each row the command or path comes first (up to 200 characters) and the

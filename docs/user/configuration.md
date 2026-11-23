@@ -2314,8 +2314,11 @@ included, and importing does not change it. Turn it on again in the Settings dia
   default button becomes "No". Import such an archive only if you trust where it came from.
 - If the archive changes **the app that cloud sign-in goes to** (`client_id` / `tenant_id`), the
   confirmation lists it too and the default button becomes "No". Signing in afterwards gives that app
-  access to your storage. A Google Drive or Box app in that list signs that service out as soon as
-  the import finishes; the other services switch at the next start.
+  access to your storage. A value that only goes back to the built-in default (or, for Google Drive,
+  Dropbox and Box, is left empty) is not listed, since it cannot send the sign-in to someone else's
+  app. Google Drive and Box sign out as soon as the import finishes whenever their `client_id`
+  changes — **including** when the archive leaves it empty and nothing is listed; sign in again after
+  registering the `client_id` once more. The other services switch at the next start.
 - Color schemes, fonts, language, bookmarks, tags, key bindings and the like **take effect
   immediately** without a restart.
 - For the window position and the tabs that were open, the current state of the screen takes priority
