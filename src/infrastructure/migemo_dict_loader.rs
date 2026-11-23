@@ -21,6 +21,9 @@ use std::path::Path;
 /// whole file into memory (and then decode it into a second copy).
 const MAX_DICTIONARY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The message key of the error for a dictionary over [`MAX_DICTIONARY_BYTES`].
+const TOO_LARGE_KEY: &str = "error-detail-migemo-too-large";
+
 /// Loads a dictionary file.
 ///
 /// If it could be read but not a single entry could be registered (it pointed at a file of another
@@ -45,7 +48,7 @@ fn load_capped(path: &Path, max_bytes: u64) -> Result<MigemoDictionary, AppError
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(AppError::ConfigError(ErrorDetail::key_with(
-            "error-detail-migemo-too-large",
+            TOO_LARGE_KEY,
             vec![
                 ("limit", (max_bytes / (1024 * 1024)).to_string()),
                 ("path", path.display().to_string()),
@@ -160,7 +163,7 @@ mod tests {
             matches!(
                 &err,
                 AppError::ConfigError(ErrorDetail::Localized { key, .. })
-                    if *key == "error-detail-migemo-too-large"
+                    if *key == TOO_LARGE_KEY
             ),
             "actual error: {err:?}"
         );

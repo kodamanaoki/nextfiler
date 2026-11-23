@@ -564,18 +564,34 @@ impl DialogHelper {
     /// "No" side (`MB_DEFBUTTON2` is not specified) — to match the behavior of the existing TOFU
     /// confirmation.
     pub fn confirm_yes_no(parent: HWND, title: &str, message: &str) -> bool {
-        Self::confirm_yes_no_with(parent, title, message, false)
+        use crate::utils::windows::to_pcwstr;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        };
+
+        let title_wide = to_pcwstr(title);
+        let msg_wide = to_pcwstr(message);
+
+        let result = unsafe {
+            MessageBoxW(
+                Some(parent),
+                PCWSTR(msg_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        result == IDYES
     }
 
     /// Same as [`confirm_yes_no`](Self::confirm_yes_no), but the default button is "No"
     /// (`MB_DEFBUTTON2`), so that a stray Enter does not approve. For confirmations that put
     /// something the user may not have intended at stake (e.g. importing settings that run
-    /// programs).
+    /// programs, #3217).
+    ///
+    /// `MessageBoxW` is written in this body rather than shared through a helper: the modal-borrow
+    /// scanner (`tests/modal_dialog_borrow_test.rs`) takes a function as an OS-modal origin only
+    /// when the call is in its own body.
     pub fn confirm_yes_no_default_no(parent: HWND, title: &str, message: &str) -> bool {
-        Self::confirm_yes_no_with(parent, title, message, true)
-    }
-
-    fn confirm_yes_no_with(parent: HWND, title: &str, message: &str, default_no: bool) -> bool {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{
             IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
@@ -583,17 +599,13 @@ impl DialogHelper {
 
         let title_wide = to_pcwstr(title);
         let msg_wide = to_pcwstr(message);
-        let mut style = MB_YESNO | MB_ICONWARNING;
-        if default_no {
-            style |= MB_DEFBUTTON2;
-        }
 
         let result = unsafe {
             MessageBoxW(
                 Some(parent),
                 PCWSTR(msg_wide.as_ptr()),
                 PCWSTR(title_wide.as_ptr()),
-                style,
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             )
         };
         result == IDYES
