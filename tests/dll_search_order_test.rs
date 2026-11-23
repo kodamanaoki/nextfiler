@@ -377,8 +377,7 @@ fn the_static_imports_of_the_app_do_not_forward_out_of_the_known_dlls() {
     );
 }
 
-/// Frees the loaded modules and deletes the planted files, even when the test panics (the deps
-/// directory is shared with the other test binaries).
+/// Frees the loaded modules and deletes the planted files, even when the probe panics.
 struct Cleanup {
     modules: Vec<HMODULE>,
     files: Vec<PathBuf>,
@@ -426,8 +425,47 @@ fn same_dir(path: &str, dir: &Path) -> bool {
     parent.as_deref() == Some(dir.to_string_lossy().to_lowercase().as_str())
 }
 
+/// Set on the child process that runs [`planted_dll_probe`].
+const PROBE_CHILD_ENV: &str = "NEXTFILER_DLL_PLANT_PROBE";
+
+/// The planting runs in a copy of this test exe inside a fresh temporary folder, as a child
+/// process: copying DLLs into the shared test output folder could overwrite a file of the same
+/// name there (and the cleanup would then delete it), and another test process using that folder
+/// would race with it. The restriction is process-wide, so the child also keeps it away from the
+/// other tests of this binary.
 #[test]
 fn restricting_the_search_skips_a_dll_planted_next_to_the_exe() {
+    const NAME: &str = "restricting_the_search_skips_a_dll_planted_next_to_the_exe";
+    if std::env::var_os(PROBE_CHILD_ENV).is_some() {
+        planted_dll_probe();
+        return;
+    }
+    let dir = tempfile::tempdir().expect("cannot create a temporary folder");
+    let exe = dir.path().join("dll_search_probe.exe");
+    fs::copy(std::env::current_exe().unwrap(), &exe)
+        .unwrap_or_else(|e| panic!("cannot copy the test exe to {}: {e}", exe.display()));
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(PROBE_CHILD_ENV, "1")
+        .output()
+        .expect("cannot run the copied test exe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the probe failed in {}:\n{stdout}\n{stderr}",
+        dir.path().display()
+    );
+    // If the filter matched nothing, the child would succeed without running the probe.
+    assert!(
+        stdout.contains("1 passed"),
+        "the probe did not run in the child:\n{stdout}\n{stderr}"
+    );
+}
+
+/// Plants copies of two System32 DLLs next to the running exe: a load by name takes the planted
+/// copy before `restrict_to_system32`, and the System32 one after it.
+fn planted_dll_probe() {
     // Not KnownDLLs (a KnownDLL is always taken from System32 and could not be planted).
     const CANDIDATES: &[&str] = &[
         "wtsapi32.dll",
