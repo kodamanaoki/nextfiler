@@ -3479,6 +3479,32 @@ impl CrossFsCtx<'_> {
                 landed_name: None,
             });
     }
+
+    /// Notes an item that was **not carried because of something about the item itself**, with the
+    /// reason, while the transfer goes on (#3211; a name that cannot be placed under the
+    /// destination). A failure that stops the transfer is listed by the caller of `copy_one_item`
+    /// instead.
+    fn note_failed(
+        &self,
+        src: &std::path::Path,
+        name: &str,
+        top_src: &std::path::Path,
+        rel_dir: &[String],
+        error: &AppError,
+    ) {
+        self.unfinished
+            .borrow_mut()
+            .push(crate::domain::file_system::UnfinishedItem {
+                src: src.to_path_buf(),
+                name: name.to_string(),
+                top_src: top_src.to_path_buf(),
+                rel_dir: rel_dir.to_vec(),
+                kind: crate::domain::file_system::UnfinishedKind::Failed {
+                    detail: crate::domain::file_system::FailureDetail::of(error),
+                },
+                landed_name: None,
+            });
+    }
 }
 
 /// Builds the comparison material passed to the conflict dialog (#801).
@@ -3710,6 +3736,29 @@ fn copy_one_item(
             (true, Some(name)) => name,
             _ => item.name.as_str(),
         };
+        // **The name is data from the source** (#3211): an archive entry or a remote name can be
+        // `..`, `x\..\..\y` or `C:x`, and joined as is it lands outside the destination (zip slip).
+        // Every name that becomes a segment under the destination is decided here — the conversion
+        // name and the "keep both" name below are built from `placed_name`, so they inherit the
+        // check. A rejected item is listed as failed with the reason and the transfer goes on with
+        // its siblings; under a folder it counts as "not fully transferred", so a Move keeps the
+        // source.
+        if let Err(e) = crate::domain::fs_boundary_path::check_transfer_child_name(
+            placed_name,
+            &current_dest_dir,
+            !ctx.w_dest_fs.requires_create_before_write(),
+        ) {
+            log::warn!(
+                "copy: not carrying {src_path:?}, because its name {placed_name:?} cannot be placed under {current_dest_dir:?}: {e}"
+            );
+            *processed_items += 1;
+            ctx.note_failed(&src_path, &item.name, top_src, &rel_dir, &e);
+            if is_root {
+                return Ok((ItemOutcomeKind::Failed { wrote: false }, Vec::new()));
+            }
+            skipped_descendant = true;
+            continue;
+        }
         let target_path = join_child(&current_dest_dir, placed_name);
 
         if item.is_dir() {
