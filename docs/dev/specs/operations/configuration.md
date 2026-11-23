@@ -4062,9 +4062,11 @@ changed):
 - commands and programs: `[[open_rules]]`, `[viewer]` / `[[viewer.rules]]`, `[editor]`, `[diff]`,
   `[[user_commands]]` (`program` and `args`, compared as separate fields; the program is quoted in
   the display when it contains whitespace, so the boundary stays visible) — only the rows the
-  launch paths would actually use. Since the first matching row wins, a rule row present on both
-  sides is listed too when **a row that preceded it moved behind it or was deleted**, and the
-  viewer's fallback command is listed when a viewer rule it sat behind is gone;
+  launch paths would actually use. Rules are compared **by row**: every command of a row that is
+  not present as it is (new, merged, split — merging two rows with the same pattern brings the
+  second row's command into the first row's selection menu) is listed, and, since the first
+  matching row wins, so is an unchanged row when **a row that preceded it moved behind it or was
+  deleted**; the viewer's fallback command is listed when a viewer rule it sat behind is gone;
 - `[migemo] dict_path` (read at every start);
 - locations off the local drives that the startup **actually opens under the archive's startup
   mode** (the fixed folder in folder mode; when restoring, per pane, the saved tabs if any and

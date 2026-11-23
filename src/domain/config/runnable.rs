@@ -193,10 +193,12 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
 /// warning, or the warning stops being read. A changed value shows up as its new form (the old
 /// form is no longer run, so it is not listed).
 ///
-/// A rule row that exists on both sides is still listed when it **can now match files it could
-/// not before**: the first matching row wins (`LaunchRules::resolve`), so a row starts receiving
-/// files when a row that used to precede it moved behind it or was deleted. Whether the patterns
-/// actually overlap is not worked out — such a row is listed either way. The viewer's fallback
+/// Rules are compared **by row**, not only by (pattern, command) pair: every command of a row not
+/// present as it is (new, merged, split) is listed, and so is a row that exists on both sides but
+/// **can now match files it could not before** — the first matching row wins
+/// (`LaunchRules::resolve`), so a row starts receiving files when a row that used to precede it
+/// moved behind it or was deleted. Whether the patterns actually overlap is not worked out — such
+/// a row is listed either way. The viewer's fallback
 /// command (used when no viewer rule matches) is listed the same way when a viewer rule it sat
 /// behind is gone.
 pub fn introduced_by(imported: &AppConfig, current: &AppConfig) -> Vec<RunnableValue> {
@@ -257,9 +259,10 @@ fn rule_rows(rules: &[&super::LaunchRuleConfig]) -> Vec<RuleRow> {
         .collect()
 }
 
-/// The rows of `imported` that also exist in `current` but are **no longer behind every row they
-/// followed there** — one of those rows moved behind them or was deleted, so files it used to take
-/// now reach them.
+/// The rows of `imported` whose effect may differ from `current`: rows **not present there as they
+/// are** (new, merged or split rows), and rows that are present but **no longer behind every row
+/// they followed there** — one of those rows moved behind them or was deleted, so files it used to
+/// take now reach them. Only a row that is unchanged and keeps its precedence is left out.
 ///
 /// Linear: walking `imported` in order while marking the `current` positions seen, a row keeps its
 /// old precedence only when every `current` position before its own has been seen already (tracked
@@ -274,7 +277,12 @@ fn rows_gaining_matches<'a>(imported: &'a [RuleRow], current: &[RuleRow]) -> Vec
     let mut gaining = Vec::new();
     for row in imported {
         let Some(at) = positions.get(row) else {
-            continue; // a new row; listed as a new value already
+            // A row not present as it is — new, or rows merged / split. Every command of it is
+            // listed even when each (pattern, command) pair existed before: merging two rows
+            // with the same pattern makes the later row's commands appear in the first row's
+            // selection menu, which no single pair shows.
+            gaining.push(row);
+            continue;
         };
         let first = at[0];
         if seen_prefix < first {
@@ -561,6 +569,33 @@ mod tests {
         assert_eq!(
             RunnableValue::user_command(r"C:\a b.exe", "-n", "Run").command_line(),
             r#""C:\a b.exe" -n"#
+        );
+    }
+
+    /// Rows are compared as rows: merging two rows with the same pattern makes a command that was
+    /// hidden behind the first row appear in its selection menu, although every (pattern,
+    /// command) pair existed before. The merged row is listed with all its commands.
+    #[test]
+    fn merged_rows_list_every_command_of_the_merged_row() {
+        // Two rows with the same pattern: only the first one's command ever ran for `*.txt`.
+        let current = AppConfig {
+            open_rules: Some(vec![
+                rule("*.txt", "notepad.exe", &[]),
+                rule("*.txt", "hidden.exe", &[]),
+            ]),
+            ..Default::default()
+        };
+        // Merged into one row, `hidden.exe` now appears in the selection menu.
+        let imported = AppConfig {
+            open_rules: Some(vec![rule("*.txt", "notepad.exe", &["hidden.exe"])]),
+            ..Default::default()
+        };
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![
+                RunnableValue::with_context(RunnableKind::OpenRule, "notepad.exe", "*.txt"),
+                RunnableValue::with_context(RunnableKind::OpenRule, "hidden.exe", "*.txt"),
+            ]
         );
     }
 
