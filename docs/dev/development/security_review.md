@@ -298,8 +298,11 @@ LOAD_LIBRARY_SEARCH_SYSTEM32)` as the first statement of `main` (`infrastructure
 so loads by bare name — and the delay loads with their trees — skip the executable's folder, the
 current directory and `PATH`; no `LoadLibraryW` / `LoadLibraryA` by bare name in our code (all
 pinned by `tests/dll_search_order_test.rs`: the load config value, an allowlist of the static
-imports, their export forwarders, the call's effect and its position in `main`); measured with
-copies of System32 DLLs planted next to the exe: none loaded; the distribution documentation tells
+imports, their export forwarders, the call's effect and its position in `main`); measured on
+2026-11-23 by planting next to the exe a copy of every System32 DLL that is not a KnownDLL and
+that the app loads at startup or after a context menu, thumbnails and the settings dialog (115
+DLLs, the list grown until a further run added none): the build before #3216 took 23 of them from
+the executable's folder, the fixed build none; the distribution documentation tells
 users to extract the zip into a folder of its own; static CRT (no `VCRUNTIME140.dll`); Common
 Controls v6 through the manifest; `dark_mode.rs` and `synced_folders_filesystem.rs` load
 `uxtheme.dll` / `winsqlite3.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32`; `unrar_sys` loads system
