@@ -79,7 +79,14 @@ Since #3239 the packaging script remaps them: `cargo build --config` adds
 `--remap-path-prefix=<sysroot>\lib\rustlib\src\rust=/rustc/<commit-hash>` (the spelling the
 precompiled std already uses) to a `target.'cfg(windows)'` rustflags table. Cargo joins the
 rustflags of every matching `target` table, so `+crt-static`, CFG and CET from
-`.cargo/config.toml` stay; putting the flags in `RUSTFLAGS` would have replaced them. Measured on
+`.cargo/config.toml` stay; putting the flags in `RUSTFLAGS` would have replaced them. The table is
+written to a temporary `.toml` file whose path goes to `--config`, so no quoting has to survive
+PowerShell's native argument passing. The sysroot is read from `RUSTC` / `CARGO_BUILD_RUSTC` when
+set, else from the `rustc` on PATH. The script stops before building when `RUSTFLAGS` or
+`CARGO_ENCODED_RUSTFLAGS` is set (Cargo would ignore the remap, and an inherited `+crt-static`
+would still pass the CRT check), and after building when the exe still contains the CARGO_HOME
+path, the sysroot or any `lib\rustlib\src\rust` path (a `build.rustc` in a Cargo config file,
+which stable Cargo cannot report, picks another toolchain). Measured on
 2026-11-23 with the exe the script produced: 0 occurrences of the CARGO_HOME path, the sysroot
 and `%USERPROFILE%` (ASCII and UTF-16); the two remaining hits of the user name are the public
 repository URL. The control, a plain `cargo build --release` of `main` (2026-11-09) scanned the

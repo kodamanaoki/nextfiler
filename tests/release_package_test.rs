@@ -497,9 +497,10 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
 ///
 /// Without the remap, panic locations carry `<CARGO_HOME>\registry\src\...` and
 /// `<sysroot>\lib\rustlib\src\rust\...`, which publish the releaser's user name (492 places in
-/// v0.1.1). Nothing in the packaging checks reads the path strings yet (#3242), so dropping the
-/// `--config` from the build, or moving the flags into `RUSTFLAGS` (which replaces the rustflags of
-/// .cargo/config.toml, CFG and CET included), would ship them again without anything turning red.
+/// v0.1.1). The script checks the executable only for the paths this remap removes (the wider gate
+/// is #3242), and this test is the only thing that runs on every PR: dropping the `--config` from
+/// the build, or moving the flags into `RUSTFLAGS` (which replaces the rustflags of
+/// .cargo/config.toml, CFG and CET included), would otherwise surface only at release time.
 #[test]
 fn the_packaging_script_remaps_the_build_machine_paths() {
     let root = common::repo_root();
@@ -520,7 +521,7 @@ fn the_packaging_script_remaps_the_build_machine_paths() {
         "the release build of package_release.ps1 no longer passes the path remap through --config"
     );
     assert!(
-        has(&["$remapConfig =", "target.'cfg(windows)'.rustflags=["]),
+        has(&["$remapToml =", "[target.'cfg(windows)']", "rustflags = ["]),
         "the remap no longer goes into a target rustflags table, which Cargo joins with \
          .cargo/config.toml"
     );
@@ -539,6 +540,19 @@ fn the_packaging_script_remaps_the_build_machine_paths() {
     assert!(
         !has(&["$env:RUSTFLAGS"]) && !has(&["$env:CARGO_ENCODED_RUSTFLAGS"]),
         "package_release.ps1 sets RUSTFLAGS, which replaces the rustflags of .cargo/config.toml"
+    );
+    // An inherited RUSTFLAGS makes Cargo ignore the remap, and one that carries `+crt-static`
+    // passes the CRT check (PR#3253 review), so the script has to refuse it before building.
+    assert!(
+        has(&["foreach ($name in @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'))"])
+            && has(&["Test-Path -LiteralPath \"Env:$name\""]),
+        "package_release.ps1 no longer stops when RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS is set"
+    );
+    // A compiler other than the one whose sysroot was remapped (`build.rustc`) leaves rust-src
+    // paths behind, so the script checks the executable afterwards.
+    assert!(
+        has(&["foreach ($leak in @($cargoHome, $sysroot, 'lib\\rustlib\\src\\rust'))"]),
+        "package_release.ps1 no longer checks the executable for unremapped build-machine paths"
     );
 }
 

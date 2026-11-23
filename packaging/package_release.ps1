@@ -86,22 +86,47 @@ Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passe
 #
 # The flags go through `--config` into a `target.'cfg(windows)'` table, not through RUSTFLAGS:
 # Cargo joins the rustflags of every matching `target` table, so `+crt-static` and the mitigations
-# of .cargo/config.toml are kept, whereas the environment variable would replace them all. The
-# value is written as a TOML basic string through ConvertTo-Json (whose escapes are valid TOML),
-# so a path with a quote or a backslash cannot break the key.
+# of .cargo/config.toml are kept, whereas the environment variable would replace them all. For the
+# same reason a RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS already in the environment stops the release:
+# Cargo would ignore every table, this remap included, and an inherited `+crt-static` would still
+# satisfy the CRT check below (PR#3253 review).
+foreach ($name in @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')) {
+    if (Test-Path -LiteralPath "Env:$name") {
+        throw "the environment variable $name is set, which makes Cargo ignore the rustflags of .cargo/config.toml and the path remap; remove it (Remove-Item Env:$name) and run again"
+    }
+}
+# The sysroot comes from the compiler Cargo builds with: RUSTC or CARGO_BUILD_RUSTC when set
+# (PR#3253 review). A `build.rustc` in a Cargo config file cannot be read on stable; a toolchain
+# that differs from this one leaves its rust-src paths unremapped, and the check of the executable
+# below stops the release in that case.
+$rustc = if ($env:RUSTC) { $env:RUSTC } elseif ($env:CARGO_BUILD_RUSTC) { $env:CARGO_BUILD_RUSTC } else { 'rustc' }
+# A trailing separator would leave the next component glued to `/cargo`, and a relative
+# CARGO_HOME is relative to the current location, as Cargo resolves it.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$cargoHome = [IO.Path]::GetFullPath($cargoHome)
-$sysroot = (& rustc --print sysroot).Trim()
-if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'cannot read the sysroot from rustc --print sysroot' }
-$commitLine = & rustc -vV | Where-Object { $_ -match '^commit-hash:\s*(\S+)' } | Select-Object -First 1
-if (-not $commitLine) { throw 'cannot read the commit hash from rustc -vV' }
+$cargoHome = [IO.Path]::GetFullPath($cargoHome, (Get-Location).ProviderPath).TrimEnd('\', '/')
+$sysroot = (& $rustc --print sysroot | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw "cannot read the sysroot from $rustc --print sysroot" }
+$sysroot = $sysroot.TrimEnd('\', '/')
+$commitLine = & $rustc -vV | Where-Object { $_ -match '^commit-hash:\s*(\S+)' } | Select-Object -First 1
+if (-not $commitLine) { throw "cannot read the commit hash from $rustc -vV" }
 $commitHash = ($commitLine -replace '^commit-hash:\s*', '').Trim()
 $remaps = @(
     "--remap-path-prefix=$cargoHome=/cargo",
     "--remap-path-prefix=$(Join-Path $sysroot 'lib\rustlib\src\rust')=/rustc/$commitHash"
 )
-$remapConfig = "target.'cfg(windows)'.rustflags=[" + (($remaps | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ', ') + ']'
-$buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
+# The table is written to a temporary .toml file and `--config` gets its path, so no quote has to
+# survive native argument passing (it does not under PowerShell's Legacy mode, PR#3253 review).
+# The values are TOML basic strings made by ConvertTo-Json (whose escapes are valid TOML), so a
+# path with a quote or a backslash cannot break the file.
+$remapConfig = Join-Path ([IO.Path]::GetTempPath()) "nextfiler-remap-$([guid]::NewGuid().ToString('N')).toml"
+$remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ', ') + "]`n"
+[IO.File]::WriteAllText($remapConfig, $remapToml, [Text.UTF8Encoding]::new($false))
+try {
+    $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
+}
+finally {
+    Remove-Item -LiteralPath $remapConfig -Force -ErrorAction SilentlyContinue
+}
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release --locked failed (exit code $LASTEXITCODE); nothing is packed from an older build"
 }
@@ -199,6 +224,31 @@ if ($dynamicCrt.Count -gt 0) {
     throw "the C runtime is linked dynamically: $($dynamicCrt -join ', ') (either +crt-static in .cargo/config.toml was dropped, or the environment variable RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS overrides it)"
 }
 Write-Host "confirmed that the C runtime is statically linked (no CRT DLL among the $($imports.Count) imports)"
+
+# --- The remap must have taken effect (#3239) ---------------------------------------
+#
+# Only what this build's remap was meant to remove: the CARGO_HOME path, this sysroot, and any
+# rust-src path at all (`lib\rustlib\src\rust` stays in the image only when the compiler Cargo used
+# is not the one whose sysroot was remapped above, e.g. a `build.rustc` in a Cargo config file).
+# ASCII and UTF-16, ignoring case. The wider gate on path strings is #3242.
+$exeText = @(
+    [Text.Encoding]::Latin1.GetString($exeBytes),
+    [Text.Encoding]::Unicode.GetString($exeBytes),
+    [Text.Encoding]::Unicode.GetString($exeBytes, 1, $exeBytes.Length - 1)
+)
+foreach ($leak in @($cargoHome, $sysroot, 'lib\rustlib\src\rust')) {
+    # rustc joins the sysroot with `lib/rustlib/src/rust` (measured:
+    # `...\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\...`), so both separators.
+    foreach ($text in $exeText) {
+        if ($text.IndexOf(($leak -replace '\\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "the executable still contains a build-machine path ($leak): the path remap did not take effect — check RUSTC / build.rustc against the rustc on PATH"
+        }
+        if ($text.IndexOf($leak, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "the executable still contains a build-machine path ($leak): the path remap did not take effect — check RUSTC / build.rustc against the rustc on PATH"
+        }
+    }
+}
+Write-Host 'confirmed that the executable holds no CARGO_HOME, sysroot or rust-src path'
 
 $stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
