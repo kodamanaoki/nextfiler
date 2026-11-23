@@ -1895,16 +1895,15 @@ mod tests {
     fn spill_to_temp_keeps_a_drive_relative_name_inside_the_temp_dir() {
         // A name unique to this test, removed again so that a regression leaves nothing behind.
         let escape_target = std::path::absolute("C:nf3212-spill.zip").unwrap();
-        let spilled = spill_to_temp(
-            &b"x"[..],
-            std::ffi::OsStr::new("C:nf3212-spill.zip"),
-            10,
-        );
+        let spilled = spill_to_temp(&b"x"[..], std::ffi::OsStr::new("C:nf3212-spill.zip"), 10);
         let escaped = escape_target.exists();
         let _ = std::fs::remove_file(&escape_target);
         let (dir, path, _) = spilled.expect("it should be writable");
 
-        assert!(!escaped, "the spilled file was written to {escape_target:?}");
+        assert!(
+            !escaped,
+            "the spilled file was written to {escape_target:?}"
+        );
         assert_eq!(
             path.parent(),
             Some(dir.path()),
