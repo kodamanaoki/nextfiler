@@ -129,7 +129,9 @@ fn app_exe_requests_as_invoker() {
             || trust.contains("urn:schemas-microsoft-com:asm.v2"),
         "trustInfo is not in the asm.v2/asm.v3 namespace, so the loader ignores it: {trust}"
     );
-    let privileges = &trust[trust.find("<requestedPrivileges").expect("no requestedPrivileges")..];
+    let privileges = &trust[trust
+        .find("<requestedPrivileges")
+        .expect("no requestedPrivileges")..];
     assert!(
         trust.contains("<security") && privileges.contains("<requestedExecutionLevel"),
         "requestedExecutionLevel must sit in security/requestedPrivileges: {trust}"
