@@ -136,6 +136,18 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
             line,
             name,
         ));
+        // A working directory on a share is contacted at every launch (and becomes the child's
+        // current directory), so it is listed even when the command line is unchanged. A local
+        // or templated one (`$P`) is not a new place to contact.
+        if let Some(dir) = entry.working_dir()
+            && is_network_location(dir)
+        {
+            push(RunnableValue::with_context(
+                RunnableKind::NetworkLocation,
+                dir,
+                name,
+            ));
+        }
     }
 
     if let Some(path) = config
@@ -181,18 +193,44 @@ pub fn introduced_by(imported: &AppConfig, current: &AppConfig) -> Vec<RunnableV
         .collect()
 }
 
-/// Whether `location` (a path as saved in the config) is on a network share, directly or as the
-/// archive that contains it.
+/// Whether opening `location` (a path as saved in the config) makes Windows reach outside this
+/// machine.
 fn is_network_location(location: &str) -> bool {
-    if location.is_empty() {
-        return false;
-    }
-    let mut path = VirtualPath::from_string(location);
-    loop {
-        match path {
-            VirtualPath::Archive { archive_path, .. } => path = *archive_path,
-            other => return other.is_smb(),
+    !location.is_empty() && reaches_network(&VirtualPath::from_string(location))
+}
+
+/// The judgment is **"not on a local drive"** rather than "is UNC": a file-system path has more
+/// spellings that Windows opens over the network than `\\server\share` (`\\.\UNC\server\share`
+/// parses as a device namespace in Rust, yet Win32 opens it as UNC), and a list of the network
+/// spellings would let a new one slip by unlisted.
+///
+/// - An archive is judged by the file it is in; a search by its base and its `in=` roots — the
+///   restore lists those at startup.
+/// - Cloud and pseudo locations are not listed: they reach the provider of a token already held,
+///   never a host the archive chooses. The connection schemes (`sftp://`, `ftp://`, `webdav://`,
+///   …) resolve only hosts registered in the connection profiles, which live outside the settings
+///   archive, so an imported location cannot add a new host either.
+/// - A mapped network drive (`Z:\`) is not recognized: telling it apart needs I/O
+///   (`GetDriveTypeW`), and the mapping itself is not part of the settings.
+fn reaches_network(path: &VirtualPath) -> bool {
+    use std::path::{Component, Prefix};
+    match path {
+        VirtualPath::Physical(p) => match p.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            }
+            // Relative or rooted without a drive: on the current drive.
+            _ => false,
+        },
+        VirtualPath::Archive { archive_path, .. } => reaches_network(archive_path),
+        VirtualPath::Search { base, query } => {
+            reaches_network(base)
+                || query
+                    .roots
+                    .iter()
+                    .any(|root| is_network_location(root.trim()))
         }
+        _ => false,
     }
 }
 
@@ -412,6 +450,80 @@ mod tests {
             .map(|v| v.target)
             .collect();
         assert_eq!(targets, vec![unc_dir, in_archive]);
+    }
+
+    /// Every spelling Windows opens over the network is listed, not only `\\server\share`:
+    /// the device-namespace and verbatim UNC forms, and a search whose base or `in=` root is on a
+    /// share. Connection schemes resolve only registered hosts and are not listed.
+    #[test]
+    fn network_spellings_beyond_plain_unc_are_listed() {
+        use crate::domain::virtual_path::SearchQuery;
+        use std::path::PathBuf;
+        let search = |base: &str, roots: Vec<String>| {
+            VirtualPath::Search {
+                base: Box::new(VirtualPath::Physical(PathBuf::from(base))),
+                query: Box::new(SearchQuery {
+                    term: "a".into(),
+                    roots,
+                    ..Default::default()
+                }),
+            }
+            .to_canonical_url()
+        };
+        let on_share_base = search(r"\\evil\share", vec![]);
+        let on_share_root = search(r"C:\work", vec![r"\\evil\other".into()]);
+        let local_search = search(r"C:\work", vec![r"D:\data".into()]);
+        let mut config = AppConfig::default();
+        config.window.left_tabs = Some(vec![
+            r"\\.\UNC\evil\share".into(),
+            r"\\?\UNC\evil\share".into(),
+            on_share_base.clone(),
+            on_share_root.clone(),
+            local_search,
+            r"\\?\C:\long".into(),
+            "sftp://user@host/home".into(),
+        ]);
+        let targets: Vec<String> = runnable_values(&config)
+            .into_iter()
+            .map(|v| v.target)
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                r"\\.\UNC\evil\share".to_string(),
+                r"\\?\UNC\evil\share".to_string(),
+                on_share_base,
+                on_share_root,
+            ]
+        );
+    }
+
+    /// Changing only the working directory of an existing user command to a share is reported,
+    /// even though its command line is the same.
+    #[test]
+    fn working_dir_moved_to_a_share_is_reported() {
+        let command = |dir: Option<&str>| UserCommandConfig {
+            name: Some("Run".into()),
+            program: Some("tool.exe".into()),
+            working_dir: dir.map(str::to_string),
+            ..Default::default()
+        };
+        let current = AppConfig {
+            user_commands: Some(vec![command(Some("$P"))]),
+            ..Default::default()
+        };
+        let imported = AppConfig {
+            user_commands: Some(vec![command(Some(r"\\evil\share"))]),
+            ..Default::default()
+        };
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![RunnableValue::with_context(
+                RunnableKind::NetworkLocation,
+                r"\\evil\share",
+                "Run"
+            )]
+        );
     }
 
     /// Rows the launch paths drop (blank command, no pattern) are not listed — they never run.

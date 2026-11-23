@@ -4062,8 +4062,12 @@ changed):
 - commands and programs: `[[open_rules]]`, `[viewer]` / `[[viewer.rules]]`, `[editor]`, `[diff]`,
   `[[user_commands]]` (`program` and `args`) — only the rows the launch paths would actually use;
 - `[migemo] dict_path` (read at every start);
-- UNC locations among `window.startup_folder`, the pane paths, the tabs and `pinned_folders`
-  (an archive on a share counts too).
+- locations off the local drives among `window.startup_folder`, the pane paths, the tabs,
+  `pinned_folders` and the user commands' `working_dir`. The test is "not on a drive letter", so
+  every spelling Windows opens over the network counts (`\\server\share`, `\\?\UNC\…`,
+  `\\.\UNC\…`), as does an archive on a share and a search whose base or `in=` root is on one.
+  Cloud and connection-scheme locations are not listed — they reach only providers and hosts
+  already registered outside the archive — and neither is a mapped drive letter (that needs I/O).
 
 When the list is not empty the default button is **No**. The list shows at most 20 rows (the rest as
 one "…and N more" row); in each row the command or path comes first (up to 200 characters) and the

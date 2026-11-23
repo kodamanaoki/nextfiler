@@ -397,9 +397,11 @@ Filed: **#3217** — settings import replaces `config.toml` wholesale and the co
 only file names and two free-text fields from the archive, not the commands, programs and
 automatically contacted paths (open rules, user commands, viewer / editor / diff, the Migemo
 dictionary, UNC tabs) it will install. The Migemo dictionary is read with no size limit.
-**Fixed by #3217**: the confirmation lists the new or changed values of those kinds (default
-button "No"), the manifest's free text is sanitized and cut, the confirmed contents are written
-without reading the archive again, and the dictionary read is capped at 64 MiB.
+**Fixed by #3217** (the measures are listed under "Hardening in place" below). Left out by
+decision: a mapped network drive letter (`Z:\`) is not recognized as a network location (it needs
+I/O, and the mapping is not part of the settings); connection-scheme locations (`sftp://` …) are
+not listed because they resolve only hosts registered outside the archive; the cloud client
+identifiers in `config.toml` are not listed.
 
 Accepted: the configuration files live next to the executable; whoever can write them can replace
 the executable too, so they are not a separate trust boundary. Running the portable folder from a
@@ -416,8 +418,14 @@ crash loop at startup; the other
 stores fall back or skip broken lines; numeric settings are clamped; window placement is clamped to
 the work area; the settings archive accepts only exact entry names, judges sizes by bytes actually
 read, matches the manifest against the entries, refuses a newer `format_version`, validates with
-the real repository before replacing, backs up to `.preimport` and writes atomically; i18n
-catalogues are embedded at build time.
+the real repository before replacing, backs up to `.preimport` and writes atomically; the import
+confirmation lists the commands, programs, the Migemo dictionary and the locations off the local
+drives (any non-drive path spelling, archives and searches on them, user-command working
+directories) that the archive adds or changes, with the default button "No"
+(`domain/config/runnable.rs`, #3217); the manifest's free text is shown with control and
+bidirectional characters removed and cut to 64 characters; the confirmed contents are written
+without reading the archive again; the Migemo dictionary read is capped at 64 MiB by bytes actually
+read; i18n catalogues are embedded at build time.
 
 ## 12. Re-running the review
 
