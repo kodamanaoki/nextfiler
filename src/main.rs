@@ -77,8 +77,17 @@ fn report_logging_disabled(reason: &str) {
 /// write, short enough that an instance suspended holding the storage does not hold the exit.
 const SIGN_OUT_CLEAR_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First, before the runtime spawns its threads and before anything can load a DLL by name
+    // (#3216). The result is logged in `run`, once the logger exists.
+    let dll_search = infrastructure::dll_search::restrict_to_system32();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(dll_search))
+}
+
+async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::error::Error>> {
     // A log that cannot be opened (a read-only folder) must not stop the app: before #1398 this
     // returned the error and the process exited before showing a window.
     if let Err(e) = logging::init() {
@@ -86,6 +95,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // After `init`, so that a panic is written to the log file (#2998).
     logging::install_panic_hook();
+    if let Err(e) = dll_search {
+        log::warn!("could not restrict the DLL search to System32: {e}");
+    }
 
     // Initialize the settings and i18n first. To show an i18n-ized error dialog when forwarding
     // fails in a single instance, this is done before the single-instance decision (#487 P2).

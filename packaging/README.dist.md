@@ -4,7 +4,8 @@ A Windows file manager built around keyboard operation.
 
 ## Quick start
 
-1. Extract the contents of this zip as they are into a writable folder.
+1. Extract the contents of this zip as they are into a writable folder of its own (not straight
+   into `Downloads`; see `docs\installation.md`).
 2. Double-click `nextfiler.exe`. No installation is needed.
 
 Settings are saved in `config.toml` in the same folder as `nextfiler.exe` (the app creates it on the

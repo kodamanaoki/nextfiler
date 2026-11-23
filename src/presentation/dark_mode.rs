@@ -18,7 +18,9 @@
 
 use std::sync::OnceLock;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::{PCSTR, w};
 
 // Ordinal constants of uxtheme.dll
@@ -44,10 +46,12 @@ static UXTHEME_HANDLE: OnceLock<usize> = OnceLock::new();
 fn uxtheme_module() -> Option<windows::Win32::Foundation::HMODULE> {
     let &h = UXTHEME_HANDLE.get_or_init(|| {
         // SAFETY: `w!("uxtheme.dll")` is a static null-terminated UTF-16 string constant.
-        //         LoadLibraryW uses this pointer immediately, so there is no lifetime problem.
+        //         LoadLibraryExW uses this pointer immediately, so there is no lifetime problem.
+        //         Only System32 is searched (#3216), so a uxtheme.dll planted next to the exe is
+        //         not picked up.
         //         The returned handle is cast to usize and cached in the OnceLock.
         unsafe {
-            match LoadLibraryW(w!("uxtheme.dll")) {
+            match LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
                 Ok(h) => h.0 as usize,
                 Err(e) => {
                     log::warn!("[dark_mode] Failed to load uxtheme.dll: {e}");

@@ -30,12 +30,18 @@ is also available on the same page.
 
 ## Choosing where to put it
 
-Extract the contents of the zip as they are into any folder. However, **choose a folder you can write
-to.**
+Extract the contents of the zip as they are into a folder of its own (see below). **Choose a folder
+you can write to.**
 
 NextFiler saves its settings in `config.toml` in the **same folder** as the executable. If you put it
 in a place where writing is restricted, such as under `C:\Program Files`, the window position and
 display settings are not saved.
+
+**Give NextFiler a folder of its own**, and do not run it straight from `Downloads` or from another
+folder that collects files from many places. NextFiler loads system libraries only from the Windows
+system folder, but it reads its settings files from the folder of the executable as they are, so
+anything that can write to that folder can change what NextFiler does. For the same reason, do not
+put it in a folder that other user accounts on the PC can write to.
 
 Example location:
 
