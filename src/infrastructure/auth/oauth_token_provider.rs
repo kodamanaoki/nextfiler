@@ -17,6 +17,8 @@ const BOX_CALLBACK_PORT: u16 = 48485;
 /// preconnect, or another account connecting to the port, #3218) would otherwise hold the
 /// authorization response behind it until the overall deadline.
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most bytes of one callback request that are read (the request line and headers).
+const CALLBACK_REQUEST_LIMIT: usize = 4096;
 /// The overall deadline of one sign-in, from opening the browser to the authorization response.
 const CALLBACK_DEADLINE: Duration = Duration::from_secs(120);
 /// How many ephemeral ports are tried when the IPv6 loopback side of one is already taken.
@@ -281,6 +283,47 @@ impl OAuthTokenProvider {
         url.path() == "/" && url.query_pairs().any(|(k, _)| k == "code" || k == "error")
     }
 
+    /// Reads one callback request, **up to the end of its headers**, within `read_timeout` for the
+    /// whole request and at most [`CALLBACK_REQUEST_LIMIT`] bytes. Returns `None` when no complete
+    /// request line arrived (a silent, timed-out, broken or closed connection).
+    ///
+    /// One `read` is not enough: TCP may deliver the request line in pieces, and classifying the
+    /// first piece would answer a real callback with 404 — or exchange a truncated code (#3218
+    /// review). Reading on to the blank line, not just the request line, matters too: closing a
+    /// socket with unread data makes Windows reset the connection instead of closing it, and the
+    /// browser would show a connection error rather than the page. Once the request line is
+    /// complete, a deadline or the size limit ends the read with what has arrived.
+    async fn read_request(
+        stream: &mut tokio::net::TcpStream,
+        read_timeout: Duration,
+    ) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+
+        let deadline = tokio::time::Instant::now() + read_timeout;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while request.len() < CALLBACK_REQUEST_LIMIT && !request.ends_with(b"\r\n\r\n") {
+            let room = (CALLBACK_REQUEST_LIMIT - request.len()).min(chunk.len());
+            match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..room])).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    request.extend_from_slice(&chunk[..n]);
+                    // A request whose headers end inside this chunk: everything after the blank
+                    // line would be a body, which a callback GET does not have.
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        request.truncate(end + 4);
+                    }
+                }
+                Ok(Err(_)) => return None,
+            }
+        }
+        // Without the end of the request line the target may be cut short.
+        if !request.contains(&b'\n') {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&request).into_owned())
+    }
+
     /// Handles one connection of the authorization code flow. Returns `Some` only for the
     /// authorization response, and **only after returning its page to the browser**.
     ///
@@ -293,14 +336,10 @@ impl OAuthTokenProvider {
         stream: &mut tokio::net::TcpStream,
         read_timeout: Duration,
     ) -> Option<Result<String, AppError>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
-        let mut buf = vec![0u8; 4096];
-        let request = match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
-            Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
-            // No request arrived, so there is nobody to answer.
-            Ok(Err(_)) | Err(_) => return None,
-        };
+        // No request arrived, so there is nobody to answer.
+        let request = Self::read_request(stream, read_timeout).await?;
         let (response, result) = if Self::is_authorization_response(&request) {
             let outcome = Self::interpret_callback(&request);
             (
@@ -392,18 +431,12 @@ impl OAuthTokenProvider {
         expected_state: &str,
         read_timeout: Duration,
     ) -> Option<Result<String, AppError>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
-        let mut buf = vec![0u8; 4096];
-        // Put a read deadline on each connection ([`CALLBACK_READ_TIMEOUT`]). A deadline expiry or
-        // a broken connection carries no request, so it moves on to the next connection: a
-        // connection reset by someone else must not end the sign-in either (#3218).
-        let request = match tokio::time::timeout(read_timeout, stream.read(&mut buf)).await {
-            Ok(Ok(n)) => {
-                Self::classify_implicit_request(&String::from_utf8_lossy(&buf[..n]), expected_state)
-            }
-            Ok(Err(_)) | Err(_) => return None,
-        };
+        // A deadline expiry or a broken connection carries no request, so it moves on to the next
+        // connection: a connection reset by someone else must not end the sign-in either (#3218).
+        let request = Self::read_request(stream, read_timeout).await?;
+        let request = Self::classify_implicit_request(&request, expected_state);
         let (response, result) = match request {
             ImplicitRequest::Relay => (oauth_callback_page::relay_response(), None),
             ImplicitRequest::Ignore => (oauth_callback_page::not_found_response(), None),
@@ -2415,6 +2448,88 @@ mod tests {
             "{:?}",
             pages[2]
         );
+    }
+
+    /// A callback whose request line arrives in pieces is read whole before it is classified.
+    ///
+    /// Classifying the first `read` (the shape before the #3218 review) answers `GET /?co` with
+    /// 404 and closes, so the code behind it never arrives and this turns red at the deadline.
+    #[tokio::test]
+    async fn a_request_split_across_segments_is_read_whole() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = CallbackListener::bind(0)
+            .await
+            .expect("should be able to bind to loopback");
+        let addr = loopback_v4(listener.port());
+
+        let browser = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("should be able to connect");
+            client.set_nodelay(true).expect("should set TCP_NODELAY");
+            for piece in [
+                "GET /?co",
+                "de=AUTH_CODE HTTP/1.1\r\nHost: local",
+                "host\r\n\r\n",
+            ] {
+                client
+                    .write_all(piece.as_bytes())
+                    .await
+                    .expect("should be able to send a piece");
+                client.flush().await.expect("should flush");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let mut received = String::new();
+            client
+                .read_to_string(&mut received)
+                .await
+                .expect("should be able to read the response");
+            received
+        });
+
+        let code = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::await_authorization_code(&listener, ASYNC_RESULT_TIMEOUT),
+        )
+        .await
+        .expect("the split callback was not received");
+        assert_eq!(code.expect("should succeed"), "AUTH_CODE");
+        let page = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+            .await
+            .expect("the browser role should finish reading")
+            .expect("the browser role panicked");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page:?}");
+    }
+
+    /// A request line that never ends within the deadline is not classified: its target may be cut
+    /// short, and a truncated code must not reach the token exchange.
+    #[tokio::test]
+    async fn an_unfinished_request_line_is_not_classified() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind(loopback_v4(0))
+            .await
+            .expect("should be able to bind to loopback");
+        let addr = listener.local_addr().expect("should get the address");
+        let mut client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("should be able to connect");
+        client
+            .write_all(b"GET /?code=AUTH_CO")
+            .await
+            .expect("should be able to send the request");
+
+        let (mut stream, _) = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, listener.accept())
+            .await
+            .expect("the connection should arrive")
+            .expect("accept should succeed");
+        let request =
+            OAuthTokenProvider::read_request(&mut stream, Duration::from_millis(200)).await;
+        assert_eq!(request, None);
+        drop(client);
     }
 
     /// A connection reset or aborted before `accept` took it is skipped; a failure of the listener

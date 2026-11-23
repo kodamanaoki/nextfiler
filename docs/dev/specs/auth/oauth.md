@@ -188,6 +188,7 @@ addresses (`127.0.0.1:48486` and `[::1]:48486`).
 3. The authorization response is determined at `/cb` (or at `/` with a query). Connections that are not the authorization response, such as `/favicon.ico`, are ignored and the listener keeps accepting
    (the authorization code flow does the same: it only takes `/` carrying `code` or `error` as the authorization response, answers anything else with 404, and keeps accepting, so `accept` is repeated in both flows until the authorization response arrives. The deadline is 120 seconds).
    Each connection has a 5-second read deadline (`CALLBACK_READ_TIMEOUT`, shared by both flows); a silent, timed-out or broken connection is dropped and accepting continues.
+   The request is read up to the end of its headers (at most 4 KiB, `read_request`) before it is classified, since TCP may deliver the request line in pieces; a request line that does not end within the deadline is dropped, so a truncated code or token is never used.
 4. **A token whose `state` does not match is treated as a failure** (a CSRF in which someone else sends a token to the port that is being listened on; RFC 6749 §10.12).
    A refusal (`access_denied`) or an error response saves nothing, so `state` is not checked for it.
 5. The response's `hostname` (`api` / `eapi`) is not saved. The FS side decides the region per request ([pCloud specification §4](../filesystem/pcloud.md#4-region-resolution)).
