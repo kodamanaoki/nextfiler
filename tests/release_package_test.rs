@@ -493,6 +493,55 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
     }
 }
 
+/// The packaging script remaps the build machine's paths out of the executable (#3239).
+///
+/// Without the remap, panic locations carry `<CARGO_HOME>\registry\src\...` and
+/// `<sysroot>\lib\rustlib\src\rust\...`, which publish the releaser's user name (492 places in
+/// v0.1.1). Nothing in the packaging checks reads the path strings yet (#3242), so dropping the
+/// `--config` from the build, or moving the flags into `RUSTFLAGS` (which replaces the rustflags of
+/// .cargo/config.toml, CFG and CET included), would ship them again without anything turning red.
+#[test]
+fn the_packaging_script_remaps_the_build_machine_paths() {
+    let root = common::repo_root();
+    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    let code: Vec<&str> = script
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    let has = |needles: &[&str]| {
+        code.iter()
+            .any(|line| needles.iter().all(|needle| line.contains(needle)))
+    };
+
+    assert!(
+        has(&["& cargo build", "--release", "--config $remapConfig"]),
+        "the release build of package_release.ps1 no longer passes the path remap through --config"
+    );
+    assert!(
+        has(&["$remapConfig =", "target.'cfg(windows)'.rustflags=["]),
+        "the remap no longer goes into a target rustflags table, which Cargo joins with \
+         .cargo/config.toml"
+    );
+    assert!(
+        has(&["--remap-path-prefix=$cargoHome=/cargo"]),
+        "package_release.ps1 no longer remaps CARGO_HOME"
+    );
+    assert!(
+        has(&[
+            "--remap-path-prefix=",
+            r"lib\rustlib\src\rust",
+            "=/rustc/$commitHash"
+        ]),
+        "package_release.ps1 no longer remaps the sysroot's rust-src"
+    );
+    assert!(
+        !has(&["$env:RUSTFLAGS"]) && !has(&["$env:CARGO_ENCODED_RUSTFLAGS"]),
+        "package_release.ps1 sets RUSTFLAGS, which replaces the rustflags of .cargo/config.toml"
+    );
+}
+
 /// The packaging script refuses an executable that is not x64 (PR#3210 review).
 ///
 /// It packs the exe at the path Cargo reports, so a `build.target` in the releasing machine's
