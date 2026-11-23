@@ -93,9 +93,10 @@ The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in `l
 (the trial in #3204 counted ASCII only and missed them). The script appends MSVC's
 `/d1trimfile:<CARGO_HOME>\` to `CFLAGS` / `CXXFLAGS` for its build (`cc` joins them with the
 target-specific `/guard:cf`), which leaves `registry\src\...`. The switch is undocumented but
-long-lived; if a toolset dropped it, the check of the exe stops the release. A CARGO_HOME with a
-space goes through `CC_SHELL_ESCAPED_FLAGS` and is refused when the releaser's own `CFLAGS` /
-`CXXFLAGS` are set (their backslashes would be read as escapes). Measured on
+long-lived; if a toolset dropped it, the check of the exe stops the release. Under
+`CC_SHELL_ESCAPED_FLAGS` (inherited, or turned on by the script for a CARGO_HOME with a space) the
+flag is single-quoted, since `cc` then reads a bare `\` as an escape; the script turns it on only
+when the releaser's own `CFLAGS` / `CXXFLAGS` are empty, and refuses otherwise. Measured on
 2026-11-23 with the exe the script produced: 0 occurrences of the CARGO_HOME path, the sysroot
 and `%USERPROFILE%` (ASCII and UTF-16); the two remaining hits of the user name are the public
 repository URL. The control, a plain `cargo build --release` of `main` (2026-11-09) scanned the
