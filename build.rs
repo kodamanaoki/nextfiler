@@ -52,6 +52,11 @@ fn main() {
         // (`getrandom` 0.2) is forwarded to CRYPTBASE, which the forwarder would load from the
         // exe's folder. The list is pinned by `tests/dll_search_order_test.rs`: a new static
         // import fails the test until it is added here or shown to be safe.
+        //
+        // Accepted cost: a missing DLL or function is no longer refused by the loader at startup
+        // but raises a structured exception (0xC06D007E / 0xC06D007F) at the first call, which
+        // the panic hook does not see. Every DLL here ships in System32 on every supported
+        // Windows.
         for dll in DELAY_LOADED_DLLS {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }

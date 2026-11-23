@@ -218,10 +218,15 @@ impl Pe {
     }
 }
 
-/// The static imports `nextfiler.exe` may keep: the loader resolves each of them, and everything
-/// it pulls in at load time, without searching the exe's folder.
+/// The static imports `nextfiler.exe` may keep: the loader resolves each of them without
+/// searching the exe's folder.
 ///
-/// - KnownDLLs are mapped from the `\KnownDlls` section, and so are their dependencies;
+/// What this does not prove: a KnownDLL's export forwarders and its DllMain's delay loads can
+/// still leave the KnownDLLs. The forwarders of the functions the app imports are checked by
+/// `the_static_imports_of_the_app_do_not_forward_out_of_the_known_dlls`; the DllMain delay loads
+/// are covered only by the measurement in the module doc.
+///
+/// - KnownDLLs are mapped from the `\KnownDlls` section;
 /// - `ntdll.dll` is in every process before the exe is;
 /// - `comctl32.dll` is the side-by-side v6 from WinSxS, chosen by the manifest;
 /// - `bcryptprimitives.dll` (`ProcessPrng`, Rust's std) is taken from System32 by the exe's
@@ -245,8 +250,20 @@ const STATIC_IMPORTS_ALLOWED: &[&str] = &[
     "ws2_32.dll",
 ];
 
+/// An API set (`api-ms-win-*`), resolved by the loader's schema to a host that is always loaded.
+/// `ext-ms-*` sets are not included: their hosts need not be KnownDLLs.
 fn is_api_set(dll: &str) -> bool {
-    dll.starts_with("api-ms-win-") || dll.starts_with("ext-ms-")
+    dll.starts_with("api-ms-win-")
+}
+
+/// The forwarder target (`DLL.Symbol`) when it leads out of the KnownDLLs, ntdll and API sets.
+fn forward_escape<'a>(target: &'a str, known: &[String]) -> Option<&'a str> {
+    let dll = format!(
+        "{}.dll",
+        target.split('.').next().unwrap().to_ascii_lowercase()
+    );
+    let safe = is_api_set(&dll) || dll == "ntdll.dll" || known.contains(&dll);
+    (!safe).then_some(target)
 }
 
 /// The KnownDLLs of this machine (lowercase), from the registry.
@@ -311,7 +328,22 @@ fn the_app_exe_imports_statically_only_what_resolves_without_its_folder() {
 fn the_static_imports_of_the_app_do_not_forward_out_of_the_known_dlls() {
     let known = known_dlls();
     let system = system_dir();
+
+    // Positive control: the forwarder this check was written for must be seen as an escape. If
+    // the export table is misread (no forwarders found), every import would look safe.
+    let advapi32 = Pe::read(&system.join("advapi32.dll")).forwarders();
+    let control = advapi32
+        .get("SystemFunction036")
+        .and_then(|target| forward_escape(target, &known));
+    assert!(
+        control.is_some(),
+        "advapi32!SystemFunction036 is not recognized as forwarded out of the KnownDLLs \
+         (forwarders read: {}); the check below cannot be trusted",
+        advapi32.len()
+    );
+
     let mut checked = 0;
+    let mut forwarded = 0;
     let mut escapes = Vec::new();
     for (dll, symbols) in app_exe().static_imports() {
         // API sets are resolved by the loader's schema; ntdll forwards nowhere; comctl32 is the
@@ -325,21 +357,16 @@ fn the_static_imports_of_the_app_do_not_forward_out_of_the_known_dlls() {
             let Some(target) = forwarders.get(&symbol) else {
                 continue;
             };
-            let target_dll = format!(
-                "{}.dll",
-                target.split('.').next().unwrap().to_ascii_lowercase()
-            );
-            if !(is_api_set(&target_dll)
-                || target_dll == "ntdll.dll"
-                || known.contains(&target_dll))
-            {
-                escapes.push(format!("{dll}!{symbol} -> {target}"));
+            forwarded += 1;
+            if let Some(escape) = forward_escape(target, &known) {
+                escapes.push(format!("{dll}!{symbol} -> {escape}"));
             }
         }
     }
+    // kernel32 alone forwards a dozen of the functions the app imports to ntdll.
     assert!(
-        checked > 100,
-        "only {checked} imported symbols were checked"
+        checked > 100 && forwarded > 0,
+        "only {checked} imported symbols were checked, {forwarded} of them forwarded"
     );
     assert!(
         escapes.is_empty(),
