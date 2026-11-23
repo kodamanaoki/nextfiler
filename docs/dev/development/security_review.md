@@ -22,12 +22,12 @@ that is already in place and must not be lost.
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
 | 7 | DLL loading | No search-path hardening | #3216 |
 | 8 | Mark of the Web | Not propagated on extraction, copy-out or download | #3213 |
-| 9 | `unsafe` and FFI | No memory-safety defect found in the reviewed scope; one unchecked length | #3224 |
+| 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
 | 10 | Config parsing | Robust against malformed files; settings import can install commands silently | #3217 |
 
 Severity as judged at review time: **high** — #3211, #3214; **medium** — #3213, #3215, #3216,
 #3217; **medium to low** — #3212, #3218, #3221, #3223; **low** — #3219, #3220, #3222, #3224,
-#3225.
+#3225, #3226.
 
 ### How it was done
 
@@ -76,12 +76,15 @@ Accepted:
   another account cannot decrypt.
 - The sign-in log line records the account's e-mail address in the local log (personal data, not
   a secret).
-- `StorageLock` waits without a timeout on a session-local mutex; only a process in the same
-  session can hold it.
+- `StorageLock` waits without a timeout on a `Local\` mutex. The namespace is per logon session,
+  not per user, so another account running in the same session (`runas`) could hold it — a stall
+  of token saving and clearing, with no access to the tokens. Accepted as a denial of service by
+  an account the user started in their own session.
 
 Hardening in place:
 
-- Every secret-holding type has a hand-written redacting `Debug` with a test, and `Credential` is
+- Every secret-holding type except the S3 signing types (#3225) has a hand-written redacting
+  `Debug` with a test, and `Credential` is
   destructured without `..` so a new field does not compile until it is decided.
 - Tokens and secrets live in `%APPDATA%\nextfiler\*.dat` under DPAPI, outside the portable folder,
   and are excluded from settings export. Connection profiles hold no secrets. The sign-out marker
@@ -105,6 +108,7 @@ Hardening in place:
 | SFTP | russh 0.65 (ring) | host-key TOFU on the SHA-256 fingerprint per host:port | none |
 
 Entry points read: `src/infrastructure/http_client.rs` (`builder`, the three cloud builders);
+the update check (`github_release_source.rs`, the same builder against `api.github.com`);
 the client constructors of S3, Seafile and MEGA; `src/infrastructure/cert_tofu.rs`
 (`TofuCertVerifier`, `build_tofu_tls_config`, `TrustedCertsStore`) and
 `cert_tofu/platform_trust.rs`; `fingerprint_store.rs`; `webdav_filesystem/client.rs` and
@@ -129,8 +133,10 @@ cause a spurious "new host" prompt.
 
 Hardening in place: credentials are sent only after the TOFU decision (SFTP rejects in key
 exchange, FTPS runs `AUTH TLS` before `USER`, probes carry no credentials); no fallback from
-`AUTH TLS` to plaintext; saved, lazy and transfer connections are strict and fail closed; no
-cross-host redirects; rustls safe defaults (TLS 1.2 / 1.3), russh strict kex; SSH host
+`AUTH TLS` to plaintext; saved, lazy and transfer connections are strict and fail closed; WebDAV,
+S3, Seafile and MEGA follow no redirects (the REST clouds and the update check keep reqwest's
+default policy, which follows up to ten redirects across hosts and drops `Authorization` when the
+host changes — accepted, downloads are redirected to CDNs); rustls safe defaults (TLS 1.2 / 1.3), russh strict kex; SSH host
 certificates are refused rather than accepted unchecked.
 
 ## 4. OAuth flows
@@ -146,7 +152,7 @@ Filed:
 
 - **#3218** — the redirect URI says `localhost` but the listener binds `127.0.0.1` only; another
   account can listen on `[::1]` on the same port and receive the pCloud token. The code flow also
-  reads its one connection with no timeout.
+  accepts a single connection and has no per-connection read timeout (only the overall 120 s).
 - **#3219** — the pCloud relay page navigates to `/cb?access_token=…`, which stays in the browser
   history.
 - **#3220** — the code flow sends no `state`; Box has no PKCE, so a login CSRF is possible.
@@ -180,7 +186,7 @@ drag-and-drop are passed to the receiving application as they are.
 Hardening in place: two-stage containment on extraction, including dangling links; single-root
 stripping before the check; `suspicious_name::display_safe` for RTLO and similar characters.
 `domain::file_name::is_reserved_device_name` and `diff_temp`'s copy differ (`CONIN$`, `CONOUT$`,
-superscript `COM` digits); unify them when either is touched.
+superscript `COM` / `LPT` digits); unify them when either is touched.
 
 ## 6. Process launch
 
@@ -192,7 +198,7 @@ superscript `COM` digits); unify them when either is touched.
 | `external_app_launch.rs`, `diff_tool.rs`, `user_command_launch.rs` | `CreateProcessW` | the user's own setting | file paths, each `push_quoted` |
 | `overlay/git_status.rs:run_git` | `Command::new("git")` | bare name | the browsed folder and its repository config → **#3214** |
 | `local_filesystem/shell_action.rs`, `shell_filesystem.rs` | `ShellExecuteExW` (default verb, `edit`, `properties`) | absolute path | the file itself |
-| `external_open.rs:open_uri` | `ShellExecuteW` | URI | cloud web URLs, http/https-only `.url` |
+| `external_open.rs:open_uri` | `ShellExecuteW` | URI | cloud web URLs, http/https-only `.url`, the release page of the update toast |
 | `oauth_token_provider.rs:open_browser` | `ShellExecuteW open` | fixed endpoint | URL-encoded parameters |
 
 Launches inside `#[cfg(test)]` modules and the license generator are out of scope.
@@ -211,8 +217,13 @@ Accepted:
   lets `&` in a file name reach `cmd`. Neither the defaults nor the documented examples do this.
 - Opening a `.lnk` from an archive or a remote folder resolves and runs its target with no
   arguments; a UNC target makes Windows contact that server, as Explorer does.
-- `open_uri` has no scheme allowlist; today its URLs come from fixed builders or authenticated
-  first-party APIs. Add one if a new caller passes server-provided URLs.
+- `open_uri` has no scheme allowlist. Its URLs come from fixed builders, from first-party APIs
+  over validated TLS (Google Drive `webViewLink`, OneDrive `webUrl`) and from the update check:
+  the toast opens `html_url` of the latest release as returned by the GitHub API
+  (`github_release_source.rs` → `app_messages.rs` `with_click_uri`). Changing any of them requires
+  control of the API response, which TLS rules out short of a compromised service. Add an allowlist
+  (http/https, and the repository's release prefix for the update toast) when a caller passes URLs
+  from a less trusted source.
 
 Hardening in place: one quoting routine (`push_quoted`) with `CommandLineToArgvW` round-trip
 tests; fixed programs resolved without the current directory; elevation only of binaries whose
@@ -257,7 +268,7 @@ through the manifest; `synced_folders_filesystem.rs` loads `winsqlite3.dll` with
 
 | Route | Mark written? |
 | --- | --- |
-| Open of a remote or archived file (`diff_fetch.rs`, `FetchPurpose::Open`) | Yes — the root archive's zone, or Internet; a failure to write it fails the open |
+| Open of a remote or archived file (`diff_fetch.rs`, `FetchPurpose::Open`) | Yes — Internet for remote files; for archives the root physical archive's zone (none when that archive has no mark, Internet when it cannot be read); a failure to write it fails the open |
 | Edit of a remote or archived file (`FetchPurpose::Edit`) | No, on purpose (Protected View would block editing) — revisited in #3213 |
 | Diff (`FetchPurpose::Diff`) | No; the copy is read-only and not run |
 | Extraction (`extract_items`) | **No → #3213** |
@@ -271,7 +282,9 @@ attachment warnings apply.
 ## 10. `unsafe` and FFI
 
 Scope (agreed for #3201): not every `unsafe` block — 5,115 occurrences in 376 files — but every
-place where a length, offset or pointer comes from **external data**.
+place where a length, offset or pointer comes from **external data**. Counts are matching lines
+of `rg` over `src/` including comments and tests, so they move by a few between counts (the
+self-review counted 5,109 words for `unsafe`); compare file counts first when re-running.
 
 | Search | Hits | Read |
 | --- | --- | --- |
@@ -297,13 +310,19 @@ Not read, deliberately: GDI / DIB drawing on buffers we allocate with fixed size
 Filed: **#3224** — `parse_raw_events` does not bound `FileNameLength` to the bytes returned, and
 network shares are watched too.
 
-Accepted (memory-safe, noted for whoever touches the code next): `from_raw_parts(NULL, 0)` is
-possible for an empty `WM_COPYDATA` in the Everything reply handler; four places read a `u32` from
-another process's HGLOBAL without checking `tymed` / `GlobalSize` (the clipboard reader shows the
-checked form); a same-desktop process can impersonate the Everything window or put NextFiler's PID
-into its own data object.
+Also found by the self-review of #3201: the Everything reply handler
+(`everything_search/ipc.rs`, `reply_wnd_proc`) calls `from_raw_parts(lpData, cbData)` without
+checking `lpData`, so an empty `WM_COPYDATA` with a null pointer from a process on the same desktop
+is undefined behaviour (an abort in a debug build) → **#3226**.
 
-Hardening in place: every HGLOBAL read is bounded by `GlobalSize`; `parse_group_descriptor` checks
+Accepted (noted for whoever touches the code next): four places read a `u32` from another
+process's HGLOBAL without checking `tymed` / `GlobalSize` (`drag_source.rs`, `drop_description.rs`,
+`virtual_data_object.rs` ×2; `GlobalAlloc` granularity keeps the read in bounds, and the clipboard
+reader shows the checked form to copy); a same-desktop process can impersonate the Everything
+window or put NextFiler's PID into its own data object.
+
+Hardening in place: the clipboard and file-group readers are bounded by `GlobalSize` (the four
+`u32` reads above are not); `parse_group_descriptor` checks
 `count × size` against the real size; WIC decoding caps pixels and uses checked arithmetic; UDF
 rejects out-of-range descriptors and allocation-extent loops; the Everything reply parser bounds
 every read; remote `.lnk` / `.url` reads are capped; `unsafe impl Send` is held to an allowlist by
@@ -333,8 +352,9 @@ Not read: the contents of `config_migration.rs`; the `%APPDATA%` JSON stores (`k
 `*_trusted_certs.json`, `connections/*.json`); name validation when a virtual-trash manifest is
 restored (only the same user can write it).
 
-Hardening in place: an unreadable `config.toml` falls back to defaults, is preserved as
-`.invalid` and blocks saving rather than overwriting it — no crash loop at startup; the other
+Hardening in place: an unreadable `config.toml` falls back to defaults and is copied to
+`.invalid` before the first save; saving is blocked for the session only if that copy fails — no
+crash loop at startup; the other
 stores fall back or skip broken lines; numeric settings are clamped; window placement is clamped to
 the work area; the settings archive accepts only exact entry names, judges sizes by bytes actually
 read, matches the manifest against the entries, refuses a newer `format_version`, validates with
