@@ -17,7 +17,7 @@ that is already in place and must not be lost.
 | 1 | Credentials | No exploitable issue; one defensive gap | #3225 |
 | 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues | #3222, #3223 |
 | 3 | OAuth flows | Issues in the loopback callback | #3218, #3219, #3220 |
-| 4 | Untrusted names | **Path traversal on copy-out (high)** | #3211, #3212 |
+| 4 | Untrusted names | **Path traversal on copy-out (high; fixed in #3211)** | #3211, #3212 |
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
 | 7 | DLL loading | No search-path hardening | #3216 |
@@ -179,11 +179,13 @@ fixed scheme and host.
 | Consumer (name → local path) | Check | Result |
 | --- | --- | --- |
 | Extraction `local_filesystem/archive.rs:extract_items` → `extract_entry` → `safe_out_path` | lexical check plus real-path containment | Safe; tar links are skipped, zip / 7z links are written as files |
-| Copy / move / drag-and-drop out of an archive or a remote FS, `job_manager.rs:copy_one_item` | none (`join_child`) | **Escapes the destination → #3211** |
+| Copy / move / folder sync out of an archive or a remote FS, `job_manager.rs:copy_one_item` | `fs_boundary_path::check_transfer_child_name` on every placed name (#3211) | Safe; a rejected item is not carried and a move keeps its source. Copy and move list it as failed; folder sync only logs it (sync drops the per-item rows) |
+| Subfolders of a narrowed copy (held filter, conditional copy, exclusion), `flatten_descend.rs:expand_masked` / `expand_excluded` → `jobs.rs:ensure_dest_subdir` | the destination's `TransferNameRule` on every folder name put into `rel_dir`, and `check_transfer_child_name` again on each segment joined (#3211) | Safe; a rejected folder is listed as failed and not descended |
 | Nested-archive spill, `scheme_provider.rs:spill_to_temp` | `file_name()` only | **Escapes on a `C:` leaf → #3212** |
 | Open / edit / diff temporary copies, `diff_temp::sanitize_file_name` | leaf only, reserved characters and device names neutralised | Safe |
 | Preview and shortcut spill, `temp_spill` | fixed names | Safe |
 | Incoming virtual drag-and-drop, `clipboard/file_group.rs:sanitize_rel_path` | rejects empty, `.`, `..`, `:` | Safe |
+| Outgoing virtual drag-and-drop / clipboard copy, `virtual_data_object/collect.rs:collect_entries` | `is_plain_child_name` on every name (#3211) | Safe; a rejected item is left out and its top-level item keeps its source on a move |
 
 Providers read: tar, 7z, rar (`normalize_entry_path`), zip (`zip_utils::normalize_path`), cab,
 lzh (`decode_path_bytes` drops `.` and `..`), iso / udf, SFTP and FTP listings, Google Drive
@@ -191,11 +193,12 @@ lzh (`decode_path_bytes` drops `.` and `..`), iso / udf, SFTP and FTP listings, 
 the archive says); the consumers are where names must be checked.
 
 Accepted: a recursive SFTP copy follows server-side symlinks (a loop ends with the server's
-error; nothing is written outside the destination). Names given to outgoing virtual
-drag-and-drop are passed to the receiving application as they are.
+error; nothing is written outside the destination).
 
 Hardening in place: two-stage containment on extraction, including dangling links; single-root
-stripping before the check; `suspicious_name::display_safe` for RTLO and similar characters.
+stripping before the check; the local FS refuses a `create_dir` / `create_file` name that is not
+a plain child and an `open_write` path with a `..` segment or a drive-relative prefix (#3211);
+`suspicious_name::display_safe` for RTLO and similar characters.
 `domain::file_name::is_reserved_device_name` and `diff_temp`'s copy differ (`CONIN$`, `CONOUT$`,
 superscript `COM` / `LPT` digits); unify them when either is touched.
 

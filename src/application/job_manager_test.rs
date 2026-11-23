@@ -14,6 +14,8 @@ mod checksum_tests;
 mod conflict_resolution_tests;
 #[path = "job_manager_test/content_compare_tests.rs"]
 mod content_compare_tests;
+#[path = "job_manager_test/copy_name_escape_tests.rs"]
+mod copy_name_escape_tests;
 #[path = "job_manager_test/copy_verify_pairs_tests.rs"]
 mod copy_verify_pairs_tests;
 #[path = "job_manager_test/create_links_tests.rs"]

@@ -134,6 +134,7 @@ use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ProgressInfo, SubtreeFilter, TransferSource, UnfinishedItem,
     UnfinishedKind, VecSink, descended_flatten_name,
 };
+use crate::domain::fs_boundary_path::TransferNameRule;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -289,6 +290,7 @@ pub(super) fn expand_descended(
     cancellation_token: &AtomicBool,
     rows_out: &mut UnfinishedRows,
     metadata: &dyn RoleResolver,
+    names: Option<TransferNameRule>,
 ) -> Result<DescendExpansion, AppError> {
     // If there is not a single descent instruction or mask, take a path that differs from the
     // conventional transfer by not even one byte (not even one `get_item` round trip is paid).
@@ -425,6 +427,7 @@ pub(super) fn expand_descended(
                         &mut found,
                         metadata,
                         &mut ticker,
+                        names,
                     )?,
                     // An exclude never produces a folder that was "carried out and emptied" — an
                     // excluded thing always remains in a folder that was descended into, so the
@@ -442,6 +445,7 @@ pub(super) fn expand_descended(
                             ensure_dirs: &mut ensure_dirs,
                             found: &mut found,
                         },
+                        names,
                     )?,
                 }
                 continue;
@@ -765,6 +769,9 @@ pub(super) fn collect_masked_files(
         cancellation_token,
         &mut rows,
         metadata,
+        // A delete places nothing, so the names are not checked (a folder the destination could
+        // not hold is still deleted with its contents).
+        None,
     )?;
     unfinished.extend(rows.into_parts().0);
     Ok(expansion.items)
@@ -920,6 +927,7 @@ fn expand_masked(
     found: &mut usize,
     metadata: &dyn RoleResolver,
     ticker: &mut CollectTicker,
+    names: Option<TransferNameRule>,
 ) -> Result<(), AppError> {
     // Tokens whose evaluation needs I/O (`content:` / `empty:` / `tag:`) are dropped by
     // `ItemCondition::parse` (the same reading as the list display). Only the metadata condition
@@ -935,6 +943,9 @@ fn expand_masked(
     let origin_is_reparse = entry.is_reparse_point();
     let top_name = entry.name.clone();
     let base = item.dest_name.clone().unwrap_or(entry.name);
+    if reject_unplaceable_origin(item, &base, names, unfinished) {
+        return Ok(());
+    }
 
     // Breadth-first (`pop_front`). The third is for the name column of the list when the
     // enumeration fails.
@@ -999,6 +1010,14 @@ fn expand_masked(
                 continue;
             }
             if child.is_dir() {
+                // The folder's name becomes a segment of `rel_dir` (#3211); one the destination
+                // cannot hold is listed and not descended.
+                if let Some(row) =
+                    unplaceable_folder_row(item, &child, names, folded_prefix(&base, &sub_dirs))
+                {
+                    unfinished.push(row);
+                    continue;
+                }
                 let mut deeper = sub_dirs.clone();
                 deeper.push(child.name.clone());
                 queue.push_back((child.path, deeper, child.name));
@@ -1155,9 +1174,13 @@ fn expand_excluded(
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     cancellation_token: &AtomicBool,
     out: &mut ExcludeOut<'_>,
+    names: Option<TransferNameRule>,
 ) -> Result<(), AppError> {
     let top_name = entry.name.clone();
     let base = item.dest_name.clone().unwrap_or_else(|| entry.name.clone());
+    if reject_unplaceable_origin(item, &base, names, out.unfinished) {
+        return Ok(());
+    }
 
     // ---- First pass: scan and decide the taint (breadth-first; `nodes` itself is used as the
     // queue) ----
@@ -1216,6 +1239,19 @@ fn expand_excluded(
             if child.is_dir() {
                 if child.is_reparse_point() {
                     nodes[index].reparse_dirs.push(child);
+                    continue;
+                }
+                // The folder's name becomes a segment of `rel_dir` (#3211); one the destination
+                // cannot hold is listed and not descended. Its parent can no longer be carried as
+                // one folder (the transfer would meet the same name again and list it twice).
+                if let Some(row) = unplaceable_folder_row(
+                    item,
+                    &child,
+                    names,
+                    folded_prefix(&base, &nodes[index].sub_dirs),
+                ) {
+                    out.unfinished.push(row);
+                    nodes[index].tainted = true;
                     continue;
                 }
                 let mut sub_dirs = nodes[index].sub_dirs.clone();
@@ -1381,6 +1417,70 @@ pub(super) fn remove_emptied_sources(
         }
     }
     removed
+}
+
+/// The failed row of a folder under a narrowed origin whose name cannot be a segment of
+/// [`TransferSource::rel_dir`] at the destination (#3211); `None` for a name it accepts, and always
+/// `None` without a rule (a delete, which places nothing).
+///
+/// The expansion of a held filter / an exclusion puts the names of the source's folders into
+/// `rel_dir`, and `ensure_dest_subdir` joins them one by one under the destination. A folder named
+/// `..` (an archive provider keeps `x/../y` that way) or `C:x` would put the containers — and the
+/// files under them — outside the destination. The rule is the destination's
+/// ([`TransferNameRule`], the same as `copy_one_item` and `ensure_dest_subdir`), so a folder that
+/// an ordinary copy would carry — `reports:2026` to an SFTP server, `2024/Q1` between two Google
+/// Drive accounts — is descended into here too (PR#3232 review P2).
+fn unplaceable_folder_row(
+    item: &TransferSource,
+    child: &FileItem,
+    names: Option<TransferNameRule>,
+    rel_dir: Vec<String>,
+) -> Option<UnfinishedItem> {
+    let e = names?.check(&child.name).err()?;
+    log::warn!(
+        "Not descending into {:?}, because its name {:?} cannot be a folder under the destination: {e}",
+        child.path,
+        child.name
+    );
+    Some(UnfinishedItem {
+        src: child.path.clone(),
+        name: child.name.clone(),
+        top_src: item.path.clone(),
+        rel_dir,
+        kind: UnfinishedKind::Failed {
+            detail: FailureDetail::of(&e),
+        },
+        landed_name: None,
+    })
+}
+
+/// Lists a narrowed origin whose destination name (`base`) cannot head [`TransferSource::rel_dir`]
+/// at the destination and returns `true` (#3211; the reason is in [`unplaceable_folder_row`]).
+/// Nothing under it is carried, so a move keeps it.
+fn reject_unplaceable_origin(
+    item: &TransferSource,
+    base: &str,
+    names: Option<TransferNameRule>,
+    unfinished: &mut Vec<UnfinishedItem>,
+) -> bool {
+    let Some(Err(e)) = names.map(|rule| rule.check(base)) else {
+        return false;
+    };
+    log::warn!(
+        "Not carrying {:?}, because its name {base:?} cannot be a folder under the destination: {e}",
+        item.path
+    );
+    unfinished.push(UnfinishedItem {
+        src: item.path.clone(),
+        name: item.name.clone(),
+        top_src: item.path.clone(),
+        rel_dir: Vec::new(),
+        kind: UnfinishedKind::Failed {
+            detail: FailureDetail::of(&e),
+        },
+        landed_name: None,
+    });
+    true
 }
 
 /// The **sequence of folded prefixes** to put into [`UnfinishedItem::rel_dir`] of an item that was

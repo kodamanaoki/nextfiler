@@ -2361,6 +2361,12 @@ pub struct TransferSource {
     /// Each segment must be a real name that satisfies
     /// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name). Only
     /// [`Self::with_rel_dir`] creates it, and it drops spellings that do not satisfy this.
+    ///
+    /// The exception is the expansion of a narrowed copy / move (held filter, exclusion), which
+    /// puts the source's folder names here: those satisfy the **destination's** rule
+    /// ([`TransferNameRule`](crate::domain::fs_boundary_path::TransferNameRule); #3211), so a
+    /// folder an ordinary copy would carry (`2024/Q1` between Drive accounts) is kept, and
+    /// `ensure_dest_subdir` checks each segment again before joining it.
     pub rel_dir: Vec<String>,
     /// The name taken at the destination (#1479). `None` = stays the source's name.
     ///

@@ -444,6 +444,22 @@ pub fn collect_entries(
         if cancel.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
+        // **The name becomes a segment of `cFileName`** (#3211), which the drop target joins under
+        // the folder it drops into. A name from the source FS can be `..`, `..\..\x` or `C:x` (a
+        // file someone shared on Google Drive, an archive entry), and as one segment of
+        // `"dir\\..\\..\\x"` it would point outside the drop folder — what the drop target does
+        // with that is not ours to rely on. Such an item is left out like an omitted link: the
+        // top-level item it belongs to keeps its source on an external MOVE. Checked before the
+        // kind, so a folder named `..` is not descended either (it would go back to the parent).
+        if !crate::domain::fs_boundary_path::is_plain_child_name(&item.name) {
+            log::warn!(
+                "drag out: leaving out {:?}, whose name {:?} cannot be one segment of a dropped path",
+                item.path,
+                item.name
+            );
+            retain_top(&mut retained_tops, top_index);
+            continue;
+        }
         if !resolve_kind(fs, &mut item)? {
             let entry = item.into_entry(fs, false);
             if entry.export.is_some() {
@@ -465,12 +481,12 @@ pub fn collect_entries(
         fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
         let base = stack.len();
         for child in sink.items {
-            // If `.` / `..` are mixed into the enumeration, the same place is descended again (`..`
-            // goes back to the parent, so it never ends). Drop by **name as well as** by kind: so
-            // that it is not caught even if there is an FS that returns `..` without
-            // `FileType::ParentDir`. Neither name can be created in the destination FS, so there is
-            // nothing to lose by dropping them.
-            if child.file_type == FileType::ParentDir || child.name == ".." || child.name == "." {
+            // The `..` entry of the enumeration itself is not an item. A `.` / `..` that comes as an
+            // ordinary item (an archive provider keeps `x/../y` as a folder named `..`) is caught
+            // by the name check at the top of the loop (#3211) — it is not descended, and unlike
+            // this entry it holds real items that are not carried, so its top-level item keeps its
+            // source.
+            if child.file_type == FileType::ParentDir {
                 continue;
             }
             // Do not descend into a link (junction / symbolic link) (#1535).
@@ -778,6 +794,30 @@ mod tests {
         let out =
             collect_entries(fs.as_ref(), &[dir("d", "x://d")], &AtomicBool::new(false)).unwrap();
         assert_eq!(names(&out), vec!["d", "d\\f.txt"]);
+    }
+
+    /// A name that would not stay one segment of the dropped path (`..\..\x`, `a/b`, `C:x`) is left
+    /// out of the descriptors, at the top level and underneath (#3211), and its top-level item keeps
+    /// its source on an external MOVE — the item was not carried.
+    #[test]
+    fn names_that_would_leave_the_drop_folder_are_left_out() {
+        let fs = CountingFs::new(vec![(
+            "x://d",
+            vec![
+                ("..\\..\\evil.bat", FileType::File, 1),
+                ("a/b.txt", FileType::File, 1),
+                ("C:evil.txt", FileType::File, 1),
+                ("f.txt", FileType::File, 1),
+            ],
+        )]);
+        let top = vec![
+            dir("d", "x://d"),
+            file("ok.txt", "x://ok.txt", 1),
+            file("..\\top.bat", "x://top", 1),
+        ];
+        let out = collect_entries(fs.as_ref(), &top, &AtomicBool::new(false)).unwrap();
+        assert_eq!(names(&out), vec!["d", "d\\f.txt", "ok.txt"]);
+        assert_eq!(out.retained_tops, vec![0, 2]);
     }
 
     /// **A link underneath is not descended** (#1535). SFTP / FTP return a link as

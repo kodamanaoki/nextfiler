@@ -1116,8 +1116,8 @@ The Application modules other than the above (`batch_rename` / `folder_compare` 
 only on Domain and touch neither Win32 nor concrete file systems, so they can be unit-tested
 with `MockFileSystem` alone.
 
-Note that `grep -rl "crate::infrastructure" src/application/` returns **38 files**.
-Of these, 16 are test code under `job_manager_test/`, and of the remaining 22 files, **7 files** (`preview.rs` /
+Note that `grep -rl "crate::infrastructure" src/application/` returns **39 files**.
+Of these, 17 are test code under `job_manager_test/`, and of the remaining 22 files, **7 files** (`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`) are
 **only doc-comment links** that point at default backend implementations and the like, and are not dependencies in code.

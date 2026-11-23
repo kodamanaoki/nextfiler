@@ -157,9 +157,147 @@ pub fn is_plain_child_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
 
+/// Whether a name **taken from a source FS** may become one segment under `dest_dir` in a transfer
+/// (#3211). `Err` carries the reason for the transfer report.
+///
+/// The name of an item being carried is data from the source — an archive entry (`x/../../a`), a
+/// file a stranger shared on Google Drive (`..\..\AppData\…\Startup\x.bat`), a name on an SFTP
+/// server (`C:x`). [`join_child`] joins it as is, so without this check it lands **outside the
+/// destination folder** (the zip-slip class of bug): `..` climbs out, and on a Windows path
+/// `Path::join` with `C:x` replaces the whole path with "the current directory of drive C".
+///
+/// Unlike [`is_plain_child_name`], **what is rejected depends on the destination**, because a name
+/// that is a real name on one FS is a path on another, and refusing it everywhere would stop
+/// transfers that work today:
+///
+/// - Empty, `.`, `..` — rejected everywhere. They name a folder itself, never an item.
+/// - `/` `\` — rejected when the destination **composes paths** from names (`composes_paths`; every
+///   FS except the id-based ones, which take the name as data and return a new id). Google Drive
+///   allows both in a real name (`2024/Q1`, #1855), and a copy between two Drive accounts keeps it.
+/// - `:` — rejected when `dest_dir` is a **Windows path** (a drive or UNC prefix). There it is a
+///   drive specification (`C:x`) or an alternate data stream (`report.pdf:x`). On an SFTP / WebDAV /
+///   S3 destination `12:30.log` is an ordinary name.
+///
+/// The reasons reuse the wording of name validation (`error-detail-name-*`), which names the
+/// offending name.
+pub fn check_transfer_child_name(
+    name: &str,
+    dest_dir: &Path,
+    composes_paths: bool,
+) -> Result<(), crate::domain::error::AppError> {
+    TransferNameRule::for_destination(dest_dir, composes_paths).check(name)
+}
+
+/// The rule of [`check_transfer_child_name`] fixed for one destination (#3211), for a step that
+/// decides names before it knows the folder each lands in — the expansion of a narrowed copy puts
+/// the source's folder names into `rel_dir`, which are created under the destination later.
+/// Everything under a destination shares its kind (Windows path or not) and its FS, so the rule
+/// taken from the destination root holds for every level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferNameRule {
+    reject_separators: bool,
+    reject_colon: bool,
+}
+
+impl TransferNameRule {
+    /// The rule for names placed under `dest_dir` on an FS that does (`composes_paths`) or does not
+    /// (an id-based FS) join names into paths.
+    pub fn for_destination(dest_dir: &Path, composes_paths: bool) -> Self {
+        Self {
+            reject_separators: composes_paths,
+            reject_colon: matches!(
+                dest_dir.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ),
+        }
+    }
+
+    /// The strictest rule, [`is_plain_child_name`] — for a local Windows destination.
+    pub const PLAIN: Self = Self {
+        reject_separators: true,
+        reject_colon: true,
+    };
+
+    pub fn check(&self, name: &str) -> Result<(), crate::domain::error::AppError> {
+        check_child_name(name, self.reject_separators, self.reject_colon)
+    }
+}
+
+/// [`is_plain_child_name`] with the reason (#3211). For an FS whose own paths are Windows paths
+/// (the local FS), which rejects every spelling that would not stay directly under the parent.
+pub fn check_plain_child_name(name: &str) -> Result<(), crate::domain::error::AppError> {
+    TransferNameRule::PLAIN.check(name)
+}
+
+fn check_child_name(
+    name: &str,
+    reject_separators: bool,
+    reject_colon: bool,
+) -> Result<(), crate::domain::error::AppError> {
+    use crate::domain::error::{AppError, ErrorDetail};
+    if name.is_empty() {
+        return Err(AppError::InvalidFileName(ErrorDetail::key(
+            "error-detail-name-empty",
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(AppError::InvalidFileName(ErrorDetail::key_with(
+            "error-detail-name-dots",
+            vec![("name", name.to_string())],
+        )));
+    }
+    let separator = reject_separators && name.contains(['/', '\\']);
+    let colon = reject_colon && name.contains(':');
+    if separator || colon {
+        return Err(AppError::InvalidFileName(ErrorDetail::key_with(
+            "error-detail-name-forbidden-chars",
+            vec![("name", name.to_string())],
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule of [`check_transfer_child_name`] per destination (#3211). A name accepted here is
+    /// joined by [`join_child`]; every `false` row is a name that would leave the destination (or,
+    /// for the id-based / non-Windows rows, a real name that must keep travelling).
+    #[test]
+    fn transfer_child_name_rule_depends_on_the_destination() {
+        let local = Path::new("C:\\dest");
+        let unc = Path::new("\\\\server\\share\\dest");
+        let remote = Path::new("/srv/dest");
+        let cases: &[(&str, &Path, bool, bool)] = &[
+            // Rejected everywhere.
+            ("", local, true, false),
+            (".", local, true, false),
+            ("..", remote, true, false),
+            ("..", Path::new("gdrive://PARENT"), false, false),
+            // Separators: rejected where names are joined into paths.
+            ("..\\..\\x.bat", local, true, false),
+            ("a/b", local, true, false),
+            ("a/b", remote, true, false),
+            ("2024/Q1", Path::new("gdrive://PARENT"), false, true),
+            // `:` only on a Windows path.
+            ("C:x", local, true, false),
+            ("C:x", unc, true, false),
+            ("report.pdf:x", local, true, false),
+            ("12:30.log", remote, true, true),
+            // Ordinary names (including the dotted ones that are real names).
+            ("ok.txt", local, true, true),
+            ("..x", local, true, true),
+            ("x..", remote, true, true),
+        ];
+        for (name, dest, composes, expected) in cases {
+            assert_eq!(
+                check_transfer_child_name(name, dest, *composes).is_ok(),
+                *expected,
+                "name {name:?} into {dest:?} (composes paths: {composes})"
+            );
+        }
+    }
 
     /// A local physical path is joined with the OS separator (`\`).
     #[test]
