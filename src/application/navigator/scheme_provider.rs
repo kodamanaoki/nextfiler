@@ -638,6 +638,7 @@ impl ArchiveSchemeProvider {
                 archive_path,
                 internal_path,
             } => {
+                check_usable_internal_path(internal_path)?;
                 // Recursively obtain the content FS of the parent archive and read out the bytes of
                 // the inner archive.
                 let parent_fs = self.open_archive_fs_bounded(archive_path, limit)?;
@@ -715,6 +716,7 @@ impl ArchiveSchemeProvider {
                 format!("Not an archive path: {}", path.to_string_lossy()),
             )));
         };
+        check_usable_internal_path(internal_path)?;
 
         // When moving within the same archive, the FS is not regenerated. The premise is that
         // **there is a current location**; if there is none (at creation time), it is always
@@ -1357,24 +1359,37 @@ fn nested_too_large_error(internal_path: &Path, limit: u64) -> AppError {
 /// of `open_read_bounded()` with the limit passed, so normally it is not cut off here, but even if
 /// an FS that does not keep the contract is mixed in, the writing too applies it independently so
 /// as not to create exposure on the disk side.
+///
+/// `file_name` comes from inside an archive and is not trusted (#3212). `Path::file_name()` parses
+/// a prefix only at the start of a path, so `d/C:evil.zip` yields `C:evil.zip`, and joining that
+/// replaces the whole temporary path with the current directory of drive C. The name is reduced to
+/// a plain leaf by [`temp_leaf_name`] first, and the joined path is checked to sit directly in the
+/// temporary directory before anything is created.
 fn spill_to_temp(
     reader: impl Read,
     file_name: &std::ffi::OsStr,
     max_bytes: u64,
 ) -> Result<(tempfile::TempDir, PathBuf, u64), AppError> {
+    let temp_file_error = |message: String| {
+        AppError::ArchiveError(ErrorDetail::key_with(
+            "error-detail-temp-file-create-failed",
+            vec![("message", message)],
+        ))
+    };
     let dir = tempfile::tempdir().map_err(|e| {
         AppError::ArchiveError(ErrorDetail::key_with(
             "error-detail-temp-dir-create-failed",
             vec![("message", e.to_string())],
         ))
     })?;
-    let file_path = dir.path().join(file_name);
-    let mut out = std::fs::File::create(&file_path).map_err(|e| {
-        AppError::ArchiveError(ErrorDetail::key_with(
-            "error-detail-temp-file-create-failed",
-            vec![("message", e.to_string())],
-        ))
-    })?;
+    let file_path = dir.path().join(temp_leaf_name(file_name));
+    if file_path.parent() != Some(dir.path()) {
+        return Err(temp_file_error(format!(
+            "The name does not stay inside the temporary folder: {}",
+            file_name.to_string_lossy()
+        )));
+    }
+    let mut out = std::fs::File::create(&file_path).map_err(|e| temp_file_error(e.to_string()))?;
     let written = std::io::copy(&mut reader.take(max_bytes), &mut out).map_err(|e| {
         AppError::ArchiveError(ErrorDetail::Localized {
             key: "error-detail-nested-archive-extract-failed",
@@ -1382,6 +1397,82 @@ fn spill_to_temp(
         })
     })?;
     Ok((dir, file_path, written))
+}
+
+/// Refuses an archive-internal path that names an entry Windows cannot spell (#3212).
+///
+/// An archive may hold `d/C:x`, but an internal path is a Windows `Path`: joining the row `C:x`
+/// onto `d` replaces the whole path (`Path::join` reads a leading letter and `:` as a drive
+/// prefix and a new root), and `normalize()` rebuilds paths by pushing components, with the same
+/// effect. What arrives here is then `C:x` — a different entry, reported as "not found". Such an
+/// entry cannot be extracted or copied either, so instead of reaching it through a path that has
+/// lost its parent, the location is refused with the reason.
+///
+/// **Only a component that parses as a drive prefix is refused.** Any other `:` (`File::Spec.3pm`,
+/// `2024-01-01T10:00:00` in a tar made on Linux) survives `join` and `normalize()` and is looked
+/// up by its spelling, so browsing it keeps working; what cannot be written locally is handled
+/// where something is written (`spill_to_temp`, extraction, copying).
+fn check_usable_internal_path(internal_path: &Path) -> Result<(), AppError> {
+    use std::path::Component;
+
+    let unusable = internal_path.components().any(|c| match c {
+        Component::Prefix(_) => true,
+        // `d/C:x` spelled whole (as a URL gives it): `C:x` is a `Normal` here, but the next
+        // rebuild by `push` would read it as a prefix.
+        Component::Normal(part) => matches!(
+            Path::new(part).components().next(),
+            Some(Component::Prefix(_))
+        ),
+        _ => false,
+    });
+    if unusable {
+        return Err(unusable_internal_name_error(internal_path));
+    }
+    Ok(())
+}
+
+/// The error of [`check_usable_internal_path`].
+fn unusable_internal_name_error(internal_path: &Path) -> AppError {
+    AppError::ArchiveError(ErrorDetail::key_with(
+        "error-detail-name-forbidden-chars",
+        vec![("name", internal_path.display().to_string())],
+    ))
+}
+
+/// Turns a name taken from inside an archive into a single plain file-name component (#3212).
+///
+/// Separators, the drive / stream separator `:`, the other characters Windows does not allow in a
+/// file name, and control characters become `_`. Nothing else changes: the length and the
+/// extension are kept as they are, because the provider for the spilled file is chosen by its
+/// extension (`diff_temp::sanitize_file_name` is not used for that reason — it shortens long names
+/// down to the last extension only, which turns `….tar.gz` into `….gz`).
+///
+/// A reserved device name (`LPT1.zip`, `COM1.7z`) gets `_` in front, so that the write goes to a
+/// file in the temporary folder rather than to the device; the extension is still kept.
+fn temp_leaf_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut units: Vec<u16> = name
+        .encode_wide()
+        .map(|unit| match unit {
+            0..=0x1f
+            | 0x7f
+            | 0x5c // '\'
+            | 0x2f // '/'
+            | 0x3a // ':'
+            | 0x3c // '<'
+            | 0x3e // '>'
+            | 0x22 // '"'
+            | 0x7c // '|'
+            | 0x3f // '?'
+            | 0x2a /* '*' */ => u16::from(b'_'),
+            unit => unit,
+        })
+        .collect();
+    if crate::domain::file_name::is_reserved_device_name(&String::from_utf16_lossy(&units)) {
+        units.insert(0, u16::from(b'_'));
+    }
+    std::ffi::OsString::from_wide(&units)
 }
 
 #[cfg(test)]
@@ -1841,6 +1932,81 @@ mod tests {
         assert_eq!(written, 10);
         assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 10]);
         assert!(path.starts_with(dir.path()));
+    }
+
+    /// A drive-relative name (`C:…`) that **only this test run uses**, and where a regression
+    /// would put a file named by it: the current directory of drive C.
+    ///
+    /// The name carries the process ID and the time, and is confirmed absent before the test
+    /// acts, so a file found there afterwards was created by this run — and removing it can never
+    /// touch a file that someone else owns (nothing is removed beforehand).
+    fn owned_drive_relative_name(tag: &str) -> (String, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("C:nf3212-{tag}-{}-{nanos}.zip", std::process::id());
+        let target = std::path::absolute(&name).unwrap();
+        assert!(
+            !target.exists(),
+            "the name owned by this run already exists: {target:?}"
+        );
+        (name, target)
+    }
+
+    /// Whether the regression wrote `target`; if it did, the file (created by this run, see
+    /// [`owned_drive_relative_name`]) is removed again.
+    fn took_stray_file(target: &Path) -> bool {
+        let escaped = target.exists();
+        if escaped {
+            let _ = std::fs::remove_file(target);
+        }
+        escaped
+    }
+
+    /// **A drive-relative name stays inside the temporary directory** (#3212).
+    ///
+    /// `Path::join` with `C:x.zip` replaces the whole temporary path, so without reducing the name
+    /// to a plain leaf the file lands in the current directory of drive C. The extension has to
+    /// survive, because the provider is chosen by it.
+    #[test]
+    fn spill_to_temp_keeps_a_drive_relative_name_inside_the_temp_dir() {
+        let (name, escape_target) = owned_drive_relative_name("spill");
+        let spilled = spill_to_temp(&b"x"[..], std::ffi::OsStr::new(&name), 10);
+        let escaped = took_stray_file(&escape_target);
+        let (dir, path, _) = spilled.expect("it should be writable");
+
+        assert!(
+            !escaped,
+            "the spilled file was written to {escape_target:?}"
+        );
+        assert_eq!(
+            path.parent(),
+            Some(dir.path()),
+            "the spilled file left the temporary directory: {path:?}"
+        );
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("zip")));
+        assert!(path.is_file());
+    }
+
+    /// Only the characters that change where the name points (or that Windows rejects) are
+    /// replaced; the rest of the name, including a long double extension, is kept (#3212).
+    #[test]
+    fn temp_leaf_name_replaces_only_unsafe_characters() {
+        let name = |s: &str| temp_leaf_name(std::ffi::OsStr::new(s));
+
+        assert_eq!(name("C:evil.zip"), "C_evil.zip");
+        assert_eq!(name("a.txt:stream"), "a.txt_stream");
+        assert_eq!(name("a\\b/c<>\"|?*\u{1}.7z"), "a_b_c_______.7z");
+        let long = format!("{}.tar.gz", "n".repeat(200));
+        assert_eq!(name(&long), long.as_str());
+        assert_eq!(
+            name("LPT1.zip"),
+            "_LPT1.zip",
+            "a device name must not reach the device"
+        );
+        assert_eq!(name("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(name("CONSOLE.zip"), "CONSOLE.zip");
     }
 
     /// A minimal FS with a fixed existence-check answer (for probing the branches of `resolve`).
@@ -2440,6 +2606,174 @@ mod tests {
                 store.alias_count(),
                 0,
                 "the alias remains although the FS is gone"
+            );
+        }
+    }
+
+    /// An entry whose name Windows cannot spell (`d/C:x`, `d/ab:c`) is refused with that reason
+    /// instead of being reached through a path that lost its parent, and nothing is written
+    /// outside the temporary folder on the way (#3212). Driven through the production wiring with
+    /// real archives, so that the route — the join from the listing row, the bounded read, the
+    /// spill and the provider chosen by extension — is the one the app takes.
+    mod unusable_entry_names {
+        use super::*;
+        use crate::application::archive_password::ArchivePassword;
+        use crate::domain::file_system::collect_directory;
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        fn provider() -> ArchiveSchemeProvider {
+            let (providers, archive_fs_factory) =
+                crate::infrastructure::archive_wiring::archive_wiring(
+                    Arc::new(crate::application::archive_encoding::ArchiveEncoding::default()),
+                    Arc::new(ArchivePassword::new()),
+                );
+            ArchiveSchemeProvider {
+                providers,
+                archive_fs_factory,
+            }
+        }
+
+        /// `outer.zip` in `dir`, holding the given entries; `inner.zip`-style bodies are a zip
+        /// with `hello.txt`.
+        fn outer_with(dir: &Path, names: &[&str]) -> PathBuf {
+            let inner = zip_bytes(&[("hello.txt", b"hello")]);
+            let entries: Vec<(&str, &[u8])> =
+                names.iter().map(|n| (*n, inner.as_slice())).collect();
+            let outer = dir.join("outer.zip");
+            std::fs::write(&outer, zip_bytes(&entries)).unwrap();
+            outer
+        }
+
+        /// The root of the archive `archive` (the state of being inside it).
+        fn root_of(archive: VirtualPath) -> VirtualPath {
+            VirtualPath::Archive {
+                archive_path: Box::new(archive),
+                internal_path: PathBuf::new(),
+            }
+        }
+
+        /// Resolves `path` and lists its root.
+        fn list_root(
+            provider: &ArchiveSchemeProvider,
+            path: &VirtualPath,
+        ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+            provider
+                .resolve(path, &ResolveContext { current: None })
+                .and_then(|fs| collect_directory(fs.as_ref(), Path::new("")))
+        }
+
+        fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, body) in entries {
+                writer
+                    .start_file(
+                        *name,
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .unwrap();
+                writer.write_all(body).unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        }
+
+        /// The route the app takes: a row named `C:…` is joined onto the current
+        /// folder `d`, and `Path::join` drops `d`. The result must be the refusal naming what
+        /// arrived — not "entry not found" — and nothing may be written on the way.
+        #[test]
+        fn a_nested_archive_entered_from_its_row_is_refused_with_its_name() {
+            let (leaf, escape_target) = owned_drive_relative_name("row");
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_with(dir.path(), &[&format!("d/{leaf}")]);
+            let row = VirtualPath::from_archive(outer, PathBuf::from("d"))
+                .join(&leaf)
+                .unwrap();
+
+            let listed = list_root(&provider(), &root_of(row));
+            let escaped = took_stray_file(&escape_target);
+
+            assert!(
+                !escaped,
+                "the inner archive was written outside the temporary folder"
+            );
+            assert_eq!(
+                format!("{:?}", listed.map(|_| ())),
+                format!(
+                    "{:?}",
+                    Err::<(), _>(unusable_internal_name_error(&Path::new("d").join(&leaf)))
+                ),
+            );
+        }
+
+        /// Spelled with its whole path (`d/C:…`, as a URL would give it) the entry is refused the
+        /// same way, before anything is read or spilled.
+        #[test]
+        fn a_nested_archive_spelled_with_its_full_path_is_refused_too() {
+            let (leaf, escape_target) = owned_drive_relative_name("full");
+            let dir = tempfile::tempdir().unwrap();
+            let full = format!("d/{leaf}");
+            let outer = outer_with(dir.path(), &[&full]);
+            let archive = VirtualPath::from_archive(outer, PathBuf::from(&full));
+
+            let listed = list_root(&provider(), &root_of(archive));
+            let escaped = took_stray_file(&escape_target);
+
+            assert!(
+                !escaped,
+                "the inner archive was written outside the temporary folder"
+            );
+            assert_eq!(
+                format!("{:?}", listed.map(|_| ())),
+                format!(
+                    "{:?}",
+                    Err::<(), _>(unusable_internal_name_error(Path::new(&full)))
+                ),
+            );
+        }
+
+        /// A `:` that is not a drive prefix (`File::Spec`, a time-named folder of a tar made on
+        /// Linux) survives the join and is looked up by its spelling, so the folder stays
+        /// browsable — the refusal is only for what loses its parent.
+        #[test]
+        fn a_folder_with_a_colon_that_is_not_a_drive_prefix_still_opens() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_with(dir.path(), &["d/10:30/inner.zip"]);
+            let folder = VirtualPath::from_archive(outer, PathBuf::from("d"))
+                .join("10:30")
+                .unwrap();
+
+            let fs = provider()
+                .resolve(&folder, &ResolveContext { current: None })
+                .expect("the folder should open");
+            let VirtualPath::Archive { internal_path, .. } = &folder else {
+                unreachable!()
+            };
+            let items = collect_directory(fs.as_ref(), internal_path).unwrap();
+            assert!(
+                items.iter().any(|item| item.name == "inner.zip"),
+                "the folder's content did not appear: {:?}",
+                items.iter().map(|i| &i.name).collect::<Vec<_>>()
+            );
+        }
+
+        /// A nested archive with such a `:` opens too: its temporary copy is written under a
+        /// name with the `:` replaced (`File::Spec.zip` as a Windows name is a stream of `File`
+        /// and cannot be created).
+        #[test]
+        fn a_nested_archive_with_a_colon_that_is_not_a_drive_prefix_opens() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_with(dir.path(), &["d/File::Spec.zip"]);
+            let row = VirtualPath::from_archive(outer, PathBuf::from("d"))
+                .join("File::Spec.zip")
+                .unwrap();
+
+            let items =
+                list_root(&provider(), &root_of(row)).expect("the inner archive should open");
+            assert!(
+                items.iter().any(|item| item.name == "hello.txt"),
+                "the inner archive's content did not appear: {:?}",
+                items.iter().map(|i| &i.name).collect::<Vec<_>>()
             );
         }
     }

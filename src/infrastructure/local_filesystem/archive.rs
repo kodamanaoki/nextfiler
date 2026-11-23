@@ -840,9 +840,24 @@ fn name_segments(name: &str) -> impl Iterator<Item = &str> {
 fn is_strippable_name(name: &str) -> bool {
     use std::path::Component;
 
-    Path::new(name)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    Path::new(name).components().all(|c| match c {
+        Component::Normal(part) => is_plain_component(part),
+        Component::CurDir => true,
+        _ => false,
+    })
+}
+
+/// Whether a `Component::Normal` can be pushed onto the destination as a plain name (#3212).
+///
+/// A Windows `Path` parses a drive prefix only at the start of a path, so the `C:x` of `sub/C:x`
+/// arrives as a `Normal` component — and pushing it replaces the whole path with the current
+/// directory of drive C. A `:` anywhere else (`a.txt:stream`) names an alternate data stream of
+/// another file. Neither is a name of its own under the destination, so any `:` is refused here,
+/// lexically, instead of relying on the real-path check that follows.
+fn is_plain_component(part: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    !part.encode_wide().any(|unit| unit == u16::from(b':'))
 }
 
 /// If the first segment is `root`, returns the name with it stripped (#1364).
@@ -871,8 +886,9 @@ fn strip_leading_segment(name: &str, root: &str) -> Option<String> {
 /// format would leave a hole when a format is added and the check is forgotten).
 ///
 /// A name is rejected if it contains even one component other than `Component::Normal`
-/// (`RootDir` / `Prefix` / `ParentDir`). A Windows `Path` decomposes at both `/` and `\`, so a name
-/// written with backslashes such as `..\..\x` goes through the same decision.
+/// (`RootDir` / `Prefix` / `ParentDir`), or a `Normal` one that is not a plain name
+/// ([`is_plain_component`]: `sub/C:x`, `a.txt:stream`). A Windows `Path` decomposes at both `/`
+/// and `\`, so a name written with backslashes such as `..\..\x` goes through the same decision.
 fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
     use std::path::Component;
 
@@ -880,7 +896,7 @@ fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
     let mut pushed = false;
     for component in Path::new(name).components() {
         match component {
-            Component::Normal(part) => {
+            Component::Normal(part) if is_plain_component(part) => {
                 out.push(part);
                 pushed = true;
             }
@@ -4344,6 +4360,11 @@ mod tests {
             "C:\\absolute.txt",
             "",
             ".",
+            // #3212: a drive prefix is parsed only at the start, so these arrive as `Normal`.
+            "sub/C:escaped.txt",
+            "sub\\C:escaped.txt",
+            "C:escaped.txt",
+            "a.txt:stream",
         ] {
             assert_eq!(
                 safe_out_path(dest, name),
@@ -4366,6 +4387,33 @@ mod tests {
             Some(dest.join("trailing")),
             "the trailing `/` of a directory entry is dropped"
         );
+    }
+
+    /// **Stripping a single root decides names the same way as [`safe_out_path`]** (#3212).
+    ///
+    /// If the stripping side accepted a name the checking side refuses, the root segment holding
+    /// the refused part (`ab:c` of `ab:c/a.txt`) would be stripped away and the rest would pass
+    /// the check.
+    #[test]
+    fn is_strippable_name_agrees_with_safe_out_path() {
+        let dest = Path::new("C:\\dest");
+
+        for name in [
+            "root/a.txt",
+            "./root/a.txt",
+            "../a.txt",
+            "/root/a.txt",
+            "C:\\root\\a.txt",
+            "root/C:a.txt",
+            "ab:c/a.txt",
+            "root/a.txt:stream",
+        ] {
+            assert_eq!(
+                is_strippable_name(name),
+                safe_out_path(dest, name).is_some(),
+                "{name:?}: the stripping side and the checking side disagree"
+            );
+        }
     }
 
     /// **The numbers passed to each codec stay inside the range the crate accepts** (#1454).
