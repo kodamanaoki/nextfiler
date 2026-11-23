@@ -635,6 +635,11 @@ struct ExtractContext<'a> {
     /// The destination is the same across entries, so it is decided just once in
     /// [`ExtractRequest::context`] (`GetDriveTypeW` is not called per entry).
     output_mode: OutputMode,
+    /// The Mark of the Web zone of the archive itself, written on every extracted file (#3213).
+    /// `None` when the archive has no mark (then nothing is written, as in Explorer). Read once
+    /// with [`zone_identifier::read_as_origin`](crate::infrastructure::zone_identifier::read_as_origin),
+    /// so a mark that cannot be read counts as Internet rather than as "no mark".
+    zone: Option<crate::domain::zone_identifier::ZoneId>,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
@@ -1183,6 +1188,16 @@ fn extract_entry(
                 discard_partial_output(&outpath, name);
                 return Err(e);
             }
+            // Carry the archive's own mark over to the extracted file (#3213), as Explorer's
+            // extraction does — otherwise a program or a macro document from a downloaded archive
+            // opens without SmartScreen or Office's block. Written only once the file is complete.
+            // Best effort: a destination without alternate data streams (FAT) cannot hold it, and
+            // that must not fail the extraction, so a failure is only logged.
+            if let Some(zone) = ctx.zone
+                && let Err(e) = crate::infrastructure::zone_identifier::write(&outpath, zone)
+            {
+                log::warn!("extract: could not write the Mark of the Web on {outpath:?}: {e}");
+            }
         }
         (None, _) => {
             log::warn!("skipped an entry that points outside the extraction destination: {name}");
@@ -1331,6 +1346,7 @@ impl<'a> ExtractRequest<'a> {
                 .then(|| probe.finish())
                 .flatten(),
             output_mode: OutputMode::for_dest(self.dest),
+            zone: crate::infrastructure::zone_identifier::read_as_origin(self.src),
             progress_callback: self.progress_callback,
             cancellation_token: self.cancellation_token,
         }
@@ -3179,6 +3195,70 @@ mod tests {
                 "src/a.txt".to_string(),
             ]
         );
+    }
+
+    /// Extracted files carry the archive's own mark (#3213); the folders do not. Trusted rather
+    /// than Internet, so an implementation that hardcodes Internet fails too. Fails when: the mark
+    /// is not written, or a file below the top level is missed.
+    #[test]
+    fn extract_marks_files_with_the_archive_zone() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zone_identifier;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("marked.zip");
+        make_zip_with_entry_names(&archive_path, &["d/a.txt", "b.txt"]);
+        zone_identifier::write(&archive_path, ZoneId::Trusted).unwrap();
+
+        let dest = temp_dir.path().join("dest");
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        )
+        .expect("extraction failed");
+
+        assert_eq!(
+            zone_identifier::read(&dest.join("d").join("a.txt")),
+            Some(ZoneId::Trusted)
+        );
+        assert_eq!(
+            zone_identifier::read(&dest.join("b.txt")),
+            Some(ZoneId::Trusted)
+        );
+        assert_eq!(zone_identifier::read(&dest.join("d")), None);
+    }
+
+    /// An archive without a mark gives unmarked files (as Explorer's extraction does). Fails when:
+    /// a mark is written regardless of the archive.
+    #[test]
+    fn extract_from_unmarked_archive_leaves_no_mark() {
+        use crate::infrastructure::zone_identifier;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("plain.zip");
+        make_zip_with_entry_names(&archive_path, &["a.txt"]);
+
+        let dest = temp_dir.path().join("dest");
+        extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        )
+        .expect("extraction failed");
+
+        assert!(dest.join("a.txt").exists());
+        assert_eq!(zone_identifier::read(&dest.join("a.txt")), None);
     }
 
     /// **If even one entry tries to get out, that archive is not stripped** (PR#1812 review P2).
