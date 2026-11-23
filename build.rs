@@ -14,5 +14,13 @@ fn main() {
         // `ImageLoader::load_svg_as_hicon` always fails, and the tests of the code that bakes the
         // icons turn into a contentless green of "all match at -1".
         let _ = embed_resource::compile_for_everything("resources.rc", [""]);
+
+        // Restrict the DLLs the exe imports statically to System32 (#3216). 0x800 =
+        // LOAD_LIBRARY_SEARCH_SYSTEM32. It is the only thing that protects the static imports
+        // resolved by the loader before `main` runs: imports that are not KnownDLLs (uxtheme,
+        // dwmapi, propsys, crypt32, ...) would otherwise be searched in the exe's folder first,
+        // and a portable exe is often run from Downloads. Only applies to bins (the test
+        // binaries are not distributed); pinned by `tests/dll_search_order_test.rs`.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 }

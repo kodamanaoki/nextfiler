@@ -25,6 +25,7 @@ pub mod devices_root_filesystem;
 pub mod diff_temp;
 pub mod diff_tool;
 pub mod directory_watcher;
+pub mod dll_search;
 pub mod dos_device;
 pub(crate) mod dos_time;
 pub mod dpapi_crypto;
