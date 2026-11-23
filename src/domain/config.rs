@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub mod key_value;
 pub mod runnable;
+pub mod sign_in_apps;
 
 /// The current version number of the settings schema.
 ///

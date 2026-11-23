@@ -152,7 +152,7 @@ pub struct AuthConfig {
 /// `Some("")`, the `Option`-based fallback does not take effect, and the endpoint breaks. If it is
 /// empty after trimming, it falls to `None`, so that it reliably falls back to the default value
 /// (`"common"` for `tenant_id`).
-fn normalize_optional(value: &Option<String>) -> Option<String> {
+pub(crate) fn normalize_optional(value: &Option<String>) -> Option<String> {
     value
         .as_ref()
         .map(|s| s.trim())
@@ -161,7 +161,7 @@ fn normalize_optional(value: &Option<String>) -> Option<String> {
 }
 
 /// Resolves `client_id` (unset, an empty string, or whitespace becomes `DEFAULT_CLIENT_ID`).
-fn resolve_client_id(value: &Option<String>) -> String {
+pub(crate) fn resolve_client_id(value: &Option<String>) -> String {
     normalize_optional(value).unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string())
 }
 
@@ -170,7 +170,7 @@ fn resolve_client_id(value: &Option<String>) -> String {
 ///
 /// This makes it work with the distribution default `common` without depending on a specific
 /// tenant GUID.
-fn resolve_tenant_id(value: &Option<String>) -> String {
+pub(crate) fn resolve_tenant_id(value: &Option<String>) -> String {
     normalize_optional(value).unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
 }
 

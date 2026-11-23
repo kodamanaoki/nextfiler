@@ -2477,6 +2477,7 @@ settings-transfer-runnable-user-command = Commande personnalisée
 settings-transfer-runnable-migemo-dictionary = Dictionnaire Migemo (lu au démarrage)
 settings-transfer-runnable-network-location = Emplacement réseau (ouvert au démarrage)
 settings-transfer-import-runnable-more = …et { $count } de plus
+settings-transfer-import-sign-in-header = L'archive modifie aussi l'application vers laquelle la connexion au cloud est dirigée. Si vous vous connectez ensuite, cette application obtient l'accès à votre stockage. Google Drive et Box sont déconnectés dès la fin de l'importation ; les autres services basculent au prochain démarrage et peuvent exiger une nouvelle connexion. N'importez l'archive que si vous faites confiance à son origine :
 settings-transfer-import-done = Paramètres importés. Ils prennent effet immédiatement, sans redémarrer NextFiler.
 settings-transfer-error-title = Exporter / importer les paramètres
 settings-transfer-error-nothing-to-export = Aucun fichier de paramètres à exporter n'a été trouvé.
