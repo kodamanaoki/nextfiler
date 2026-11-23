@@ -338,9 +338,11 @@ const MAX_SEARCH_NESTING: usize = 16;
 /// machine.
 ///
 /// **A location that nests deeper than a real one would is listed without being parsed.**
-/// `VirtualPath::from_string` recurses once per nested `search://` base, so a crafted value could
-/// exhaust the stack before the confirmation appears. The word `search` survives every level of
-/// percent-encoding, so counting it bounds the recursion; the length cap bounds the rest.
+/// `VirtualPath::from_string` bounds its own nesting (#3247), but this judgment recurses once more
+/// per `in=` root (each root is parsed afresh, with the parser's count starting over), so a crafted
+/// value could still exhaust the stack before the confirmation appears. The word `search` survives
+/// every level of percent-encoding, so counting it bounds that recursion; the length cap bounds
+/// the rest.
 fn is_network_location(location: &str) -> bool {
     if location.is_empty() {
         return false;

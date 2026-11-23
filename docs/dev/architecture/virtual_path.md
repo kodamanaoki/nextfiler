@@ -246,6 +246,13 @@ It judges the canonical URL scheme (`scheme://`) first, and then also accepts th
 ```
 input string s
   │
+  │   (the two kinds that nest another location come first; no other branch shares their prefix, so the order does not change any result)
+  ├─ starts_with("archive://") → Archive (split into archive_path and internal_path at "!/")
+  ├─ starts_with("search://")  → Search (the first "?" is the query boundary, base is restored recursively.
+  │                                       If base is empty, the "base=" escape form is used)
+  │   (nested past MAX_LOCATION_NESTING = 16 levels — "!/" levels, or search levels including those reached through "base=" —
+  │     the whole of s is left unparsed as Physical(s), and the router stops it as an unsupported scheme. #3247)
+  │
   ├─ starts_with("gdrive://")  → GoogleDrive
   ├─ starts_with("box://")     → Box ("/"-separated, each segment is "id:name" or just "id")
   │   (the 9 up to seafile:// are one branch that loops over the REMOTE_SCHEMES table. They compare up to `://`, so they do not depend on order. #1493)
@@ -259,11 +266,8 @@ input string s
   ├─ starts_with("seafilehttp://") → Seafile { secure: false } (default port 80)
   ├─ starts_with("seafile://") → Seafile { secure: true } (default port 443)
   ├─ starts_with("file://")    → Physical (/C:/.. → C:\.. / authority → \\..)
-  ├─ starts_with("archive://") → Archive (split into archive_path and internal_path at "!/")
   ├─ starts_with("shell://")   → Shell (the string after removing the prefix is the parsing name)
   ├─ starts_with("tag://") and id is non-empty → TagQuery { id } (only `tag://` is a heading and falls through to the Physical at the end)
-  ├─ starts_with("search://")  → Search (the first "?" is the query boundary, base is restored recursively with from_string.
-  │                                       If base is empty, the "base=" escape form is used)
   │
   ├─ is_dropbox_sharing_url(s) → Dropbox (a sharing link keeps its spelling, #1806)
   │   (https://www.dropbox.com/{scl/fi|scl/fo|s|sh}/... . rlkey is part of the link, so it is not dropped)
