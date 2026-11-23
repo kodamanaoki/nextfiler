@@ -36,7 +36,9 @@
 //!   or in `.git/info/attributes`, so it cannot be overridden from outside
 //!   (`core.attributesFile` ranks below both). Instead the **driver definitions** coming from any
 //!   scope other than `system` / `global` are listed first ([`repository_filter_overrides`]) and
-//!   overridden with an empty value, which makes git treat the driver as absent. The user's own
+//!   overridden with an empty value, which makes git treat the driver as absent; its `required` is
+//!   overridden with `false` too, or `status` would fail on the first such file and the whole
+//!   folder would lose its badges (`git lfs install --local` writes `required`). The user's own
 //!   drivers (`git lfs install` writes them to `global`) stay in effect, so an LFS file does not
 //!   turn "modified". A driver name that is not UTF-8 cannot be overridden (see
 //!   [`parse_filter_listing`]), so such a repository is not read at all.
@@ -47,15 +49,17 @@
 //!   inside it no longer gets a badge.
 //! - **Lazy fetch**: in a partial clone, git fetches a missing object from the repository's remote,
 //!   which runs `remote.<name>.uploadpack` (a `file://` remote) or `core.sshCommand`.
-//!   `protocol.allow=never` refuses every transport and `GIT_NO_LAZY_FETCH=1` stops the attempt.
+//!   `GIT_NO_LAZY_FETCH=1` stops the attempt; `protocol.allow=never` and a `never` for each named
+//!   transport (a repository's `protocol.<name>.allow` outranks the plain default) refuse it as a
+//!   second layer.
 //! - **Hooks**: `status` with `--no-optional-locks` writes no index and runs none, but
 //!   `core.hooksPath=NUL` is set anyway so that a future flag cannot bring one in.
 //!
 //! The overrides are passed through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` /
 //! `GIT_CONFIG_VALUE_<n>`, not `-c key=value`: a subsection may contain `=`, and `-c` splits at the
 //! first one, so a driver named `a=b` would turn the override into a different key. The variables
-//! are inherited by the child processes git starts. git reads them from 2.31 on; an older git
-//! would ignore them silently, so it is not used ([`MIN_GIT_VERSION`]).
+//! are inherited by the child processes git starts. git reads them from 2.31 on and
+//! `GIT_NO_LAZY_FETCH` from 2.45 on; an older git is not used ([`MIN_GIT_VERSION`]).
 //!
 //! `git` itself is resolved to an absolute path by
 //! [`resolve_program`](crate::infrastructure::process_launch::resolve_program) (System32, Windows,
@@ -196,15 +200,27 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// The config every call is run with, ahead of the per-call `extra` overrides (see the module
 /// documentation for what each one closes).
-const BASE_OVERRIDES: [(&str, &str); 3] = [
+///
+/// `protocol.allow` is only the default: a `protocol.<name>.allow` in the repository's config
+/// takes precedence over it, so each transport git knows by name is refused on its own as well.
+const BASE_OVERRIDES: [(&str, &str); 10] = [
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "NUL"),
     ("protocol.allow", "never"),
+    ("protocol.file.allow", "never"),
+    ("protocol.git.allow", "never"),
+    ("protocol.ssh.allow", "never"),
+    ("protocol.http.allow", "never"),
+    ("protocol.https.allow", "never"),
+    ("protocol.ext.allow", "never"),
+    ("protocol.fd.allow", "never"),
 ];
 
-/// The oldest git that reads `GIT_CONFIG_COUNT` (2.31). An older one ignores the overrides
-/// silently and would run everything they are meant to switch off, so it is not used at all.
-const MIN_GIT_VERSION: (u32, u32) = (2, 31);
+/// The oldest git that is used: 2.45, the first to read `GIT_NO_LAZY_FETCH`, the only guard
+/// against a lazy fetch that no repository config can undo (`GIT_CONFIG_COUNT` itself needs
+/// 2.31). An older git would leave the lazy fetch to the protocol overrides alone, so it is not
+/// used at all.
+const MIN_GIT_VERSION: (u32, u32) = (2, 45);
 
 /// Runs `git` in `dir` with [`BASE_OVERRIDES`] and `extra` applied as command-scope config, and
 /// returns the output whatever the exit code. `None` only when git cannot be found or started.
@@ -228,8 +244,8 @@ fn run_git_with(dir: &Path, args: &[&str], extra: &[(String, String)]) -> Option
     }
     cmd.env("GIT_CONFIG_COUNT", count.to_string());
     // A partial clone fetches a missing object on demand through the repository's remote, which
-    // runs `remote.<name>.uploadpack` (file) or `core.sshCommand` (ssh). `protocol.allow=never`
-    // refuses every transport; this variable (git 2.45+) stops the attempt itself.
+    // runs `remote.<name>.uploadpack` (file) or `core.sshCommand` (ssh). This variable (git
+    // 2.45+) stops the attempt itself; the protocol overrides are a second layer.
     cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.arg("--no-optional-locks").arg("-C").arg(dir).args(args);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -314,6 +330,14 @@ fn parse_filter_listing(out: &[u8]) -> Option<Vec<(String, String)>> {
         }
         let key = std::str::from_utf8(key).ok()?;
         overrides.push((key.to_string(), String::new()));
+        // `filter.<name>.<command>` → `filter.<name>.required`. A driver with no command but
+        // still required makes `status` fail instead of reading the file as it is.
+        if let Some((driver, _)) = key.rsplit_once('.') {
+            let required = (format!("{driver}.required"), "false".to_string());
+            if !overrides.contains(&required) {
+                overrides.push(required);
+            }
+        }
     }
     Some(overrides)
 }
@@ -734,6 +758,40 @@ mod tests {
         assert_eq!(session.state(&item), Some(OverlayState::Modified));
     }
 
+    /// A switched-off driver that the repository marks `required` (as `git lfs install --local`
+    /// does) does not make `status` fail: the other files of the folder keep their badges.
+    #[test]
+    fn a_required_repository_filter_does_not_cost_the_folder_its_badges() {
+        let repo = tempfile::tempdir().expect("temporary directory");
+        let root = repo.path();
+        init_repo(root);
+        let marker = root.join("clean-ran");
+        let clean_cmd = format!("{}; cat", touch(&marker));
+        run_git(root, &["config", "filter.req.clean", &clean_cmd]).expect("git config");
+        run_git(root, &["config", "filter.req.required", "true"]).expect("git config");
+        let info = root.join(".git").join("info");
+        std::fs::create_dir_all(&info).expect("create info");
+        std::fs::write(info.join("attributes"), "a.txt filter=req\n").expect("write attributes");
+        make_stat_dirty(&root.join("a.txt"));
+        std::fs::write(root.join("new.txt"), b"new\n").expect("write");
+
+        let session = GitStatusProvider::new()
+            .begin(&VirtualPath::from_physical(root.to_path_buf()))
+            .expect("a required driver must not fail the status")
+            .expect("must be recognized as a repository");
+
+        assert!(!marker.exists(), "the repository's clean filter was run");
+        let item = FileItem::new(
+            "new.txt".to_string(),
+            root.join("new.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        );
+        assert_eq!(session.state(&item), Some(OverlayState::Untracked));
+    }
+
     /// A filter driver defined by the repository and selected through `.git/info/attributes` is
     /// not run, while a file whose stat no longer matches the index is compared (#3214).
     #[test]
@@ -870,8 +928,25 @@ mod tests {
             parse_filter_listing(&listing),
             Some(vec![
                 ("filter.evil.clean".to_string(), String::new()),
+                ("filter.evil.required".to_string(), "false".to_string()),
                 ("filter.a=b.process".to_string(), String::new()),
+                ("filter.a=b.required".to_string(), "false".to_string()),
                 ("filter.env.smudge".to_string(), String::new()),
+                ("filter.env.required".to_string(), "false".to_string()),
+            ])
+        );
+        // Two commands of one driver give one `required`.
+        assert_eq!(
+            parse_filter_listing(&z(&[
+                "local",
+                "filter.d.clean",
+                "local",
+                "filter.d.process"
+            ])),
+            Some(vec![
+                ("filter.d.clean".to_string(), String::new()),
+                ("filter.d.required".to_string(), "false".to_string()),
+                ("filter.d.process".to_string(), String::new()),
             ])
         );
         // A user's own driver may have any name: only the repository's must be overridable.
@@ -879,7 +954,10 @@ mod tests {
         global_non_utf8.extend_from_slice(b"local\0filter.ok.clean\0");
         assert_eq!(
             parse_filter_listing(&global_non_utf8),
-            Some(vec![("filter.ok.clean".to_string(), String::new())])
+            Some(vec![
+                ("filter.ok.clean".to_string(), String::new()),
+                ("filter.ok.required".to_string(), "false".to_string()),
+            ])
         );
         assert_eq!(parse_filter_listing(b"local\0filter.\xff.clean\0"), None);
     }
@@ -891,8 +969,9 @@ mod tests {
             Some((2, 56))
         );
         assert_eq!(parse_git_version(b"git version 2.30.2\n"), Some((2, 30)));
-        assert!(parse_git_version(b"git version 2.30.2\n").unwrap() < MIN_GIT_VERSION);
-        assert!(parse_git_version(b"git version 2.31.0\n").unwrap() >= MIN_GIT_VERSION);
+        // 2.44 has `GIT_CONFIG_COUNT` but not `GIT_NO_LAZY_FETCH`.
+        assert!(parse_git_version(b"git version 2.44.1\n").unwrap() < MIN_GIT_VERSION);
+        assert!(parse_git_version(b"git version 2.45.0\n").unwrap() >= MIN_GIT_VERSION);
         assert_eq!(parse_git_version(b"something else"), None);
     }
 
@@ -916,6 +995,8 @@ mod tests {
         let marker = base.path().join("uploadpack-ran");
         let pack = format!("{}; git-upload-pack", touch(&marker));
         run_git(&dst, &["config", "remote.origin.uploadpack", &pack]).expect("git config");
+        // `protocol.<name>.allow` in the repository outranks a plain `protocol.allow` default.
+        run_git(&dst, &["config", "protocol.file.allow", "always"]).expect("git config");
 
         // The blob of `a.txt` is missing, so reading it is a lazy fetch.
         let _ = run_git_with(&dst, &["cat-file", "-p", "HEAD:a.txt"], &[]);
