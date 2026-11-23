@@ -21,7 +21,7 @@ that is already in place and must not be lost.
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
 | 7 | DLL loading | No search-path hardening — fixed by #3216 | #3216 |
-| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213 | #3213 |
+| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off to other applications is still to be measured (#3236) | #3213, #3236 |
 | 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
 | 10 | Config parsing | Robust against malformed files; settings import can install commands silently | #3217 |
 
@@ -320,9 +320,9 @@ libraries by absolute path.
 | Diff (`FetchPurpose::Diff`) | No; the copy is read-only and not run |
 | Extraction (`extract_items`) | Yes (#3213) — the archive's own zone on every extracted file (none when the archive has no mark, Internet when it cannot be read); folders are not marked |
 | Copy / move / drag-and-drop out of an archive (`copy_one_item`) | Yes (#3213) — the root physical archive's zone, as for Open |
-| Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default) |
+| Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
 | Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
-| Drag-and-drop or paste out of an archive / remote to another application (`virtual_data_object`) | Not examined |
+| Drag-and-drop or paste out of an archive / remote to another application (`virtual_data_object`) | Not examined → #3236 |
 
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes

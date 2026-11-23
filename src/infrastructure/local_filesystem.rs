@@ -292,9 +292,9 @@ impl FileSystem for LocalFileSystem {
     fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
         // Just as a copy carries the original ADS, the file's own mark is carried over as it is
         // (#2896). The local file system is opened directly by the shell, so it never comes to
-        // the fetch for opening, but this implementation is so that, when it is used as the fetch
-        // source (such as in a test of the fetch job), a false mark is not attached with the
-        // default Internet.
+        // the fetch for opening, but the streaming copy reads it (#3213): a local file copied out
+        // of search results or a tag view goes through `copy_one_item`, and the default Internet
+        // would put a false mark on it.
         crate::infrastructure::zone_identifier::read(path)
     }
 

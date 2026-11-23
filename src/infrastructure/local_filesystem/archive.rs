@@ -3261,6 +3261,52 @@ mod tests {
         assert_eq!(zone_identifier::read(&dest.join("a.txt")), None);
     }
 
+    /// The mark is best effort (#3213): a destination that cannot take it (FAT, a share without
+    /// streams) must still get the extracted file. The failure is made by holding the target's
+    /// mark stream with delete sharing only (sharing is per stream, so the body is still
+    /// written). Fails when: a failure to write the mark fails the extraction or removes the file.
+    #[test]
+    fn extract_succeeds_when_the_mark_cannot_be_written() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zone_identifier;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("marked.zip");
+        make_zip_with_entry_names(&archive_path, &["a.txt"]);
+        zone_identifier::write(&archive_path, ZoneId::Internet).unwrap();
+        let dest = temp_dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let target = dest.join("a.txt");
+        fs::write(&target, b"old content that is longer than the entry").unwrap();
+        let holder = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(format!("{}:Zone.Identifier", target.display()))
+            .expect("hold the mark stream");
+
+        let result = extract_items(
+            &archive_path,
+            &dest,
+            None,
+            CP_UTF8,
+            None,
+            ExtractOptions::default(),
+            None,
+            None,
+        );
+
+        drop(holder);
+        assert!(result.is_ok(), "the extraction failed: {result:?}");
+        assert_ne!(
+            fs::read(&target).unwrap(),
+            b"old content that is longer than the entry"
+        );
+    }
+
     /// **If even one entry tries to get out, that archive is not stripped** (PR#1812 review P2).
     ///
     /// `root/../../escaped.txt` has `root` as its first segment, but it contains `..`, so

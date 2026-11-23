@@ -1480,8 +1480,9 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// The Mark of the Web zone to put on a temporary copy of `path` fetched locally to be opened by
-    /// association (#2896). `None` puts no mark. The default is Internet (the origin of a remote
-    /// cannot be trusted). [`ZoneId::Unknown`](crate::domain::zone_identifier::ZoneId::Unknown)
+    /// association (#2896), and on every file the streaming copy lands from `path` (#3213; written
+    /// through [`WritableFileSystem::write_zone_identifier`]). `None` puts no mark. The default is
+    /// Internet (the origin of a remote cannot be trusted). [`ZoneId::Unknown`](crate::domain::zone_identifier::ZoneId::Unknown)
     /// may be returned (a mark that cannot be read) and is written as Internet
     /// ([`ZoneId::id`](crate::domain::zone_identifier::ZoneId::id)). **Do not list FS names here** (the same convention as the doc of
     /// [`timestamp_change_support`](Self::timestamp_change_support)).

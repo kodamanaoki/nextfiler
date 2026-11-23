@@ -165,3 +165,39 @@ fn copy_out_of_marked_archive_carries_its_zone() {
         Some(ZoneId::Trusted)
     );
 }
+
+/// Holds the `Zone.Identifier` stream of `file` open with delete sharing only, so a later write of
+/// the mark fails with a sharing violation (the same technique as the Open fetch's test, #2896).
+/// The body stream stays writable — sharing is per stream.
+fn hold_zone_stream(file: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(format!("{}:Zone.Identifier", file.display()))
+        .expect("hold the mark stream")
+}
+
+/// The mark is best effort (#3213): a destination that cannot take it (FAT, a share without
+/// streams) must still get the file. Fails when: a failure to write the mark fails the copy.
+#[test]
+fn copy_succeeds_when_the_mark_cannot_be_written() {
+    let dest = TempDir::new().unwrap();
+    let target = dest.path().join("a.txt");
+    std::fs::write(&target, b"old").unwrap();
+    let holder = hold_zone_stream(&target);
+    let src = source_with_file(r"C:\src\a.txt", b"new");
+
+    // `copy_to_local` answers the conflict with Overwrite and asserts the copy succeeded.
+    copy_to_local(
+        vec![PathBuf::from(r"C:\src\a.txt")],
+        Arc::new(src),
+        dest.path(),
+    );
+
+    drop(holder);
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+}
