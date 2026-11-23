@@ -187,7 +187,7 @@ fn runnable_section(values: &[RunnableValue]) -> Option<String> {
         // What runs comes first and gets the larger budget; the pattern / name after it is cut
         // short. Both are free text from the archive, so a long pattern must not be able to push
         // the command out of the line (#3217).
-        let target = display_safe(&v.target, MAX_TARGET_CHARS);
+        let target = display_safe(&v.command_line(), MAX_TARGET_CHARS);
         match v
             .context
             .as_deref()

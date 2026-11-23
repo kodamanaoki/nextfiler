@@ -43,9 +43,15 @@ pub enum RunnableKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RunnableValue {
     pub kind: RunnableKind,
-    /// What is run or contacted: the command line, `program args`, the dictionary path or the
-    /// location.
+    /// What is run or contacted: the command line, the program of a user command, the dictionary
+    /// path or the location.
     pub target: String,
+    /// The argument template of a user command, **kept as its own field** so that comparison never
+    /// depends on how program and arguments are joined for display: the launcher passes the
+    /// program as a separate argument and expands the two by different rules, and any joined
+    /// string can be made ambiguous by a program containing quotes. `None` for other kinds and for
+    /// a command without arguments. Display goes through [`command_line`](Self::command_line).
+    pub args: Option<String>,
     /// What decides when it is used — the patterns of a rule, the name of a user command. `None`
     /// when there is nothing beyond the kind.
     ///
@@ -60,6 +66,7 @@ impl RunnableValue {
         Self {
             kind,
             target: target.into(),
+            args: None,
             context: None,
         }
     }
@@ -72,7 +79,31 @@ impl RunnableValue {
         Self {
             kind,
             target: target.into(),
+            args: None,
             context: Some(context.into()),
+        }
+    }
+
+    /// A user command: the program and its argument template as separate fields.
+    pub fn user_command(program: &str, args: &str, name: &str) -> Self {
+        Self {
+            kind: RunnableKind::UserCommand,
+            target: program.to_string(),
+            args: (!args.is_empty()).then(|| args.to_string()),
+            context: Some(name.to_string()),
+        }
+    }
+
+    /// `target` and `args` as one line for display. When there are arguments and the program
+    /// contains whitespace or a quote, the program is quoted so the boundary stays visible. This
+    /// string is for reading only; comparison uses the fields.
+    pub fn command_line(&self) -> String {
+        match &self.args {
+            None => self.target.clone(),
+            Some(args) if self.target.chars().any(|c| c.is_whitespace() || c == '"') => {
+                format!("\"{}\" {args}", self.target)
+            }
+            Some(args) => format!("{} {args}", self.target),
         }
     }
 }
@@ -117,11 +148,7 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
             continue;
         };
         let name = entry.name.as_deref().map(str::trim).unwrap_or_default();
-        push(RunnableValue::with_context(
-            RunnableKind::UserCommand,
-            user_command_line(program, entry.args()),
-            name,
-        ));
+        push(RunnableValue::user_command(program, entry.args(), name));
         // A working directory on a share is contacted at every launch (and becomes the child's
         // current directory), so it is listed even when the command line is unchanged. A local
         // or templated one (`$P`) is not a new place to contact.
@@ -146,7 +173,10 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
         push(RunnableValue::new(RunnableKind::MigemoDictionary, path));
     }
 
-    for location in startup_locations(config).chain(config.pinned_folders.iter().flatten()) {
+    for location in startup_locations(config)
+        .into_iter()
+        .chain(config.pinned_folders.iter().flatten())
+    {
         let location = location.trim();
         if is_network_location(location) {
             push(RunnableValue::new(RunnableKind::NetworkLocation, location));
@@ -163,10 +193,12 @@ pub fn runnable_values(config: &AppConfig) -> Vec<RunnableValue> {
 /// warning, or the warning stops being read. A changed value shows up as its new form (the old
 /// form is no longer run, so it is not listed).
 ///
-/// A rule row that exists on both sides is still listed when it **moved ahead of a row it used to
-/// follow**: the first matching row wins (`LaunchRules::resolve`), so reordering alone changes
-/// which program opens a file. Whether the two rows' patterns actually overlap is not worked out —
-/// a moved row is listed either way.
+/// A rule row that exists on both sides is still listed when it **can now match files it could
+/// not before**: the first matching row wins (`LaunchRules::resolve`), so a row starts receiving
+/// files when a row that used to precede it moved behind it or was deleted. Whether the patterns
+/// actually overlap is not worked out — such a row is listed either way. The viewer's fallback
+/// command (used when no viewer rule matches) is listed the same way when a viewer rule it sat
+/// behind is gone.
 pub fn introduced_by(imported: &AppConfig, current: &AppConfig) -> Vec<RunnableValue> {
     let existing: HashSet<RunnableValue> = runnable_values(current).into_iter().collect();
     let mut promoted: HashSet<RunnableValue> = HashSet::new();
@@ -182,8 +214,16 @@ pub fn introduced_by(imported: &AppConfig, current: &AppConfig) -> Vec<RunnableV
             rule_rows(&current.viewer_rules()),
         ),
     ] {
-        for row in rows_moved_ahead(&imported_rows, &current_rows) {
+        for row in rows_gaining_matches(&imported_rows, &current_rows) {
             promoted.extend(row.values(kind));
+        }
+        if kind == RunnableKind::Viewer
+            && let Some(fallback) = imported.viewer_command()
+        {
+            let kept: HashSet<&RuleRow> = imported_rows.iter().collect();
+            if current_rows.iter().any(|row| !kept.contains(row)) {
+                promoted.insert(RunnableValue::new(RunnableKind::Viewer, fallback));
+            }
         }
     }
     runnable_values(imported)
@@ -217,62 +257,60 @@ fn rule_rows(rules: &[&super::LaunchRuleConfig]) -> Vec<RuleRow> {
         .collect()
 }
 
-/// The rows of `imported` that also exist in `current` but now come before a row they followed
-/// there. Linear: walking `imported` from the end, a row moved ahead when some later row sat
-/// earlier in `current`.
-fn rows_moved_ahead<'a>(imported: &'a [RuleRow], current: &[RuleRow]) -> Vec<&'a RuleRow> {
-    let mut position: HashMap<&RuleRow, usize> = HashMap::new();
+/// The rows of `imported` that also exist in `current` but are **no longer behind every row they
+/// followed there** — one of those rows moved behind them or was deleted, so files it used to take
+/// now reach them.
+///
+/// Linear: walking `imported` in order while marking the `current` positions seen, a row keeps its
+/// old precedence only when every `current` position before its own has been seen already (tracked
+/// as the length of the fully seen prefix).
+fn rows_gaining_matches<'a>(imported: &'a [RuleRow], current: &[RuleRow]) -> Vec<&'a RuleRow> {
+    let mut positions: HashMap<&RuleRow, Vec<usize>> = HashMap::new();
     for (index, row) in current.iter().enumerate() {
-        position.entry(row).or_insert(index);
+        positions.entry(row).or_default().push(index);
     }
-    let mut moved = Vec::new();
-    let mut earliest_after = usize::MAX;
-    for row in imported.iter().rev() {
-        if let Some(&at) = position.get(row) {
-            if earliest_after < at {
-                moved.push(row);
-            }
-            earliest_after = earliest_after.min(at);
+    let mut seen = vec![false; current.len()];
+    let mut seen_prefix = 0;
+    let mut gaining = Vec::new();
+    for row in imported {
+        let Some(at) = positions.get(row) else {
+            continue; // a new row; listed as a new value already
+        };
+        let first = at[0];
+        if seen_prefix < first {
+            gaining.push(row);
+        }
+        for &index in at {
+            seen[index] = true;
+        }
+        while seen_prefix < seen.len() && seen[seen_prefix] {
+            seen_prefix += 1;
         }
     }
-    moved
-}
-
-/// The command line of a user command as one display string. The program is quoted when it
-/// contains whitespace or a quote, so that the boundary between program and arguments stays
-/// visible and `program = "C:\a b.exe"` does not compare equal to `program = "C:\a"` +
-/// `args = "b.exe"` (the launcher passes the program as its own argument).
-fn user_command_line(program: &str, args: &str) -> String {
-    let program = if program.chars().any(|c| c.is_whitespace() || c == '"') {
-        format!("\"{program}\"")
-    } else {
-        program.to_string()
-    };
-    if args.is_empty() {
-        program
-    } else {
-        format!("{program} {args}")
-    }
+    gaining
 }
 
 /// The locations the startup **actually opens** under the config's own startup mode
 /// ([`AppConfig::startup_location`], the judgment `startup_tabs` uses): the fixed folder in folder
-/// mode, the saved pane paths and tabs when restoring, nothing for Home. A saved but unused value
-/// is skipped on both sides, so switching only the mode to one that opens a saved share is
-/// reported.
-fn startup_locations(config: &AppConfig) -> Box<dyn Iterator<Item = &String> + '_> {
+/// mode, nothing for Home, and when restoring, per pane, the saved tabs if there are any and
+/// otherwise the pane path (`restore_tabs`). A saved but unused value is skipped on both sides, so
+/// a change that only makes a saved share start being used is reported.
+fn startup_locations(config: &AppConfig) -> Vec<&String> {
+    fn pane<'a>(tabs: &'a Option<Vec<String>>, pane_path: &'a Option<String>) -> Vec<&'a String> {
+        match tabs.as_ref().filter(|tabs| !tabs.is_empty()) {
+            Some(tabs) => tabs.iter().collect(),
+            None => pane_path.iter().collect(),
+        }
+    }
     let window = &config.window;
     match config.startup_location() {
-        StartupLocation::Folder(_) => Box::new(window.startup_folder.iter()),
-        StartupLocation::Restore => Box::new(
-            window
-                .left_pane_path
-                .iter()
-                .chain(window.right_pane_path.iter())
-                .chain(window.left_tabs.iter().flatten())
-                .chain(window.right_tabs.iter().flatten()),
-        ),
-        StartupLocation::Home => Box::new(std::iter::empty()),
+        StartupLocation::Folder(_) => window.startup_folder.iter().collect(),
+        StartupLocation::Restore => {
+            let mut locations = pane(&window.left_tabs, &window.left_pane_path);
+            locations.extend(pane(&window.right_tabs, &window.right_pane_path));
+            locations
+        }
+        StartupLocation::Home => Vec::new(),
     }
 }
 
@@ -398,9 +436,9 @@ mod tests {
 
         let values: Vec<String> = runnable_values(&config)
             .into_iter()
-            .map(|v| match v.context {
-                Some(context) => format!("{context}: {}", v.target),
-                None => v.target,
+            .map(|v| match &v.context {
+                Some(context) => format!("{context}: {}", v.command_line()),
+                None => v.command_line(),
             })
             .collect();
         assert_eq!(
@@ -414,9 +452,8 @@ mod tests {
                 "diff.exe /u",
                 "Run: tool.exe $F",
                 r"C:\dict\migemo-dict",
-                // `\\start\share` is not listed: the mode is Restore, so it is never opened.
-                r"\\left\share",
-                r"\\right\share",
+                // `\\start\share` is not listed: the mode is Restore, so it is never opened. The
+                // pane paths are not either: each pane has saved tabs, which take precedence.
                 r"\\ltab\share",
                 r"\\rtab\share\a.zip",
                 r"\\pin\share",
@@ -513,10 +550,72 @@ mod tests {
         let imported = command(r"C:\a b.exe", "");
         assert_eq!(
             introduced_by(&imported, &current),
-            vec![RunnableValue::with_context(
-                RunnableKind::UserCommand,
-                r#""C:\a b.exe""#,
-                "Run"
+            vec![RunnableValue::user_command(r"C:\a b.exe", "", "Run")]
+        );
+
+        // A program carrying quotes cannot be made to equal another split either: the fields are
+        // compared, not a joined string.
+        let current = command(r#""C:\x" y"#, "z");
+        let imported = command(r#""C:\x""#, "y z");
+        assert_eq!(introduced_by(&imported, &current).len(), 1);
+        assert_eq!(
+            RunnableValue::user_command(r"C:\a b.exe", "-n", "Run").command_line(),
+            r#""C:\a b.exe" -n"#
+        );
+    }
+
+    /// Deleting a rule that used to match first lets an existing later rule take its files, so
+    /// that later rule is reported; so is the viewer fallback when a viewer rule goes away.
+    #[test]
+    fn rule_reached_after_an_earlier_one_is_deleted_is_reported() {
+        let current = AppConfig {
+            open_rules: Some(vec![
+                rule("*.txt", "notepad.exe", &[]),
+                rule("*", "any.exe", &[]),
+            ]),
+            viewer: Some(ViewerConfig {
+                command: Some("view.exe".into()),
+                rules: Some(vec![rule("*.log", "tail.exe", &[])]),
+            }),
+            ..Default::default()
+        };
+        let imported = AppConfig {
+            open_rules: Some(vec![rule("*", "any.exe", &[])]),
+            viewer: Some(ViewerConfig {
+                command: Some("view.exe".into()),
+                rules: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![
+                RunnableValue::with_context(RunnableKind::OpenRule, "any.exe", "*"),
+                RunnableValue::new(RunnableKind::Viewer, "view.exe"),
+            ]
+        );
+    }
+
+    /// When restoring, a pane opens its saved tabs if there are any, otherwise its pane path. A
+    /// share in the pane path that only starts being used because the tabs became empty is
+    /// reported.
+    #[test]
+    fn pane_path_used_once_tabs_are_empty_is_reported() {
+        let mut current = AppConfig::default();
+        current.window.left_tabs = Some(vec![r"C:\local".into()]);
+        current.window.left_pane_path = Some(r"\\nas\share".into());
+        assert!(
+            runnable_values(&current).is_empty(),
+            "the tabs hide the pane path"
+        );
+
+        let mut imported = current.clone();
+        imported.window.left_tabs = Some(Vec::new());
+        assert_eq!(
+            introduced_by(&imported, &current),
+            vec![RunnableValue::new(
+                RunnableKind::NetworkLocation,
+                r"\\nas\share"
             )]
         );
     }

@@ -4060,14 +4060,16 @@ the values of the archive's `config.toml` that **are not already in the current 
 changed):
 
 - commands and programs: `[[open_rules]]`, `[viewer]` / `[[viewer.rules]]`, `[editor]`, `[diff]`,
-  `[[user_commands]]` (`program` and `args`; the program is quoted when it contains whitespace, so
-  the boundary stays visible and comparable) — only the rows the launch paths would actually use.
-  A rule row present on both sides is listed too when it **moved ahead of a row it followed**, since
-  the first matching row wins;
+  `[[user_commands]]` (`program` and `args`, compared as separate fields; the program is quoted in
+  the display when it contains whitespace, so the boundary stays visible) — only the rows the
+  launch paths would actually use. Since the first matching row wins, a rule row present on both
+  sides is listed too when **a row that preceded it moved behind it or was deleted**, and the
+  viewer's fallback command is listed when a viewer rule it sat behind is gone;
 - `[migemo] dict_path` (read at every start);
 - locations off the local drives that the startup **actually opens under the archive's startup
-  mode** (the fixed folder in folder mode, the pane paths and tabs when restoring, nothing for
-  Home — so switching only the mode to open a saved share is listed), `pinned_folders` and the user
+  mode** (the fixed folder in folder mode; when restoring, per pane, the saved tabs if any and
+  otherwise the pane path; nothing for Home — so a change that only makes a saved share start being
+  used is listed), `pinned_folders` and the user
   commands' `working_dir`. The test is "not on a drive letter", so
   every spelling Windows opens over the network counts (`\\server\share`, `\\?\UNC\…`,
   `\\.\UNC\…`), as does an archive on a share and a search whose base or `in=` root is on one.
