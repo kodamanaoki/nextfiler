@@ -30,8 +30,8 @@ is also available on the same page.
 
 ## Choosing where to put it
 
-Extract the contents of the zip as they are into any folder. However, **choose a folder you can write
-to.**
+Extract the contents of the zip as they are into a folder of its own (see below). **Choose a folder
+you can write to.**
 
 NextFiler saves its settings in `config.toml` in the **same folder** as the executable. If you put it
 in a place where writing is restricted, such as under `C:\Program Files`, the window position and

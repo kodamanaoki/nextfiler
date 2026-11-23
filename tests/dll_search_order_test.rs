@@ -228,7 +228,16 @@ fn no_load_library_by_bare_name_in_production_code() {
         }
         let src = fs::read_to_string(&path).unwrap();
         let masked = common::lex(&src).masked;
-        for needle in ["LoadLibraryW(", "LoadLibraryA(", "LoadLibraryExA("] {
+        // The flags override the process default set by `restrict_to_system32` and put the exe's
+        // folder (or, for a load by bare name, the standard search order) back into the search.
+        for needle in [
+            "LoadLibraryW(",
+            "LoadLibraryA(",
+            "LoadLibraryExA(",
+            "LOAD_LIBRARY_SEARCH_DEFAULT_DIRS",
+            "LOAD_LIBRARY_SEARCH_APPLICATION_DIR",
+            "LOAD_WITH_ALTERED_SEARCH_PATH",
+        ] {
             let mut from = 0;
             while let Some(i) = masked[from..].find(needle) {
                 let at = from + i;
@@ -239,7 +248,8 @@ fn no_load_library_by_bare_name_in_production_code() {
     }
     assert!(
         hits.is_empty(),
-        "production code loads a DLL by bare name (#3216), which searches the exe's folder first. \
+        "production code loads a DLL by bare name or with a search flag that includes the exe's \
+         folder (#3216), so a DLL planted there is found first. \
          Use `LoadLibraryExW(.., LOAD_LIBRARY_SEARCH_SYSTEM32)`:\n{}",
         hits.join("\n")
     );

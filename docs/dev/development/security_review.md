@@ -280,6 +280,10 @@ executable's folder. It runs only when `RoGetActivationFactory` returns `REGDB_E
 only class we activate is `Windows.UI.ViewManagement.UISettings` (`color_tokens.rs`), which is
 registered on every supported Windows, so the fallback is not reached.
 
+Accepted: `SetDefaultDllDirectories` is process-wide, so a third-party DLL in the process (a shell
+extension, a thumbnail provider, an IME text service) that loads a helper by bare name and relies
+on `PATH` or the current directory no longer finds it inside NextFiler.
+
 Out of our control (recorded only): COM in-process servers and shell extensions the shell loads
 into the process by registered absolute paths.
 

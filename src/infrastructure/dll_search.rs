@@ -7,9 +7,16 @@
 //!
 //! What it does not affect: loads with explicit `LOAD_LIBRARY_SEARCH_*` flags (the fallback of
 //! windows-core's factory uses `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` and is reached only on
-//! `REGDB_E_CLASSNOTREG`, which is not a concern here), and loads by absolute path (COM in-proc
-//! servers and shell extensions). The static imports resolved before `main` are covered by the
-//! linker flag `/DEPENDENTLOADFLAG:0x800` in `build.rs`, not by this function.
+//! `REGDB_E_CLASSNOTREG`, which is not a concern here), and loads by absolute path, such as COM
+//! loading an in-proc server or a shell extension from its registered path. The static imports
+//! resolved before `main` are covered by the linker flag `/DEPENDENTLOADFLAG:0x800` in `build.rs`,
+//! not by this function.
+//!
+//! Accepted constraint: the default is process-wide, so it also applies to the third-party DLLs
+//! that end up in the process (shell extensions, thumbnail providers, IME text services). One of
+//! them that loads a helper by bare name and relies on `PATH` or the current directory to find it
+//! no longer finds it inside NextFiler. Their own static imports are not affected when COM loads
+//! them with `LOAD_WITH_ALTERED_SEARCH_PATH`, which searches the DLL's own folder first.
 
 #![warn(clippy::undocumented_unsafe_blocks)]
 
