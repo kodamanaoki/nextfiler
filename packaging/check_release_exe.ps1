@@ -19,8 +19,8 @@
     The executable to check.
 
 .PARAMETER ForbiddenPath
-    Paths that must not appear anywhere in the image, as ASCII or UTF-16, with either separator,
-    ignoring case. Null and empty entries are skipped.
+    Paths that must not appear anywhere in the image, as UTF-8, Latin-1 or UTF-16LE, with any mix
+    of separators, ignoring case. Null and empty entries are skipped.
 #>
 [CmdletBinding()]
 param(
@@ -276,9 +276,9 @@ Write-Host 'confirmed that the manifest requests asInvoker without uiAccess'
 #
 # The remap of package_release.ps1 removes the CARGO_HOME path and the sysroot; this is the check
 # that it took effect, for whatever paths the caller names. UTF-8 (Rust strings; a profile such as
-# `C:\Users\<non-ASCII name>` would not match a byte-per-character reading, PR#3256 review), Latin1
-# (any other 8-bit string) and UTF-16 (at both alignments, since a string need not start at an even
-# offset), ignoring case.
+# `C:\Users\<non-ASCII name>` would not match a byte-per-character reading, PR#3256 review), Latin-1
+# (a byte per character; other single-byte code pages such as Windows-1252 are not decoded) and
+# UTF-16LE (at both alignments, since a string need not start at an even offset), ignoring case.
 #
 # rustc joins path components with either separator (measured:
 # `...\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\...`), so every separator is
