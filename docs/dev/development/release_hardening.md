@@ -26,6 +26,7 @@ Measured on 2026-11-23: the published v0.1.1 `nextfiler.exe`, and a `cargo build
 | Signing | unsigned | unsigned | #3241 | Decision: not now |
 | Checksums | GitHub digest | GitHub digest | GitHub | No separate file (decision) |
 | Zip contents | 13 files | 13 files | `packaging/contents.txt` | Matches the list; nothing extra |
+| Release gate | none | all of the above (#3242) | `packaging/check_release_exe.ps1` | Refuses to pack; see section 6 |
 
 ## 2. Mitigations
 
@@ -67,7 +68,7 @@ compatibility bit. The image cannot show whether the C/C++ objects were compiled
 `/guard:cf` (the linker marks the image `GUARD_CF` either way), so the test also reads the `[env]`
 values the build saw (`option_env!`). It fails if a flag is dropped, and also if the environment variable
 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` replaces the configured rustflags. It does not look at the
-release exe: that check belongs to the packaging gate (#3242).
+release exe: the packaging gate does (section 6).
 
 **Build-machine paths.** The v0.1.1 exe holds `C:\Users\<user>\.cargo\registry\src\...` and
 `...\.rustup\toolchains\...\lib\rustlib\src\rust\...` in 492 places (the repository's own sources
@@ -133,16 +134,43 @@ The v0.1.1 zip has 13 entries and matches `packaging/contents.txt`. It holds no 
 configuration file, credential or test fixture. The `nextfiler.exe` in the zip and the one
 attached on its own are byte-identical.
 
-## 6. Follow-ups
+## 6. The release gate
+
+The tests above read the debug build; the exe that is handed out comes from a different command
+line (`--release`, the `--config` remap of #3239), and a `RUSTFLAGS` or a Cargo config change can
+drop a mitigation from it without a build error. So `packaging/package_release.ps1` runs
+`packaging/check_release_exe.ps1` on the exe of its own build, after building and before packing,
+and makes no zip when any check fails (#3242). In order, the gate requires:
+
+1. x64 (COFF `Machine` 0x8664) and a statically linked C runtime (no CRT DLL among the imports and
+   delay imports);
+2. `DYNAMIC_BASE`, `HIGH_ENTROPY_VA`, `NX_COMPAT` and `GUARD_CF` in `DllCharacteristics`;
+3. `GuardFlags` with an instrumented function table, and `GuardCFFunctionCount` > 0;
+4. `DependentLoadFlags` 0x800;
+5. `CET_COMPAT` in the `EX_DLLCHARACTERISTICS` debug entry;
+6. exactly one `requestedExecutionLevel` in `RT_MANIFEST` #1, in
+   `assembly/trustInfo/security/requestedPrivileges` with the asm.v1 / asm.v3 (or v2) namespaces,
+   `level="asInvoker"` and no `uiAccess` other than `false`;
+7. none of the CARGO_HOME path, the sysroot, any `lib\rustlib\src\rust` path or `%USERPROFILE%`,
+   in UTF-8, Latin-1 or UTF-16LE (both alignments), ignoring case, with every
+   separator made `/` on both sides, so a spelling that mixes `\` and `/` still matches.
+
+`tests/release_exe_gate_test.rs` runs the gate on copies of the debug exe with one property
+broken in the bytes (a flag cleared, the CFG count zeroed, `DependentLoadFlags` zeroed, the
+manifest renamed, `uiAccess="true"`, the resource directory removed, a path appended as ASCII,
+UTF-8 with non-ASCII characters, UTF-16 and with mixed separators) and requires each to be refused with that check's message, and the intact copy to pass.
+
+At the end the script prints the SHA-256 of the zip and of the standalone exe, to compare with the
+digests GitHub shows for the uploaded assets ([Release Procedure](release.md) section 4).
+
+## 7. Follow-ups
 
 - #3241: apply to the SignPath Foundation for signing after the repository is public.
-- #3242: gate in `package_release.ps1` (mitigations, `DependentLoadFlags`, manifest, path strings;
-  print the SHA-256); after #3239 and #3240.
 
 The v0.1.0 and v0.1.1 GitHub Releases were deleted in #3204 because of the embedded paths; the
 tags remain.
 
-## 7. Re-measuring
+## 8. Re-measuring
 
 1. Headers of the image:
 

@@ -329,6 +329,12 @@ correct even when `CARGO_TARGET_DIR` or `build.target-dir` moves Cargo's output,
 `target\release\nextfiler.exe` may then be a leftover. If you omit `-Version`, it uses
 the version in `Cargo.toml` with `v` prepended.
 
+Before packing, the script runs the release gate on the exe (`packaging/check_release_exe.ps1`:
+mitigations, `DependentLoadFlags`, the `asInvoker` manifest, build-machine paths;
+[Release Binary Hardening](release_hardening.md#6-the-release-gate)) and makes no zip when it
+fails. Its last two lines are the SHA-256 of the zip and of the exe: keep them, and after the
+upload compare them with the digests GitHub shows for the assets (section 4).
+
 ### Step 2: Create the tag if it does not exist
 
 ```bash
@@ -379,7 +385,7 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 [ ] release.yml in GitHub Actions completed normally
 [ ] The contents of the zip shown in the packaging step log contain no developer documents
 [ ] nextfiler-<tag>-x64.zip and nextfiler.exe are attached to GitHub Releases
-[ ] The release executable keeps its mitigations (release_hardening.md §7)
+[ ] The release executable keeps its mitigations (release_hardening.md §6, §8)
 [ ] The SHA-256 of each downloaded asset equals the digest shown on the Releases page
 [ ] Operation has been confirmed with the nextfiler.exe from the extracted zip
 [ ] Copying the bundled config.toml.example to config.toml makes the settings get read
