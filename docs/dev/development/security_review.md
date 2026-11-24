@@ -22,7 +22,7 @@ that is already in place and must not be lost.
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
 | 7 | DLL loading | No search-path hardening — fixed by #3216 | #3216 |
-| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off to other applications lost it (measured in #3236) — the first entry, when it is a file, fixed by #3259; the rest → #3260 | #3213, #3236, #3259, #3260 |
+| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off to other applications lost it (measured in #3236) — the first entry, when it is a file, fixed by #3259, and the rest for Explorer by #3260 | #3213, #3236, #3259, #3260 |
 | 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
 | 10 | Config parsing | Robust against malformed files; settings import could install commands silently — fixed by #3217 | #3217 |
 
@@ -330,7 +330,7 @@ libraries by absolute path.
 | Copy / move / drag-and-drop out of an archive (`copy_one_item`) | Yes (#3213) — the root physical archive's zone, as for Open |
 | Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
 | Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
-| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | The first entry only, when it is a file (#3259) — `CFSTR_ZONEIDENTIFIER` with the zone `fetched_copy_zone` answers for the first entry (`GetData` refuses it when there is none); the receiver writes the mark. Measured for a single file from a zip and WebDAV to the shell (below); the other files → #3260 |
+| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | The first entry, when it is a file (#3259) — `CFSTR_ZONEIDENTIFIER` with the zone `fetched_copy_zone` answers for the first entry (`GetData` refuses it when there is none); the receiver writes the mark. The other files, for Explorer only (#3260) — `<file>:Zone.Identifier` descriptors with each file's own zone. Other receivers get no mark for them |
 
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
@@ -358,7 +358,29 @@ refuses it when there is no zone. The zone is resolved on a background thread fo
 which waits for it; on the UI thread for at most a second, after which it answers Internet. Not measured: other sources than these two (the
 other remotes, and a tag view, whose local rows go through the same data object and carry the
 file's own mark), zones other than 3, and receivers other than the shell, such as a mail client.
-The later files and folders (#3260) were measured only with the probe above.
+
+With #3260, the files the shell does not mark get a descriptor named `<file>:Zone.Identifier`, whose
+body the shell writes to that stream (`mark_streams`). This is measured behavior, not a documented
+contract. Measured in the running app (Windows 11 26300, NTFS) from a marked zip with a folder first,
+files inside it, and files after it: every file has `ZoneId=3`, both dragged with the mouse
+(synthesized input) and pasted into an Explorer window; from an unmarked zip none has a mark. Design:
+
+- The streams are offered only when the RPC caller of `GetData` is `explorer.exe` of the Windows
+  directory (`receiver`): another receiver would show each as a file. `GetData` came on a worker with
+  that caller on both routes.
+- They come after all the entries, so a body's index never depends on the caller.
+- A stream whose body was not taken is refused with `ERROR_CANCELLED`, which the shell skips silently:
+  when the user keeps the existing file on a conflict it asks for the stream all the same, and the
+  file that was kept would be marked. Measured for "Don't copy", with and without applying it to the
+  remaining conflicts, and for "Copy and replace". The conflict dialog counts the streams among the
+  remaining conflicts; it offers no "keep both" for virtual files.
+
+Limits of #3260: a transfer cancelled or broken off before the streams leaves what already arrived
+unmarked (except a first file); transfers of one clipboard copy that overlap cannot be told apart, so
+from the overlap on their files are not marked (except a first file); a file whose relative name leaves no room for the suffix in
+`cFileName` (over 243 characters) is not marked; receivers other than Explorer are unchanged. Not
+measured: destinations without alternate data streams (FAT), a zip folder as the destination, mail
+clients, a body whose read fails, several entries from sources other than a zip, and an elevated copy.
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.

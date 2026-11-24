@@ -158,7 +158,7 @@ pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
     // entrusted to a wrapper to prevent forgetting to close it.
     let handle = unsafe { Owned::new(handle) };
 
-    let body = format!("[ZoneTransfer]\r\nZoneId={}\r\n", zone.id());
+    let body = zone.stream_body();
     let mut written: u32 = 0;
     // SAFETY: `handle` is a valid handle opened just before, and `body` is a buffer that stays
     // alive during the call.

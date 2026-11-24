@@ -11,6 +11,7 @@ const DELAY_LOADED_DLLS: &[&str] = &[
     "oleacc.dll",
     "powrprof.dll",
     "propsys.dll",
+    "rpcrt4.dll",
     "rstrtmgr.dll",
     "secur32.dll",
     "uiautomationcore.dll",
