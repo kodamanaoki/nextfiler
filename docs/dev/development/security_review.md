@@ -373,13 +373,13 @@ files inside it, and files after it: every file has `ZoneId=3`, both dragged wit
   when the user keeps the existing file on a conflict it asks for the stream all the same, and the
   file that was kept would be marked. Measured for "Don't copy", with and without applying it to the
   remaining conflicts, and for "Copy and replace". The conflict dialog counts the streams among the
-  remaining conflicts.
+  remaining conflicts; it offers no "keep both" for virtual files.
 
 Limits of #3260: a transfer cancelled or broken off before the streams leaves what already arrived
 unmarked (except a first file); a file whose relative name leaves no room for the suffix in
 `cFileName` (over 243 characters) is not marked; receivers other than Explorer are unchanged. Not
 measured: destinations without alternate data streams (FAT), a zip folder as the destination, mail
-clients, several entries from sources other than a zip, and an elevated copy.
+clients, a body whose read fails, several entries from sources other than a zip, and an elevated copy.
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.

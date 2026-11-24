@@ -59,8 +59,8 @@ use std::io::Read;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use windows::Win32::Foundation::{
     DV_E_FORMATETC, E_FAIL, E_NOTIMPL, ERROR_CANCELLED, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED,
     S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
@@ -171,6 +171,8 @@ struct ReadStreamState {
 struct ReadStream {
     inner: Mutex<ReadStreamState>,
     size: u64,
+    /// The entry whose body was recorded as taken, to take back when a read fails (#3260).
+    recorded: Mutex<Option<(Arc<BodiesTaken>, usize)>>,
 }
 
 impl ReadStream {
@@ -178,6 +180,28 @@ impl ReadStream {
         Self {
             inner: Mutex::new(ReadStreamState { reader, pos: 0 }),
             size,
+            recorded: Mutex::new(None),
+        }
+    }
+
+    /// Records the body of `entry` as taken, until a read of it fails.
+    fn recording(self, taken: &Arc<BodiesTaken>, entry: usize) -> Self {
+        taken.record(entry);
+        Self {
+            recorded: Mutex::new(Some((taken.clone(), entry))),
+            ..self
+        }
+    }
+
+    /// The body did not arrive whole: its mark must not be written to whatever has that name.
+    fn read_failed(&self) {
+        let recorded = self
+            .recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((taken, entry)) = recorded {
+            taken.take(entry);
         }
     }
 }
@@ -198,6 +222,7 @@ impl ISequentialStream_Impl for ReadStream_Impl {
                 S_OK
             }
             Err(_) => {
+                self.read_failed();
                 if !pcbread.is_null() {
                     unsafe { *pcbread = 0 };
                 }
@@ -242,7 +267,10 @@ impl IStream_Impl for ReadStream_Impl {
                     st.pos += n as u64;
                     to_skip -= n as u64;
                 }
-                Err(_) => return Err(E_FAIL.into()),
+                Err(_) => {
+                    self.read_failed();
+                    return Err(E_FAIL.into());
+                }
             }
         }
         if !plibnewposition.is_null() {
@@ -270,7 +298,10 @@ impl IStream_Impl for ReadStream_Impl {
         let mut st = self.inner.lock().unwrap();
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
-            let n = st.reader.read(&mut buf[..want]).map_err(|_| E_FAIL)?;
+            let n = st.reader.read(&mut buf[..want]).map_err(|_| {
+                self.read_failed();
+                E_FAIL
+            })?;
             if n == 0 {
                 break;
             }
@@ -377,7 +408,9 @@ struct VirtualFileDataObject {
     /// Whether the call being served comes from Explorer ([`receiver::caller_is_explorer`]).
     caller_is_explorer: fn() -> bool,
     /// The bodies handed over whose mark was not asked for yet (#3260).
-    bodies_taken: BodiesTaken,
+    bodies_taken: Arc<BodiesTaken>,
+    /// The transfers between `StartOperation` and `EndOperation`: several pastes can overlap.
+    operations: AtomicU32,
     /// The thread that built the object (the UI thread), which must not wait for `zone` for long.
     owner_thread: u32,
     /// The actual effect the drop target notified with `CFSTR_PERFORMEDDROPEFFECT`. Even when the
@@ -477,7 +510,8 @@ impl VirtualFileDataObject {
             cf_zone: reg(CFSTR_ZONEIDENTIFIER),
             resolve_zone,
             caller_is_explorer: receiver::caller_is_explorer,
-            bodies_taken: BodiesTaken::default(),
+            bodies_taken: Arc::default(),
+            operations: AtomicU32::new(0),
             owner_thread: unsafe { GetCurrentThreadId() },
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
             performed_notified: Arc::new(AtomicBool::new(false)),
@@ -786,9 +820,12 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                     entry.size.unwrap_or(0),
                 ),
             };
-            let stream: IStream = ReadStream::new(reader, size).into();
-            self.bodies_taken.record(idx);
-            Ok(istream_medium(stream))
+            // Only Explorer is offered the stream that takes the record back (#3260).
+            let mut stream = ReadStream::new(reader, size);
+            if (self.caller_is_explorer)() {
+                stream = stream.recording(&self.bodies_taken, idx);
+            }
+            Ok(istream_medium(stream.into()))
         } else if f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
             // Put the own process ID to identify the own instance (for judging an internal drop /
             // internal paste).
@@ -934,6 +971,7 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         _pbcreserved: Ref<windows::Win32::System::Com::IBindCtx>,
     ) -> WinResult<()> {
         self.in_operation.store(true, Ordering::SeqCst);
+        self.operations.fetch_add(1, Ordering::SeqCst);
         // A mark that async transfer was adopted. run_virtual_file_drag consults it after
         // DoDragDrop returns, and leaves the source deletion to the EndOperation side (it does not
         // delete immediately).
@@ -952,6 +990,15 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         dweffects: u32,
     ) -> WinResult<()> {
         self.in_operation.store(false, Ordering::SeqCst);
+        // A transfer cancelled before its streams leaves records behind, which would let a later
+        // paste mark a file it kept (#3260). Not while another one is running: its marks would be
+        // lost.
+        let before = self
+            .operations
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if before == Ok(1) {
+            self.bodies_taken.clear();
+        }
         // After the transfer completes (once the body reads have finished), post the source
         // deletion of an external move. For the actual effect, performed (the authoritative
         // notification) has top priority, and the dwEffects of EndOperation is used only when
@@ -1931,6 +1978,53 @@ mod tests {
             contents_text(&data, 6),
             Ok("[ZoneTransfer]\r\nZoneId=2\r\n".to_string())
         );
+    }
+
+    /// Fails when a body taken by another receiver, a body whose read failed, or one of a transfer
+    /// that has ended lets a stream through, or when the end of one of two overlapping transfers
+    /// drops the records of the other.
+    #[test]
+    fn a_body_that_did_not_arrive_in_this_transfer_lets_no_stream_through() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let files = [(a.as_path(), None), (b.as_path(), Some(ZoneId::Internet))];
+        let refused = Err(ERROR_CANCELLED.to_hresult());
+        let mark = Ok("[ZoneTransfer]\r\nZoneId=3\r\n".to_string());
+
+        let other = object_over_files(&files, false);
+        contents_text(&other, 1).expect("body");
+        assert_eq!(contents_text(&other, 2), refused);
+
+        let data = object_over_files(&files, true);
+        let ops: IDataObjectAsyncCapability = data.cast().expect("async");
+        let start = || unsafe { ops.StartOperation(None::<&IBindCtx>) }.expect("start");
+        let end = || unsafe { ops.EndOperation(E_FAIL, None::<&IBindCtx>, 0) }.expect("end");
+        start();
+        contents_text(&data, 1).expect("body");
+        end();
+        assert_eq!(contents_text(&data, 2), refused);
+
+        start();
+        start();
+        contents_text(&data, 1).expect("body");
+        end();
+        assert_eq!(contents_text(&data, 2), mark);
+        end();
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let taken = Arc::new(BodiesTaken::default());
+        let stream: IStream = ReadStream::new(Box::new(Broken), 4)
+            .recording(&taken, 1)
+            .into();
+        let mut buf = [0u8; 4];
+        let hr = unsafe { stream.Read(buf.as_mut_ptr() as *mut c_void, 4, None) };
+        assert!(hr.is_err());
+        assert!(!taken.take(1));
     }
 
     /// Fails when a receiver that would show the streams as files is offered them, or when they are

@@ -6,13 +6,12 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Rpc::{I_RpcBindingInqLocalClientPID, RPC_S_OK};
-use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::PWSTR;
+use windows::core::{Owned, PWSTR};
 
 /// Whether the COM call being served on this thread comes from Explorer. A call from this process,
 /// or a caller that cannot be told, is not Explorer.
@@ -38,24 +37,21 @@ fn caller_pid() -> Option<u32> {
 }
 
 fn process_image_path(pid: u32) -> Option<PathBuf> {
-    // SAFETY: failure is a `Result`, and the handle is closed below.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: failure is a `Result`, and the handle opened is owned here alone.
+    let handle =
+        unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
     let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     // SAFETY: `handle` is valid and `buf` holds `len` characters.
-    let result = unsafe {
+    unsafe {
         QueryFullProcessImageNameW(
-            handle,
+            *handle,
             PROCESS_NAME_WIN32,
             PWSTR(buf.as_mut_ptr()),
             &mut len,
         )
-    };
-    // SAFETY: opened above and held only here.
-    unsafe {
-        let _ = CloseHandle(handle);
     }
-    result.ok()?;
+    .ok()?;
     Some(PathBuf::from(String::from_utf16_lossy(
         &buf[..len as usize],
     )))
@@ -64,7 +60,7 @@ fn process_image_path(pid: u32) -> Option<PathBuf> {
 fn windows_directory() -> Option<PathBuf> {
     let mut buf = [0u16; 260];
     // SAFETY: the buffer is passed with its length.
-    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
     (len > 0 && len < buf.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 

@@ -69,8 +69,9 @@ fn stream_name(entry: &VirtualEntry) -> String {
 
 /// How many times the body of each entry was handed over and not yet followed by its stream.
 ///
-/// It is counted, not flagged, because one clipboard object can be pasted several times: a body
-/// taken by one paste must not let a later paste mark a file it kept.
+/// It is counted, not flagged, because one clipboard object can be pasted several times, also at
+/// once: a body taken by one paste must not let another mark a file it kept. What is left when the
+/// last running transfer ends is dropped ([`clear`](Self::clear)).
 #[derive(Default)]
 pub(super) struct BodiesTaken(Mutex<HashMap<usize, u32>>);
 
@@ -82,6 +83,13 @@ impl BodiesTaken {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(entry)
             .or_default() += 1;
+    }
+
+    pub(super) fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Whether a body of `entry` is waiting for its stream. Takes it when so.
