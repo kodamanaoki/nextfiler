@@ -84,7 +84,7 @@ comments of the same file, in D4:
 | --- | --- | --- |
 | Log messages | `log::warn!("…")` | 265 of 755 calls |
 | Panic and assertion messages | `expect("…")`, `panic!`, `assert!(…, "…")` | several thousand lines, mostly in test modules |
-| Build and release scripts | comments and step names in `packaging/*.ps1`, `.github/workflows/*.yml` | — |
+| Build and release scripts | comments in `packaging/*.ps1` | — |
 
 They go with the comments because they sit in the same lines and the same review, and splitting
 them would mean touching every file twice.

@@ -1,8 +1,8 @@
 //! The bundled items of the release zip have not drifted from the actual state of the repository
 //! (#1513).
 //!
-//! The zip is assembled by `packaging/package_release.ps1`, and it actually runs only when a tag
-//! is pushed. **If it fails for the first time there, the fix can come only after it has been
+//! The zip is assembled by `packaging/package_release.ps1`, and it actually runs only at release
+//! time. **If it fails for the first time there, the fix can come only after it has been
 //! distributed.** Here no zip is made; instead, `packaging/contents.txt`, which decides "what goes
 //! in", is read, and the material side is measured.
 //!
@@ -399,11 +399,10 @@ fn looks_like_a_path(span: &str) -> bool {
             .any(|extension| span.ends_with(extension))
 }
 
-/// The packaging script stops the release on a dependency advisory (#3203), and the workflow
-/// installs the tool it needs.
+/// The packaging script stops the release on a dependency advisory (#3203), with the one
+/// version of the tool that the script pins (#3264).
 ///
-/// The gate lives in the script so that the manual release (release.md §6) runs it too. If it
-/// were dropped from the script, or if `deny.toml` were removed (cargo-deny would then fall back
+/// The gate lives in the script that makes the artifact, so no release goes around it. If it were dropped from the script, or if `deny.toml` were removed (cargo-deny would then fall back
 /// to its defaults, which accept unsound transitive crates), releases would ship known
 /// vulnerabilities without anything turning red.
 #[test]
@@ -411,8 +410,6 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
     let root = common::repo_root();
     let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
         .expect("cannot read package_release.ps1");
-    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .expect("cannot read release.yml");
     let policy = fs::read_to_string(root.join("deny.toml")).expect("cannot read deny.toml");
 
     // Only the invocation itself counts (a line that calls cargo with the call operator `&`,
@@ -464,13 +461,38 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
             && !script.contains(r"target\release\gen_third_party_licenses.exe"),
         "package_release.ps1 guesses where Cargo put the executables again"
     );
+    // The pin: one exact version, compared before the gate runs, with no skip.
+    let pinned = script
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("$CargoDenyVersion = '")?
+                .strip_suffix('\'')
+        })
+        .expect("package_release.ps1 no longer pins cargo-deny in $CargoDenyVersion");
     assert!(
-        workflow.lines().any(|line| {
-            let line = line.trim_start();
-            !line.starts_with('#') && line.contains("cargo install --locked cargo-deny --version")
-        }),
-        "release.yml does not install a pinned cargo-deny, so the packaging step cannot run"
+        pinned.split('.').count() == 3 && pinned.split('.').all(|n| n.parse::<u32>().is_ok()),
+        "the pinned cargo-deny version is not an exact one: {pinned}"
     );
+    let compare = script
+        .lines()
+        .position(|line| line.contains("-cne \"cargo-deny $CargoDenyVersion\""))
+        .expect("package_release.ps1 no longer refuses another version of cargo-deny");
+    assert!(
+        compare < gate,
+        "the version of cargo-deny is compared after the gate ran"
+    );
+    assert!(
+        script.contains("cargo install --locked cargo-deny --version $CargoDenyVersion"),
+        "package_release.ps1 no longer says how to install the pinned cargo-deny"
+    );
+    for doc in ["release.md", "supply_chain.md"] {
+        let text = fs::read_to_string(root.join("docs/dev/development").join(doc))
+            .unwrap_or_else(|e| panic!("cannot read {doc}: {e}"));
+        assert!(
+            !text.contains(pinned) && !text.contains("cargo-deny --version"),
+            "{doc} repeats the cargo-deny version; package_release.ps1 is the one place"
+        );
+    }
 
     let policy: toml::Table = toml::from_str(&policy).expect("deny.toml is not valid TOML");
     for (table, key, expected) in [
@@ -608,7 +630,7 @@ fn the_packaging_script_gates_the_executable_before_packing() {
 }
 
 /// The packaging script prints the SHA-256 of both assets (#3242), so the releaser can compare
-/// them with the digests GitHub shows after the upload (release.md §4).
+/// them with what was uploaded (publish_release.ps1).
 #[test]
 fn the_packaging_script_prints_the_sha256_of_both_assets() {
     let root = common::repo_root();
@@ -659,39 +681,113 @@ fn the_packaging_script_requires_an_x64_executable() {
     );
 }
 
-/// The workflow and the packaging script hold the name of the zip with the same spelling.
+/// The release procedure goes through the two scripts, and they agree on the names (#3264).
 ///
-/// If they disagree, the workflow looks for "the zip that should have been made" and fails — or,
-/// at the hand of someone who removed `fail_on_unmatched_files`, quietly returns to an exe-only
-/// release.
+/// What publish_release.ps1 does with the assets is run in tests/release_publish_test.rs. Here: the
+/// document tells the releaser to run those scripts, in order and with the tag, and gives no
+/// command that uploads or publishes around them. Only the commands in code blocks count.
 #[test]
-fn the_workflow_and_the_script_agree_on_the_zip_name() {
+fn the_release_procedure_and_the_scripts_agree() {
     let root = common::repo_root();
-    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .expect("cannot read release.yml");
-    let script = fs::read_to_string(root.join("packaging/package_release.ps1"))
-        .expect("cannot read package_release.ps1");
+    let read = |path: &str| {
+        fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
+    };
+    let procedure = read("docs/dev/development/release.md");
+    let package = read("packaging/package_release.ps1");
+    let publish = read("packaging/publish_release.ps1");
+
+    let mut in_block = false;
+    let mut commands: Vec<&str> = Vec::new();
+    for line in procedure.lines().map(str::trim) {
+        if line.starts_with("```") {
+            in_block = !in_block;
+        } else if in_block {
+            commands.push(line);
+        }
+    }
+    let position = |needles: &[&str]| {
+        commands
+            .iter()
+            .position(|line| needles.iter().all(|needle| line.contains(needle)))
+            .unwrap_or_else(|| panic!("release.md has no command with {needles:?}"))
+    };
+    let steps = [
+        position(&["git push origin v"]),
+        position(&["git worktree add --detach"]),
+        position(&["pwsh packaging/package_release.ps1 -Version v"]),
+        position(&[
+            "pwsh packaging/publish_release.ps1 -Version v",
+            "-NotesFile",
+        ]),
+        position(&["pwsh packaging/publish_release.ps1 -Version v", "-Publish"]),
+    ];
+    assert!(
+        steps.is_sorted(),
+        "the release steps are out of order in release.md: {steps:?}"
+    );
+    // The same words outside code blocks would be followed just as well.
+    for direct in ["gh release create", "gh release upload", "gh release edit"] {
+        assert!(
+            !procedure.contains(direct),
+            "release.md tells the releaser to run `{direct}` directly, around the verification"
+        );
+    }
 
     assert!(
-        workflow.contains("packaging/package_release.ps1"),
-        "release.yml does not call the packaging script"
+        package.contains("\"nextfiler-$Version-x64\"")
+            && publish.contains("$zipName = \"nextfiler-$Version-x64.zip\""),
+        "package_release.ps1 and publish_release.ps1 disagree on the name of the zip"
     );
     assert!(
-        workflow.contains("nextfiler-${{ github.ref_name }}-x64.zip"),
-        "the name of the zip that release.yml attaches has changed"
-    );
-    assert!(
-        script.contains("\"nextfiler-$Version-x64\""),
-        "the name of the zip that package_release.ps1 makes has changed"
-    );
-    assert!(
-        workflow.contains("target/release/package/nextfiler.exe"),
-        "release.yml has stopped attaching the exe alone. \
+        package.contains("Join-Path $OutDir 'nextfiler.exe'")
+            && publish.contains("$exeName = 'nextfiler.exe'"),
+        "the exe is no longer attached alone. \
          Existing users operate by swapping the exe (docs/user/installation.md)"
     );
     assert!(
-        script.contains("contents.txt"),
+        package.contains("\"$stageName.sha256\"")
+            && publish.contains("\"nextfiler-$Version-x64.sha256\""),
+        "package_release.ps1 and publish_release.ps1 disagree on the name of the digest record"
+    );
+    let folder = r"'target\release\package'";
+    assert!(
+        package.contains(folder) && publish.contains(folder),
+        "package_release.ps1 and publish_release.ps1 disagree on the output folder"
+    );
+    assert!(
+        package.contains("contents.txt"),
         "package_release.ps1 does not read contents.txt. \
          The list of bundled items is split into 2 places"
     );
+    // A workflow in .github/workflows would be a second route (decision of #3264).
+    assert!(
+        !root.join(".github/workflows").exists(),
+        "a GitHub Actions workflow is back"
+    );
+}
+
+/// A release build checks its checkout before building and again before recording the digests, and
+/// a trial cannot be mistaken for a release (#3264).
+#[test]
+fn the_packaging_script_checks_the_source_of_a_release() {
+    let script = fs::read_to_string(common::repo_root().join("packaging/package_release.ps1"))
+        .expect("cannot read package_release.ps1");
+    let lines: Vec<&str> = script.lines().map(str::trim_start).collect();
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| !line.starts_with('#') && line.contains(needle))
+            .unwrap_or_else(|| panic!("package_release.ps1 has no `{needle}`"))
+    };
+    let first = at("$commit = & (Join-Path $PSScriptRoot 'check_release_source.ps1')");
+    let second = at("$commitAfter = & (Join-Path $PSScriptRoot 'check_release_source.ps1')");
+    assert!(first < at("& cargo build"), "the checkout is checked late");
+    assert_eq!(lines[first - 1], "if (-not $trial) {");
+    assert!(
+        at("Compress-Archive") < second && second < at("Set-Content -LiteralPath $digestRecord"),
+        "the checkout is not checked again before the digests are recorded"
+    );
+    at("$trial = -not $Version");
+    at("+ '-trial'");
+    at("$trial ? 'target\\release\\package-trial'");
 }
