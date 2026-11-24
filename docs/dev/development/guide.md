@@ -135,7 +135,7 @@ Resources other than `HANDLE` (such as the context of `CryptCATAdminAcquireConte
 - **Branches**: Do not commit directly to `main`; create a working branch and merge through a PR.
 - **Commits**: Accumulate local commits at each break in the work.
 - **Syncing**: Do not `push` per commit; push everything at once when the implementation reaches a good stopping point and you open the PR.
-- **Quality assurance**: Run `cargo check` after every change, and run the four-step CI set before opening a PR (→ [3. CI workflow](#3-ci-workflow)).
+- **Quality assurance**: Run `cargo check` after every change, and run the CI set before opening a PR (→ [3. CI workflow](#3-ci-workflow)).
 - **Line endings**: The working tree is **pinned to LF** by [`.gitattributes`](../../../.gitattributes) (`* text=auto eol=lf`, #2039). On a machine with `core.autocrlf=true`, without this declaration the working tree is expanded with CRLF on every line, and the scanning tests that read our own sources no longer match patterns that assume LF — the form where **only the machine with a CRLF checkout turns red** while a machine with an LF checkout stays green. A new worktree has LF from checkout time, but **a checkout made before the declaration is not rewritten**, so run the following once on a clean tree to re-expand it (`git checkout -- .` considers the contents identical and does not rewrite them).
 
   ```powershell

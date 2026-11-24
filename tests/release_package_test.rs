@@ -507,6 +507,16 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
     assert_eq!(lines[search + 1], "if ($LASTEXITCODE -ne 0) {");
     assert!(lines[search + 2].starts_with("throw "));
     assert!(gate < search && search < build);
+    // Without the scan itself the command would pass on the other tests of the file.
+    let test = fs::read_to_string(root.join("tests/publishing_test.rs"))
+        .expect("cannot read publishing_test.rs")
+        .replace("\r\n", "\n");
+    let (before, scan) = test
+        .split_once("\nfn no_personal_identifiers_remain_in_the_tree() {")
+        .expect("the search for personal values is gone");
+    assert!(before[before.len() - 400..].contains("\n#[test]\n#[ignore = "));
+    let body = scan.split_once("\n}").expect("the end of the test").0;
+    assert!(body.contains("load(&path, EXPECTED_ENTRIES)") && body.contains("check(&entries"));
 
     let policy: toml::Table = toml::from_str(&policy).expect("deny.toml is not valid TOML");
     for (table, key, expected) in [

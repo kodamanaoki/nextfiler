@@ -162,6 +162,27 @@ fn the_scan_finds_each_value_and_does_not_print_it() {
     assert_discloses_nothing(&report);
 }
 
+/// Values that overlap are masked as a whole, whatever their order.
+#[test]
+fn overlapping_values_in_a_path_are_masked_as_a_whole() {
+    let entry = |id: usize, value: &str| {
+        format!("[[entry]]\nid = {id}\nvalue = \"{value}\"\nallowed_within = []\n")
+    };
+    for (first, second, path, masked) in [
+        ("quux", "quuxel", "d/QuuxEl.txt", "d/******.txt"),
+        ("quuxel", "quux", "d/QuuxEl.txt", "d/******.txt"),
+        ("quuxel", "elzorb", "quuxelzorb", "**********"),
+        // Overlapping itself.
+        ("zozo", "quux", "zozozo", "******"),
+    ] {
+        let entries =
+            parse(&(entry(1, first) + &entry(2, second)), 2).unwrap_or_else(|why| panic!("{why}"));
+        let report = check(&entries, &[path.to_string()], |_| Ok(Vec::new())).expect_err(path);
+        assert!(report.contains(&format!("{masked}: entry 1")), "{masked}");
+        assert_discloses_nothing(&report);
+    }
+}
+
 /// The permitted words are erased from the longer one first, and each has to be in use.
 #[test]
 fn a_permitted_word_must_occur_in_the_tree() {
@@ -233,6 +254,14 @@ fn a_malformed_values_file_is_refused() {
             format!("id = 1\n{VALUE}allowed_within = [\"zorbington1\", \"zorbington12\"]"),
             "from the longer one",
         ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = [\"zorbington1\", \"Zorbington1\"]"),
+            "listed twice",
+        ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = [\"a zorbington\"]"),
+            "visible ASCII",
+        ),
     ] {
         let message = one(&body);
         assert!(message.contains(expected), "{message} / {expected}");
@@ -249,6 +278,10 @@ fn a_malformed_values_file_is_refused() {
         let message = one(&format!("id = 1\nvalue = \"{value}\"\nallowed_within = []"));
         assert!(message.contains("`value` is too short"));
     }
+    // Words of the same length have no order.
+    let same_length =
+        format!("[[entry]]\nid = 1\n{VALUE}allowed_within = [\"zorbington1\", \"zorbington2\"]");
+    assert!(parse(&same_length, 1).is_ok());
     let twice = MADE_UP.replace("zorbington", "QUUXEL");
     assert!(parse_error(&twice, 2).contains("the same value"));
 }

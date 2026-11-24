@@ -64,12 +64,11 @@ pub fn load(path: &Path, expected: usize) -> Result<Vec<Entry>, String> {
     let read_error = |e: std::io::Error| format!("the values file cannot be read ({:?})", e.kind());
     let real = fs::canonicalize(path).map_err(read_error)?;
     // A file inside a checkout can be committed by mistake. Any worktree counts, not only this one.
-    if real
-        .ancestors()
-        .skip(1)
-        .any(|dir| dir.join(".git").exists())
-    {
-        return Err("the values file is inside a Git checkout; keep it outside".to_string());
+    for dir in real.ancestors().skip(1) {
+        // An error here is not "there is none".
+        if dir.join(".git").try_exists().map_err(read_error)? {
+            return Err("the values file is inside a Git checkout; keep it outside".to_string());
+        }
     }
     let text = fs::read_to_string(&real).map_err(read_error)?;
     // Windows editors may add a byte order mark.
@@ -136,9 +135,16 @@ pub fn parse(text: &str, expected: usize) -> Result<Vec<Entry>, String> {
             if !word.contains(&value) || word == value {
                 return fail("a permitted word is not a longer word that contains the value");
             }
+            // A permitted phrase would erase more of the text than a longer word does.
+            if !word.bytes().all(|b| b.is_ascii_graphic()) {
+                return fail("a permitted word is not made of visible ASCII characters only");
+            }
+            if allowed_within.contains(&word) {
+                return fail("a permitted word is listed twice");
+            }
             if allowed_within
                 .last()
-                .is_some_and(|previous| previous.len() <= word.len())
+                .is_some_and(|previous| previous.len() < word.len())
             {
                 return fail("list the permitted words from the longer one");
             }
@@ -178,14 +184,21 @@ fn find(entry: &Entry, text: &str, hits: &mut [usize]) -> Vec<usize> {
 
 /// `rel` with every occurrence of a value masked, permitted words included.
 fn masked(entries: &[Entry], rel: &str) -> String {
-    let mut out = rel.to_string();
+    // Searched in the original and masked afterwards: values can overlap each other or themselves,
+    // and masking one first would leave the rest of another visible.
+    let lowered = rel.to_ascii_lowercase();
+    let mut hidden = vec![false; rel.len()];
     for entry in entries {
-        let lowered = out.to_ascii_lowercase();
-        for (at, _) in lowered.match_indices(&entry.value) {
-            out.replace_range(at..at + entry.value.len(), &"*".repeat(entry.value.len()));
+        let value = entry.value.as_bytes();
+        for (at, window) in lowered.as_bytes().windows(value.len()).enumerate() {
+            if window == value {
+                hidden[at..at + value.len()].fill(true);
+            }
         }
     }
-    out
+    rel.char_indices()
+        .map(|(at, c)| if hidden[at] { '*' } else { c })
+        .collect()
 }
 
 /// Searches `files` (repository-relative paths) for the entries, and returns a report of

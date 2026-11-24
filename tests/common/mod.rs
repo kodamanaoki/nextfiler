@@ -106,13 +106,16 @@ pub fn tracked_files() -> Vec<PathBuf> {
         ])
         .output()
         .expect("cannot run git ls-files");
+    // Neither message quotes what git printed: it can hold the path of the checkout or file names,
+    // and the publishing check must not print a personal value (#3266).
     assert!(
         out.status.success(),
-        "git ls-files failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "git ls-files failed ({}); run it by hand to see why",
+        out.status
     );
     // `-z` separates with NUL and also disables path quoting (`core.quotepath`).
-    let listing = String::from_utf8(out.stdout).expect("the output of git ls-files is not UTF-8");
+    let listing = String::from_utf8(out.stdout)
+        .unwrap_or_else(|_| panic!("the output of git ls-files is not UTF-8"));
     let mut files: Vec<PathBuf> = listing
         .split('\0')
         .filter(|line| !line.is_empty())

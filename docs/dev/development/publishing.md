@@ -27,7 +27,7 @@ as long as you recount by eye, the same omission happens. That is why the check 
 ## Personal values
 
 `no_personal_identifiers_remain_in_the_tree` in `tests/publishing_test.rs` searches every file that
-goes into the repository, and its path, for values that must not be published. **The repository
+goes into the repository, and its path, for values that must not be published. **The current tree
 holds no part of them** (#3266): not the values, not fragments or hashes of them (they are short
 enough to be found by brute force), not the longer words that may contain them, and not what they
 stand for. It holds only the number of entries, `EXPECTED_ENTRIES`.
@@ -64,7 +64,7 @@ it can be seen that it did not run. The logic of the scan is tested with made-up
 the file is not, unless a permitted word stops matching: the repository cannot hold anything to
 compare it with. The scan also finds a value only as plain text (ignoring ASCII case), not split or
 encoded, and it does not read the contents of binary files under the places listed in
-`BINARY_PLACES` (`tests/common/mod.rs`).
+`BINARY_PLACES` (`tests/common/mod.rs`), commit messages, tags or authors.
 
 ## What to do right after switching to public
 
