@@ -204,7 +204,7 @@ cargo clippy --all-targets -- -D warnings  # Lint (including test code, treating
 cargo test          # Run tests
 ```
 
-There is no CI workflow on GitHub (#2992): nothing runs these steps on push or on a PR, so running them locally before you push is the only quality gate. The only GitHub Actions workflow is the tag-triggered release build (→ [Release procedure](release.md)).
+There is no CI workflow on GitHub (#2992): nothing runs these steps on push or on a PR, so running them locally before you push is the only quality gate. GitHub Actions is not used for releases either: they are built and uploaded by hand with scripts (→ [Release procedure](release.md)).
 
 ---
 

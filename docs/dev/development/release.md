@@ -41,7 +41,13 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ---
 
-## 2. Normal release procedure
+## 2. Release procedure
+
+Releases are built and uploaded by hand from a local Windows machine, with two scripts:
+`packaging/package_release.ps1` builds and packs, `packaging/publish_release.ps1` uploads, verifies
+and publishes. GitHub Actions is not used (#3264).
+
+> **Prerequisites:** PowerShell 7 (`pwsh`), `cargo-deny`, and the `gh` CLI with `gh auth login` done.
 
 ### Step 1: Pre-checks
 
@@ -55,8 +61,9 @@ cargo deny check advisories bans sources
 
 Running it here finds a new RustSec advisory before the version PR, not after the tag has been
 pushed. A failure is either fixed (usually a `cargo update -p <crate>` in its own Issue) or
-accepted in `deny.toml` with a reason — see [Supply-Chain Audit](supply_chain.md). The tool is
-installed with `cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step).
+accepted in `deny.toml` with a reason — see [Supply-Chain Audit](supply_chain.md). Use the version of
+cargo-deny that `packaging/package_release.ps1` pins (`$CargoDenyVersion`); the script refuses another
+one and prints the install command.
 
 ### Step 2: Update the version in `Cargo.toml`
 
@@ -86,7 +93,7 @@ After review, merge the version-update PR into the `main` branch.
 
 ### Step 5: Create and push the tag
 
-With the `main` branch at the commit to be released, run the four CI steps on that commit, then create a tag with the `v` prefix and push it. Other PRs may have been merged since Step 1, and neither GitHub nor the release workflow runs the tests, so this is the only check of the commit that is actually released.
+With the `main` branch at the commit to be released, run the four CI steps on that commit, then create a tag with the `v` prefix and push it. Other PRs may have been merged since Step 1, and nothing runs the tests later, so this is the only check of the commit that is actually released.
 
 ```bash
 git checkout main
@@ -100,16 +107,39 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-Pushing the tag automatically triggers the GitHub Actions release workflow.
+### Step 6: Build from a clean checkout of the tag
 
-**If the release workflow fails at the supply-chain gate after the tag was pushed** (an advisory
-published between the check above and the workflow run), nothing has been published yet: the
-gate runs before the zip is made and the upload is the last step. The gate reads `deny.toml` from
-the tagged commit, so re-running the workflow cannot pick up a fix. Fix it on `main` in its own
-Issue (an update, or an acceptance in `deny.toml` with a reason), then move the tag to the new
-commit and push it again:
+Make a worktree of the tag **outside the repository folder** (inside it, Cargo would also read the
+`.cargo/config.toml` of the surrounding checkout), and build there:
+
+```powershell
+git worktree add --detach ..\nextfiler-v0.2.0 v0.2.0
+cd ..\nextfiler-v0.2.0
+pwsh packaging/package_release.ps1 -Version v0.2.0
+```
+
+With `-Version`, the script first requires that the tag matches `Cargo.toml` and points at `HEAD`,
+and that the tree is clean, untracked files included (`packaging/check_release_source.ps1`; ignored
+files are allowed except under `docs/user/`, which is packed whole). It then runs the gate, the
+build and the checks of section 3, and makes no zip when any of them fails. On success
+`target\release\package\` holds:
+
+| File | Use |
+| --- | --- |
+| `nextfiler-v0.2.0-x64.zip` | Attached to the release |
+| `nextfiler.exe` | Attached to the release (a copy of the exe from the same build) |
+| `nextfiler-v0.2.0-x64.sha256` | The two SHA-256 values the script prints and the commit, read in the next steps; not attached |
+
+Never upload an executable from another build.
+
+**If the script fails at a gate here** (an advisory published after Step 5, for example), nothing
+has been published yet. The gate reads `deny.toml` from the tagged commit, so running it again cannot
+pick up a fix. Remove the worktree, fix the problem on `main` in its own Issue (an update, or an
+acceptance in `deny.toml` with a reason), then move the tag to the new commit, repeating the checks of
+Step 5:
 
 ```bash
+git worktree remove --force ../nextfiler-v0.2.0
 git push origin :refs/tags/v0.2.0
 git tag -d v0.2.0
 git checkout main
@@ -118,37 +148,53 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-Moving the tag is safe only because no release was created from it; once a release is
-published, ship the fix as the next PATCH version instead.
+Moving the tag is safe only because no release was published from it; delete a draft first if there
+is one. Once a release is published, ship the fix as the next PATCH version instead.
+
+### Step 7: Make the draft release
+
+Write the release notes to a file outside the worktree, then:
+
+```powershell
+pwsh packaging/publish_release.ps1 -Version v0.2.0 -NotesFile ..\notes.md
+```
+
+The script checks that the tag on GitHub is the commit that was built and that no release exists
+for it, makes a **draft** release with the zip and the exe attached, **downloads both** and compares
+their SHA-256 with the recorded values. It publishes nothing. If it fails after the draft was made,
+delete the draft (`gh release delete v0.2.0`, without `--cleanup-tag`) and run it again.
+
+### Step 8: Publish
+
+Look at the draft on the Releases page (section 4), then:
+
+```powershell
+pwsh packaging/publish_release.ps1 -Version v0.2.0 -Publish
+```
+
+It downloads and compares the assets once more, and publishes only when they match. A stable release
+is visible to the update check (`/releases/latest`, #803) from that moment, so **never publish in
+another way**. A tag with a `-` is made a prerelease. Afterwards remove the worktree:
+`git worktree remove --force ..\nextfiler-v0.2.0` (from the main checkout).
 
 ---
 
-## 3. Flow of the GitHub Actions release build
-
-When a tag of the form `v*` is pushed, [.github/workflows/release.yml](../../../.github/workflows/release.yml) starts.
+## 3. Release build
 
 ```
-Tag push (v*)
-    ↓
-[release.yml]
-    ↓
-Install cargo-deny (pinned version) on a windows-latest runner
-    ↓
 packaging/package_release.ps1
-  ├ Run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
+  ├ Release only (-Version): require a clean checkout of the tag (#3264)
+  ├ Require the pinned cargo-deny, and run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
   ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
   │ (with --remap-path-prefix for CARGO_HOME and the sysroot's rust-src, and /d1trimfile for C/C++, #3239)
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
-  ├ Inspect the import table of nextfiler.exe (fail if the C runtime is dynamically linked)
-  ├ Fail if nextfiler.exe still holds the CARGO_HOME, sysroot or rust-src path (#3239)
+  ├ Run packaging/check_release_exe.ps1 on nextfiler.exe: CRT, mitigations, manifest, build-machine paths
+  │ (release_hardening.md section 6)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
-  └ List and inspect the contents of the zip (fail if developer-only files are mixed in)
-    ↓
-Attach nextfiler-<tag>-x64.zip and nextfiler.exe to GitHub Releases
+  ├ List and inspect the contents of the zip (fail if developer-only files are mixed in)
+  └ Print the SHA-256 of both files; for a release, check the checkout again and record them
 ```
-
-You can check the progress and result of the build on the Actions tab.
 
 ### Static linking of the C runtime (#2824)
 
@@ -211,11 +257,13 @@ the whole file is rewritten every time dependencies are bumped). That the genera
 measured on every PR by `tests/third_party_licenses_test.rs` — it looks at **whether the materials (the license files
 placed in the source of each crate) are all there**, so it fails without waiting for a release.
 
-You can also build the same zip locally. A tag is not needed, but `cargo-deny` and network
-access are (the script runs the supply-chain gate first, and the advisory database is fetched),
-and the zip is not made while the gate fails. The script builds the release itself
-(`cargo build --release --locked`) and packs only that build's output, so the checked
-`Cargo.lock` and the packed executable always come from the same checkout; an executable left in
+You can also make a trial zip at any time. Without `-Version` no tag and no clean tree are needed,
+but `cargo-deny` and network access are (the script runs the supply-chain gate first, and the
+advisory database is fetched), and the zip is not made while the gate fails. A trial is named
+`nextfiler-v<version>-trial-x64.zip` and goes to `target\release\package-trial\`, and
+`publish_release.ps1` does not take it. Either way the script builds the release itself
+(`cargo build --release --locked`) and packs only that build's output, at the path Cargo reports
+(so `CARGO_TARGET_DIR` and `build.target-dir` are followed); an executable left in
 `target\release` from an earlier build is never packed on its own.
 
 ```powershell
@@ -228,21 +276,18 @@ pwsh packaging/package_release.ps1
 
 ### Check from GitHub Releases
 
-1. Open the **Releases** page of the repository
+1. Open the **Releases** page of the repository (a draft is shown to the owner)
 2. Select the release of the target version
 3. Confirm that `nextfiler-<tag>-x64.zip` and `nextfiler.exe` are shown in the **Assets** section
 4. Download and extract the zip, and confirm that `nextfiler.exe` starts and that copying the bundled
    `config.toml.example` to `config.toml` makes the settings get read
 5. Compare the **SHA-256 digest** that GitHub shows for each asset with the downloaded file:
    `(Get-FileHash .\<file> -Algorithm SHA256).Hash` must equal the digest (compare without case)
+   — `publish_release.ps1` has done this for the uploaded files; here it checks the download of a user
    (no separate checksum file is published; see [Checksums](release_hardening.md#4-checksums))
 
 `nextfiler.exe` is listed on its own so as not to break the practice in which users who already use the app
 replace only the executable ([Installation and launch](../../user/installation.md#replacing-with-a-newer-version)).
-
-### Check from the Actions log
-
-The release workflow (`.github/workflows/release.yml`) does not save intermediate artifacts as artifacts (it does not use `upload-artifact`). To see the contents of the zip before it is attached to the release, open the relevant workflow on the Actions tab and check the log of the packaging step. The log prints the contents of the zip one line at a time.
 
 ---
 
@@ -284,95 +329,14 @@ cargo deny check advisories bans sources
 
 Create a PR and, after review, merge it into `main`.
 
-### Step 5: Push the tag
+### Step 5: Tag, build and publish
 
-As in a normal release, run the four CI steps on the commit you tag.
-
-```bash
-git checkout main
-git pull
-cargo fmt -- --check
-cargo check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo deny check advisories bans sources
-git tag v0.2.1
-git push origin v0.2.1
-```
-
-As with a normal release, GitHub Actions starts automatically, and the zip and `nextfiler.exe` are published to Releases.
+From here on it is the same as a normal release: follow [section 2](#2-release-procedure) from
+"Step 5: Create and push the tag" with `v0.2.1`.
 
 ---
 
-## 6. Manual release procedure (when GitHub Actions is unavailable)
-
-If the automatic build fails because of GitHub Actions usage limits or the like, release from your local machine with the following steps.
-
-> **Prerequisite:** the `gh` CLI is installed and `gh auth login` authentication is complete, and
-> `cargo-deny` is installed (`cargo install --locked cargo-deny --version 0.22.0` (the version pinned in `release.yml`; keep the two in step)) — the packaging script refuses
-> to run without it.
-
-### Step 1: Run the release build and packaging locally
-
-Build on a Windows environment (PowerShell) and assemble the zip with the same script as the workflow.
-The script runs the gate, then `cargo build --release --locked`, then packs that build's output —
-do not build separately and do not upload an executable from another build.
-
-```powershell
-pwsh packaging/package_release.ps1 -Version v0.2.0
-```
-
-On success you get `target\release\package\nextfiler-v0.2.0-x64.zip` and
-`target\release\package\nextfiler.exe` (a copy of the exe from the same build). Upload only these
-two: the script takes the executable from the path Cargo reports for its own build, so it is
-correct even when `CARGO_TARGET_DIR` or `build.target-dir` moves Cargo's output, while
-`target\release\nextfiler.exe` may then be a leftover. If you omit `-Version`, it uses
-the version in `Cargo.toml` with `v` prepended.
-
-Before packing, the script runs the release gate on the exe (`packaging/check_release_exe.ps1`:
-mitigations, `DependentLoadFlags`, the `asInvoker` manifest, build-machine paths;
-[Release Binary Hardening](release_hardening.md#6-the-release-gate)) and makes no zip when it
-fails. Its last two lines are the SHA-256 of the zip and of the exe: keep them, and after the
-upload compare them with the digests GitHub shows for the assets (section 4).
-
-### Step 2: Create the tag if it does not exist
-
-```bash
-git checkout main
-git pull
-git tag v0.2.0
-git push origin v0.2.0
-```
-
-If the tag has already been pushed (for example, when Actions failed partway), skip this step.
-
-### Step 3: Create the GitHub Release and upload the artifacts
-
-```bash
-gh release create v0.2.0 \
-  target/release/package/nextfiler-v0.2.0-x64.zip \
-  target/release/package/nextfiler.exe \
-  --title "v0.2.0" \
-  --notes "Write the release notes here"
-```
-
-If the release has already been created and you only need to upload, use `upload`.
-
-```bash
-gh release upload v0.2.0 target/release/package/nextfiler-v0.2.0-x64.zip target/release/package/nextfiler.exe
-```
-
-### Step 4: Check the artifacts
-
-```bash
-gh release view v0.2.0
-```
-
-You are done when the zip and `nextfiler.exe` are shown in Assets.
-
----
-
-## 7. Release checklist
+## 6. Release checklist
 
 ```
 [ ] The four CI steps pass locally on the main commit that is tagged
@@ -382,11 +346,11 @@ You are done when the zip and `nextfiler.exe` are shown in Assets.
 [ ] The CHANGELOG describes the changes in this release
 [ ] The version-update PR has been merged into main
 [ ] The tag has been created and pushed in the v<version number> form
-[ ] release.yml in GitHub Actions completed normally
-[ ] The contents of the zip shown in the packaging step log contain no developer documents
-[ ] nextfiler-<tag>-x64.zip and nextfiler.exe are attached to GitHub Releases
+[ ] package_release.ps1 -Version <tag> completed in a clean checkout of the tag
+[ ] The contents of the zip printed by the script contain no developer documents
+[ ] publish_release.ps1 made the draft with nextfiler-<tag>-x64.zip and nextfiler.exe and the SHA-256 of both downloads matched
 [ ] The release executable keeps its mitigations (release_hardening.md §6, §8)
-[ ] The SHA-256 of each downloaded asset equals the digest shown on the Releases page
 [ ] Operation has been confirmed with the nextfiler.exe from the extracted zip
 [ ] Copying the bundled config.toml.example to config.toml makes the settings get read
+[ ] publish_release.ps1 -Publish published the draft
 ```

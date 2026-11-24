@@ -72,8 +72,8 @@ release exe: the packaging gate does (section 6).
 
 **Build-machine paths.** The v0.1.1 exe holds `C:\Users\<user>\.cargo\registry\src\...` and
 `...\.rustup\toolchains\...\lib\rustlib\src\rust\...` in 492 places (the repository's own sources
-are relative). The release was built locally because `release.yml` failed in 3 seconds
-(Actions billing).
+are relative). That release was built locally: the GitHub Actions release workflow that existed
+then failed in 3 seconds (Actions billing). The workflow was removed in #3264.
 
 Since #3239 the packaging script remaps them: `cargo build --config` adds
 `--remap-path-prefix=<CARGO_HOME>=/cargo` and
@@ -160,8 +160,9 @@ broken in the bytes (a flag cleared, the CFG count zeroed, `DependentLoadFlags` 
 manifest renamed, `uiAccess="true"`, the resource directory removed, a path appended as ASCII,
 UTF-8 with non-ASCII characters, UTF-16 and with mixed separators) and requires each to be refused with that check's message, and the intact copy to pass.
 
-At the end the script prints the SHA-256 of the zip and of the standalone exe, to compare with the
-digests GitHub shows for the uploaded assets ([Release Procedure](release.md) section 4).
+At the end the script prints the SHA-256 of the zip and of the standalone exe and, for a release,
+records them next to the files. `packaging/publish_release.ps1` compares them with the assets it
+downloads back from the draft before it publishes ([Release Procedure](release.md) section 2).
 
 ## 7. Follow-ups
 

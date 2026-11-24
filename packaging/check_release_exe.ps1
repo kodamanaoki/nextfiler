@@ -87,7 +87,7 @@ Write-Host 'confirmed that the executable is x64 (COFF Machine 0x8664)'
 # An exe that links it dynamically does not start on a machine without the Visual C++
 # Redistributable. Development machines usually have it, so this is the only chance to notice
 # before it is handed out. The exe inside the zip and the exe attached on its own are the same
-# file (release.yml), so checking once protects both.
+# file, so checking once protects both.
 # The rule of the check is the same as tests/crt_static_test.rs.
 
 function Get-ImportedDlls {

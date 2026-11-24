@@ -6,9 +6,15 @@
     Makes `nextfiler-<tag>-x64.zip`. The list of bundled items is in packaging/contents.txt,
     and both this script and tests/release_package_test.rs read it.
 
-    It is called from the workflow (.github/workflows/release.yml), but the same thing can be
-    made locally — **if it could be checked only by pushing a tag, the only time it could be
-    confirmed on a real machine would be "after it has been handed out".**
+    A release is made from a clean checkout of its tag, which is checked before anything is built
+    and again before the digests are recorded (check_release_source.ps1, #3264):
+
+        pwsh packaging/package_release.ps1 -Version v0.2.0
+
+    Without -Version it makes a trial zip, with no tag needed and no such check — **if it could be
+    checked only by pushing a tag, the only time it could be confirmed on a real machine would be
+    "after it has been handed out".** A trial has another name and another folder, and
+    publish_release.ps1 does not take it.
 
         pwsh packaging/package_release.ps1
 
@@ -20,11 +26,12 @@
     through packaging/check_release_exe.ps1 (mitigations, manifest, build-machine paths, #3242).
 
 .PARAMETER Version
-    The version that goes into the name of the zip. When omitted, the version in Cargo.toml
-    with `v` in front of it.
+    The tag of the release; it goes into the name of the zip. When omitted, a trial zip is made,
+    named after the version in Cargo.toml with `-trial` after it.
 
 .PARAMETER OutDir
-    Where to put the zip and the working directory. When omitted, target/release/package.
+    Where to put the zip and the working directory. When omitted, target/release/package, or
+    target/release/package-trial for a trial.
 #>
 [CmdletBinding()]
 param(
@@ -37,25 +44,40 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
-if (-not $Version) {
+$trial = -not $Version
+if ($trial) {
     $line = Select-String -Path (Join-Path $repoRoot 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
         Select-Object -First 1
     if (-not $line) { throw 'cannot read the version from Cargo.toml' }
-    $Version = 'v' + $line.Matches[0].Groups[1].Value
+    $Version = 'v' + $line.Matches[0].Groups[1].Value + '-trial'
 }
 # The tag name becomes the file name as it is. A git tag can contain `/`, so unless it is rejected
 # here, the failure is not "the zip is not made" but the confusing "it is made somewhere else".
 if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
     throw "a version that cannot be used in the name of the zip: $Version (only alphanumerics and . _ - are allowed)"
 }
+# --- A release comes from a clean checkout of its tag (#3264) -----------------------
+if (-not $trial) {
+    $commit = & (Join-Path $PSScriptRoot 'check_release_source.ps1') -Version $Version -RepoRoot $repoRoot
+}
+
 # --- Supply-chain gate (#3203) ---------------------------------------------------
 #
 # RustSec advisories, yanked crates and non-crates.io sources, with the policy in deny.toml. It is
-# here and not in the workflow so that the manual release (release.md §6) is stopped by the same
-# check: the gate travels with the script that makes the artifact. There is no switch to skip it —
+# here so that the gate travels with the script that makes the artifact. There is no switch to skip it —
 # an advisory that has to ship anyway is accepted in deny.toml with a reason, which is the record.
+#
+# This is the one place that pins the version (tests/release_package_test.rs keeps the documents
+# from repeating it). Another version is refused, so that a new cargo-deny release cannot change
+# what the gate accepts without a commit that says so.
+$CargoDenyVersion = '0.22.0'
+$installHint = "cargo install --locked cargo-deny --version $CargoDenyVersion"
 if (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
-    throw 'cargo-deny is not installed (cargo install --locked cargo-deny); the release cannot be checked for advisories without it'
+    throw "cargo-deny is not installed ($installHint); the release cannot be checked for advisories without it"
+}
+$installed = (& cargo deny --version | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $installed -cne "cargo-deny $CargoDenyVersion") {
+    throw "the release gate needs cargo-deny $CargoDenyVersion, but found '$installed' ($installHint)"
 }
 & cargo deny --manifest-path (Join-Path $repoRoot 'Cargo.toml') --locked check advisories bans sources
 if ($LASTEXITCODE -ne 0) {
@@ -80,7 +102,7 @@ Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passe
 # **The build machine's paths are remapped out of the executable (#3239).** Panic locations of the
 # dependencies and of std generics monomorphized in our crate carry the absolute path of their
 # source: `<CARGO_HOME>\registry\src\...` and `<sysroot>\lib\rustlib\src\rust\library\...`. Both
-# usually sit under %USERPROFILE%, so a release built by hand (release.md §6) would publish the
+# usually sit under %USERPROFILE%, so a release would publish the
 # releaser's user name and directory layout (492 places in v0.1.1). Our own sources are already
 # relative. CARGO_HOME becomes `/cargo`, and rust-src becomes `/rustc/<commit-hash>` — the
 # spelling the precompiled std already uses for the same files.
@@ -186,7 +208,7 @@ foreach ($bin in @('nextfiler', 'gen_third_party_licenses')) {
 $ExePath = $executables['nextfiler']
 $GeneratorPath = $executables['gen_third_party_licenses']
 Write-Host "packing the executable of this build: $ExePath"
-if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot ($trial ? 'target\release\package-trial' : 'target\release\package') }
 
 # --- Gate on the executable before anything is packed (#3242) -----------------------
 #
@@ -201,7 +223,7 @@ if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'target\release\package' }
 # rust-src path at all (`lib\rustlib\src\rust` stays in the image only when the compiler Cargo used
 # is not the one whose sysroot was remapped above, e.g. a `build.rustc` in a Cargo config file)
 # and %USERPROFILE%, which covers a path under the profile that is neither CARGO_HOME nor the
-# sysroot. The exe inside the zip and the exe attached on its own are the same file (release.yml),
+# sysroot. The exe inside the zip and the exe attached on its own are the same file,
 # so checking once protects both. The rules live in check_release_exe.ps1 so that
 # tests/release_exe_gate_test.rs can run them against deliberately broken copies.
 & (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE)
@@ -212,9 +234,12 @@ $zipPath = Join-Path $OutDir "$stageName.zip"
 # The exe attached to the release on its own. It is written here, next to the zip, from the same
 # build, so whoever uploads takes both from $OutDir and never from a cargo output directory.
 $standaloneExe = Join-Path $OutDir 'nextfiler.exe'
+# The digests that publish_release.ps1 compares the upload with. It is not attached to the release.
+$digestRecord = Join-Path $OutDir "$stageName.sha256"
 
 if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+if (Test-Path -LiteralPath $digestRecord) { Remove-Item -LiteralPath $digestRecord -Force }
 if (Test-Path -LiteralPath $standaloneExe) { Remove-Item -LiteralPath $standaloneExe -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
@@ -391,8 +416,20 @@ Copy-Item -LiteralPath $ExePath -Destination $standaloneExe -Force
 Write-Host "Done: $zipPath"
 Write-Host "Done: $standaloneExe"
 
-# The digests of what is handed out. The releaser compares them with the ones GitHub shows for the
-# assets after the upload (release.md §4), which is how a swapped or truncated upload is noticed.
-foreach ($asset in @($zipPath, $standaloneExe)) {
-    Write-Host ("SHA-256 {0}  {1}" -f (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant(), $asset)
+# The digests of what is handed out. publish_release.ps1 compares them with the files it downloads
+# back from GitHub (release.md §2), which is how a swapped or truncated upload is noticed. The
+# checkout is looked at once more: the build takes minutes, and a file edited meanwhile would be
+# in the zip.
+$digests = foreach ($asset in @($zipPath, $standaloneExe)) {
+    $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "SHA-256 $hash  $asset"
+    "$hash  $(Split-Path -Leaf $asset)"
+}
+if ($trial) {
+    Write-Host 'This is a trial: it was not checked against a tag and cannot be published.'
+}
+else {
+    $commitAfter = & (Join-Path $PSScriptRoot 'check_release_source.ps1') -Version $Version -RepoRoot $repoRoot
+    if ($commitAfter -cne $commit) { throw "the checkout moved from $commit to $commitAfter during the build" }
+    Set-Content -LiteralPath $digestRecord -Value (@($digests) + "$commit  commit") -Encoding utf8
 }
