@@ -370,7 +370,7 @@ src/
 │   │   ├── selection_manager.rs   # Selection state management
 │   │   ├── clipboard.rs           # Clipboard integration (+ file_group / path_text)
 │   │   ├── drag_source.rs / external_drop_target.rs # Sending out and receiving drag and drop
-│   │   ├── virtual_data_object.rs # Delayed-rendering drag from a virtual FS (+ collect)
+│   │   ├── virtual_data_object.rs # Delayed-rendering drag from a virtual FS (+ collect, zone)
 │   │   ├── shell_binding.rs / shell_context_menu.rs # Shell COM integration and the context menu
 │   │   └── thumbnail_cache.rs     # LRU thumbnail cache on the view side
 │   ├── panels/                    # Common base of sidebar panels
@@ -957,7 +957,7 @@ each operation goes through, and how it handles the Recycle Bin, elevation and p
 | `thumbnail_cache.rs`    | The LRU cache of view-side thumbnails (#534)               |
 | `clipboard.rs`          | Copy/cut to and paste from the clipboard (#872-874. Split into file_group / path_text under `clipboard/`) |
 | `drag_source.rs` / `external_drop_target.rs` | Dragging from NextFiler to the outside / another pane (#589 / #590), and drops arriving through OLE (#588. The receiving surfaces are two kinds: the item view and the tab bar #1730) |
-| `virtual_data_object.rs`| Delayed-rendering drag from cloud/archive file systems to external apps (#597. Gathering the sequence of entries is done by `virtual_data_object/collect.rs` on a background thread, #1521) |
+| `virtual_data_object.rs`| Delayed-rendering drag from cloud/archive file systems to external apps (#597. Gathering the sequence of entries is done by `virtual_data_object/collect.rs` on a background thread, #1521; the zone for the Mark of the Web by `virtual_data_object/zone.rs`, #3259) |
 | `shell_binding.rs`      | Shared helper that obtains shell-made COM objects (`IDataObject` / `IContextMenu`) from the selected local paths |
 | `shell_context_menu.rs` | Integration of the shell context menu (#797)               |
 | `file_colors.rs`        | Coloring by extension, dim display of hidden files (#865), and the warning color of deceptive names (#1372) |

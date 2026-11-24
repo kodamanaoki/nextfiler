@@ -56,7 +56,7 @@ Drawing is virtual scrolling that "holds only a reference to the model and, in `
 | `shell_context_menu.rs` | Shell context menu integration (#797) |
 | `drag_source.rs` | Drag from NextFiler to the outside / another pane (#589, #590) |
 | `external_drop_target.rs` | The `IDropTarget` for drops arriving via OLE (#588). **Only the surface that receives (`DropSurface`) differs, and the content is one**, and it is registered with both each view and the tab bar (#1730) |
-| `virtual_data_object.rs` | Lazy-rendering drag from cloud / archive file systems to the outside (#597. `virtual_data_object/collect.rs` collects the entry list in the background, #1521) |
+| `virtual_data_object.rs` | Lazy-rendering drag from cloud / archive file systems to the outside (#597. `virtual_data_object/collect.rs` collects the entry list in the background, #1521; `virtual_data_object/zone.rs` resolves the zone of the first entry in the background, #3259) |
 | `clipboard.rs` (+ `clipboard/`) | Clipboard integration (copy / cut #872, paste #873, accepting virtual files #874, path-name text #863, taking out text / images from a clipboard without files and smart paste #1367) |
 
 ---

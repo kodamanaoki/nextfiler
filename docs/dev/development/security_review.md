@@ -330,7 +330,7 @@ libraries by absolute path.
 | Copy / move / drag-and-drop out of an archive (`copy_one_item`) | Yes (#3213) — the root physical archive's zone, as for Open |
 | Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
 | Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
-| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | No from a marked zip or WebDAV to the shell (measured in #3236, below); other sources and receivers not measured → #3259 for a single file, #3260 for the other files |
+| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | The first file only (#3259) — `CFSTR_ZONEIDENTIFIER` with the zone `fetched_copy_zone` answers for the first entry (not offered when there is none); the receiver writes the mark. Measured for a single file from a zip and WebDAV to the shell (below); the other files → #3260 |
 
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
@@ -339,19 +339,24 @@ file's `LastWriteTime`. When the source has no mark and an existing file is repl
 file's old mark is removed (a truncating overwrite leaves named streams alone). Extraction marks
 the name the body actually got (the normal namespace strips a trailing `.` / space).
 
-Hand-off to other applications, as measured in #3236 (Windows 11 26300, NTFS): a file dragged with
+Hand-off to other applications, as measured in #3236 before #3259 (Windows 11 26300, NTFS): a file dragged with
 the mouse (synthesized input) from a marked zip in the running app to an Explorer window arrives
 without a mark. The rest is from a probe around the real `VirtualFileDataObject`, on a marked zip
 and a WebDAV view: neither a drop on the shell folder's `IDropTarget` (called in the probe's own
 process) nor a Paste in an Explorer window leaves a mark.
 In both of these, the shell asks for `CFSTR_ZONEIDENTIFIER` once per transfer (`lindex = -1`), which the
-data object does not offer. With a probe that answered `3`, on both routes only the first
+data object did not offer. With a probe that answered `3`, on both routes only the first
 descriptor was marked, and only when it was a file; the later files, the files inside a folder, and
 everything when a folder came first stayed unmarked (answering `0` left every file unmarked).
-`IZoneIdentifier` on the `IStream` handed out was never called. Not measured, and
-to be covered by #3259 and #3260: a mouse drag from a remote, other sources than these two (the
-other remotes, and a tag view, whose local rows go through the same data object too), and receivers
-other than the shell, such as a mail client.
+`IZoneIdentifier` on the `IStream` handed out was never called.
+
+With #3259, measured in the running app (same environment), a single file both dragged with the
+mouse (synthesized input) and pasted into an Explorer window: from a marked zip and from a WebDAV
+view it has `ZoneId=3`; from an unmarked zip it arrives without a mark. The zone is resolved on a
+background thread when the drag or the copy starts; until then the format is offered and `GetData`
+waits, except on the UI thread, where it fails. Not measured: other sources than these two (the
+other remotes, and a tag view, whose local rows go through the same data object and carry the
+file's own mark), and receivers other than the shell, such as a mail client.
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.
