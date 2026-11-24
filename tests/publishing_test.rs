@@ -352,7 +352,7 @@ fn the_license_is_spelled_the_same_in_all_three_places() {
     // the files it reads either (#3266).
     assert!(
         first == format!("{LICENSE_ID} License"),
-        "the first line of LICENSE disagrees with `license = \"{LICENSE_ID}\"` in Cargo.toml"
+        "the first line of LICENSE disagrees with `license` in Cargo.toml"
     );
     assert!(
         license.contains("Copyright (c)"),
@@ -363,7 +363,7 @@ fn the_license_is_spelled_the_same_in_all_three_places() {
     let section = license_section(&readme);
     assert!(
         section.contains(LICENSE_ID),
-        "`{LICENSE_ID}` does not appear in the license section of README.md"
+        "`license` of Cargo.toml does not appear in the license section of README.md"
     );
     assert!(
         section.contains("(LICENSE)"),
@@ -454,7 +454,7 @@ fn no_runtime_dependency_forces_a_copyleft_license() {
         violations.is_empty(),
         "a crate without a permissive alternative is among the runtime dependencies.\n\
          If the binary is distributed as it is, the whole distribution takes that license and may\n\
-         disagree with `{LICENSE_ID}` (#1837):\n{violations}\n\
+         disagree with `license` of Cargo.toml (#1837):\n{violations}\n\
          If a listed identifier is in fact permissive, judge it and add it to `PERMISSIVE_LICENSES`\n\
          (this table is an allowlist so as not to silently pass a spelling it does not know)."
     );
