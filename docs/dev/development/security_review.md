@@ -22,7 +22,7 @@ that is already in place and must not be lost.
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
 | 7 | DLL loading | No search-path hardening — fixed by #3216 | #3216 |
-| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off from a marked zip or WebDAV to the shell loses it (measured in #3236) | #3213, #3236, #3259, #3260 |
+| 8 | Mark of the Web | Not propagated on extraction, copy-out or download — fixed by #3213; the hand-off to other applications lost it (measured in #3236) — the first entry, when it is a file, fixed by #3259; the rest → #3260 | #3213, #3236, #3259, #3260 |
 | 9 | `unsafe` and FFI | One unchecked length, one null pointer to `from_raw_parts` | #3224, #3226 |
 | 10 | Config parsing | Robust against malformed files; settings import could install commands silently — fixed by #3217 | #3217 |
 
@@ -330,7 +330,7 @@ libraries by absolute path.
 | Copy / move / drag-and-drop out of an archive (`copy_one_item`) | Yes (#3213) — the root physical archive's zone, as for Open |
 | Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
 | Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
-| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | The first file only (#3259) — `CFSTR_ZONEIDENTIFIER` with the zone `fetched_copy_zone` answers for the first entry (not offered when there is none); the receiver writes the mark. Measured for a single file from a zip and WebDAV to the shell (below); the other files → #3260 |
+| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | The first entry only, when it is a file (#3259) — `CFSTR_ZONEIDENTIFIER` with the zone `fetched_copy_zone` answers for the first entry (not offered when there is none); the receiver writes the mark. Measured for a single file from a zip and WebDAV to the shell (below); the other files → #3260 |
 
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
@@ -356,7 +356,8 @@ view it has `ZoneId=3`; from an unmarked zip it arrives without a mark. The zone
 background thread when the drag or the copy starts; until then the format is offered and `GetData`
 waits, except on the UI thread, where it fails. Not measured: other sources than these two (the
 other remotes, and a tag view, whose local rows go through the same data object and carry the
-file's own mark), and receivers other than the shell, such as a mail client.
+file's own mark), zones other than 3, and receivers other than the shell, such as a mail client.
+The later files and folders (#3260) were measured only with the probe above.
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.

@@ -253,7 +253,8 @@ with the file's own), and a wrapper FS delegates it to its base (the search FS t
 view to each item's own FS). The same answer also marks every file the streaming copy
 (`copy_one_item`) lands, through the destination's `WritableFileSystem::write_zone_identifier`
 (#3213; the default does nothing, the local FS writes the `Zone.Identifier` stream) — so a wrapper
-that forgets to delegate puts a false Internet mark on local files copied out of it. An FS that the OS
+that forgets to delegate puts a false Internet mark on local files copied out of it. It is also the zone a drag or paste to another application
+offers (`CFSTR_ZONEIDENTIFIER`, for the first entry only, #3259). An FS that the OS
 shell cannot open directly and that wants the browser / Office to open it (clouds) implements
 `as_web_openable()`; without it the file is fetched and opened instead.
 `ExternalOpenUnavailable` is shown only when the URL cannot be prepared or the source FS of the row cannot be resolved.

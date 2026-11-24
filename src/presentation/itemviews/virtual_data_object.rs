@@ -481,12 +481,18 @@ impl VirtualFileDataObject {
         self.zone.peek() != ZoneState::Resolved(None)
     }
 
-    /// The zone for `GetData`. Waits for the resolution, except on the UI thread.
+    /// The zone for `GetData`. Waits for the resolution, except on the UI thread, where it fails:
+    /// blocking would freeze the app, and Internet would put a false mark on an unmarked file. By
+    /// the time of a drop or a paste it is normally resolved; this is for a slow origin asked
+    /// right after the copy.
     fn zone_for_get_data(&self) -> WinResult<crate::domain::zone_identifier::ZoneId> {
         let on_owner = unsafe { GetCurrentThreadId() } == self.owner_thread;
         let zone = match self.zone.peek() {
             ZoneState::Resolved(zone) => zone,
-            ZoneState::Pending if on_owner => return Err(E_FAIL.into()),
+            ZoneState::Pending if on_owner => {
+                log::warn!("#3259: the zone was requested on the UI thread before it was resolved");
+                return Err(E_FAIL.into());
+            }
             ZoneState::Pending => self.zone.wait(),
         };
         zone.ok_or_else(|| DV_E_FORMATETC.into())
@@ -1352,12 +1358,13 @@ mod tests {
 
     /// While the zone is being resolved, the UI thread is not blocked, the format stays offered
     /// (the clipboard fixes its list then) and another thread waits for the answer. Fails when
-    /// `GetData` waits on the owner (this test hangs) or a pending zone is not offered.
+    /// `GetData` waits on the owner or a pending zone is not offered.
     #[test]
     fn a_pending_zone_is_offered_without_blocking_the_owner() {
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let slot = ZoneSlot::spawn_with(EntrySet::ready(vec![file_entry("a", 1)]), move |_| {
-            let _ = gate.recv();
+            // Bounded, so that a `GetData` that waits on the owner fails the test, not hangs it.
+            let _ = gate.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
             Some(ZoneId::Internet)
         });
         let data = object_with_zone(slot.clone());
