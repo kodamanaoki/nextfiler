@@ -170,7 +170,9 @@ Filed:
   taken), and the code flow now has a per-connection read deadline and keeps accepting until the
   authorization response.
 - **#3219** — the pCloud relay page navigates to `/cb?access_token=…`, which stays in the browser
-  history.
+  history. Fixed by posting the fragment to `POST /cb` from the relay page instead of navigating;
+  the redirect URL `http://localhost:48486/#access_token=…` still stays in the history, as a limit
+  of the token flow (a page cannot delete history).
 - **#3220** — the code flow sends no `state`; Box has no PKCE, so a login CSRF is possible.
 
 Hardening in place: the PKCE verifier is 32 bytes from the OS-seeded RNG with `S256`; the pCloud

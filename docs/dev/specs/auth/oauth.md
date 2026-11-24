@@ -184,11 +184,12 @@ addresses (`127.0.0.1:48486` and `[::1]:48486`).
 
 1. Open `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…` in the browser.
 2. The token comes back in the **URL fragment** (`#access_token=…`) and never reaches the server. To a `GET /` with no query (right after the redirect) it returns a
-   **relay page**, and the page's script moves the fragment into the query of `/cb?…` and makes the browser read it again.
-3. The authorization response is determined at `/cb` (or at `/` with a query). Connections that are not the authorization response, such as `/favicon.ico`, are ignored and the listener keeps accepting
+   **relay page**. The page's script takes the fragment, replaces the current history entry with `/` (`history.replaceState`), and posts the fragment as the body of `POST /cb` with `fetch`, so no URL carries the token.
+   Limit (#3219): the redirect URL `http://localhost:48486/#access_token=…` that pCloud navigates to stays in the browser history, because a page cannot delete history; this is a limit of the token flow (the code flow needs a `client_secret`, which cannot be embedded).
+3. The authorization response is determined by the body of `POST /cb` (or at `GET /` with a query, for services that return errors in the query). `GET /cb…` is not an authorization response. Connections that are not the authorization response, such as `/favicon.ico`, are ignored and the listener keeps accepting
    (the authorization code flow does the same: it only takes `/` carrying `code` or `error` as the authorization response, answers anything else with 404, and keeps accepting, so `accept` is repeated in both flows until the authorization response arrives. The deadline is 120 seconds).
    Each connection has a 5-second read deadline (`CALLBACK_READ_TIMEOUT`, shared by both flows); a silent, timed-out or broken connection is dropped and accepting continues.
-   The request is read up to the end of its headers (at most 4 KiB, `read_request`) before it is classified, since TCP may deliver the request line in pieces; a request line that does not end within the deadline is dropped, so a truncated code or token is never used.
+   The request is read up to the end of its headers (at most 4 KiB, `read_request`) before it is classified, since TCP may deliver the request line in pieces; a request line that does not end within the deadline is dropped, so a truncated code or token is never used. The token flow then reads the body its `Content-Length` announces (`read_request_with_body`), within the same deadline and 4 KiB.
 4. **A token whose `state` does not match is treated as a failure** (a CSRF in which someone else sends a token to the port that is being listened on; RFC 6749 §10.12).
    A refusal (`access_denied`) or an error response saves nothing, so `state` is not checked for it.
 5. The response's `hostname` (`api` / `eapi`) is not saved. The FS side decides the region per request ([pCloud specification §4](../filesystem/pcloud.md#4-region-resolution)).
