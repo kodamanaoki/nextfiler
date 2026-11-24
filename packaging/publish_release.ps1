@@ -38,8 +38,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# A tag of any other form is not announced by the update check, or is announced wrongly. It also
-# refuses a trial build, whose files carry no tag.
+# A tag of any other form is not announced by the update check, or is announced wrongly.
 if ($Version -cnotmatch '^v\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$') { throw "not a release tag: $Version" }
 
 # Named explicitly: without it, `gh` picks a remote of the current directory.
@@ -54,7 +53,8 @@ $exeName = 'nextfiler.exe'
 $assetNames = @($zipName, $exeName)
 
 # The values package_release.ps1 recorded when it made the files. The commit is recorded too, so a
-# tag that moved after the build is noticed.
+# tag that moved after the build is noticed. A trial build has no record, which is what keeps it
+# from being published.
 $record = Join-Path $OutDir "nextfiler-$Version-x64.sha256"
 if (-not (Test-Path -LiteralPath $record -PathType Leaf)) {
     throw "there is no $record; build first with package_release.ps1 -Version $Version"

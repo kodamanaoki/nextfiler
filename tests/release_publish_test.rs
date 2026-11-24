@@ -68,6 +68,11 @@ struct Github {
 impl Github {
     /// The files of a build with their record, and a "GitHub" with the tag but no release.
     fn new() -> Github {
+        Github::of("v1.2.3")
+    }
+
+    fn of(version: &str) -> Github {
+        let zip = format!("nextfiler-{version}-x64.zip");
         let dir = TempDir::new().unwrap();
         let g = Github { dir };
         for sub in ["bin", "out", "gh/assets"] {
@@ -76,7 +81,7 @@ impl Github {
         fs::write(g.path("bin/gh.ps1"), FAKE_GH).unwrap();
         fs::write(g.path("gh/tag"), COMMIT).unwrap();
         fs::write(g.path("notes.md"), "notes").unwrap();
-        fs::write(g.path("out").join(ZIP), b"the zip").unwrap();
+        fs::write(g.path("out").join(&zip), b"the zip").unwrap();
         fs::write(g.path("out/nextfiler.exe"), b"the exe").unwrap();
         let hash = |bytes: &[u8]| {
             Sha256::digest(bytes)
@@ -85,9 +90,9 @@ impl Github {
                 .collect::<String>()
         };
         fs::write(
-            g.path("out/nextfiler-v1.2.3-x64.sha256"),
+            g.path(&format!("out/nextfiler-{version}-x64.sha256")),
             format!(
-                "{}  {ZIP}\n{}  nextfiler.exe\n{COMMIT}  commit\n",
+                "{}  {zip}\n{}  nextfiler.exe\n{COMMIT}  commit\n",
                 hash(b"the zip"),
                 hash(b"the exe")
             ),
@@ -120,8 +125,12 @@ impl Github {
     }
 
     fn draft(&self) -> (bool, String) {
+        self.draft_of("v1.2.3")
+    }
+
+    fn draft_of(&self, version: &str) -> (bool, String) {
         let notes = self.path("notes.md");
-        self.run("v1.2.3", &["-NotesFile", notes.to_str().unwrap()])
+        self.run(version, &["-NotesFile", notes.to_str().unwrap()])
     }
 
     fn publish(&self) -> (bool, String) {
@@ -141,10 +150,24 @@ impl Github {
 
 fn pwsh(script: &Path) -> Command {
     let mut command = Command::new("pwsh");
-    command
+    detach_from_git(&mut command)
         .args(["-NoProfile", "-NonInteractive", "-File"])
         .arg(script)
         .env("NO_COLOR", "1");
+    command
+}
+
+/// `git -C` loses to these variables, which Git sets for its hooks: run from a hook, the commands
+/// below would write to the real repository.
+fn detach_from_git(command: &mut Command) -> &mut Command {
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
     command
 }
 
@@ -205,6 +228,32 @@ fn a_draft_is_made_verified_and_only_then_published() {
     let edit = g.calls("release edit");
     assert_eq!(edit.len(), 1);
     assert!(edit[0].contains("v1.2.3") && edit[0].contains("--draft=false"));
+}
+
+/// Without `--prerelease`, `/releases/latest` would return the rc, and the update check, which
+/// rejects such a tag, would announce nothing to anyone.
+#[test]
+fn a_tag_with_a_hyphen_is_made_a_prerelease() {
+    let g = Github::of("v1.2.3-rc.1");
+    let (ok, text) = g.draft_of("v1.2.3-rc.1");
+    assert!(ok, "{text}");
+    let create = g.calls("release create");
+    assert!(
+        create.len() == 1 && create[0].contains("--prerelease"),
+        "{create:?}"
+    );
+}
+
+/// A trial build leaves files of this name but no record.
+#[test]
+fn a_trial_build_is_not_uploaded() {
+    let g = Github::of("v1.2.3-trial");
+    fs::remove_file(g.path("out/nextfiler-v1.2.3-trial-x64.sha256")).unwrap();
+    refused(
+        g.draft_of("v1.2.3-trial"),
+        "build first with package_release.ps1",
+    );
+    assert!(g.calls("").is_empty());
 }
 
 #[test]
@@ -309,7 +358,7 @@ fn repository(tag: &[&str]) -> TempDir {
 }
 
 fn git(dir: &TempDir, args: &[&str]) {
-    let output = Command::new("git")
+    let output = detach_from_git(&mut Command::new("git"))
         .arg("-C")
         .arg(dir.path())
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])

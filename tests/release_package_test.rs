@@ -761,8 +761,8 @@ fn the_release_procedure_and_the_scripts_agree() {
     );
     // A workflow in .github/workflows would be a second route (decision of #3264).
     assert!(
-        !root.join(".github/workflows/release.yml").exists(),
-        "the GitHub Actions release workflow is back"
+        !root.join(".github/workflows").exists(),
+        "a GitHub Actions workflow is back"
     );
 }
 

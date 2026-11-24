@@ -121,7 +121,8 @@ pwsh packaging/package_release.ps1 -Version v0.2.0
 With `-Version`, the script first requires that the tag matches `Cargo.toml` and points at `HEAD`,
 and that the tree is clean, untracked files included (`packaging/check_release_source.ps1`; ignored
 files are allowed except under `docs/user/`, which is packed whole). It then runs the gate, the
-build and the checks of section 3, and makes no zip when any of them fails. On success
+build and the checks of section 3. Only when all of them pass does it write the `.sha256` record,
+without which `publish_release.ps1` does not upload anything. On success
 `target\release\package\` holds:
 
 | File | Use |
@@ -134,22 +135,18 @@ Never upload an executable from another build.
 
 **If the script fails at a gate here** (an advisory published after Step 5, for example), nothing
 has been published yet. The gate reads `deny.toml` from the tagged commit, so running it again cannot
-pick up a fix. Remove the worktree, fix the problem on `main` in its own Issue (an update, or an
-acceptance in `deny.toml` with a reason), then move the tag to the new commit, repeating the checks of
-Step 5:
+pick up a fix. If a draft was already made, delete it first (Step 7). Go back to the main checkout,
+remove the worktree and the tag, fix the problem on `main` in its own Issue (an update, or an
+acceptance in `deny.toml` with a reason), then do Step 5 again as a whole, checks included:
 
 ```bash
+cd ../nextfiler
 git worktree remove --force ../nextfiler-v0.2.0
 git push origin :refs/tags/v0.2.0
 git tag -d v0.2.0
-git checkout main
-git pull
-git tag v0.2.0
-git push origin v0.2.0
 ```
 
-Moving the tag is safe only because no release was published from it; delete a draft first if there
-is one. Once a release is published, ship the fix as the next PATCH version instead.
+Moving the tag is safe only because no release was published from it. Once a release is published, ship the fix as the next PATCH version instead.
 
 ### Step 7: Make the draft release
 

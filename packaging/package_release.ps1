@@ -425,6 +425,7 @@ $digests = foreach ($asset in @($zipPath, $standaloneExe)) {
     Write-Host "SHA-256 $hash  $asset"
     "$hash  $(Split-Path -Leaf $asset)"
 }
+# A trial gets no record, so publish_release.ps1 cannot take it.
 if ($trial) {
     Write-Host 'This is a trial: it was not checked against a tag and cannot be published.'
 }
