@@ -2199,8 +2199,12 @@ mod tests {
             );
         }
         assert!(
-            page.contains("fetch('/cb', {method: 'POST', body: fragment})"),
-            "the relay page does not post the fragment to /cb: {page}"
+            page.contains("fetch('/cb', {method: 'POST', body: fragment, credentials: 'omit'})"),
+            "the relay page does not post the fragment to /cb without cookies: {page}"
+        );
+        assert!(
+            page.contains(".catch("),
+            "a failed post leaves the relay page blank: {page}"
         );
         assert!(
             page.contains("history.replaceState(null, '', '/')"),
@@ -2320,6 +2324,10 @@ mod tests {
                 let mut client = tokio::net::TcpStream::connect(addr)
                     .await
                     .expect("should be able to connect");
+                // Without Nagle the headers go out as their own segment before the body.
+                client
+                    .set_nodelay(true)
+                    .expect("should be able to set nodelay");
                 client
                     .write_all(head.as_bytes())
                     .await
@@ -2371,12 +2379,14 @@ mod tests {
         );
     }
 
-    /// The body read stays within the request limit and the read deadline (#3219).
-    ///
-    /// A sender that announces a body larger than the limit — and never sends it — must not hold
-    /// the listener: the read ends at the deadline with what has arrived, cut to the limit.
-    #[tokio::test]
-    async fn the_body_is_bounded_by_the_limit_and_the_deadline() {
+    /// Sends `head` and then `sent` to a fresh loopback connection and keeps it open and silent
+    /// for [`ASYNC_RESULT_TIMEOUT`](crate::tests::wait::ASYNC_RESULT_TIMEOUT); returns what
+    /// `read_request_with_body` read from it within `outer`, or `None` when that ran out.
+    async fn read_body_from_a_silent_sender(
+        head: &'static str,
+        sent: String,
+        outer: Duration,
+    ) -> Option<(String, String)> {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
         use tokio::io::AsyncWriteExt;
 
@@ -2384,8 +2394,6 @@ mod tests {
             .await
             .expect("should be able to bind to loopback");
         let addr = listener.local_addr().expect("should have an address");
-        let head = "POST /cb HTTP/1.1\r\nHost: localhost\r\ncontent-length: 1000000\r\n\r\n";
-        let sent = "access_token=TOKEN&state=S&".to_string() + &"x".repeat(CALLBACK_REQUEST_LIMIT);
         let client = tokio::spawn(async move {
             let mut client = tokio::net::TcpStream::connect(addr)
                 .await
@@ -2394,28 +2402,63 @@ mod tests {
                 .write_all(head.as_bytes())
                 .await
                 .expect("should be able to send the headers");
-            // The rest is sent only partly: the peer stays open and silent.
             let _ = client.write_all(sent.as_bytes()).await;
+            // The peer stays open and silent, far longer than the outer limit.
             tokio::time::sleep(ASYNC_RESULT_TIMEOUT).await;
             drop(client);
         });
-
         let (mut stream, _) = listener.accept().await.expect("should accept");
-        let (request, body) = tokio::time::timeout(
-            ASYNC_RESULT_TIMEOUT,
+        let read = tokio::time::timeout(
+            outer,
             OAuthTokenProvider::read_request_with_body(&mut stream, Duration::from_millis(300)),
         )
         .await
-        .expect("the read should end at its deadline, not wait for the announced body")
-        .expect("the headers arrived");
-        assert!(request.starts_with("POST /cb "), "{request:?}");
-        assert!(body.starts_with("access_token=TOKEN&state=S&"), "{body:?}");
-        assert!(
-            request.len() + body.len() <= CALLBACK_REQUEST_LIMIT,
-            "the request exceeds the limit: {} bytes",
-            request.len() + body.len()
-        );
+        .ok()
+        .map(|read| read.expect("the headers arrived"));
         client.abort();
+        read
+    }
+
+    /// **A sender that announces more body than it sends does not hold the listener** (#3219).
+    ///
+    /// The body is read within the same read deadline as the headers. If the body loop waited
+    /// without it, the read would last until the silent peer leaves (60 seconds here) and the outer
+    /// limit would run out first.
+    #[tokio::test]
+    async fn a_body_that_never_arrives_ends_at_the_deadline() {
+        let sent = "access_token=TOKEN&state=S&".to_string();
+        let (request, body) = read_body_from_a_silent_sender(
+            "POST /cb HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n",
+            sent.clone(),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("the read should end at its deadline, not wait for the announced body");
+        assert!(request.starts_with("POST /cb "), "{request:?}");
+        assert_eq!(
+            body, sent,
+            "the body should be what arrived before the deadline"
+        );
+    }
+
+    /// **The body is cut at the request limit** (#3219): a body announced and sent beyond
+    /// [`CALLBACK_REQUEST_LIMIT`] is read only up to it.
+    #[tokio::test]
+    async fn the_body_is_bounded_by_the_request_limit() {
+        let sent = "access_token=TOKEN&state=S&".to_string() + &"x".repeat(CALLBACK_REQUEST_LIMIT);
+        let (request, body) = read_body_from_a_silent_sender(
+            "POST /cb HTTP/1.1\r\nHost: localhost\r\ncontent-length: 1000000\r\n\r\n",
+            sent,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("the read should end at the limit");
+        assert!(body.starts_with("access_token=TOKEN&state=S&"), "{body:?}");
+        assert_eq!(
+            request.len() + body.len(),
+            CALLBACK_REQUEST_LIMIT,
+            "the request should be read up to the limit and no further"
+        );
     }
 
     // -----------------------------------------------------------------------

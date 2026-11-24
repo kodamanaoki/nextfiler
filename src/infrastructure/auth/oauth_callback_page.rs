@@ -130,19 +130,27 @@ pub fn response_for(outcome: &CallbackOutcome) -> String {
 /// History database of both). A page cannot delete history, so this is a limit of the token flow,
 /// which pCloud requires without a `client_secret`.
 ///
+/// **No cookies are sent** (`credentials: 'omit'`). Cookies for `localhost` do not tell ports
+/// apart, so another local development server's cookies would otherwise ride along and use up the
+/// listener's request limit, which the headers and the body share.
+///
 /// **It carries no wording.** It is replaced by the next page before it is displayed, so there is
-/// nothing to translate (the result page is emitted by [`response_for`] on the `/cb` side).
+/// nothing to translate (the result page is emitted by [`response_for`] on the `/cb` side). When
+/// the `POST` itself fails (the listener is gone, or something blocks the request), the page
+/// shows the same `!` glyph as the failure page rather than staying blank; the app reports the
+/// cause when its own deadline ends.
 pub fn relay_response() -> String {
     const BODY: &str = "<!DOCTYPE html>\
         <html><head><meta charset=\"utf-8\">\
         <script>\
         var fragment = location.hash.slice(1);\
         history.replaceState(null, '', '/');\
-        fetch('/cb', {method: 'POST', body: fragment})\
+        fetch('/cb', {method: 'POST', body: fragment, credentials: 'omit'})\
         .then(function (response) { return response.text(); })\
-        .then(function (page) { document.open(); document.write(page); document.close(); });\
+        .then(function (page) { document.open(); document.write(page); document.close(); })\
+        .catch(function () { document.body.textContent = '!'; });\
         </script>\
-        </head><body></body></html>";
+        </head><body style=\"font-family: sans-serif; font-size: 4rem; color: #ef4444; text-align: center;\"></body></html>";
     format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
