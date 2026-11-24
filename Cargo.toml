@@ -70,6 +70,8 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Ioctl",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    # `I_RpcBindingInqLocalClientPID`: who is asking a dragged / pasted data object (#3260).
+    "Win32_System_Rpc",
     "Win32_System_Threading",
     # Reading the command line of the resident Everything (resolving `-config <ini>`, #651).
     # `NtQueryInformationProcess` is under the cfg of `Wdk_System_Threading`, and `PEB` /

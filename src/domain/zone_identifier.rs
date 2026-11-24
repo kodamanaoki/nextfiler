@@ -73,6 +73,11 @@ impl ZoneId {
         }
     }
 
+    /// The body of the `Zone.Identifier` stream that records this zone.
+    pub fn stream_body(self) -> String {
+        format!("[ZoneTransfer]\r\nZoneId={}\r\n", self.id())
+    }
+
     /// Reads `ZoneId=<n>` from the body of the `Zone.Identifier` stream (INI format).
     ///
     /// Case is ignored, and whitespace around the `=` and at the start of a line is allowed. Both

@@ -11,7 +11,8 @@
 //!   i-th file, downloads / extracts it on the spot with [`FileSystem::open_read`] and supplies
 //!   the body through a [`ReadStream`] (`IStream`).
 //! - `CFSTR_ZONEIDENTIFIER` (a `DWORD`): the zone the receiver marks the file with (#3259, see
-//!   [`zone`]).
+//!   [`zone`]). The shell applies it to the first entry only; for the other files Explorer is also
+//!   offered `<file>:Zone.Identifier` descriptors (#3260, see [`mark_streams`]).
 //!
 //! It implements `IDataObjectAsyncCapability` so that the body transfer after the drop is done on
 //! the drop target's worker thread, and `DoDragDrop` returns immediately without freezing the UI
@@ -37,6 +38,8 @@
 //! Drag start and clipboard placement do not wait, so the UI thread does not stop.
 
 pub mod collect;
+mod mark_streams;
+mod receiver;
 mod zone;
 
 /// Collection does not follow a reparse point (#1535). It uses the real local FS and a real
@@ -49,6 +52,8 @@ use crate::domain::FileSystem;
 use crate::domain::file_system::ExportPlan;
 use crate::domain::zone_identifier::ZoneId;
 use collect::EntrySet;
+use mark_streams::BodiesTaken;
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::io::Read;
 use std::mem::ManuallyDrop;
@@ -57,8 +62,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{
-    DV_E_FORMATETC, E_FAIL, E_NOTIMPL, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
-    STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
+    DV_E_FORMATETC, E_FAIL, E_NOTIMPL, ERROR_CANCELLED, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED,
+    S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -369,6 +374,10 @@ struct VirtualFileDataObject {
     cf_zone: u16,
     /// Starts a resolution of the zone to mark the received file with, in the background (#3259).
     resolve_zone: Box<dyn Fn() -> Arc<ZoneSlot> + Send + Sync>,
+    /// Whether the call being served comes from Explorer ([`receiver::caller_is_explorer`]).
+    caller_is_explorer: fn() -> bool,
+    /// The bodies handed over whose mark was not asked for yet (#3260).
+    bodies_taken: BodiesTaken,
     /// The thread that built the object (the UI thread), which must not wait for `zone` for long.
     owner_thread: u32,
     /// The actual effect the drop target notified with `CFSTR_PERFORMEDDROPEFFECT`. Even when the
@@ -467,6 +476,8 @@ impl VirtualFileDataObject {
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             cf_zone: reg(CFSTR_ZONEIDENTIFIER),
             resolve_zone,
+            caller_is_explorer: receiver::caller_is_explorer,
+            bodies_taken: BodiesTaken::default(),
             owner_thread: unsafe { GetCurrentThreadId() },
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
             performed_notified: Arc::new(AtomicBool::new(false)),
@@ -489,16 +500,66 @@ impl VirtualFileDataObject {
     /// (measured in #3259), where this waits. On the UI thread (`WM_RENDERFORMAT`) the wait is
     /// bounded, and an origin that cannot be told by then is Internet, as in [`zone`].
     fn zone_for_get_data(&self) -> WinResult<ZoneId> {
-        let slot = (self.resolve_zone)();
-        let zone = if unsafe { GetCurrentThreadId() } == self.owner_thread {
+        self.wait_for_zone(&(self.resolve_zone)())
+            .ok_or_else(|| DV_E_FORMATETC.into())
+    }
+
+    fn wait_for_zone(&self, slot: &ZoneSlot) -> Option<ZoneId> {
+        if unsafe { GetCurrentThreadId() } == self.owner_thread {
             slot.wait_timeout(OWNER_ZONE_WAIT).unwrap_or_else(|| {
                 log::warn!("#3259: the zone was not resolved in time on the UI thread");
                 Some(ZoneId::Internet)
             })
         } else {
             slot.wait()
-        };
-        zone.ok_or_else(|| DV_E_FORMATETC.into())
+        }
+    }
+
+    /// The entries of the descriptor for this caller: those collected, and for Explorer the streams
+    /// that mark the files (#3260).
+    ///
+    /// All the streams or none are offered, so the index of each does not depend on the answer.
+    /// None when no file has a zone (an unmarked archive): the shell would show them in the progress
+    /// for nothing.
+    fn descriptor_entries<'a>(&self, entries: &'a [VirtualEntry]) -> Cow<'a, [VirtualEntry]> {
+        if !(self.caller_is_explorer)()
+            || !mark_streams::targets(entries).any(|i| self.entry_zone(&entries[i]).is_some())
+        {
+            return Cow::Borrowed(entries);
+        }
+        let mut all = entries.to_vec();
+        all.extend(mark_streams::descriptors(entries));
+        Cow::Owned(all)
+    }
+
+    /// The zone of `entry`, read anew for each request as in [`Self::zone_for_get_data`].
+    fn entry_zone(&self, entry: &VirtualEntry) -> Option<ZoneId> {
+        let fs = self.fs.clone();
+        if unsafe { GetCurrentThreadId() } != self.owner_thread {
+            return fs.fetched_copy_zone(&entry.path);
+        }
+        let slot = ZoneSlot::spawn(fs, EntrySet::ready(vec![entry.clone()]));
+        self.wait_for_zone(&slot)
+    }
+
+    /// The body of a stream that marks `entries[target]` (#3260).
+    ///
+    /// Refused with `ERROR_CANCELLED` when there is nothing to mark: the shell skips that descriptor
+    /// alone and shows nothing. Measured: with `E_ABORT` it shows an error, and with
+    /// `DV_E_FORMATETC` it fails the whole transfer.
+    fn mark_stream(&self, entries: &[VirtualEntry], target: usize) -> WinResult<STGMEDIUM> {
+        let refused = || windows::core::Error::from(ERROR_CANCELLED.to_hresult());
+        if !self.bodies_taken.take(target) {
+            return Err(refused());
+        }
+        let body = self
+            .entry_zone(&entries[target])
+            .ok_or_else(refused)?
+            .stream_body()
+            .into_bytes();
+        let size = body.len() as u64;
+        let stream: IStream = ReadStream::new(Box::new(std::io::Cursor::new(body)), size).into();
+        Ok(istream_medium(stream))
     }
 
     /// When an external move completes, posts the source-deletion request to the UI thread at the
@@ -675,7 +736,7 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 .entries
                 .wait()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
-            let bytes = serialize_group_descriptor(&collected.entries);
+            let bytes = serialize_group_descriptor(&self.descriptor_entries(&collected.entries));
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
         } else if f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0 {
@@ -690,6 +751,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 .entries
                 .wait()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
+            if let Some(target) = mark_streams::target_of(&collected.entries, idx) {
+                return self.mark_stream(&collected.entries, target);
+            }
             let entry = collected
                 .entries
                 .get(idx)
@@ -723,6 +787,7 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 ),
             };
             let stream: IStream = ReadStream::new(reader, size).into();
+            self.bodies_taken.record(idx);
             Ok(istream_medium(stream))
         } else if f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
             // Put the own process ID to identify the own instance (for judging an internal drop /
@@ -1059,6 +1124,7 @@ mod tests {
         AppMessage, WM_APP_DISPATCH, from_lparam,
     };
     use crate::tests::mocks::MockFileSystem;
+    use std::path::Path;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{DATADIR_SET, IBindCtx};
@@ -1798,6 +1864,88 @@ mod tests {
         let stream = file_contents(&data, 0).expect("stream");
         let (_, got) = read_once(&stream, 64);
         assert_eq!(got, b"hello virtual world");
+    }
+
+    // ===================== The streams that mark the other files (#3260) =====================
+
+    /// A data object over real files, each with its own mark, asked by Explorer or not.
+    fn object_over_files(files: &[(&Path, Option<ZoneId>)], explorer: bool) -> IDataObject {
+        let mut entries = Vec::new();
+        for (i, (path, zone)) in files.iter().enumerate() {
+            std::fs::write(path, format!("body {i}")).expect("write");
+            if let Some(zone) = zone {
+                crate::infrastructure::zone_identifier::write(path, *zone).expect("mark");
+            }
+            let mut entry = file_entry(&path.to_string_lossy(), 6);
+            entry.rel_name = format!("f{i}");
+            entries.push(entry);
+        }
+        let mut obj = VirtualFileDataObject::new(
+            Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new()),
+            EntrySet::ready(entries),
+            Vec::new(),
+            HWND::default(),
+            false,
+            None,
+        );
+        obj.caller_is_explorer = if explorer { || true } else { || false };
+        obj.into()
+    }
+
+    fn contents_text(data: &IDataObject, index: i32) -> Result<String, HRESULT> {
+        let stream = file_contents(data, index).map_err(|e| e.code())?;
+        Ok(String::from_utf8(read_once(&stream, 64).1).expect("utf-8"))
+    }
+
+    /// Each stream carries the zone of its own file, after the body was taken, and the bodies keep
+    /// their indexes. Fails when another file's zone is written, when a stream is answered without
+    /// its body (the user kept the existing file), when an unmarked file is marked, or when the
+    /// refusal is one the shell reports.
+    #[test]
+    fn explorer_gets_a_stream_for_each_file_after_the_bodies() {
+        let dir = tempfile::tempdir().expect("dir");
+        let paths: Vec<_> = (0..4).map(|i| dir.path().join(i.to_string())).collect();
+        let data = object_over_files(
+            &[
+                (&paths[0], Some(ZoneId::Internet)),
+                (&paths[1], Some(ZoneId::Restricted)),
+                (&paths[2], None),
+                (&paths[3], Some(ZoneId::Trusted)),
+            ],
+            true,
+        );
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 4 + 3);
+        let refused = Err(ERROR_CANCELLED.to_hresult());
+
+        assert_eq!(contents_text(&data, 4), refused);
+        for i in 0..4 {
+            assert_eq!(contents_text(&data, i), Ok(format!("body {i}")));
+        }
+        assert_eq!(
+            contents_text(&data, 4),
+            Ok("[ZoneTransfer]\r\nZoneId=4\r\n".to_string())
+        );
+        assert_eq!(contents_text(&data, 4), refused);
+        assert_eq!(contents_text(&data, 5), refused);
+        assert_eq!(
+            contents_text(&data, 6),
+            Ok("[ZoneTransfer]\r\nZoneId=2\r\n".to_string())
+        );
+    }
+
+    /// Fails when a receiver that would show the streams as files is offered them, or when they are
+    /// offered though no file has a mark.
+    #[test]
+    fn no_streams_for_another_receiver_or_without_a_mark() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let marked = [(a.as_path(), None), (b.as_path(), Some(ZoneId::Internet))];
+        let other = object_over_files(&marked, false);
+        assert_eq!(descriptor_count(&other).expect("descriptor"), 2);
+
+        let (c, d) = (dir.path().join("c"), dir.path().join("d"));
+        let unmarked = object_over_files(&[(&c, None), (&d, None)], true);
+        assert_eq!(descriptor_count(&unmarked).expect("descriptor"), 2);
     }
 
     #[test]
