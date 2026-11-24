@@ -112,17 +112,36 @@ pub fn response_for(outcome: &CallbackOutcome) -> String {
 ///
 /// The token flow returns the token in the URL **fragment** (`#access_token=…`). The browser does
 /// not send the fragment to the server, so only a request without a query reaches the redirect
-/// target (`/`). The JS of this page moves the fragment into the query and has `/cb` reload it, and
-/// only with the second request does the token reach this side.
+/// target (`/`). The JS of this page sends the fragment to `/cb` as the **body of a `POST`**, and
+/// only with that second request does the token reach this side. The result page that `/cb`
+/// returns is then written into this document.
+///
+/// # Why not a URL (#3219)
+///
+/// Originally the page navigated to `/cb?<fragment>` with `location.replace`. That kept the back
+/// button away from the token, but the browser history records every URL navigated to, so a second
+/// entry with the token in its query stayed in the history (and with history sync on, in the
+/// browser account). No URL carries the token now: `fetch` does not navigate, and
+/// `history.replaceState` rewrites the address bar to the bare `/`.
+///
+/// **The redirect URL itself still stays in the history.** pCloud navigates the browser to
+/// `/#access_token=…`, and Edge and Chrome record that visit before any script runs —
+/// `replaceState` changes the current entry but not the recorded visit (measured in #3219 with the
+/// History database of both). A page cannot delete history, so this is a limit of the token flow,
+/// which pCloud requires without a `client_secret`.
 ///
 /// **It carries no wording.** It is replaced by the next page before it is displayed, so there is
 /// nothing to translate (the result page is emitted by [`response_for`] on the `/cb` side).
-/// `location.replace` is used so that the back button cannot return to the URL containing the
-/// token.
 pub fn relay_response() -> String {
     const BODY: &str = "<!DOCTYPE html>\
         <html><head><meta charset=\"utf-8\">\
-        <script>location.replace('/cb?' + location.hash.slice(1));</script>\
+        <script>\
+        var fragment = location.hash.slice(1);\
+        history.replaceState(null, '', '/');\
+        fetch('/cb', {method: 'POST', body: fragment})\
+        .then(function (response) { return response.text(); })\
+        .then(function (page) { document.open(); document.write(page); document.close(); });\
+        </script>\
         </head><body></body></html>";
     format!(
         "HTTP/1.1 200 OK\r\n\

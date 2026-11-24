@@ -297,31 +297,81 @@ impl OAuthTokenProvider {
         stream: &mut tokio::net::TcpStream,
         read_timeout: Duration,
     ) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + read_timeout;
+        // A callback GET has no body, so whatever followed the blank line is dropped.
+        let (head, _) = Self::read_head(stream, deadline).await?;
+        Some(String::from_utf8_lossy(&head).into_owned())
+    }
+
+    /// Reads up to the end of the headers by `deadline`, within [`CALLBACK_REQUEST_LIMIT`] bytes.
+    /// Returns the headers (with the blank line) and the bytes already read past them — the start
+    /// of a body that arrived in the same chunk. `None` when no complete request line arrived.
+    async fn read_head(
+        stream: &mut tokio::net::TcpStream,
+        deadline: tokio::time::Instant,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
         use tokio::io::AsyncReadExt;
 
-        let deadline = tokio::time::Instant::now() + read_timeout;
-        let mut request = Vec::new();
+        let mut head = Vec::new();
+        let mut rest = Vec::new();
         let mut chunk = [0u8; 1024];
-        while request.len() < CALLBACK_REQUEST_LIMIT && !request.ends_with(b"\r\n\r\n") {
-            let room = (CALLBACK_REQUEST_LIMIT - request.len()).min(chunk.len());
+        loop {
+            if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                rest = head.split_off(end + 4);
+                break;
+            }
+            if head.len() >= CALLBACK_REQUEST_LIMIT {
+                break;
+            }
+            let room = (CALLBACK_REQUEST_LIMIT - head.len()).min(chunk.len());
             match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..room])).await {
                 Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    request.extend_from_slice(&chunk[..n]);
-                    // A request whose headers end inside this chunk: everything after the blank
-                    // line would be a body, which a callback GET does not have.
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        request.truncate(end + 4);
-                    }
-                }
+                Ok(Ok(n)) => head.extend_from_slice(&chunk[..n]),
                 Ok(Err(_)) => return None,
             }
         }
         // Without the end of the request line the target may be cut short.
-        if !request.contains(&b'\n') {
+        if !head.contains(&b'\n') {
             return None;
         }
-        Some(String::from_utf8_lossy(&request).into_owned())
+        Some((head, rest))
+    }
+
+    /// Reads one request of the token flow: the headers as [`read_request`](Self::read_request)
+    /// does, then the body its `Content-Length` announces (#3219: the relay page `POST`s the
+    /// fragment to `/cb`).
+    ///
+    /// The whole request stays within one `read_timeout` and [`CALLBACK_REQUEST_LIMIT`] bytes, so
+    /// a sender that announces more than it sends, or more than the limit, cannot hold the listener:
+    /// the body ends with what has arrived. The body is read to its announced end for the same
+    /// reason the headers are: closing a socket with unread data resets the connection.
+    async fn read_request_with_body(
+        stream: &mut tokio::net::TcpStream,
+        read_timeout: Duration,
+    ) -> Option<(String, String)> {
+        use tokio::io::AsyncReadExt;
+
+        let deadline = tokio::time::Instant::now() + read_timeout;
+        let (head, mut body) = Self::read_head(stream, deadline).await?;
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let announced = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let wanted = announced.min(CALLBACK_REQUEST_LIMIT.saturating_sub(head.len()));
+        let mut chunk = [0u8; 1024];
+        while body.len() < wanted {
+            let room = (wanted - body.len()).min(chunk.len());
+            match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..room])).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+            }
+        }
+        body.truncate(wanted);
+        Some((head, String::from_utf8_lossy(&body).into_owned()))
     }
 
     /// Handles one connection of the authorization code flow. Returns `Some` only for the
@@ -373,34 +423,47 @@ impl OAuthTokenProvider {
 
     /// Classifies one connection that arrived in the token (implicit) flow (pCloud, #2534).
     ///
-    /// - `/` without a query … right after the redirect. The token is in the fragment and has not
-    ///   arrived yet, so the relay page is returned to have `/cb` reloaded
+    /// - `GET /` without a query … right after the redirect. The token is in the fragment and has
+    ///   not arrived yet, so the relay page is returned to have it posted to `/cb`
     ///   ([`ImplicitRequest::Relay`]).
-    /// - `/cb`, or `/` with a query … an authorization response. The outcome is decided here. The
-    ///   latter is an entry for services that return errors in the query rather than the fragment.
+    /// - `POST /cb` … an authorization response whose parameters are the fragment, sent as the
+    ///   body (`body`). The outcome is decided here.
+    /// - `GET /` with a query … an authorization response too: an entry for services that return
+    ///   errors in the query rather than the fragment.
     /// - Anything else (`/favicon.ico` and the like) … not an authorization response. Keep
-    ///   listening.
+    ///   listening. **That includes `GET /cb?access_token=…`**: nothing navigates there since
+    ///   #3219, and a token is not taken from a URL the browser history records.
     ///
     /// **A token whose `state` does not match is made a failure.** If someone else sent a token to
     /// the listening port, they could make the app save another person's account as the user's own
     /// (the CSRF of RFC 6749 §10.12). A decline or error response saves nothing, so `state` is not
     /// asked of it.
-    fn classify_implicit_request(request: &str, expected_state: &str) -> ImplicitRequest {
+    fn classify_implicit_request(
+        request: &str,
+        body: &str,
+        expected_state: &str,
+    ) -> ImplicitRequest {
         let first_line = request.lines().next().unwrap_or("");
-        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
         let url = match url::Url::parse(&format!("http://localhost{}", path)) {
             Ok(url) => url,
             Err(e) => return ImplicitRequest::Done(CallbackOutcome::Failed(e.to_string())),
         };
-        match url.path() {
-            "/" if url.query().is_none() => return ImplicitRequest::Relay,
-            "/" | "/cb" => {}
+        let params: Vec<(String, String)> = match (method, url.path()) {
+            ("GET", "/") if url.query().is_none() => return ImplicitRequest::Relay,
+            ("GET", "/") => url.query_pairs().into_owned().collect(),
+            ("POST", "/cb") => url::form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect(),
             _ => return ImplicitRequest::Ignore,
-        }
+        };
         let param = |name: &str| {
-            url.query_pairs()
+            params
+                .iter()
                 .find(|(k, _)| k == name)
-                .map(|(_, v)| v.to_string())
+                .map(|(_, v)| v.clone())
         };
         if let Some(token) = param("access_token") {
             if param("state").as_deref() != Some(expected_state) {
@@ -435,8 +498,8 @@ impl OAuthTokenProvider {
 
         // A deadline expiry or a broken connection carries no request, so it moves on to the next
         // connection: a connection reset by someone else must not end the sign-in either (#3218).
-        let request = Self::read_request(stream, read_timeout).await?;
-        let request = Self::classify_implicit_request(&request, expected_state);
+        let (request, body) = Self::read_request_with_body(stream, read_timeout).await?;
+        let request = Self::classify_implicit_request(&request, &body, expected_state);
         let (response, result) = match request {
             ImplicitRequest::Relay => (oauth_callback_page::relay_response(), None),
             ImplicitRequest::Ignore => (oauth_callback_page::not_found_response(), None),
@@ -453,8 +516,8 @@ impl OAuthTokenProvider {
     /// Keeps accepting connections until the authorization response arrives, and returns the token
     /// (pCloud, #2534).
     ///
-    /// The token flow needs two connections — "the redirect (`/`) → the reload of the relay page
-    /// (`/cb`)" — and in between the browser may also come to fetch `/favicon.ico`. The deadline
+    /// The token flow needs two connections — "the redirect (`/`) → the relay page's `POST` to
+    /// `/cb`" — and in between the browser may also come to fetch `/favicon.ico`. The deadline
     /// is applied from outside by the caller.
     async fn await_implicit_token(
         listener: &CallbackListener,
@@ -2094,6 +2157,15 @@ mod tests {
         format!("GET {path} HTTP/1.1\r\nHost: localhost:48486\r\n\r\n")
     }
 
+    /// The headers of the relay page's `POST /cb` (#3219). The body is passed separately to
+    /// `classify_implicit_request`, as `read_request_with_body` splits it off.
+    fn post_cb(body: &str) -> String {
+        format!(
+            "POST /cb HTTP/1.1\r\nHost: localhost:48486\r\nContent-Type: text/plain;charset=UTF-8\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+    }
+
     /// To the `/` right after the redirect, the relay page is returned and listening continues.
     ///
     /// The token is in the fragment and does not reach the server. If the outcome were decided here
@@ -2102,26 +2174,67 @@ mod tests {
     #[test]
     fn the_redirect_without_a_query_is_relayed() {
         assert_eq!(
-            OAuthTokenProvider::classify_implicit_request(&get_path("/"), "S"),
+            OAuthTokenProvider::classify_implicit_request(&get_path("/"), "", "S"),
             ImplicitRequest::Relay
-        );
-        let page = oauth_callback_page::relay_response();
-        assert!(
-            page.contains("location.replace('/cb?' + location.hash.slice(1))"),
-            "the relay page does not move the fragment into the query of /cb: {page}"
         );
     }
 
-    /// The token and `state` are read from the `/cb` after the relay.
+    /// **The relay page does not put the token in a URL** (#3219).
+    ///
+    /// The page used to navigate to `/cb?<fragment>`, and that URL — with the token in its query —
+    /// stayed in the browser history. It now posts the fragment as a body and rewrites the address
+    /// bar to the bare `/`. Going back to a navigation turns this red.
     #[test]
-    fn the_relayed_request_carries_the_token() {
-        let request = get_path(
-            "/cb?access_token=TOKEN&token_type=bearer&userid=1&state=S&locationid=1&hostname=api.pcloud.com",
+    fn the_relay_page_posts_the_fragment_instead_of_navigating() {
+        let page = oauth_callback_page::relay_response();
+        for navigation in [
+            "location.replace",
+            "location.href",
+            "location.assign",
+            "/cb?",
+        ] {
+            assert!(
+                !page.contains(navigation),
+                "the relay page navigates with `{navigation}`: {page}"
+            );
+        }
+        assert!(
+            page.contains("fetch('/cb', {method: 'POST', body: fragment})"),
+            "the relay page does not post the fragment to /cb: {page}"
         );
+        assert!(
+            page.contains("history.replaceState(null, '', '/')"),
+            "the relay page does not clear the fragment from the address bar: {page}"
+        );
+    }
+
+    /// The token and `state` are read from the body of the relay's `POST /cb`.
+    #[test]
+    fn the_posted_fragment_carries_the_token() {
+        let body = "access_token=TOKEN&token_type=bearer&userid=1&state=S&locationid=1&hostname=api.pcloud.com";
         assert_eq!(
-            OAuthTokenProvider::classify_implicit_request(&request, "S"),
+            OAuthTokenProvider::classify_implicit_request(&post_cb(body), body, "S"),
             ImplicitRequest::Done(CallbackOutcome::Success("TOKEN".to_string()))
         );
+    }
+
+    /// **A token in the query of `/cb` is not taken** (#3219).
+    ///
+    /// Nothing navigates there any more, and a token taken from a URL is one the browser history
+    /// has recorded. Accepting it would leave the old form working beside the new one.
+    #[test]
+    fn a_token_in_the_query_of_cb_is_not_accepted() {
+        for path in [
+            "/cb?access_token=TOKEN&state=S",
+            "/cb?error=access_denied",
+            "/cb",
+        ] {
+            assert_eq!(
+                OAuthTokenProvider::classify_implicit_request(&get_path(path), "", "S"),
+                ImplicitRequest::Ignore,
+                "{path}"
+            );
+        }
     }
 
     /// A token whose `state` is different (or absent) is not accepted.
@@ -2130,14 +2243,11 @@ mod tests {
     /// saved as the user's own.
     #[test]
     fn a_token_with_a_foreign_state_is_rejected() {
-        for path in [
-            "/cb?access_token=TOKEN&state=OTHER",
-            "/cb?access_token=TOKEN",
-        ] {
+        for body in ["access_token=TOKEN&state=OTHER", "access_token=TOKEN"] {
             assert_eq!(
-                OAuthTokenProvider::classify_implicit_request(&get_path(path), "S"),
+                OAuthTokenProvider::classify_implicit_request(&post_cb(body), body, "S"),
                 ImplicitRequest::Done(CallbackOutcome::Failed("state mismatch".to_string())),
-                "{path}"
+                "{body}"
             );
         }
     }
@@ -2145,25 +2255,27 @@ mod tests {
     /// A decline settles as a decline, and a relay without a token settles as a failure for lack of
     /// a token.
     ///
-    /// The relay page **always** reloads `/cb`, so listening ends even when the fragment is empty
+    /// The relay page **always** posts to `/cb`, so listening ends even when the fragment is empty
     /// (the user is not made to wait until the deadline).
     #[test]
-    fn the_relayed_request_settles_without_a_token() {
+    fn the_posted_request_settles_without_a_token() {
+        let body = "error=access_denied";
         assert_eq!(
-            OAuthTokenProvider::classify_implicit_request(
-                &get_path("/cb?error=access_denied"),
-                "S"
-            ),
+            OAuthTokenProvider::classify_implicit_request(&post_cb(body), body, "S"),
             ImplicitRequest::Done(CallbackOutcome::Denied)
         );
         assert_eq!(
-            OAuthTokenProvider::classify_implicit_request(&get_path("/cb?"), "S"),
+            OAuthTokenProvider::classify_implicit_request(&post_cb(""), "", "S"),
             ImplicitRequest::Done(CallbackOutcome::Failed(
                 "access token not found".to_string()
             ))
         );
         assert_eq!(
-            OAuthTokenProvider::classify_implicit_request(&get_path("/?error=access_denied"), "S"),
+            OAuthTokenProvider::classify_implicit_request(
+                &get_path("/?error=access_denied"),
+                "",
+                "S"
+            ),
             ImplicitRequest::Done(CallbackOutcome::Denied),
             "services that return the error in the query are accepted too"
         );
@@ -2173,18 +2285,19 @@ mod tests {
     #[test]
     fn unrelated_requests_are_ignored() {
         assert_eq!(
-            OAuthTokenProvider::classify_implicit_request(&get_path("/favicon.ico"), "S"),
+            OAuthTokenProvider::classify_implicit_request(&get_path("/favicon.ico"), "", "S"),
             ImplicitRequest::Ignore
         );
     }
 
-    /// **Over the socket**, it receives the 3 connections `/favicon.ico` → `/` → `/cb?…` in order
-    /// and returns the token.
+    /// **Over the socket**, it receives the 3 connections `/favicon.ico` → `/` → `POST /cb` in
+    /// order and returns the token.
     ///
     /// An implementation that cuts listening off after one connection (the authorization code
     /// flow's shape before #3218) would settle on the first `/favicon.ico` or `/`, and this turns
-    /// red.
-    /// It also checks that a response is written to each connection.
+    /// red. The body of the `POST` is sent **in a separate write after the headers**, so an
+    /// implementation that reads only what arrived with the headers misses the token and turns red
+    /// too (#3219). It also checks that a response is written to each connection.
     #[tokio::test]
     async fn the_implicit_flow_accepts_until_the_token_arrives() {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
@@ -2196,15 +2309,29 @@ mod tests {
         let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, listener.port()));
 
         let browser = tokio::spawn(async move {
+            let body = "access_token=TOKEN&state=S";
+            let requests = [
+                (get_path("/favicon.ico"), ""),
+                (get_path("/"), ""),
+                (post_cb(body), body),
+            ];
             let mut responses = Vec::new();
-            for path in ["/favicon.ico", "/", "/cb?access_token=TOKEN&state=S"] {
+            for (head, body) in requests {
                 let mut client = tokio::net::TcpStream::connect(addr)
                     .await
                     .expect("should be able to connect");
                 client
-                    .write_all(get_path(path).as_bytes())
+                    .write_all(head.as_bytes())
                     .await
                     .expect("should be able to send the request");
+                if !body.is_empty() {
+                    client.flush().await.expect("should be able to flush");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    client
+                        .write_all(body.as_bytes())
+                        .await
+                        .expect("should be able to send the body");
+                }
                 let mut received = String::new();
                 client
                     .read_to_string(&mut received)
@@ -2233,7 +2360,7 @@ mod tests {
             responses[0]
         );
         assert!(
-            responses[1].contains("location.replace"),
+            responses[1].contains("history.replaceState"),
             "{:?}",
             responses[1]
         );
@@ -2242,6 +2369,53 @@ mod tests {
             "{:?}",
             responses[2]
         );
+    }
+
+    /// The body read stays within the request limit and the read deadline (#3219).
+    ///
+    /// A sender that announces a body larger than the limit — and never sends it — must not hold
+    /// the listener: the read ends at the deadline with what has arrived, cut to the limit.
+    #[tokio::test]
+    async fn the_body_is_bounded_by_the_limit_and_the_deadline() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("should be able to bind to loopback");
+        let addr = listener.local_addr().expect("should have an address");
+        let head = "POST /cb HTTP/1.1\r\nHost: localhost\r\ncontent-length: 1000000\r\n\r\n";
+        let sent = "access_token=TOKEN&state=S&".to_string() + &"x".repeat(CALLBACK_REQUEST_LIMIT);
+        let client = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("should be able to connect");
+            client
+                .write_all(head.as_bytes())
+                .await
+                .expect("should be able to send the headers");
+            // The rest is sent only partly: the peer stays open and silent.
+            let _ = client.write_all(sent.as_bytes()).await;
+            tokio::time::sleep(ASYNC_RESULT_TIMEOUT).await;
+            drop(client);
+        });
+
+        let (mut stream, _) = listener.accept().await.expect("should accept");
+        let (request, body) = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::read_request_with_body(&mut stream, Duration::from_millis(300)),
+        )
+        .await
+        .expect("the read should end at its deadline, not wait for the announced body")
+        .expect("the headers arrived");
+        assert!(request.starts_with("POST /cb "), "{request:?}");
+        assert!(body.starts_with("access_token=TOKEN&state=S&"), "{body:?}");
+        assert!(
+            request.len() + body.len() <= CALLBACK_REQUEST_LIMIT,
+            "the request exceeds the limit: {} bytes",
+            request.len() + body.len()
+        );
+        client.abort();
     }
 
     // -----------------------------------------------------------------------
