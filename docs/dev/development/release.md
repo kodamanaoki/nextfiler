@@ -47,11 +47,12 @@ Releases are built and uploaded by hand from a local Windows machine, with two s
 `packaging/package_release.ps1` builds and packs, `packaging/publish_release.ps1` uploads, verifies
 and publishes. GitHub Actions is not used (#3264).
 
-> **Prerequisites:** PowerShell 7 (`pwsh`), `cargo-deny`, and the `gh` CLI with `gh auth login` done.
+> **Prerequisites:** PowerShell 7 (`pwsh`), `cargo-deny`, the `gh` CLI with `gh auth login` done, and the
+> [values file of the publishing check](publishing.md#personal-values).
 
 ### Step 1: Pre-checks
 
-Before releasing, run the four CI steps ([Developer Guide 3. CI workflow](guide.md#3-ci-workflow)) locally on an up-to-date `main` and confirm that they all pass. There is no CI workflow on GitHub to check (#2992).
+Before releasing, run the five CI steps ([Developer Guide 3. CI workflow](guide.md#3-ci-workflow)) locally on an up-to-date `main` and confirm that they all pass. There is no CI workflow on GitHub to check (#2992).
 
 Also run the supply-chain gate that the packaging script runs (#3203):
 
@@ -93,7 +94,7 @@ After review, merge the version-update PR into the `main` branch.
 
 ### Step 5: Create and push the tag
 
-With the `main` branch at the commit to be released, run the four CI steps on that commit, then create a tag with the `v` prefix and push it. Other PRs may have been merged since Step 1, and nothing runs the tests later, so this is the only check of the commit that is actually released.
+With the `main` branch at the commit to be released, run the five CI steps on that commit, then create a tag with the `v` prefix and push it. Other PRs may have been merged since Step 1, and nothing runs the tests later, so this is the only check of the commit that is actually released.
 
 ```bash
 git checkout main
@@ -102,6 +103,7 @@ cargo fmt -- --check
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --test publishing_test -- --include-ignored
 cargo deny check advisories bans sources
 git tag v0.2.0
 git push origin v0.2.0
@@ -182,6 +184,7 @@ another way**. A tag with a `-` is made a prerelease. Afterwards remove the work
 packaging/package_release.ps1
   ├ Release only (-Version): require a clean checkout of the tag (#3264)
   ├ Require the pinned cargo-deny, and run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
+  ├ Release only (-Version): run the search for personal values (publishing.md, #3266; fail without the values file)
   ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
   │ (with --remap-path-prefix for CARGO_HOME and the sysroot's rust-src, and /d1trimfile for C/C++, #3239)
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
@@ -319,6 +322,7 @@ cargo fmt
 cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test --verbose
+cargo test --test publishing_test -- --include-ignored
 cargo deny check advisories bans sources
 ```
 
@@ -336,7 +340,7 @@ From here on it is the same as a normal release: follow [section 2](#2-release-p
 ## 6. Release checklist
 
 ```
-[ ] The four CI steps pass locally on the main commit that is tagged
+[ ] The five CI steps pass locally on the main commit that is tagged
 [ ] cargo deny check advisories bans sources passes (or every failure is accepted in deny.toml with a reason)
 [ ] The version in Cargo.toml has been updated correctly
 [ ] Cargo.lock has been updated to match the change to Cargo.toml

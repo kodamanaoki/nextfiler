@@ -11,8 +11,7 @@ when you add a dependency or cut a release.
 | Aspect | What to check | Enforced by machine? |
 | --- | --- | --- |
 | Credentials | There are no API keys, tokens or passwords in the tree or the history | [gitleaks](#machine-scan-gitleaks) |
-| Personal paths | There is no Windows user name of the development machine or host name of the NAS | `tests/publishing_test.rs` |
-| Account names | There are no real test tenants or personal accounts | `tests/publishing_test.rs` |
+| Personal values | No file, and no file name, contains a value that points to an individual | `tests/publishing_test.rs`, [with the values supplied](#personal-values) |
 | License | `Cargo.toml` / `LICENSE` / `README.md` are consistent | `tests/publishing_test.rs` |
 | Bundled files | The notices for dependencies with their own terms are in [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) | ✕ (check by hand when you add a dependency) |
 | Bundled files | The copyright notice of each crate goes into the release zip | `tests/third_party_licenses_test.rs` |
@@ -23,7 +22,55 @@ when you add a dependency or cut a release.
 
 **"Fixing the places the Issue named is not the end."** When #1511 was filed, there were 20 places that point to an individual,
 but the Issue body listed only 11. The rest were the same values copied into other files, and
-as long as you recount by eye, the same omission happens. That is why the checks hold the values themselves.
+as long as you recount by eye, the same omission happens. That is why the check is given the values themselves — from outside the repository.
+
+## Personal values
+
+`no_personal_identifiers_remain_in_the_tree` in `tests/publishing_test.rs` searches every file that
+goes into the repository, and its path, for values that must not be published. **The current tree
+holds no part of them** (#3266): not the values, not fragments or hashes of them (they are short
+enough to be found by brute force), not the longer words that may contain them, and not what they
+stand for. It holds only the number of entries, `EXPECTED_ENTRIES`.
+
+**Where the values are.** `%USERPROFILE%\.nextfiler-dev\publishing-values.toml`, or the absolute
+path in the environment variable `NEXTFILER_PUBLISHING_VALUES`. A file inside a Git checkout is
+refused. The file is not backed up by anything; its owner keeps a copy. The format, with made-up values:
+
+```toml
+[[entry]]
+id = 1                                   # the position of the entry, from 1
+value = "quuxel"                         # 4 or more visible ASCII characters; case is ignored
+allowed_within = ["quuxelberg-public", "quuxelberg"] # longer words that may contain it, longest first; [] if none
+```
+
+Every permitted word must occur in the tree; remove it when its use is gone. To add an entry, add it
+to the file and raise `EXPECTED_ENTRIES` in the same change.
+
+**How to run it.**
+
+```bash
+cargo test --test publishing_test -- --include-ignored
+```
+
+It reads the files of the working tree, not the commits. Before a push, run it on the commit to be
+pushed: everything committed, `git status --porcelain` empty, and no file marked assume-unchanged or
+skip-worktree. Every commit of the branch is published by the push, so a value found in an earlier
+unpushed commit is taken out of that commit (amend or rebase); a later commit that removes it is
+not enough.
+
+It is a required step before a push (by the maintainer) and before a release, and
+`packaging/package_release.ps1 -Version` runs it with no way to skip it (a trial build does not need
+the values). It fails when the file is missing, unreadable, empty or malformed, or when the number
+of entries differs. A failure names only the file, the line and the number of the entry.
+
+**Without the values**, plain `cargo test` works and lists the scan as `ignored` with the reason, so
+it can be seen that it did not run. The logic of the scan is tested with made-up values in any case.
+
+**Limits.** An entry that was lost is noticed, but a value that was *changed* to another valid one in
+the file is not, unless a permitted word stops matching: the repository cannot hold anything to
+compare it with. The scan also finds a value only as plain text (ignoring ASCII case), not split or
+encoded, and it does not read the contents of binary files under the places listed in
+`BINARY_PLACES` (`tests/common/mod.rs`), commit messages, tags or authors.
 
 ## What to do right after switching to public
 
