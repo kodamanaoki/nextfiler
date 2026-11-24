@@ -4642,13 +4642,103 @@ impl CancelOnEvent {
     }
 }
 
-/// A mock server outside mockito's pool, for a test that abandons a stalled body (#3268).
+/// What [`StallingServer`] answers to one request.
+enum StallingAnswer {
+    /// The whole answer at once.
+    Now(u16, &'static str),
+    /// The headers at once, the body 3 s later.
+    StalledBody(&'static str),
+}
+
+/// A server for a test that abandons a stalled body. Dropping it closes the listener and every
+/// connection.
 ///
-/// mockito serves each server on one thread and, when a connection with a chunked body is
-/// dropped, joins the thread that writes the body there. The server therefore stands still until
-/// the body closure returns; returned to the pool, it would hold up the next test that takes it.
-fn unpooled_server() -> Server {
-    Server::new_with_opts(mockito::ServerOpts::default())
+/// mockito is not usable here (#3268): it serves each server on one thread and, when a connection
+/// with a chunked body is dropped, joins the thread that writes the body there. The server then
+/// stands still until the body closure returns, and the pool hands it to another test meanwhile.
+struct StallingServer {
+    url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl StallingServer {
+    /// `answer` is given `METHOD target` of a request; `stalled` fires when a stalled body begins.
+    fn start(
+        stalled: CancelOnEvent,
+        answer: impl Fn(&str) -> StallingAnswer + Send + Sync + 'static,
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime for the stalling server");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind a local listener");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let answer = std::sync::Arc::new(answer);
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (seen, answer, stalled) = (seen.clone(), answer.clone(), stalled.clone());
+                tokio::spawn(async move {
+                    let _ = Self::serve(stream, &seen, &*answer, &stalled).await;
+                });
+            }
+        });
+        Self {
+            url,
+            requests,
+            _runtime: runtime,
+        }
+    }
+
+    /// Reads one request without a body, answers it and closes the connection.
+    async fn serve(
+        mut stream: tokio::net::TcpStream,
+        seen: &std::sync::Mutex<Vec<String>>,
+        answer: &(impl Fn(&str) -> StallingAnswer + Send + Sync),
+        stalled: &CancelOnEvent,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut head = Vec::new();
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            if stream.read_buf(&mut head).await? == 0 {
+                return Ok(());
+            }
+        }
+        let head = String::from_utf8_lossy(&head);
+        let request = head
+            .lines()
+            .next()
+            .and_then(|line| line.strip_suffix(" HTTP/1.1"))
+            .unwrap_or_default()
+            .to_string();
+        seen.lock().unwrap().push(request.clone());
+        let (status, body, stalls) = match answer(&request) {
+            StallingAnswer::Now(status, body) => (status, body, false),
+            StallingAnswer::StalledBody(body) => (200, body, true),
+        };
+        let headers = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        if stalls {
+            stalled.fire();
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        stream.write_all(body.as_bytes()).await
+    }
+
+    /// The requests received so far, as `METHOD target`.
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
 }
 
 /// `POST /files/{id}/download?mimeType=video/mp4` with an explicit `Content-Length: 0` (reqwest
@@ -4814,44 +4904,60 @@ fn vids_download_reports_a_failed_operation() {
     probe.assert();
 }
 
-/// **A cancellation stops the wait, and the content is never fetched** (#3079). The operation
-/// never finishes here; without the check during the pause the call would run to the deadline.
+/// **A cancellation during the pause before a poll stops the wait** (#3079): nothing more is sent.
+///
+/// The tick is longer than the test, so the waits for an answer never ask `cancelled`; the pause
+/// (10 s) is the first to ask it after the start was answered. If the pause did not, the call
+/// would return only after it.
 #[test]
 fn vids_download_stops_when_cancelled() {
+    use std::time::Duration;
+
     let mut server = Server::new();
     let url = server.url();
-    let _start = gd_download_start(
-        &mut server,
-        "VID",
-        r#"{"name":"operations/OP1","done":false}"#,
-    );
     let cancel = CancelOnEvent::default();
     let reached = cancel.clone();
-    let _poll = server
-        .mock("GET", "/operations/OP1")
+    let start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=video%2Fmp4$".to_string()),
+        )
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body_from_request(move |_| {
             reached.fire();
             br#"{"name":"operations/OP1","done":false}"#.to_vec()
         })
+        .expect(1)
+        .create();
+    let poll = server
+        .mock("GET", Matcher::Regex(r"^/operations/".to_string()))
+        .expect(0)
         .create();
     let content = server
         .mock("GET", Matcher::Regex(r"^/dl/".to_string()))
         .expect(0)
         .create();
 
-    // Cancelled once the first poll has reached the server, i.e. in the middle of the wait.
+    let timing = super::reader::DownloadWait {
+        first_interval: Duration::from_secs(10),
+        max_interval: Duration::from_secs(10),
+        deadline: Duration::from_secs(60),
+        tick: Duration::from_secs(60),
+    };
     let cancelled = || cancel.is_due();
     let client = client();
-    let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
+    let err = open_vids(&http!(client, url), &cancelled, &timing)
         .err()
         .expect("a cancelled wait should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        cancel.elapsed() < std::time::Duration::from_secs(30),
-        "the cancellation must cut the wait short, not run to the deadline"
+        cancel.elapsed() < Duration::from_secs(5),
+        "the cancellation must cut the pause short ({:?})",
+        cancel.elapsed()
     );
+    start.assert();
+    poll.assert();
     content.assert();
 }
 
@@ -5120,27 +5226,14 @@ fn vids_download_treats_a_null_done_as_not_done() {
 /// cancellation must end the call long before that.
 #[test]
 fn vids_download_cancels_a_stalled_request() {
-    let mut server = unpooled_server();
     let cancel = CancelOnEvent::default();
-    let reached = cancel.clone();
-    let url = server.url();
-    let _start = server
-        .mock(
-            "POST",
-            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
-        )
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_chunked_body(move |w| {
-            reached.fire();
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            w.write_all(br#"{"name":"operations/OP1","done":false}"#)
-        })
-        .create();
-    let probe = server
-        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
-        .expect(0)
-        .create();
+    let server = StallingServer::start(cancel.clone(), |request| match request {
+        "POST /files/VID/download?mimeType=video%2Fmp4" => {
+            StallingAnswer::StalledBody(r#"{"name":"operations/OP1","done":false}"#)
+        }
+        _ => StallingAnswer::Now(404, "{}"),
+    });
+    let url = server.url.clone();
 
     let cancelled = || cancel.is_due();
     let client = client();
@@ -5154,7 +5247,10 @@ fn vids_download_cancels_a_stalled_request() {
         cancel.elapsed()
     );
     // Cancelling the start is the answer for the item, not a reason to look for a shortcut.
-    probe.assert();
+    assert_eq!(
+        server.requests(),
+        ["POST /files/VID/download?mimeType=video%2Fmp4"]
+    );
 }
 
 /// **A start that ends by its own request timeout is the deadline, not a refused start**
@@ -5165,24 +5261,13 @@ fn vids_download_cancels_a_stalled_request() {
 fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
     use std::time::Duration;
 
-    let mut server = unpooled_server();
-    let url = server.url();
-    let _start = server
-        .mock(
-            "POST",
-            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
-        )
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_chunked_body(|w| {
-            std::thread::sleep(Duration::from_secs(3));
-            w.write_all(br#"{"name":"operations/OP1","done":false}"#)
-        })
-        .create();
-    let probe = server
-        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
-        .expect(0)
-        .create();
+    let server = StallingServer::start(CancelOnEvent::default(), |request| match request {
+        "POST /files/VID/download?mimeType=video%2Fmp4" => {
+            StallingAnswer::StalledBody(r#"{"name":"operations/OP1","done":false}"#)
+        }
+        _ => StallingAnswer::Now(404, "{}"),
+    });
+    let url = server.url.clone();
 
     let timing = super::reader::DownloadWait {
         first_interval: Duration::from_millis(5),
@@ -5207,7 +5292,11 @@ fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
         "the call must end at the deadline ({:?})",
         started.elapsed()
     );
-    probe.assert();
+    let requests = server.requests();
+    assert!(
+        !requests.iter().any(|r| r.starts_with("GET ")),
+        "the deadline must not lead to the shortcut lookup: {requests:?}"
+    );
 }
 
 /// **The shortcut lookup after a refused start is bounded too** (PR#3189 review P2): the first
@@ -5217,31 +5306,22 @@ fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
 fn vids_download_cancels_a_stalled_shortcut_lookup() {
     use std::time::Duration;
 
-    let mut server = unpooled_server();
     let cancel = CancelOnEvent::default();
-    let reached = cancel.clone();
-    let url = server.url();
-    let _start = server
-        .mock(
-            "POST",
-            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
-        )
-        .with_status(403)
-        .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
-        .create();
-    let _probe = server
-        .mock(
-            "GET",
-            Matcher::Regex(r"^/files/VID\?fields=.*shortcutDetails".to_string()),
-        )
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_chunked_body(move |w| {
-            reached.fire();
-            std::thread::sleep(Duration::from_secs(3));
-            w.write_all(br#"{"id":"VID","name":"video"}"#)
-        })
-        .create();
+    let server = StallingServer::start(cancel.clone(), |request| {
+        if request.starts_with("POST /files/VID/download?mimeType=") {
+            StallingAnswer::Now(
+                403,
+                r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#,
+            )
+        } else if request.starts_with("GET /files/VID?fields=")
+            && request.contains("shortcutDetails")
+        {
+            StallingAnswer::StalledBody(r#"{"id":"VID","name":"video"}"#)
+        } else {
+            StallingAnswer::Now(404, "{}")
+        }
+    });
+    let url = server.url.clone();
 
     let cancelled = || cancel.is_due();
     let client = client();
