@@ -342,9 +342,14 @@ impl OAuthTokenProvider {
     /// fragment to `/cb`).
     ///
     /// The whole request stays within one `read_timeout` and [`CALLBACK_REQUEST_LIMIT`] bytes, so
-    /// a sender that announces more than it sends, or more than the limit, cannot hold the listener:
-    /// the body ends with what has arrived. The body is read to its announced end for the same
-    /// reason the headers are: closing a socket with unread data resets the connection.
+    /// a sender that announces more than it sends, or more than the limit, cannot hold the listener.
+    ///
+    /// **Only a complete request is returned** (#3219 review). The body carries the token, so a
+    /// part of it must not be classified: a connection cut inside the `access_token` value after
+    /// `state` arrived would settle the sign-in with a truncated token. Headers that do not end
+    /// within the limit or the deadline, a body that does not reach its `Content-Length` (deadline,
+    /// end of stream, read error), and a body announced beyond the limit all return `None`, and the
+    /// listener moves on to the next connection — the same as an unfinished request line.
     async fn read_request_with_body(
         stream: &mut tokio::net::TcpStream,
         read_timeout: Duration,
@@ -353,6 +358,10 @@ impl OAuthTokenProvider {
 
         let deadline = tokio::time::Instant::now() + read_timeout;
         let (head, mut body) = Self::read_head(stream, deadline).await?;
+        if !head.ends_with(b"\r\n\r\n") {
+            return None;
+        }
+        let room = CALLBACK_REQUEST_LIMIT.saturating_sub(head.len());
         let head = String::from_utf8_lossy(&head).into_owned();
         let announced = head
             .lines()
@@ -361,16 +370,18 @@ impl OAuthTokenProvider {
             .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
             .and_then(|(_, value)| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        let wanted = announced.min(CALLBACK_REQUEST_LIMIT.saturating_sub(head.len()));
+        if announced > room {
+            return None;
+        }
         let mut chunk = [0u8; 1024];
-        while body.len() < wanted {
-            let room = (wanted - body.len()).min(chunk.len());
-            match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..room])).await {
-                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+        while body.len() < announced {
+            let want = (announced - body.len()).min(chunk.len());
+            match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..want])).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return None,
                 Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
             }
         }
-        body.truncate(wanted);
+        body.truncate(announced);
         Some((head, String::from_utf8_lossy(&body).into_owned()))
     }
 
@@ -2380,13 +2391,13 @@ mod tests {
     }
 
     /// Sends `head` and then `sent` to a fresh loopback connection and keeps it open and silent
-    /// for [`ASYNC_RESULT_TIMEOUT`](crate::tests::wait::ASYNC_RESULT_TIMEOUT); returns what
-    /// `read_request_with_body` read from it within `outer`, or `None` when that ran out.
+    /// for [`ASYNC_RESULT_TIMEOUT`](crate::tests::wait::ASYNC_RESULT_TIMEOUT). Returns what
+    /// `read_request_with_body` returned within `outer`, or `None` when `outer` ran out first.
     async fn read_body_from_a_silent_sender(
         head: &'static str,
         sent: String,
         outer: Duration,
-    ) -> Option<(String, String)> {
+    ) -> Option<Option<(String, String)>> {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
         use tokio::io::AsyncWriteExt;
 
@@ -2413,52 +2424,109 @@ mod tests {
             OAuthTokenProvider::read_request_with_body(&mut stream, Duration::from_millis(300)),
         )
         .await
-        .ok()
-        .map(|read| read.expect("the headers arrived"));
+        .ok();
         client.abort();
         read
     }
 
-    /// **A sender that announces more body than it sends does not hold the listener** (#3219).
+    /// **A body that never reaches its `Content-Length` ends at the deadline, unclassified**
+    /// (#3219 and its review).
     ///
-    /// The body is read within the same read deadline as the headers. If the body loop waited
+    /// The body is read within the same read deadline as the headers: if the body loop waited
     /// without it, the read would last until the silent peer leaves (60 seconds here) and the outer
-    /// limit would run out first.
+    /// limit would run out first. And what arrived is **not** returned — a part of the body could
+    /// hold a truncated token.
     #[tokio::test]
-    async fn a_body_that_never_arrives_ends_at_the_deadline() {
-        let sent = "access_token=TOKEN&state=S&".to_string();
-        let (request, body) = read_body_from_a_silent_sender(
+    async fn a_body_that_never_arrives_ends_at_the_deadline_unclassified() {
+        let read = read_body_from_a_silent_sender(
             "POST /cb HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n",
-            sent.clone(),
+            "state=S&access_token=TOK".to_string(),
             Duration::from_secs(30),
         )
         .await
         .expect("the read should end at its deadline, not wait for the announced body");
-        assert!(request.starts_with("POST /cb "), "{request:?}");
         assert_eq!(
-            body, sent,
-            "the body should be what arrived before the deadline"
+            read, None,
+            "an incomplete body was returned for classification"
         );
     }
 
-    /// **The body is cut at the request limit** (#3219): a body announced and sent beyond
-    /// [`CALLBACK_REQUEST_LIMIT`] is read only up to it.
+    /// **A body announced beyond the request limit is not read at all** (#3219 review): it could
+    /// only be classified cut short.
     #[tokio::test]
-    async fn the_body_is_bounded_by_the_request_limit() {
+    async fn a_body_beyond_the_request_limit_is_refused() {
         let sent = "access_token=TOKEN&state=S&".to_string() + &"x".repeat(CALLBACK_REQUEST_LIMIT);
-        let (request, body) = read_body_from_a_silent_sender(
+        let read = read_body_from_a_silent_sender(
             "POST /cb HTTP/1.1\r\nHost: localhost\r\ncontent-length: 1000000\r\n\r\n",
             sent,
             Duration::from_secs(30),
         )
         .await
-        .expect("the read should end at the limit");
-        assert!(body.starts_with("access_token=TOKEN&state=S&"), "{body:?}");
+        .expect("the read should end without waiting");
+        assert_eq!(read, None, "a body beyond the limit was returned cut short");
+    }
+
+    /// **Over the socket**, a `POST /cb` cut off inside the token does not settle the sign-in, and
+    /// the listener goes on to the complete one (#3219 review).
+    ///
+    /// The cut request carries the right `state` before a partial `access_token`: classifying what
+    /// arrived would save the truncated `TO` as the account's token.
+    #[tokio::test]
+    async fn a_cut_off_post_does_not_settle_the_sign_in() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = CallbackListener::bind(0)
+            .await
+            .expect("should be able to bind to loopback");
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, listener.port()));
+
+        let browser = tokio::spawn(async move {
+            let full = "state=S&access_token=TOKEN";
+            let mut cut = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("should be able to connect");
+            cut.write_all(post_cb(full).as_bytes())
+                .await
+                .expect("should be able to send the headers");
+            // Shorter than `full`, which the headers announce.
+            cut.write_all(b"state=S&access_token=TO")
+                .await
+                .expect("should be able to send part of the body");
+            // The connection ends before the announced length.
+            drop(cut);
+
+            let mut client = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("should be able to connect");
+            client
+                .write_all((post_cb(full) + full).as_bytes())
+                .await
+                .expect("should be able to send the request");
+            let mut received = String::new();
+            client
+                .read_to_string(&mut received)
+                .await
+                .expect("should be able to read the response");
+            received
+        });
+
+        let result = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::await_implicit_token(&listener, "S", ASYNC_RESULT_TIMEOUT),
+        )
+        .await
+        .expect("it should settle on the complete request");
         assert_eq!(
-            request.len() + body.len(),
-            CALLBACK_REQUEST_LIMIT,
-            "the request should be read up to the limit and no further"
+            result.expect("it should return the token"),
+            "TOKEN",
+            "the cut-off request settled the sign-in"
         );
+        let response = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+            .await
+            .expect("the browser role should finish reading")
+            .expect("the browser role panicked");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response:?}");
     }
 
     // -----------------------------------------------------------------------
