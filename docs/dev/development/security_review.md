@@ -376,7 +376,8 @@ files inside it, and files after it: every file has `ZoneId=3`, both dragged wit
   remaining conflicts; it offers no "keep both" for virtual files.
 
 Limits of #3260: a transfer cancelled or broken off before the streams leaves what already arrived
-unmarked (except a first file); a file whose relative name leaves no room for the suffix in
+unmarked (except a first file); transfers of one clipboard copy that overlap cannot be told apart, so
+from the overlap on their files are not marked (except a first file); a file whose relative name leaves no room for the suffix in
 `cFileName` (over 243 characters) is not marked; receivers other than Explorer are unchanged. Not
 measured: destinations without alternate data streams (FAT), a zip folder as the destination, mail
 clients, a body whose read fails, several entries from sources other than a zip, and an elevated copy.

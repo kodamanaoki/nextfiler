@@ -13,7 +13,7 @@
 //!   which would mark the file that was kept.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::VirtualEntry;
 use crate::domain::zone_identifier::ZoneId;
@@ -27,25 +27,21 @@ const MAX_NAME: usize = 259;
 ///
 /// A file whose stream name does not fit in `cFileName` gets none (a truncated name would be
 /// another file), nor does the first entry, which `CFSTR_ZONEIDENTIFIER` marks.
-pub(super) fn targets(entries: &[VirtualEntry]) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn targets(entries: &[VirtualEntry]) -> Vec<usize> {
     entries
         .iter()
         .enumerate()
         .skip(1)
         .filter(|(_, e)| !e.is_dir && stream_name_fits(e))
         .map(|(i, _)| i)
+        .collect()
 }
 
-/// The entry whose mark the descriptor `index` carries. `None` when `index` is an entry itself or
-/// out of range.
-pub(super) fn target_of(entries: &[VirtualEntry], index: usize) -> Option<usize> {
-    targets(entries).nth(index.checked_sub(entries.len())?)
-}
-
-/// The descriptors of the streams, to append after `entries`.
-pub(super) fn descriptors(entries: &[VirtualEntry]) -> Vec<VirtualEntry> {
-    targets(entries)
-        .map(|i| VirtualEntry {
+/// The descriptors of the streams of `targets`, to append after `entries`.
+pub(super) fn descriptors(entries: &[VirtualEntry], targets: &[usize]) -> Vec<VirtualEntry> {
+    targets
+        .iter()
+        .map(|&i| VirtualEntry {
             path: entries[i].path.clone(),
             rel_name: stream_name(&entries[i]),
             // The length does not depend on the zone, which is one digit.
@@ -56,8 +52,7 @@ pub(super) fn descriptors(entries: &[VirtualEntry]) -> Vec<VirtualEntry> {
         .collect()
 }
 
-/// Whether the stream name fits in `cFileName`. It runs for every entry on every stream request, so
-/// the name is not built for it (the UTF-16 length is at most the UTF-8 one).
+/// Whether the stream name fits in `cFileName` (the UTF-16 length is at most the UTF-8 one).
 fn stream_name_fits(entry: &VirtualEntry) -> bool {
     let limit = MAX_NAME - STREAM_SUFFIX.len();
     entry.rel_name.len() <= limit || entry.rel_name.encode_utf16().count() <= limit
@@ -69,33 +64,51 @@ fn stream_name(entry: &VirtualEntry) -> String {
 
 /// How many times the body of each entry was handed over and not yet followed by its stream.
 ///
-/// It is counted, not flagged, because one clipboard object can be pasted several times, also at
-/// once: a body taken by one paste must not let another mark a file it kept. What is left when the
-/// last running transfer ends is dropped ([`clear`](Self::clear)).
+/// One clipboard object can be pasted several times: a body taken by one paste must not let another
+/// mark a file it kept. What is left when the last running transfer ends is dropped, and as requests
+/// do not tell which transfer they belong to, transfers that overlap get no stream at all.
 #[derive(Default)]
-pub(super) struct BodiesTaken(Mutex<HashMap<usize, u32>>);
+pub(super) struct BodiesTaken(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    taken: HashMap<usize, u32>,
+    /// The transfers between `StartOperation` and `EndOperation`.
+    running: u32,
+    /// Two of them overlapped. Kept until none is running.
+    overlapped: bool,
+}
 
 impl BodiesTaken {
-    pub(super) fn record(&self, entry: usize) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(entry)
-            .or_default() += 1;
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn clear(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    pub(super) fn transfer_started(&self) {
+        let mut state = self.state();
+        state.running += 1;
+        state.overlapped |= state.running > 1;
+    }
+
+    pub(super) fn transfer_ended(&self) {
+        let mut state = self.state();
+        state.running = state.running.saturating_sub(1);
+        if state.running == 0 {
+            *state = State::default();
+        }
+    }
+
+    pub(super) fn record(&self, entry: usize) {
+        *self.state().taken.entry(entry).or_default() += 1;
     }
 
     /// Whether a body of `entry` is waiting for its stream. Takes it when so.
     pub(super) fn take(&self, entry: usize) -> bool {
-        let mut taken = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match taken.get_mut(&entry) {
+        let mut state = self.state();
+        if state.overlapped {
+            return false;
+        }
+        match state.taken.get_mut(&entry) {
             Some(n) if *n > 0 => {
                 *n -= 1;
                 true
@@ -129,7 +142,7 @@ mod tests {
             entry(r"dir\b.exe", false),
             entry("c.exe", false),
         ];
-        let names: Vec<_> = descriptors(&entries)
+        let names: Vec<_> = descriptors(&entries, &targets(&entries))
             .into_iter()
             .map(|e| e.rel_name)
             .collect();
@@ -137,10 +150,6 @@ mod tests {
             names,
             [r"dir\b.exe:Zone.Identifier", "c.exe:Zone.Identifier"]
         );
-        assert_eq!(target_of(&entries, 3), None);
-        assert_eq!(target_of(&entries, 4), Some(2));
-        assert_eq!(target_of(&entries, 5), Some(3));
-        assert_eq!(target_of(&entries, 6), None);
     }
 
     /// Fails when a name that would be truncated is offered, or one that just fits is not.
@@ -152,8 +161,7 @@ mod tests {
             entry(&format!("{fits}n"), false),
             entry(&fits, false),
         ];
-        assert_eq!(targets(&entries).collect::<Vec<_>>(), [2]);
-        assert_eq!(target_of(&entries, 3), Some(2));
+        assert_eq!(targets(&entries), [2]);
     }
 
     /// Fails when a body lets more than one stream through.
