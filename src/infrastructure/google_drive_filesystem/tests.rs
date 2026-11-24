@@ -4621,21 +4621,35 @@ fn quick_wait(deadline_ms: u64) -> super::reader::DownloadWait {
 /// without reaching the step it is about (#3268). Counting the calls of `cancelled` instead lets
 /// the count run out in an earlier step.
 #[derive(Clone, Default)]
-struct CancelOnEvent(std::sync::Arc<std::sync::OnceLock<std::time::Instant>>);
+struct CancelOnEvent {
+    due: std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl CancelOnEvent {
     /// The awaited step was reached; the first call counts.
     fn fire(&self) {
-        self.0.get_or_init(std::time::Instant::now);
+        self.due.get_or_init(std::time::Instant::now);
     }
 
     fn is_due(&self) -> bool {
-        self.0.get().is_some()
+        let due = self.due.get().is_some();
+        if due {
+            self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        due
+    }
+
+    /// How many times the call was told that it is cancelled. A call that ends at the first time
+    /// asks no more; one that goes on into another wait asks again, even if what it started there
+    /// was dropped before it reached a server.
+    fn times_seen(&self) -> usize {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The time since the cancellation became due; panics if the step was never reached.
     fn elapsed(&self) -> std::time::Duration {
-        self.0
+        self.due
             .get()
             .expect("the step that cancels was never reached")
             .elapsed()
@@ -5247,6 +5261,45 @@ fn vids_download_cancels_a_stalled_request() {
         cancel.elapsed()
     );
     // Cancelling the start is the answer for the item, not a reason to look for a shortcut.
+    assert_eq!(cancel.times_seen(), 1, "the call went on after the stop");
+    assert_eq!(
+        server.requests(),
+        ["POST /files/VID/download?mimeType=video%2Fmp4"]
+    );
+}
+
+/// **A start whose answer fails once a cancellation is due is stopped, not refused** (#3268): the
+/// same boundary as the timeout test below, reached by an event instead of a time. The tick is
+/// longer than the test, so only the failed answer can find the cancellation.
+#[test]
+fn vids_download_start_failing_after_a_cancellation_is_not_a_refusal() {
+    use std::time::Duration;
+
+    let cancel = CancelOnEvent::default();
+    let reached = cancel.clone();
+    let server = StallingServer::start(CancelOnEvent::default(), move |request| {
+        if request.starts_with("POST ") {
+            reached.fire();
+        }
+        StallingAnswer::Now(
+            403,
+            r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#,
+        )
+    });
+    let url = server.url.clone();
+
+    let timing = super::reader::DownloadWait {
+        first_interval: Duration::from_millis(5),
+        max_interval: Duration::from_millis(10),
+        deadline: Duration::from_secs(60),
+        tick: Duration::from_secs(60),
+    };
+    let cancelled = || cancel.is_due();
+    let client = client();
+    let err = open_vids(&http!(client, url), &cancelled, &timing)
+        .err()
+        .expect("a start that failed after the cancellation should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert_eq!(
         server.requests(),
         ["POST /files/VID/download?mimeType=video%2Fmp4"]
