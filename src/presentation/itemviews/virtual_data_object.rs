@@ -47,6 +47,7 @@ mod collect_reparse_tests;
 
 use crate::domain::FileSystem;
 use crate::domain::file_system::ExportPlan;
+use crate::domain::zone_identifier::ZoneId;
 use collect::EntrySet;
 use std::ffi::c_void;
 use std::io::Read;
@@ -115,6 +116,9 @@ pub fn is_own_virtual_source(data: &IDataObject) -> bool {
         same
     }
 }
+
+/// How long the UI thread waits for the zone of a requested file (#3259).
+const OWNER_ZONE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Meta information of one dragged entry. Corresponds to one descriptor of
 /// `FILEGROUPDESCRIPTORW`.
@@ -363,9 +367,11 @@ struct VirtualFileDataObject {
     cf_performed: u16,
     cf_marker: u16,
     cf_zone: u16,
-    /// The zone to mark the received file with (#3259), resolved in the background.
-    zone: Arc<ZoneSlot>,
-    /// The thread that built the object (the UI thread), which must not wait for `zone`.
+    /// The latest resolution of the zone to mark the received file with (#3259).
+    zone: Mutex<Arc<ZoneSlot>>,
+    /// Starts a resolution of the zone in the background.
+    resolve_zone: Box<dyn Fn() -> Arc<ZoneSlot> + Send + Sync>,
+    /// The thread that built the object (the UI thread), which must not wait for `zone` for long.
     owner_thread: u32,
     /// The actual effect the drop target notified with `CFSTR_PERFORMEDDROPEFFECT`. Even when the
     /// value is `DROPEFFECT_NONE` (= in an optimized move the target already deleted the source /
@@ -446,7 +452,10 @@ impl VirtualFileDataObject {
         preferred_effect: Option<DROPEFFECT>,
     ) -> Self {
         let reg = |s: PCWSTR| unsafe { RegisterClipboardFormatW(s) } as u16;
-        let zone = ZoneSlot::spawn(fs.clone(), entries.clone());
+        let (zone_fs, zone_entries) = (fs.clone(), entries.clone());
+        let resolve_zone: Box<dyn Fn() -> Arc<ZoneSlot> + Send + Sync> =
+            Box::new(move || ZoneSlot::spawn(zone_fs.clone(), zone_entries.clone()));
+        let zone = Mutex::new(resolve_zone());
         Self {
             fs,
             entries,
@@ -461,6 +470,7 @@ impl VirtualFileDataObject {
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             cf_zone: reg(CFSTR_ZONEIDENTIFIER),
             zone,
+            resolve_zone,
             owner_thread: unsafe { GetCurrentThreadId() },
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
             performed_notified: Arc::new(AtomicBool::new(false)),
@@ -478,22 +488,36 @@ impl VirtualFileDataObject {
     /// `OleSetClipboard` fixes the format list right after the object is built, and leaving the
     /// format out then would lose the mark. `GetData` refuses it if there turns out to be none.
     fn offers_zone(&self) -> bool {
-        self.zone.peek() != ZoneState::Resolved(None)
+        self.latest_zone().peek() != ZoneState::Resolved(None)
     }
 
-    /// The zone for `GetData`. Waits for the resolution, except on the UI thread, where it fails:
-    /// blocking would freeze the app, and Internet would put a false mark on an unmarked file. By
-    /// the time of a drop or a paste it is normally resolved; this is for a slow origin asked
-    /// right after the copy.
-    fn zone_for_get_data(&self) -> WinResult<crate::domain::zone_identifier::ZoneId> {
-        let on_owner = unsafe { GetCurrentThreadId() } == self.owner_thread;
-        let zone = match self.zone.peek() {
-            ZoneState::Resolved(zone) => zone,
-            ZoneState::Pending if on_owner => {
-                log::warn!("#3259: the zone was requested on the UI thread before it was resolved");
-                return Err(E_FAIL.into());
-            }
-            ZoneState::Pending => self.zone.wait(),
+    fn latest_zone(&self) -> Arc<ZoneSlot> {
+        self.zone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The zone for `GetData`. It is resolved anew for each request: the body is also opened when it
+    /// is requested, and a clipboard can be pasted long after the copy, when the origin's mark may
+    /// have changed.
+    ///
+    /// The shell asks on an RPC worker, right before the body, for both a drop and a paste
+    /// (measured in #3259), where this waits. On the UI thread (`WM_RENDERFORMAT`) the wait is
+    /// bounded, and an origin that cannot be told by then is Internet, as in [`zone`].
+    fn zone_for_get_data(&self) -> WinResult<ZoneId> {
+        let slot = (self.resolve_zone)();
+        *self
+            .zone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = slot.clone();
+        let zone = if unsafe { GetCurrentThreadId() } == self.owner_thread {
+            slot.wait_timeout(OWNER_ZONE_WAIT).unwrap_or_else(|| {
+                log::warn!("#3259: the zone was not resolved in time on the UI thread");
+                Some(ZoneId::Internet)
+            })
+        } else {
+            slot.wait()
         };
         zone.ok_or_else(|| DV_E_FORMATETC.into())
     }
@@ -1288,8 +1312,6 @@ mod tests {
 
     // ===================== The zone to mark the file with (#3259) =====================
 
-    use crate::domain::zone_identifier::ZoneId;
-
     fn zone_format() -> FORMATETC {
         hglobal_format(unsafe { RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER) } as u16)
     }
@@ -1301,8 +1323,10 @@ mod tests {
             .any(|f| f.cfFormat == cf && f.tymed == TYMED_HGLOBAL.0 as u32 && f.lindex == -1)
     }
 
-    /// A drag object over one file with `zone` as its resolution.
-    fn object_with_zone(zone: Arc<ZoneSlot>) -> IDataObject {
+    /// A drag object over one file whose zone is answered by `query`.
+    fn object_with_zone(
+        query: impl Fn() -> Option<ZoneId> + Send + Sync + Clone + 'static,
+    ) -> (IDataObject, Arc<ZoneSlot>) {
         let mut obj = VirtualFileDataObject::new(
             fs_with(&[("gdrive://a", b"x")]),
             EntrySet::ready(vec![file_entry("gdrive://a", 1)]),
@@ -1311,8 +1335,13 @@ mod tests {
             false,
             None,
         );
-        obj.zone = zone;
-        obj.into()
+        obj.resolve_zone = Box::new(move || {
+            let query = query.clone();
+            ZoneSlot::spawn_with(EntrySet::ready(vec![file_entry("a", 1)]), move |_| query())
+        });
+        let first = (obj.resolve_zone)();
+        obj.zone = Mutex::new(first.clone());
+        (obj.into(), first)
     }
 
     /// Both the drag and the clipboard offer the zone the FS answers. Fails when `new` does not
@@ -1329,7 +1358,7 @@ mod tests {
                 false,
                 effect,
             );
-            obj.zone.wait();
+            obj.latest_zone().wait();
             let data: IDataObject = obj.into();
             let fmt = zone_format();
             assert_eq!(read_dword_format(&data, fmt.cfFormat), Some(4));
@@ -1341,9 +1370,8 @@ mod tests {
     /// An unmarked archive (`None`) does not offer the format. Fails when a zone is made up.
     #[test]
     fn no_zone_is_not_offered() {
-        let slot = ZoneSlot::spawn_with(EntrySet::ready(vec![file_entry("a", 1)]), |_| None);
-        slot.wait();
-        let data = object_with_zone(slot);
+        let (data, first) = object_with_zone(|| None);
+        first.wait();
         let fmt = zone_format();
         assert_eq!(
             unsafe { data.GetData(&fmt) }
@@ -1356,38 +1384,50 @@ mod tests {
         assert!(!enumerates_zone(&data));
     }
 
-    /// While the zone is being resolved, the UI thread is not blocked, the format stays offered
-    /// (the clipboard fixes its list then) and another thread waits for the answer. Fails when
-    /// `GetData` waits on the owner or a pending zone is not offered.
+    /// The origin's mark can change between the copy and the paste (PR#3262 review). Fails when
+    /// `GetData` answers the zone of the copy.
     #[test]
-    fn a_pending_zone_is_offered_without_blocking_the_owner() {
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        let slot = ZoneSlot::spawn_with(EntrySet::ready(vec![file_entry("a", 1)]), move |_| {
-            // Bounded, so that a `GetData` that waits on the owner fails the test, not hangs it.
-            let _ = gate.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
-            Some(ZoneId::Internet)
-        });
-        let data = object_with_zone(slot.clone());
-        let fmt = zone_format();
-        assert_eq!(
-            unsafe { data.GetData(&fmt) }
-                .map(drop)
-                .expect_err("pending")
-                .code(),
-            E_FAIL
-        );
-        assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_OK);
+    fn each_request_reads_the_zone_again() {
+        let marked = Arc::new(AtomicBool::new(false));
+        let now = marked.clone();
+        let (data, first) =
+            object_with_zone(move || now.load(Ordering::SeqCst).then_some(ZoneId::Internet));
+        assert_eq!(first.wait(), None);
+        let cf = zone_format().cfFormat;
+        assert_eq!(read_dword_format(&data, cf), None);
+        marked.store(true, Ordering::SeqCst);
+        assert_eq!(read_dword_format(&data, cf), Some(3));
         assert!(enumerates_zone(&data));
+    }
+
+    /// While the zone is being resolved, the format stays offered (the clipboard fixes its list
+    /// then), the UI thread gives up on it as Internet instead of losing the mark (PR#3262 review),
+    /// and another thread waits for the answer. Fails when the owner waits without a bound or
+    /// answers an error, or when the other thread does not wait.
+    #[test]
+    fn a_pending_zone_does_not_block_the_owner_or_lose_the_mark() {
+        let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = released.clone();
+        let (data, _first) = object_with_zone(move || {
+            let guard = gate.0.lock().expect("gate");
+            // Bounded, so that a `GetData` that waits on the owner fails the test, not hangs it.
+            let _ = gate
+                .1
+                .wait_timeout_while(guard, crate::tests::wait::ASYNC_RESULT_TIMEOUT, |r| !*r)
+                .expect("gate");
+            Some(ZoneId::Restricted)
+        });
+        let cf = zone_format().cfFormat;
+        assert_eq!(unsafe { data.QueryGetData(&zone_format()) }, S_OK);
+        assert!(enumerates_zone(&data));
+        assert_eq!(read_dword_format(&data, cf), Some(3));
 
         let agile = windows::core::AgileReference::new(&data).expect("agile");
-        let other = std::thread::spawn(move || {
-            let data = agile.resolve().expect("resolve");
-            read_dword_format(&data, zone_format().cfFormat)
-        });
-        // Whichever comes first, the release or the request, the request must get the answer.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        release.send(()).expect("release");
-        assert_eq!(other.join().expect("join"), Some(3));
+        let other =
+            std::thread::spawn(move || read_dword_format(&agile.resolve().expect("resolve"), cf));
+        *released.0.lock().expect("gate") = true;
+        released.1.notify_all();
+        assert_eq!(other.join().expect("join"), Some(4));
     }
 
     // ===================== Descriptors (FILEGROUPDESCRIPTORW) =====================

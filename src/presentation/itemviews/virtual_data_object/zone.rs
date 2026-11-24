@@ -6,11 +6,12 @@
 //! [`FileSystem::fetched_copy_zone`] does file I/O (an archive reads the mark of the physical
 //! file, which can be on a slow share), and `GetData` / `QueryGetData` / `EnumFormatEtc` may be
 //! called on the UI thread (`OleSetClipboard` enumerates the formats there, `WM_RENDERFORMAT`
-//! renders there). So [`ZoneSlot`] resolves it on a background thread as soon as the data object
-//! is built.
+//! renders there). So [`ZoneSlot`] resolves it on a background thread: once when the data object is
+//! built, for whether the format is offered, and again for each `GetData`.
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use super::collect::EntrySet;
 use crate::domain::FileSystem;
@@ -85,6 +86,19 @@ impl ZoneSlot {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             }
+        }
+    }
+
+    /// [`wait`](Self::wait) for at most `timeout`. `None` when it is not resolved by then.
+    pub(super) fn wait_timeout(&self, timeout: Duration) -> Option<Option<ZoneId>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |s| *s == ZoneState::Pending)
+            .unwrap_or_else(PoisonError::into_inner);
+        match *state {
+            ZoneState::Resolved(zone) => Some(zone),
+            ZoneState::Pending => None,
         }
     }
 

@@ -352,9 +352,11 @@ everything when a folder came first stayed unmarked (answering `0` left every fi
 
 With #3259, measured in the running app (same environment), a single file both dragged with the
 mouse (synthesized input) and pasted into an Explorer window: from a marked zip and from a WebDAV
-view it has `ZoneId=3`; from an unmarked zip it arrives without a mark. The zone is resolved on a
-background thread when the drag or the copy starts; until then the format is offered and `GetData`
-waits, except on the UI thread, where it fails. Not measured: other sources than these two (the
+view it has `ZoneId=3`; from an unmarked zip it arrives without a mark. The shell asks on an RPC worker,
+right before the body. The zone is resolved on a background thread when the drag or the copy
+starts, which only decides whether the format is offered (it is until the answer is known), and
+again for each `GetData`. `GetData` waits for it; on the UI thread for at most a second, after
+which it answers Internet. Not measured: other sources than these two (the
 other remotes, and a tag view, whose local rows go through the same data object and carry the
 file's own mark), zones other than 3, and receivers other than the shell, such as a mail client.
 The later files and folders (#3260) were measured only with the probe above.
