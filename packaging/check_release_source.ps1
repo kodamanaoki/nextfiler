@@ -7,7 +7,8 @@
 
     - `-Version` is `v` followed by the version in Cargo.toml;
     - the tag of that name exists and points at HEAD (lightweight or annotated);
-    - the working tree has no change and no untracked file;
+    - the working tree has no change and no untracked file, and no file is marked so that Git
+      does not look at it;
     - docs/user/, which is packed as a whole folder, holds no untracked file at all, ignored
       files included. Other ignored files (target/, config.toml, ...) are allowed: they are
       not packed.
@@ -45,6 +46,13 @@ if ($tagged -ne $head) { throw "the tag $Version points at $tagged, but HEAD is 
 $changes = @(& git -C $RepoRoot status --porcelain --untracked-files=all)
 if ($LASTEXITCODE -ne 0) { throw 'git status failed' }
 if ($changes.Count -gt 0) { throw "the working tree is not clean:`n$($changes -join "`n")" }
+# `git status` does not look at a file marked assume-unchanged or skip-worktree (`ls-files -v` shows
+# a lowercase letter or `S`), so an edit to one would go into the zip unseen (PR#3267 review).
+$hidden = @(& git -C $RepoRoot ls-files -v | Where-Object { $_ -cmatch '^([a-z]|S) ' })
+if ($LASTEXITCODE -ne 0) { throw 'git ls-files failed' }
+if ($hidden.Count -gt 0) {
+    throw "files are marked assume-unchanged or skip-worktree, so changes to them are not seen:`n$($hidden -join "`n")"
+}
 $unpublished = @(& git -C $RepoRoot status --porcelain --untracked-files=all --ignored -- docs/user)
 if ($LASTEXITCODE -ne 0) { throw 'git status failed' }
 if ($unpublished.Count -gt 0) {

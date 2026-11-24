@@ -82,11 +82,14 @@ function Assert-Digests([string]$Directory) {
 
 # The tag users see is the one on GitHub, not the local one. The commits endpoint peels an
 # annotated tag to its commit.
-$remote = @(& gh api "repos/$repository/commits/refs/tags/$Version" --jq '.sha')
-if ($LASTEXITCODE -ne 0 -or $remote.Count -ne 1) { throw "cannot read the tag $Version on GitHub; push it first" }
-if ($remote[0].Trim() -cne $recorded['commit']) {
-    throw "the tag $Version on GitHub is at $($remote[0]), but the files were built from $($recorded['commit'])"
+function Assert-RemoteTag {
+    $remote = @(& gh api "repos/$repository/commits/refs/tags/$Version" --jq '.sha')
+    if ($LASTEXITCODE -ne 0 -or $remote.Count -ne 1) { throw "cannot read the tag $Version on GitHub; push it first" }
+    if ($remote[0].Trim() -cne $recorded['commit']) {
+        throw "the tag $Version on GitHub is at $($remote[0]), but the files were built from $($recorded['commit'])"
+    }
 }
+Assert-RemoteTag
 
 # Drafts are in the list too.
 $listing = & gh release list --repo $repository --limit 1000 --json 'tagName,isDraft' | Out-String
@@ -130,7 +133,10 @@ finally {
 Write-Host 'the downloaded assets are the files that were built'
 
 if ($Publish) {
-    & gh release edit $Version --repo $repository --draft=false --verify-tag
+    # Once more after the download, which takes a while (PR#3267 review). `--verify-tag` would only
+    # look at whether a tag exists, and only with `--tag`.
+    Assert-RemoteTag
+    & gh release edit $Version --repo $repository --draft=false
     if ($LASTEXITCODE -ne 0) { throw "gh release edit failed (exit code $LASTEXITCODE)" }
     Write-Host "Published $Version"
 }

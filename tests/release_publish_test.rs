@@ -52,6 +52,7 @@ switch ("$($args[0]) $($args[1])") {
     'release download' {
         $dir = $args[[Array]::IndexOf($args, '--dir') + 1]
         Copy-Item "$root\assets\*" $dir
+        if (Test-Path "$root\move") { Copy-Item "$root\move" "$root\tag" -Force }
         exit 0
     }
     'release edit' { exit 0 }
@@ -316,6 +317,33 @@ fn a_tag_that_is_not_the_built_commit_is_refused() {
 }
 
 #[test]
+fn a_tag_that_moves_during_the_verification_is_not_published() {
+    let g = Github::new();
+    assert!(g.draft().0);
+    fs::write(g.path("gh/move"), COMMIT.replace('0', "f")).unwrap();
+    refused(g.publish(), "but the files were built from");
+    assert_eq!(g.calls("release download").len(), 2);
+    assert!(g.calls("release edit").is_empty());
+}
+
+/// A run that a gate stops must not leave the earlier run's files publishable (PR#3267 review).
+/// The version here is not the one in Cargo.toml, so the first gate stops the script.
+#[test]
+fn a_refused_build_leaves_no_earlier_digest_record() {
+    let dir = TempDir::new().unwrap();
+    let record = dir.path().join("nextfiler-v0.0.0-none-x64.sha256");
+    fs::write(&record, "old").unwrap();
+    let script = common::repo_root().join("packaging/package_release.ps1");
+    let output = pwsh(&script)
+        .args(["-Version", "v0.0.0-none", "-OutDir"])
+        .arg(dir.path())
+        .output()
+        .expect("cannot run pwsh");
+    refused(result(output), "does not match the version in Cargo.toml");
+    assert!(!record.exists(), "the earlier digest record was kept");
+}
+
+#[test]
 fn files_other_than_the_recorded_build_are_not_uploaded() {
     for asset in [ZIP, "nextfiler.exe"] {
         let g = Github::new();
@@ -437,6 +465,19 @@ fn a_tree_with_changes_is_refused() {
         check_source(&dir, "v1.2.3"),
         "the working tree is not clean",
     );
+}
+
+#[test]
+fn a_file_git_does_not_look_at_is_refused() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let dir = repository(&["tag", "v1.2.3"]);
+        git(&dir, &["update-index", flag, "docs/user/a.md"]);
+        fs::write(dir.path().join("docs/user/a.md"), "changed\n").unwrap();
+        refused(
+            check_source(&dir, "v1.2.3"),
+            "marked assume-unchanged or skip-worktree",
+        );
+    }
 }
 
 #[test]

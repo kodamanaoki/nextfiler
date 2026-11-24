@@ -56,6 +56,14 @@ if ($trial) {
 if ($Version -notmatch '^[A-Za-z0-9._-]+$') {
     throw "a version that cannot be used in the name of the zip: $Version (only alphanumerics and . _ - are allowed)"
 }
+$stageName = "nextfiler-$Version-x64"
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot ($trial ? 'target\release\package-trial' : 'target\release\package') }
+# The digests that publish_release.ps1 compares the upload with. It is not attached to the release.
+# **A record left by an earlier run is removed before any gate runs** (PR#3267 review): if a gate
+# then fails, the earlier zip and exe must not be publishable either.
+$digestRecord = Join-Path $OutDir "$stageName.sha256"
+if (Test-Path -LiteralPath $digestRecord) { Remove-Item -LiteralPath $digestRecord -Force }
+
 # --- A release comes from a clean checkout of its tag (#3264) -----------------------
 if (-not $trial) {
     $commit = & (Join-Path $PSScriptRoot 'check_release_source.ps1') -Version $Version -RepoRoot $repoRoot
@@ -208,7 +216,6 @@ foreach ($bin in @('nextfiler', 'gen_third_party_licenses')) {
 $ExePath = $executables['nextfiler']
 $GeneratorPath = $executables['gen_third_party_licenses']
 Write-Host "packing the executable of this build: $ExePath"
-if (-not $OutDir) { $OutDir = Join-Path $repoRoot ($trial ? 'target\release\package-trial' : 'target\release\package') }
 
 # --- Gate on the executable before anything is packed (#3242) -----------------------
 #
@@ -228,18 +235,14 @@ if (-not $OutDir) { $OutDir = Join-Path $repoRoot ($trial ? 'target\release\pack
 # tests/release_exe_gate_test.rs can run them against deliberately broken copies.
 & (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE)
 
-$stageName = "nextfiler-$Version-x64"
 $stageRoot = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"
 # The exe attached to the release on its own. It is written here, next to the zip, from the same
 # build, so whoever uploads takes both from $OutDir and never from a cargo output directory.
 $standaloneExe = Join-Path $OutDir 'nextfiler.exe'
-# The digests that publish_release.ps1 compares the upload with. It is not attached to the release.
-$digestRecord = Join-Path $OutDir "$stageName.sha256"
 
 if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-if (Test-Path -LiteralPath $digestRecord) { Remove-Item -LiteralPath $digestRecord -Force }
 if (Test-Path -LiteralPath $standaloneExe) { Remove-Item -LiteralPath $standaloneExe -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
