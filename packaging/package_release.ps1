@@ -11,7 +11,8 @@
 
         pwsh packaging/package_release.ps1 -Version v0.2.0
 
-    Without -Version it makes a trial zip, with no tag needed and no such check — **if it could be
+    Without -Version it makes a trial zip, with no tag needed and neither such check nor
+    the search for personal values — **if it could be
     checked only by pushing a tag, the only time it could be confirmed on a real machine would be
     "after it has been handed out".** A trial has another name and another folder, and
     publish_release.ps1 does not take it.
@@ -92,6 +93,19 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo deny check failed (exit code $LASTEXITCODE): fix the advisory, or accept it in deny.toml with a reason (docs/dev/development/supply_chain.md)"
 }
 Write-Host 'the supply-chain check (cargo deny: advisories, bans, sources) passed'
+
+# --- Search for personal values (#3266) ---------------------------------------------
+#
+# The values are in a file outside the repository, and the check fails without it
+# (docs/dev/development/publishing.md). No test is named, so a rename cannot make it run nothing.
+# Only a release requires it: a trial zip can be made without the values.
+if (-not $trial) {
+    & cargo test --manifest-path (Join-Path $repoRoot 'Cargo.toml') --locked --test publishing_test -- --include-ignored | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "the publishing check failed (exit code $LASTEXITCODE); see docs/dev/development/publishing.md"
+    }
+    Write-Host 'the publishing check (personal values, licenses) passed'
+}
 
 # --- Build from the checked Cargo.lock --------------------------------------------
 #

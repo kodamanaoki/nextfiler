@@ -29,6 +29,9 @@
 /// a closure (#1725 / #1896).
 pub mod fn_scan;
 
+/// The search for values that must not be published (#3266).
+pub mod personal_values;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

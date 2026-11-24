@@ -10,12 +10,10 @@
 //!    **the About dialog (#1838) and bundling the migemo dictionary (#864) could not be decided**.
 //!    If only one of them is rewritten after they were once aligned, the same kind of ripple
 //!    silently returns.
-//! 2. **No value that points to an individual developer is in the tree** — when #1511 was filed,
-//!    a real Microsoft 365 tenant for verification, the Windows user name of the development
-//!    machine and the host name of the development machine's NAS appeared in 20 places in total,
-//!    across test input values and doc comments. **The Issue listed only 11 of them**; the rest
-//!    were the same values copied into other files. As long as they are recounted by eye the same
-//!    miss occurs, so the values themselves are given to the check.
+//! 2. **No value that points to an individual developer is in the tree** (#1511, #3266) — when
+//!    such values were first removed, the Issue listed only 11 of 20 places; the rest were copies
+//!    in other files. As long as they are recounted by eye the same miss occurs, so the values
+//!    themselves are given to the check, **from a file outside the repository**.
 //! 3. **The runtime dependencies can be satisfied with permissive licenses alone** (#1837) — the
 //!    GPL-3.0 `noalloc` sat **2 levels below** `hadris-iso` → `hadris-common`, and was
 //!    incompatible with a binary distributed under MIT. It is at a position that does not show up
@@ -28,201 +26,282 @@
 //!
 //! [`THIRD-PARTY-NOTICES.md`]: ../THIRD-PARTY-NOTICES.md
 //!
-//! # Why there are no exclusions
+//! # Why the values are not here
 //!
-//! The words of [`FORBIDDEN`] are not written directly in the source but **assembled from
-//! fragments**. Written directly, this check file itself would be a violation and would need an
-//! exclusion "only I am not looked at" — an exclusion is an operation that *discards*, so if it is
-//! wrong it falls to the dangerous side of a missed detection = silently passing (the lesson of
-//! #1544). Assembled, not a single exclusion is needed. `tests/product_name_test.rs` uses the same
-//! trick to assemble the wrong spellings.
+//! This repository is public: a value written here in any form (split or hashed included) would
+//! publish what the check exists to keep out. [`common::personal_values`] reads them from a local
+//! file, and this file knows only how many there are ([`EXPECTED_ENTRIES`]). It also means that no
+//! file has to be excluded from the scan.
+//!
+//! The scan is `#[ignore]`d: without the values it could only fail or silently pass. `cargo test`
+//! shows it as ignored, and the required step before a push and before a release is
+//!
+//! ```text
+//! cargo test --test publishing_test -- --include-ignored
+//! ```
+//!
+//! which **fails when the values are missing, unreadable, empty or malformed, or when an entry is
+//! missing**. It names no test, so that a rename cannot make it run nothing. The logic is covered
+//! with made-up values by ordinary tests. See `docs/dev/development/publishing.md`.
 //!
 //! # Why only "the files that go into the repository" are looked at
 //!
 //! The population of the scan is [`common::tracked_files`] (`git ls-files --cached --others
 //! --exclude-standard`), and it **does not walk the disk naively**. What is `.gitignore`d is not
 //! published, and `config.toml` (each user's real data) and `.agent/` **legitimately hold personal
-//! values**, so mixing them in would turn the check red on a "correct state". Since this PR itself
-//! takes "`config.toml` is not tracked" as one of its grounds, the check also cuts the population
-//! along that line.
+//! values**, so mixing them in would turn the check red on a "correct state".
 //!
 //! It is not narrowed to tracked files only, so as not to drop a new file before `git add`.
-//!
-//! There are 2 "longer words that may be contained" — the GitHub account name (the communication
-//! destination `kodamanaoki/nextfiler` of the update check is needed by the implementation) and
-//! the surname of the copyright holder (the copyright notice of `LICENSE` and `README.md`). **The
-//! user name is a proper substring of both**, so a naive search would report the copyright notice
-//! as a violation. Both are assembled from fragments, and **are erased from the longer one first
-//! before searching**. That the erasing is not a no-op is confirmed by the word appearing at
-//! least once in the tree.
 
 mod common;
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::path::PathBuf;
 
+use common::personal_values::{self, check, load, parse, values_path};
 use nextfiler::third_party_licenses::{PERMISSIVE_LICENSES, read_license, runtime_dependencies};
 
 /// The `license` of `Cargo.toml`. It is baked in at build time, so this is the single source.
 const LICENSE_ID: &str = env!("CARGO_PKG_LICENSE");
 
-/// A value that must not appear in the tree.
-struct Forbidden {
-    /// Fragments of the word to search for. The concatenation is searched **ignoring case**.
-    parts: &'static [&'static str],
-    /// Fragments of longer words that may contain this word. Erased **from the longer one first**
-    /// before searching. Erasing the shorter one first would break the longer one, and the
-    /// vacuity guard of that row would fail.
-    allowed_within: &'static [&'static [&'static str]],
-    /// What the value points to (shown in the violation message).
-    what: &'static str,
-}
-
-const FORBIDDEN: &[Forbidden] = &[
-    Forbidden {
-        parts: &["kod", "am"],
-        allowed_within: &[
-            // The communication destination `kodamanaoki/nextfiler` of the update check (#803).
-            // Kept because the implementation needs it.
-            &["kod", "amanaoki"],
-            // The surname of the copyright holder. It appears in the copyright notice of `LICENSE`
-            // and `README.md`.
-            &["kod", "ama"],
-        ],
-        what: "the Windows user name of the development machine",
-    },
-    Forbidden {
-        parts: &["nkod", "amatest"],
-        allowed_within: &[],
-        what: "the Microsoft 365 tenant for verification",
-    },
-    Forbidden {
-        parts: &["LS710", "D8F2"],
-        allowed_within: &[],
-        what: "the host name of the development machine's NAS",
-    },
-];
-
-fn joined(parts: &[&str]) -> String {
-    parts.concat().to_ascii_lowercase()
-}
-
-/// Blanks out `needle` in `haystack` with spaces of the same length, and returns the number
-/// blanked.
-fn blank_out(haystack: &mut String, needle: &str) -> usize {
-    let mut count = 0;
-    while let Some(at) = haystack.find(needle) {
-        haystack.replace_range(at..at + needle.len(), &" ".repeat(needle.len()));
-        count += 1;
-    }
-    count
-}
+/// The number of entries the values file must hold. Raise it together with adding an entry: the
+/// count is what turns a lost entry red.
+const EXPECTED_ENTRIES: usize = 3;
 
 /// No value that points to an individual developer remains in the tree.
 #[test]
+#[ignore = "needs the values file outside the repository; run `cargo test --test publishing_test -- --include-ignored` (docs/dev/development/publishing.md)"]
 fn no_personal_identifiers_remain_in_the_tree() {
-    // A typo in the table fails here. If an "allowed word" does not contain the word searched for,
-    // erasing it does nothing, and that row silently becomes meaningless.
-    for entry in FORBIDDEN {
-        let needle = joined(entry.parts);
-        assert!(
-            !needle.is_empty(),
-            "the word to search for is empty ({})",
-            entry.what
-        );
-        let mut previous = usize::MAX;
-        for allowed in entry.allowed_within {
-            let allowed = joined(allowed);
-            assert!(
-                allowed.contains(&needle) && allowed != needle,
-                "`{allowed}` is not a longer word that contains `{needle}` ({})",
-                entry.what
-            );
-            assert!(
-                allowed.len() < previous,
-                "list allowed_within from the longer one (the position of `{allowed}` is reversed)"
-            );
-            previous = allowed.len();
-        }
-    }
-
-    let files = common::tracked_files();
-    let mut scanned = 0usize;
-    let mut skipped = Vec::new();
-    // The number of occurrences per "allowed word". If it ends at 0, its use has gone but the
-    // table remains.
-    let mut allowed_hits = vec![0usize; FORBIDDEN.iter().map(|f| f.allowed_within.len()).sum()];
-    let mut violations = String::new();
-
-    for path in &files {
-        let bytes =
-            fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", common::rel(path)));
-        // Anything containing NUL is an archive or a disk image. Distinguished by contents, not by
-        // extension.
-        let text = match String::from_utf8(bytes) {
-            Ok(text) if !text.contains('\0') => text,
-            _ => {
-                skipped.push(common::rel(path));
-                continue;
-            }
-        };
-        scanned += 1;
-
-        let mut hit_slot = 0usize;
-        for entry in FORBIDDEN {
-            let mut lowered = text.to_ascii_lowercase();
-            for allowed in entry.allowed_within {
-                allowed_hits[hit_slot] += blank_out(&mut lowered, &joined(allowed));
-                hit_slot += 1;
-            }
-            let needle = joined(entry.parts);
-            let mut from = 0usize;
-            while let Some(at) = lowered[from..].find(&needle) {
-                let at = from + at;
-                let _ = writeln!(
-                    violations,
-                    "  {}:{}: {}",
-                    common::rel(path),
-                    common::line_of(&text, at),
-                    entry.what
-                );
-                from = at + needle.len();
-            }
-        }
-    }
-
-    assert_eq!(
-        scanned + skipped.len(),
-        files.len(),
-        "the files that dropped out of the scan were miscounted"
-    );
-    let stray: Vec<&String> = skipped
+    let result = values_path(
+        std::env::var_os(personal_values::PATH_VARIABLE),
+        std::env::var_os("USERPROFILE"),
+    )
+    .and_then(|path| load(&path, EXPECTED_ENTRIES));
+    let entries = match result {
+        Ok(entries) => entries,
+        Err(why) => panic!(
+            "the personal values could not be checked: {why}. \
+             See \"Personal values\" in docs/dev/development/publishing.md"
+        ),
+    };
+    let files: Vec<String> = common::tracked_files()
         .iter()
-        .filter(|rel| !common::is_allowed_binary(rel))
+        .map(|path| common::rel(path))
         .collect();
-    assert!(
-        stray.is_empty(),
-        "there are files that cannot be read as text outside {:?}. \
-         Check whether they really need not be scanned:\n{stray:#?}",
-        common::BINARY_PLACES
-    );
-
-    let mut hit_slot = 0usize;
-    for entry in FORBIDDEN {
-        for allowed in entry.allowed_within {
-            assert!(
-                allowed_hits[hit_slot] > 0,
-                "`{}` is not in the tree at all. If its use is gone, remove it from allowed_within too",
-                joined(allowed)
-            );
-            hit_slot += 1;
-        }
+    let root = common::repo_root();
+    if let Err(report) = check(&entries, &files, |rel| fs::read(root.join(rel))) {
+        panic!("a personal value is in the tree, or the scan is incomplete:\n{report}");
     }
-    assert!(
-        violations.is_empty(),
-        "a value that points to an individual developer remains in the tree (it cannot be published):\n{violations}"
+}
+
+// The logic of the scan, with made-up values ("quuxel" etc. point to nobody).
+
+const MADE_UP: &str = r#"
+[[entry]]
+id = 1
+value = "QuuxEl"
+allowed_within = ["quuxelberg-public", "quuxelberg"]
+
+[[entry]]
+id = 2
+value = "zorbington"
+allowed_within = []
+"#;
+
+/// Runs the scan of [`MADE_UP`] over in-memory files.
+fn scan(files: &[(&str, &[u8])]) -> Result<(), String> {
+    let entries = parse(MADE_UP, 2)?;
+    let names: Vec<String> = files.iter().map(|(name, _)| name.to_string()).collect();
+    check(&entries, &names, |rel| {
+        files
+            .iter()
+            .find(|(name, _)| *name == rel)
+            .map(|(_, bytes)| bytes.to_vec())
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    })
+}
+
+/// A use of both permitted words, which the scan requires.
+const PERMITTED: (&str, &[u8]) = ("notice.md", b"Quuxelberg and quuxelberg-PUBLIC");
+
+/// No part of `message` is a made-up value.
+fn assert_discloses_nothing(message: &str) {
+    let lowered = message.to_ascii_lowercase();
+    for value in ["quux", "zorb"] {
+        assert!(!lowered.contains(value), "a value is in the message");
+    }
+}
+
+fn parse_error(text: &str, expected: usize) -> String {
+    let message = parse(text, expected).err().expect("must be refused");
+    assert_discloses_nothing(&message);
+    message
+}
+
+/// Every entry is found regardless of case, and reported by place and number only.
+#[test]
+fn the_scan_finds_each_value_and_does_not_print_it() {
+    scan(&[PERMITTED]).expect("permitted words alone are no violation");
+    for (text, expected) in [
+        ("a\nuser quuxel", "a.rs:2: entry 1\n"),
+        ("QUUXEL", "a.rs:1: entry 1\n"),
+        ("x\n\nZorBington.example", "a.rs:3: entry 2\n"),
+        // Next to a permitted word, and as the start of a different longer word.
+        ("quuxelberg quuxel", "a.rs:1: entry 1\n"),
+        ("quuxelb", "a.rs:1: entry 1\n"),
+    ] {
+        let report = scan(&[PERMITTED, ("a.rs", text.as_bytes())]).expect_err(expected);
+        assert_eq!(report.trim_start(), expected);
+        assert_discloses_nothing(&report);
+    }
+    // A path is published too. It is masked in the report.
+    let report = scan(&[PERMITTED, ("dir/Zorbington.txt", b"")]).expect_err("the path");
+    assert!(report.contains("dir/**********.txt: entry 2 (in the path)"));
+    assert_discloses_nothing(&report);
+}
+
+/// The permitted words are erased from the longer one first, and each has to be in use.
+#[test]
+fn a_permitted_word_must_occur_in_the_tree() {
+    let report = scan(&[("a.md", b"quuxelberg")]).expect_err("the longer word is unused");
+    assert!(report.contains("entry 1: permitted word 1 is not in the tree"));
+    assert_discloses_nothing(&report);
+    // Its use inside the longer one does not count: the longer one is erased first.
+    let report = scan(&[("a.md", b"quuxelberg-public")]).expect_err("the shorter word is unused");
+    assert!(report.contains("entry 1: permitted word 2 is not in the tree"));
+    // Nor does a use in a path alone.
+    assert!(scan(&[("quuxelberg/quuxelberg-public", b"")]).is_err());
+}
+
+/// What cannot be scanned is not passed over.
+#[test]
+fn an_unreadable_file_does_not_pass() {
+    for bytes in [&b"PK\0"[..], &b"\xff\xfe"[..]] {
+        let report = scan(&[PERMITTED, ("src/a.bin", bytes)]).expect_err("an unexpected binary");
+        assert!(report.contains("src/a.bin: cannot be read as text"));
+        scan(&[PERMITTED, ("tests/fixtures/a.zip", bytes)]).expect("an expected binary");
+    }
+    let entries = parse(MADE_UP, 2).unwrap_or_else(|why| panic!("{why}"));
+    let denied = |_: &str| Err(std::io::ErrorKind::PermissionDenied.into());
+    let report = check(&entries, &["zorbington.rs".to_string()], denied).expect_err("unreadable");
+    assert_discloses_nothing(&report);
+    assert!(check(&entries, &[], denied).is_err(), "an empty tree");
+}
+
+/// A broken values file is refused, and the message does not quote it.
+#[test]
+fn a_malformed_values_file_is_refused() {
+    for text in ["", "  \n", "# comment only", "entry = []", "entry = 1"] {
+        parse_error(text, 2);
+    }
+    assert!(parse_error("[[entry]]\nid = 1\nvalue = \"zorbington", 1).contains("not valid TOML"));
+    // A lost or an extra entry.
+    parse_error(MADE_UP, 1);
+    parse_error(MADE_UP, 3);
+    assert!(parse_error("zorb = 1", 0).contains("top-level key"));
+
+    let one = |body: &str| parse_error(&format!("[[entry]]\n{body}"), 1);
+    const VALUE: &str = "value = \"zorbington\"\n";
+    for (body, expected) in [
+        (format!("id = 1\n{VALUE}"), "`allowed_within` is missing"),
+        (format!("id = 2\n{VALUE}allowed_within = []"), "`id` must"),
+        (format!("{VALUE}allowed_within = []"), "`id` must"),
+        ("id = 1\nallowed_within = []".into(), "`value` is missing"),
+        (
+            "id = 1\nvalue = 5\nallowed_within = []".into(),
+            "`value` is missing",
+        ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = []\nzorb = 1"),
+            "unknown key",
+        ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = [1]"),
+            "not a string",
+        ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = [\"quux\"]"),
+            "not a longer word",
+        ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = [\"Zorbington\"]"),
+            "not a longer word",
+        ),
+        (
+            format!("id = 1\n{VALUE}allowed_within = [\"zorbington1\", \"zorbington12\"]"),
+            "from the longer one",
+        ),
+    ] {
+        let message = one(&body);
+        assert!(message.contains(expected), "{message} / {expected}");
+    }
+    // Values that would match nothing, or everything.
+    for value in [
+        "",
+        "    ",
+        "zor",
+        " zorbington",
+        "zorbington ",
+        "zörbington",
+    ] {
+        let message = one(&format!("id = 1\nvalue = \"{value}\"\nallowed_within = []"));
+        assert!(message.contains("`value` is too short"));
+    }
+    let twice = MADE_UP.replace("zorbington", "QUUXEL");
+    assert!(parse_error(&twice, 2).contains("the same value"));
+}
+
+/// A missing or unreadable values file, or one inside a checkout, is refused.
+#[test]
+fn a_missing_values_file_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let file = dir.path().join("zorbington.toml");
+    let refused = |path: &std::path::Path| {
+        let message = load(path, 2).err().expect("must be refused");
+        assert_discloses_nothing(&message);
+        message
+    };
+    assert!(refused(&file).contains("NotFound"));
+    fs::write(&file, b"\xff\xfe\x00").expect("write");
+    assert!(refused(&file).contains("InvalidData"));
+    fs::write(&file, "").expect("write");
+    assert!(refused(&file).contains("no [[entry]]"));
+    // A folder in place of the file.
+    refused(dir.path());
+
+    fs::write(&file, format!("\u{feff}{MADE_UP}")).expect("write");
+    assert_eq!(
+        load(&file, 2).unwrap_or_else(|why| panic!("{why}")).len(),
+        2
     );
+    // `.git` is a file in a worktree.
+    fs::write(dir.path().join(".git"), "").expect("write");
+    assert!(refused(&file).contains("inside a Git checkout"));
+}
+
+/// The override wins, and a broken one does not fall back to the default place.
+#[test]
+fn the_place_of_the_values_file() {
+    let profile = || Some(r"C:\profile".into());
+    assert_eq!(
+        values_path(None, profile()),
+        Ok(PathBuf::from(
+            r"C:\profile\.nextfiler-dev\publishing-values.toml"
+        ))
+    );
+    assert_eq!(
+        values_path(Some(r"D:\v.toml".into()), profile()),
+        Ok(PathBuf::from(r"D:\v.toml"))
+    );
+    for broken in ["", "v.toml", r"\v.toml"] {
+        assert!(
+            values_path(Some(broken.into()), profile()).is_err(),
+            "{broken}"
+        );
+    }
+    assert!(values_path(None, None).is_err());
 }
 
 /// The license spelling matches across `Cargo.toml` / `LICENSE` / `README.md`.

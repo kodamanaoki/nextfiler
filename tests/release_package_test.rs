@@ -494,6 +494,20 @@ fn the_packaging_script_runs_the_supply_chain_gate() {
         );
     }
 
+    // The search for personal values (#3266): before the build, in every release, and stopping
+    // it. The lines are adjacent so that nothing can come between the run and its exit code.
+    let search = invocation(&[
+        "cargo test",
+        "--locked",
+        "--test publishing_test -- --include-ignored | Out-Host",
+    ])
+    .expect("package_release.ps1 no longer searches for personal values");
+    let lines: Vec<&str> = script.lines().map(str::trim).collect();
+    assert_eq!(lines[search - 1], "if (-not $trial) {");
+    assert_eq!(lines[search + 1], "if ($LASTEXITCODE -ne 0) {");
+    assert!(lines[search + 2].starts_with("throw "));
+    assert!(gate < search && search < build);
+
     let policy: toml::Table = toml::from_str(&policy).expect("deny.toml is not valid TOML");
     for (table, key, expected) in [
         ("advisories", "unsound", "all"),
