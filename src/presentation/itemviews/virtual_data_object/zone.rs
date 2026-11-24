@@ -4,10 +4,9 @@
 //! only when it is a file** (measured in #3236), so the zone is that of the first entry.
 //!
 //! [`FileSystem::fetched_copy_zone`] does file I/O (an archive reads the mark of the physical
-//! file, which can be on a slow share), and `GetData` / `QueryGetData` / `EnumFormatEtc` may be
-//! called on the UI thread (`OleSetClipboard` enumerates the formats there, `WM_RENDERFORMAT`
-//! renders there). So [`ZoneSlot`] resolves it on a background thread: once when the data object is
-//! built, for whether the format is offered, and again for each `GetData`.
+//! file, which can be on a slow share), and `GetData` may be called on the UI thread
+//! (`WM_RENDERFORMAT` renders there). So [`ZoneSlot`] resolves it on a background thread, for each
+//! `GetData`. `QueryGetData` / `EnumFormatEtc` do not ask: the format is always offered.
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -17,8 +16,8 @@ use super::collect::EntrySet;
 use crate::domain::FileSystem;
 use crate::domain::zone_identifier::ZoneId;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ZoneState {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoneState {
     Pending,
     /// `None` puts no mark.
     Resolved(Option<ZoneId>),
@@ -66,11 +65,6 @@ impl ZoneSlot {
             slot.finish(Some(ZoneId::Internet));
         }
         slot
-    }
-
-    /// The current state (does not wait).
-    pub(super) fn peek(&self) -> ZoneState {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits for the zone. **Do not call from the UI thread.**
