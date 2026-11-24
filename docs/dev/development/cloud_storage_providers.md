@@ -526,7 +526,7 @@ Scopes are defined as `*_SCOPES` constants.
 >
 > **pCloud takes a third form, the token (implicit) flow.** Exchanging the authorization code (`oauth2_token`) requires
 > `client_secret` and has no PKCE either, so it completes with only `client_id` using `response_type=token`.
-> The token comes back in the URL fragment, so the receiver at `127.0.0.1:48486` and `[::1]:48486` moves the fragment into the query of `/cb` with a relay page and receives it, and
+> The token comes back in the URL fragment, so the receiver at `127.0.0.1:48486` and `[::1]:48486` posts the fragment to `/cb` from a relay page and receives it, and
 > a token whose `state` does not match is not accepted. There is no refresh token, and
 > the expiry at save time is a provisional one year. The session ends at that local expiry or when the server refuses the token
 > (a request whose final result, after the region resolution, is `Unauthorized`: 2094 / 1000 / 2095 / 401), and the user signs in again

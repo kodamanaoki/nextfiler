@@ -101,8 +101,9 @@ register their own app as with Box. So we use the **token (implicit) flow, which
    The app registration allows "Allow implicit grant" and the Redirect URI `http://localhost:48486`.
 2. Listen on `127.0.0.1:48486` and `[::1]:48486` (both; if either is taken, the sign-in fails before the browser opens, #3218. The port is fixed as the next after Dropbox 48484 / Box 48485. pCloud also matches the redirect URI exactly).
 3. **The token comes back in the URL fragment (`#access_token=…`)**, so it never reaches the server. For the query-less
-   `GET /` right after the redirect, it returns a **relay page**, and the page's script moves the fragment into the query of `/cb?…` and has it read again.
-4. `/cb` (or `/` with a query) decides the authorization response. Connections that are not authorization responses, such as `/favicon.ico`, are
+   `GET /` right after the redirect, it returns a **relay page**, and the page's script replaces the history entry with `/` (`history.replaceState`) and posts the fragment as the body of `POST /cb` with `fetch`; no URL carries the token.
+   Limit (#3219): the redirect URL `http://localhost:48486/#access_token=…` still stays in the browser history, because a page cannot delete history; this is a limit of the token flow (the code flow needs a `client_secret`, which cannot be embedded).
+4. The body of `POST /cb` (or `GET /` with a query) decides the authorization response; `GET /cb…` is ignored. Connections that are not authorization responses, such as `/favicon.ico`, are
    skipped and listening continues (it receives two or more: the redirect and the relay).
 5. **A token whose `state` does not match is made a failure** (CSRF protection against someone else sending a token to the port while it is listening).
    A denial (`error=access_denied`) and an error save nothing, so `state` does not matter for them.
