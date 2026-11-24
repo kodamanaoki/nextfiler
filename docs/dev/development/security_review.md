@@ -330,7 +330,7 @@ libraries by absolute path.
 | Copy / move / drag-and-drop out of an archive (`copy_one_item`) | Yes (#3213) — the root physical archive's zone, as for Open |
 | Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
 | Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
-| Drag-and-drop or paste out of an archive / remote to another application (`virtual_data_object`) | No (measured in #3236, below) → #3259 for a single file, #3260 for the other files |
+| Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | No (measured in #3236, below) → #3259 for a single file, #3260 for the other files |
 
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
@@ -342,12 +342,13 @@ the name the body actually got (the normal namespace strips a trailing `.` / spa
 Hand-off to other applications, as measured in #3236 (Windows 11 26300, NTFS; the real
 `VirtualFileDataObject`, on a marked zip and a WebDAV view): neither a drop on the shell folder's
 `IDropTarget` (called in the probe's own process) nor a Paste in an Explorer window leaves a mark.
-In both, the shell asks once for `CFSTR_ZONEIDENTIFIER` (`lindex = -1`), which the data object does
-not offer. With a probe that answered `3`, only the first descriptor was marked, and only when it
-was a file; the later files, the files inside a folder, and everything when a folder came first
-stayed unmarked. `IZoneIdentifier` on the `IStream` handed out was never called. Not measured: a
-drag with the mouse, other remotes than WebDAV (all use the same data object), and receivers other
-than the shell, such as a mail client.
+In both, the shell asks for `CFSTR_ZONEIDENTIFIER` once per transfer (`lindex = -1`), which the
+data object does not offer. With a probe that answered `3`, on both routes only the first
+descriptor was marked, and only when it was a file; the later files, the files inside a folder, and
+everything when a folder came first stayed unmarked (answering `0` left every file unmarked).
+`IZoneIdentifier` on the `IStream` handed out was never called. Not measured: a drag with the
+mouse, other sources than these two (the other remotes, and a tag view, whose local rows go through
+the same data object too), and receivers other than the shell, such as a mail client.
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.
