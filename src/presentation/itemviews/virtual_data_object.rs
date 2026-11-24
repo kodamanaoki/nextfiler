@@ -10,6 +10,8 @@
 //! - `CFSTR_FILECONTENTS` (`TYMED_ISTREAM`, `lindex=i`): at the moment the drop target requests the
 //!   i-th file, downloads / extracts it on the spot with [`FileSystem::open_read`] and supplies
 //!   the body through a [`ReadStream`] (`IStream`).
+//! - `CFSTR_ZONEIDENTIFIER` (a `DWORD`): the zone the receiver marks the file with (#3259, see
+//!   [`zone`]).
 //!
 //! It implements `IDataObjectAsyncCapability` so that the body transfer after the drop is done on
 //! the drop target's worker thread, and `DoDragDrop` returns immediately without freezing the UI
@@ -35,6 +37,7 @@
 //! Drag start and clipboard placement do not wait, so the UI thread does not stop.
 
 pub mod collect;
+mod zone;
 
 /// Collection does not follow a reparse point (#1535). It uses the real local FS and a real
 /// junction, so it is in a separate file from the tests inside [`collect`] that are self-contained
@@ -68,13 +71,14 @@ use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
-    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI,
-    FD_UNICODE, FILEDESCRIPTORW, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl,
-    SHCreateStdEnumFmtEtc,
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_ZONEIDENTIFIER, FD_ATTRIBUTES, FD_FILESIZE,
+    FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, IDataObjectAsyncCapability,
+    IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
+use zone::{ZoneSlot, ZoneState};
 
 /// A private clipboard format that identifies "virtual data that NextFiler itself put". When it is
 /// dropped (#597) / pasted (#874) into an internal pane, the data carries the own process ID so
@@ -358,6 +362,11 @@ struct VirtualFileDataObject {
     cf_preferred: u16,
     cf_performed: u16,
     cf_marker: u16,
+    cf_zone: u16,
+    /// The zone to mark the received file with (#3259), resolved in the background.
+    zone: Arc<ZoneSlot>,
+    /// The thread that built the object (the UI thread), which must not wait for `zone`.
+    owner_thread: u32,
     /// The actual effect the drop target notified with `CFSTR_PERFORMEDDROPEFFECT`. Even when the
     /// value is `DROPEFFECT_NONE` (= in an optimized move the target already deleted the source /
     /// no effect), the fact that it "was notified" is meaningful, so whether it was notified is
@@ -437,6 +446,7 @@ impl VirtualFileDataObject {
         preferred_effect: Option<DROPEFFECT>,
     ) -> Self {
         let reg = |s: PCWSTR| unsafe { RegisterClipboardFormatW(s) } as u16;
+        let zone = ZoneSlot::spawn(fs.clone(), entries.clone());
         Self {
             fs,
             entries,
@@ -449,6 +459,9 @@ impl VirtualFileDataObject {
             cf_preferred: reg(w!("Preferred DropEffect")),
             cf_performed: reg(w!("Performed DropEffect")),
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
+            cf_zone: reg(CFSTR_ZONEIDENTIFIER),
+            zone,
+            owner_thread: unsafe { GetCurrentThreadId() },
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
             performed_notified: Arc::new(AtomicBool::new(false)),
             // Advertise async transfer, so the drop target (Explorer, etc.) pulls the body on a
@@ -459,6 +472,24 @@ impl VirtualFileDataObject {
             async_started: Arc::new(AtomicBool::new(false)),
             delete_posted: AtomicBool::new(false),
         }
+    }
+
+    /// Whether `CFSTR_ZONEIDENTIFIER` is offered (#3259). It is while the zone is not known yet:
+    /// `OleSetClipboard` fixes the format list right after the object is built, and leaving the
+    /// format out then would lose the mark. `GetData` refuses it if there turns out to be none.
+    fn offers_zone(&self) -> bool {
+        self.zone.peek() != ZoneState::Resolved(None)
+    }
+
+    /// The zone for `GetData`. Waits for the resolution, except on the UI thread.
+    fn zone_for_get_data(&self) -> WinResult<crate::domain::zone_identifier::ZoneId> {
+        let on_owner = unsafe { GetCurrentThreadId() } == self.owner_thread;
+        let zone = match self.zone.peek() {
+            ZoneState::Resolved(zone) => zone,
+            ZoneState::Pending if on_owner => return Err(E_FAIL.into()),
+            ZoneState::Pending => self.zone.wait(),
+        };
+        zone.ok_or_else(|| DV_E_FORMATETC.into())
     }
 
     /// When an external move completes, posts the source-deletion request to the UI thread at the
@@ -690,6 +721,10 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             let pid = unsafe { GetCurrentProcessId() };
             let h = unsafe { alloc_hglobal(&pid.to_ne_bytes())? };
             Ok(hglobal_medium(h))
+        } else if f.cfFormat == self.cf_zone && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
+            let zone = self.zone_for_get_data()?.id();
+            let h = unsafe { alloc_hglobal(&zone.to_ne_bytes())? };
+            Ok(hglobal_medium(h))
         } else if let Some(effect) = self.preferred_effect
             && f.cfFormat == self.cf_preferred
             && f.tymed & TYMED_HGLOBAL.0 as u32 != 0
@@ -720,7 +755,10 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         let preferred = self.preferred_effect.is_some()
             && f.cfFormat == self.cf_preferred
             && f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
-        if descr || cont || marker || preferred {
+        let zone = f.cfFormat == self.cf_zone
+            && f.tymed & TYMED_HGLOBAL.0 as u32 != 0
+            && self.offers_zone();
+        if descr || cont || marker || preferred || zone {
             S_OK
         } else {
             S_FALSE
@@ -785,6 +823,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         ];
         if self.preferred_effect.is_some() {
             fmts.push(hglobal_format(self.cf_preferred));
+        }
+        if self.offers_zone() {
+            fmts.push(hglobal_format(self.cf_zone));
         }
         unsafe { SHCreateStdEnumFmtEtc(&fmts) }
     }
@@ -1237,6 +1278,109 @@ mod tests {
             set.is_cancelled(),
             "once released it does not keep running (a cut-off is requested)"
         );
+    }
+
+    // ===================== The zone to mark the file with (#3259) =====================
+
+    use crate::domain::zone_identifier::ZoneId;
+
+    fn zone_format() -> FORMATETC {
+        hglobal_format(unsafe { RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER) } as u16)
+    }
+
+    fn enumerates_zone(data: &IDataObject) -> bool {
+        let cf = zone_format().cfFormat;
+        enumerated_formats(data)
+            .iter()
+            .any(|f| f.cfFormat == cf && f.tymed == TYMED_HGLOBAL.0 as u32 && f.lindex == -1)
+    }
+
+    /// A drag object over one file with `zone` as its resolution.
+    fn object_with_zone(zone: Arc<ZoneSlot>) -> IDataObject {
+        let mut obj = VirtualFileDataObject::new(
+            fs_with(&[("gdrive://a", b"x")]),
+            EntrySet::ready(vec![file_entry("gdrive://a", 1)]),
+            Vec::new(),
+            HWND::default(),
+            false,
+            None,
+        );
+        obj.zone = zone;
+        obj.into()
+    }
+
+    /// Both the drag and the clipboard offer the zone the FS answers. Fails when `new` does not
+    /// ask the FS, or when one of the three entry points leaves the format out.
+    #[test]
+    fn zone_of_the_file_system_is_offered_on_both_routes() {
+        for effect in [None, Some(DROPEFFECT_COPY)] {
+            let fs = MockFileSystem::new(vec![]).with_fetched_copy_zone(Some(ZoneId::Restricted));
+            let obj = VirtualFileDataObject::new(
+                Arc::new(fs),
+                EntrySet::ready(vec![file_entry("gdrive://a", 1)]),
+                Vec::new(),
+                HWND::default(),
+                false,
+                effect,
+            );
+            obj.zone.wait();
+            let data: IDataObject = obj.into();
+            let fmt = zone_format();
+            assert_eq!(read_dword_format(&data, fmt.cfFormat), Some(4));
+            assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_OK);
+            assert!(enumerates_zone(&data));
+        }
+    }
+
+    /// An unmarked archive (`None`) does not offer the format. Fails when a zone is made up.
+    #[test]
+    fn no_zone_is_not_offered() {
+        let slot = ZoneSlot::spawn_with(EntrySet::ready(vec![file_entry("a", 1)]), |_| None);
+        slot.wait();
+        let data = object_with_zone(slot);
+        let fmt = zone_format();
+        assert_eq!(
+            unsafe { data.GetData(&fmt) }
+                .map(drop)
+                .expect_err("no zone")
+                .code(),
+            DV_E_FORMATETC
+        );
+        assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_FALSE);
+        assert!(!enumerates_zone(&data));
+    }
+
+    /// While the zone is being resolved, the UI thread is not blocked, the format stays offered
+    /// (the clipboard fixes its list then) and another thread waits for the answer. Fails when
+    /// `GetData` waits on the owner (this test hangs) or a pending zone is not offered.
+    #[test]
+    fn a_pending_zone_is_offered_without_blocking_the_owner() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let slot = ZoneSlot::spawn_with(EntrySet::ready(vec![file_entry("a", 1)]), move |_| {
+            let _ = gate.recv();
+            Some(ZoneId::Internet)
+        });
+        let data = object_with_zone(slot.clone());
+        let fmt = zone_format();
+        assert_eq!(
+            unsafe { data.GetData(&fmt) }
+                .map(drop)
+                .expect_err("pending")
+                .code(),
+            E_FAIL
+        );
+        assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_OK);
+        assert!(enumerates_zone(&data));
+
+        let agile = windows::core::AgileReference::new(&data).expect("agile");
+        let other = std::thread::spawn(move || {
+            let data = agile.resolve().expect("resolve");
+            read_dword_format(&data, zone_format().cfFormat)
+        });
+        // Whichever comes first, the release or the request, the request must get the answer.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        release.send(()).expect("release");
+        assert_eq!(other.join().expect("join"), Some(3));
     }
 
     // ===================== Descriptors (FILEGROUPDESCRIPTORW) =====================
@@ -1773,10 +1917,11 @@ mod tests {
             Arc::new(MockFileSystem::new(vec![])),
             vec![file_entry("a", 1)],
         );
-        // D&D has 3 formats: the descriptors, the body and the marker of the own instance.
-        assert_eq!(enumerated_formats(&drag).len(), 3);
-        // The clipboard (#874) adds `CFSTR_PREFERREDDROPEFFECT`, for 4 formats.
-        assert_eq!(enumerated_formats(&clipboard_object()).len(), 4);
+        // D&D has 4 formats: the descriptors, the body, the marker of the own instance and the zone
+        // (#3259; the mock answers Internet).
+        assert_eq!(enumerated_formats(&drag).len(), 4);
+        // The clipboard (#874) adds `CFSTR_PREFERREDDROPEFFECT`, for 5 formats.
+        assert_eq!(enumerated_formats(&clipboard_object()).len(), 5);
         // The write direction is not handled.
         assert_eq!(
             unsafe { drag.EnumFormatEtc(DATADIR_SET.0 as u32) }
