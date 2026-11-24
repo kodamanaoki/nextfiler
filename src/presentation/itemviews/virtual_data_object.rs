@@ -194,8 +194,10 @@ impl ReadStream {
 
     /// The bytes up to `pos` were handed over; `end` is whether the reader had no more.
     fn handed_over(&self, pos: u64, end: bool) {
-        // A size of 0 also means it is not known, where only the end of the reader tells.
-        if end || (self.size > 0 && pos >= self.size) {
+        // A size of 0 means it is not known, where only the end of the reader tells. An end before
+        // a known size is a body cut short.
+        let whole = if self.size > 0 { pos >= self.size } else { end };
+        if whole {
             let recorded = lock_ignoring_poison(&self.on_complete).take();
             if let Some((taken, entry)) = recorded {
                 taken.record(entry);
@@ -2069,6 +2071,15 @@ mod tests {
         assert!(!taken.take(1));
         let _ = read_once(&part, 2);
         assert!(taken.take(1));
+
+        // The source shrank after it was collected.
+        let short = body(8);
+        let _ = read_once(&short, 4);
+        let _ = read_once(&short, 4);
+        assert!(!taken.take(1));
+        let memory = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.expect("memory");
+        unsafe { body(8).CopyTo(&memory, 16, None, None) }.expect("copy");
+        assert!(!taken.take(1));
 
         let unknown = body(0);
         let _ = read_once(&unknown, 4);
