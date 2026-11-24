@@ -348,9 +348,10 @@ fn the_license_is_spelled_the_same_in_all_three_places() {
     let root = common::repo_root();
     let license = fs::read_to_string(root.join("LICENSE")).expect("cannot read LICENSE");
     let first = license.lines().next().unwrap_or_default().trim();
-    assert_eq!(
-        first,
-        format!("{LICENSE_ID} License"),
+    // This test runs in the same command as the search for personal values, so it does not quote
+    // the files it reads either (#3266).
+    assert!(
+        first == format!("{LICENSE_ID} License"),
         "the first line of LICENSE disagrees with `license = \"{LICENSE_ID}\"` in Cargo.toml"
     );
     assert!(
@@ -362,11 +363,11 @@ fn the_license_is_spelled_the_same_in_all_three_places() {
     let section = license_section(&readme);
     assert!(
         section.contains(LICENSE_ID),
-        "`{LICENSE_ID}` does not appear in the license section of README.md:\n{section}"
+        "`{LICENSE_ID}` does not appear in the license section of README.md"
     );
     assert!(
         section.contains("(LICENSE)"),
-        "the license section of README.md does not link to LICENSE:\n{section}"
+        "the license section of README.md does not link to LICENSE"
     );
 }
 

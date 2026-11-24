@@ -205,7 +205,7 @@ cargo test          # Run tests
 cargo test --test publishing_test -- --include-ignored  # Maintainer only: search for personal values
 ```
 
-The last step needs a file outside the repository and fails without it; `cargo test` shows the search as `ignored`. A contributor without the file skips this step (→ [Personal values](publishing.md#personal-values)).
+The last step needs a file outside the repository and fails without it; `cargo test` shows the search as `ignored`. A contributor without the file skips this step (→ [Personal values](publishing.md#personal-values)). It reads the working tree, so before a push run it with every change committed and `git status --porcelain` empty.
 
 There is no CI workflow on GitHub (#2992): nothing runs these steps on push or on a PR, so running them locally before you push is the only quality gate. GitHub Actions is not used for releases either: they are built and uploaded by hand with scripts (→ [Release procedure](release.md)).
 

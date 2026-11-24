@@ -52,6 +52,12 @@ to the file and raise `EXPECTED_ENTRIES` in the same change.
 cargo test --test publishing_test -- --include-ignored
 ```
 
+It reads the files of the working tree, not the commits. Before a push, run it on the commit to be
+pushed: everything committed, `git status --porcelain` empty, and no file marked assume-unchanged or
+skip-worktree. Every commit of the branch is published by the push, so a value found in an earlier
+unpushed commit is taken out of that commit (amend or rebase); a later commit that removes it is
+not enough.
+
 It is a required step before a push (by the maintainer) and before a release, and
 `packaging/package_release.ps1 -Version` runs it with no way to skip it (a trial build does not need
 the values). It fails when the file is missing, unreadable, empty or malformed, or when the number
