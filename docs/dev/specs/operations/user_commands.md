@@ -360,6 +360,11 @@ and `$D` does not.
   quoted argument, so writing `"$F"` in the template quotes twice. An executable the user already enclosed in `"` is passed
   as it is. The working directory is not a command-line argument and is not quoted. This is the opposite
   of the viewer's `command`, which is one prefix quoted by the user.
+- **When the executable is Windows Terminal** — its file name is `wt` or `wt.exe`, in any folder and
+  letter case, after `%NAME%` is expanded — every `;` in an inserted value, `$I` included, is passed as
+  `\;`, so `wt.exe` reads it as part of the name instead of as the separator of its subcommands (#3243;
+  it splits even inside quotes, so a folder named `x;notepad` would start Notepad). A `;` in the literal
+  parts or from `%NAME%` still chains subcommands. An indirect launch (`cmd /c wt …`) is not covered.
 
 ### 5.4 Launching from the tree or a tab
 

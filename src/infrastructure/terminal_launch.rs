@@ -232,8 +232,9 @@ fn command_line_for(program: &OsStr, candidate: &TerminalCandidate, dir: &Path) 
 ///
 /// Built in UTF-16 so that a name that is not valid UTF-16 survives (the reason is in
 /// [`process_launch`](crate::infrastructure::process_launch)). Only `wt.exe` reads `;` this way,
-/// so only its `-d` value goes through here.
-fn escape_wt_delimiters(value: &OsStr) -> OsString {
+/// so only a value that reaches it goes through here: our own `-d` value, and the values inserted
+/// into a command line the user registered, when [`launches_windows_terminal`] (#3243).
+pub fn escape_wt_delimiters(value: &OsStr) -> OsString {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const BACKSLASH: u16 = b'\\' as u16;
@@ -246,6 +247,56 @@ fn escape_wt_delimiters(value: &OsStr) -> OsString {
         escaped.push(unit);
     }
     OsString::from_wide(&escaped)
+}
+
+/// Whether a command line starting with `head` launches Windows Terminal (`wt` / `wt.exe`, #3243).
+///
+/// `head` is the part the user registered (the executable, possibly with arguments), as it is
+/// passed to `CreateProcessW` with `lpApplicationName` as `None`. The executable is read the way
+/// `CreateProcessW` documents:
+///
+/// - if it starts with `"`, up to the closing quote;
+/// - otherwise up to whitespace. A bare name is the first word. A path may itself contain spaces
+///   (`C:\Program Files\WT\wt.exe -d`), so it is extended word by word until it names `wt`, ends in
+///   `.exe` / `.com`, or cannot be one path any more (a quote or a second `:`).
+///
+/// The decision is by file name alone, whatever the folder and the letter case. An indirect launch
+/// (`cmd /c wt …`) is out of scope: the program that receives the value there is `cmd`, which has
+/// metacharacters of its own.
+pub fn launches_windows_terminal(head: &[u16]) -> bool {
+    let head = String::from_utf16_lossy(head);
+    let head = head.trim_start();
+    if let Some(quoted) = head.strip_prefix('"') {
+        return is_wt_name(quoted.split('"').next().unwrap_or_default());
+    }
+
+    let boundaries = head
+        .match_indices([' ', '\t'])
+        .map(|(index, _)| index)
+        .chain(std::iter::once(head.len()));
+    for end in boundaries {
+        let candidate = &head[..end];
+        if candidate.contains('"') || candidate.matches(':').count() > 1 {
+            return false;
+        }
+        if is_wt_name(candidate) {
+            return true;
+        }
+        let bare = !candidate.contains(['\\', '/', ':']);
+        let lower = candidate.to_ascii_lowercase();
+        if bare || lower.ends_with(".exe") || lower.ends_with(".com") {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether the file name of `path` is `wt` or `wt.exe`. Trailing dots and spaces are dropped, as
+/// Win32 path normalization does.
+fn is_wt_name(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/', ':']).next().unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case("wt") || name.eq_ignore_ascii_case(WINDOWS_TERMINAL)
 }
 
 /// Opens a terminal with `dir` as the working directory.
@@ -761,6 +812,42 @@ mod tests {
             let command_line =
                 command_line_for(OsStr::new(r"C:\wt\wt.exe"), &CANDIDATES[0], Path::new(dir));
             assert_eq!(text(&command_line), expected, "{dir}");
+        }
+    }
+
+    /// A registered command line is recognized as Windows Terminal by the executable alone (#3243).
+    ///
+    /// Too narrow, and a folder name runs a command again; too wide, and another program receives
+    /// a name with a stray `\` (a file that does not exist).
+    #[test]
+    fn windows_terminal_is_recognized_by_the_executable_name() {
+        for (head, expected) in [
+            ("wt", true),
+            ("wt.exe", true),
+            ("WT.EXE -d", true),
+            ("  wt\t-d", true),
+            ("wt.exe.", true),
+            (r#""wt.exe" -d"#, true),
+            (r#""C:\Program Files\WT\wt.exe" -d"#, true),
+            (r"C:\Program Files\WT\wt.exe -d", true),
+            (r"C:\Program Files\WT\wt", true),
+            ("C:/apps/wt nvim", true),
+            ("C:wt.exe", true),
+            ("", false),
+            ("wtd.exe", false),
+            ("notwt.exe", false),
+            ("wt.com", false),
+            (r"C:\wt.exe\notepad.exe", false),
+            (r"C:\wt\notepad.exe", false),
+            ("notepad.exe wt.exe", false),
+            (r"C:\app\viewer.exe C:\app\wt.exe", false),
+            (r"C:\app\viewer C:\app\wt.exe", false),
+            (r#"C:\app\viewer "wt.exe""#, false),
+            (r#""C:\app\viewer.exe" wt.exe"#, false),
+            ("cmd.exe /c wt -d", false),
+        ] {
+            let wide: Vec<u16> = head.encode_utf16().collect();
+            assert_eq!(launches_windows_terminal(&wide), expected, "{head}");
         }
     }
 

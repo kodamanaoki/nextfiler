@@ -236,12 +236,17 @@ Filed:
   keeps `status` out of submodules. What remains is listed in the module documentation of
   `overlay/git_status.rs`.
 - **#3215** — `wt -d "<dir>"` does not escape `;`, which Windows Terminal uses to split
-  subcommands (to be measured).
+  subcommands (to be measured). **Fixed:** each `;` is sent as `\;` (`escape_wt_delimiters`).
+- **#3243** — the same split through an external app, the diff tool or a user command registered as
+  `wt` / `wt.exe`. **Fixed:** `;` in the inserted values is escaped the same way when
+  `launches_windows_terminal` recognizes the executable by its file name.
 
 Accepted:
 
 - A user command or open rule that the user points at `cmd /c` or a `.bat` with a file-name macro
   lets `&` in a file name reach `cmd`. Neither the defaults nor the documented examples do this.
+  The same goes for `;` when `wt` is launched indirectly (`cmd /c wt …`, #3243), and for another
+  executable name of Windows Terminal (`WindowsTerminal.exe`; not measured).
 - Opening a `.lnk` from an archive or a remote folder resolves and runs its target with no
   arguments; a UNC target makes Windows contact that server, as Explorer does.
 - `open_uri` has no scheme allowlist. Its URLs come from fixed builders, from first-party APIs

@@ -19,6 +19,11 @@
 //! - The literal parts of the template: as is, so as not to break the spelling of options
 //!   (`--diff=`).
 //!
+//! When the executable is Windows Terminal (`wt` / `wt.exe`), every `;` in the inserted values is
+//! also escaped, because `wt.exe` splits its arguments there even inside quotes (#3243). This
+//! includes `$I`, whose initial value is the name of the cursor item. A `;` written in the template
+//! is left alone: it may chain `wt` subcommands on purpose.
+//!
 //! Therefore there is no need to write `"$F"` in the template (writing it would double-quote).
 //!
 //! # When it cannot be launched
@@ -49,6 +54,7 @@
 
 use crate::domain::user_command::{CommandMacro, Token};
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
+use crate::infrastructure::terminal_launch::{escape_wt_delimiters, launches_windows_terminal};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -246,7 +252,12 @@ fn command_line_with(
     let program = OsString::from_wide(&expand_env_only(program, env));
     push_program(&mut command_line, &program);
 
-    let args = expand_with(tokens, values, true, env)?;
+    let insertion = if launches_windows_terminal(&command_line) {
+        Insertion::WindowsTerminalArgument
+    } else {
+        Insertion::Argument
+    };
+    let args = expand_with(tokens, values, insertion, env)?;
     if !args.is_empty() {
         command_line.push(SPACE);
         command_line.extend_from_slice(&args);
@@ -291,16 +302,24 @@ fn expand_env_only(text: &str, env: EnvLookup<'_>) -> Vec<u16> {
     out
 }
 
-/// Expands a token sequence into a UTF-16 string.
-///
-/// If `quote_values` is true, the inserted values are enclosed in Win32 quoting rules (for a
-/// command line). When building a string that is "not interpreted as one argument", such as a
-/// working directory, they are not enclosed — the `"` would be treated as part of the path and it
-/// would become a directory that does not exist.
+/// How [`expand_with`] puts a macro value into the result.
+#[derive(Debug, Clone, Copy)]
+enum Insertion {
+    /// As is, for a string that is "not interpreted as one argument", such as a working directory.
+    /// If enclosed, the `"` would be treated as part of the path and it would become a directory
+    /// that does not exist.
+    Verbatim,
+    /// Enclosed in Win32 quoting rules, for a command line.
+    Argument,
+    /// [`Argument`](Self::Argument) for `wt.exe`, with `;` escaped as well (#3243).
+    WindowsTerminalArgument,
+}
+
+/// Expands a token sequence into a UTF-16 string. `insertion` applies to the macro values only.
 fn expand_with(
     tokens: &[Token],
     values: &MacroValues,
-    quote_values: bool,
+    insertion: Insertion,
     env: EnvLookup<'_>,
 ) -> Result<Vec<u16>, MissingMacro> {
     let mut out: Vec<u16> = Vec::new();
@@ -320,10 +339,14 @@ fn expand_with(
                     if index > 0 {
                         out.push(SPACE);
                     }
-                    if quote_values {
-                        push_quoted(&mut out, value);
-                    } else {
-                        out.extend(to_wide(value).iter().take_while(|&&c| c != 0));
+                    match insertion {
+                        Insertion::Verbatim => {
+                            out.extend(to_wide(value).iter().take_while(|&&c| c != 0));
+                        }
+                        Insertion::Argument => push_quoted(&mut out, value),
+                        Insertion::WindowsTerminalArgument => {
+                            push_quoted(&mut out, &escape_wt_delimiters(value));
+                        }
                     }
                 }
             }
@@ -377,7 +400,7 @@ fn working_dir_with(
         return Err(UserCommandError::MultiValuedWorkingDir(command_macro));
     }
     let tokens = crate::domain::user_command::parse_template(template);
-    let mut expanded = expand_with(&tokens, values, false, env)?;
+    let mut expanded = expand_with(&tokens, values, Insertion::Verbatim, env)?;
     if expanded.is_empty() {
         return Ok(None);
     }
@@ -845,6 +868,67 @@ mod tests {
     /// A world in which only the injected environment variable `X`→`VAL` is defined.
     fn fake_env(name: &str) -> Option<OsString> {
         (name == "X").then(|| OsString::from("VAL"))
+    }
+
+    /// Every macro value has its `;` escaped when the executable is `wt.exe`, and only then (#3243).
+    /// Unescaped, `wt.exe` runs the part after it as a new tab's command line (measured: a folder
+    /// named `x;charmap` started Character Map). `$I` counts too, because the dialog offers the
+    /// cursor item's name.
+    #[test]
+    fn semicolons_in_values_are_escaped_only_for_windows_terminal() {
+        let path = |name: &str| PathBuf::from(format!(r"C:\w\{name}"));
+        let values = MacroValues {
+            focused: Some(path("f;1")),
+            current_dir: Some(path("d;2")),
+            marked: vec![path("m;3"), path("m;4")],
+            other_pane: Some(path("o;5")),
+            other_focused: Some(path("x;6.txt")),
+            other_marked: vec![path("p;7")],
+            input: Some(OsString::from("i;8")),
+            app_dir: Some(path("a;9")),
+            ..Default::default()
+        };
+        let plain = concat!(
+            r#""C:\w\f;1" "f;1" "C:\w\d;2" "C:\w\m;3" "C:\w\m;4" "C:\w\o;5" "#,
+            r#""C:\w\x;6.txt" "x;6.txt" "x;6" "C:\w\p;7" "i;8" "C:\w\a;9""#,
+        );
+        let template = "$F $N $D $MF $O $OF $OC $OX $MO $I $~";
+
+        assert_eq!(
+            built_with_env("wt.exe", template, &values),
+            format!(r#""wt.exe" {}"#, plain.replace(';', r"\;"))
+        );
+        assert_eq!(
+            built_with_env("notepad.exe", template, &values),
+            format!(r#""notepad.exe" {plain}"#)
+        );
+    }
+
+    /// What the user wrote is not escaped, nor is the working directory, which is not a command
+    /// line (#3243). The executable is judged after `%NAME%` is expanded.
+    #[test]
+    fn only_inserted_values_are_escaped_for_windows_terminal() {
+        let values = MacroValues {
+            current_dir: Some(PathBuf::from(r"C:\w\d;2")),
+            ..Default::default()
+        };
+        let env = |name: &str| match name {
+            "TERM" => Some(OsString::from("wt")),
+            "LIST" => Some(OsString::from("a;b")),
+            _ => None,
+        };
+        for program in ["%TERM%", "%TERM%.exe", r#""%TERM%""#] {
+            let tokens = parse_template("-d $D ; nt %LIST%");
+            let line = command_line_with(program, &tokens, &values, &env)
+                .expect("the values are all there");
+            let line = text(&line);
+            assert!(line.ends_with(r#" -d "C:\w\d\;2" ; nt a;b"#), "{line}");
+        }
+
+        let dir = working_dir_with(Some("$D"), &values, &env)
+            .expect("the values are all there")
+            .expect("not empty");
+        assert_eq!(text(&dir), r"C:\w\d;2");
     }
 
     fn built_with_env(program: &str, template: &str, values: &MacroValues) -> String {

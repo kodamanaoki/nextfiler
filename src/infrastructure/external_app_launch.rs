@@ -47,6 +47,10 @@
 //! treated as part of the executable name. Only the trailing target path is added, and it is always
 //! enclosed in quotes (so that a path containing whitespace does not split into several arguments).
 //!
+//! When the prefix launches Windows Terminal (`wt` / `wt.exe`), every `;` in the **added paths** is
+//! escaped, because `wt.exe` splits its arguments there even inside quotes (#3243). A `;` the user
+//! wrote in the prefix is left alone: it may chain `wt` subcommands on purpose.
+//!
 //! **Several paths can be passed** (`[editor] multiple = "together"` in #1490). The sequence
 //! becomes a whitespace-separated argument list as is, and each is quoted independently. Calling
 //! with zero paths is a caller error: launching only the prefix with no arguments makes **the
@@ -55,6 +59,7 @@
 
 use crate::domain::error::AppError;
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached, spawn_tracked};
+use crate::infrastructure::terminal_launch::{escape_wt_delimiters, launches_windows_terminal};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
@@ -76,9 +81,14 @@ pub const MAX_COMMAND_LINE: usize = 32_767;
 /// [`process_launch`](crate::infrastructure::process_launch)).
 fn command_line_for(command: &str, paths: &[PathBuf]) -> Vec<u16> {
     let mut command_line: Vec<u16> = command.encode_utf16().collect();
+    let to_wt = launches_windows_terminal(&command_line);
     for path in paths {
         command_line.push(SPACE);
-        push_quoted(&mut command_line, path.as_os_str());
+        if to_wt {
+            push_quoted(&mut command_line, &escape_wt_delimiters(path.as_os_str()));
+        } else {
+            push_quoted(&mut command_line, path.as_os_str());
+        }
     }
     command_line.push(0);
     command_line
@@ -251,6 +261,46 @@ mod tests {
             text(&command_line),
             r#"code.exe -n "C:\work\a.txt" "C:\My Documents\b c.txt" "C:\work\d.txt""#
         );
+    }
+
+    /// Every `;` in the added paths is escaped when the prefix launches `wt.exe`, and only then
+    /// (#3243). Unescaped, `wt.exe` runs the part after it as a new tab's command line (measured: a
+    /// file named `x;charmap` started Character Map). The `;` the user wrote stays.
+    #[test]
+    fn semicolons_in_paths_are_escaped_only_for_windows_terminal() {
+        let paths = [
+            PathBuf::from(r"C:\work\x;charmap"),
+            PathBuf::from(r"C:\work\;b"),
+        ];
+        for (command, expected) in [
+            (
+                "wt.exe -w new ; nt nvim",
+                r#"wt.exe -w new ; nt nvim "C:\work\x\;charmap" "C:\work\\;b""#,
+            ),
+            (
+                r#""C:\My Apps\WT.exe""#,
+                r#""C:\My Apps\WT.exe" "C:\work\x\;charmap" "C:\work\\;b""#,
+            ),
+            (
+                "notepad.exe",
+                r#"notepad.exe "C:\work\x;charmap" "C:\work\;b""#,
+            ),
+        ] {
+            assert_eq!(text(&command_line_for(command, &paths)), expected);
+        }
+    }
+
+    /// The length check counts the escapes too (#3243): a line that fits without them is refused
+    /// when they push it over the limit.
+    #[test]
+    fn the_limit_counts_the_windows_terminal_escapes() {
+        let fitting = |command: &str| {
+            let overhead = command.len() + 4;
+            let path = format!("{};", "x".repeat(MAX_COMMAND_LINE - overhead - 1));
+            fits_command_line(command, &one(&path))
+        };
+        assert!(fitting("notepad.exe"));
+        assert!(!fitting("wt.exe"));
     }
 
     /// The length check lets through up to exactly `MAX_COMMAND_LINE` **including the terminating
