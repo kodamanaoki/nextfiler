@@ -256,39 +256,65 @@ pub fn escape_wt_delimiters(value: &OsStr) -> OsString {
 /// `CreateProcessW` documents:
 ///
 /// - if it starts with `"`, up to the closing quote;
-/// - otherwise up to whitespace. A bare name is the first word. A path may itself contain spaces
-///   (`C:\Program Files\WT\wt.exe -d`), so it is extended word by word until it names `wt`, ends in
-///   `.exe` / `.com`, or cannot be one path any more (a quote or a second `:`).
+/// - otherwise up to whitespace, extended word by word (`C:\Program Files\WT\wt.exe -d`): the first
+///   candidate that exists is launched (`C:\app\viewer.exe ..\wt` is the viewer). If none exists,
+///   nothing launches, and a candidate named `wt` is taken as it is.
+///
+/// The disk is looked at only when an unquoted command line of several words has a candidate named
+/// `wt` that is not just the bare first word, so an ordinary registration costs nothing.
 ///
 /// The decision is by file name alone, whatever the folder and the letter case. An indirect launch
 /// (`cmd /c wt …`) is out of scope: the program that receives the value there is `cmd`, which has
 /// metacharacters of its own.
 pub fn launches_windows_terminal(head: &[u16]) -> bool {
+    launches_windows_terminal_with(head, &program_exists)
+}
+
+fn launches_windows_terminal_with(head: &[u16], exists: &dyn Fn(&str) -> bool) -> bool {
     let head = String::from_utf16_lossy(head);
-    let head = head.trim_start();
+    let head = head.trim();
     if let Some(quoted) = head.strip_prefix('"') {
         return is_wt_name(quoted.split('"').next().unwrap_or_default());
     }
 
-    let boundaries = head
+    // A quote cannot be part of a path, so the executable ends before it.
+    let head = head.split('"').next().unwrap_or_default();
+    let candidates: Vec<&str> = head
         .match_indices([' ', '\t'])
         .map(|(index, _)| index)
-        .chain(std::iter::once(head.len()));
-    for end in boundaries {
-        let candidate = &head[..end];
-        if candidate.contains('"') || candidate.matches(':').count() > 1 {
-            return false;
-        }
-        if is_wt_name(candidate) {
-            return true;
-        }
-        let bare = !candidate.contains(['\\', '/', ':']);
-        let lower = candidate.to_ascii_lowercase();
-        if bare || lower.ends_with(".exe") || lower.ends_with(".com") {
-            return false;
-        }
+        .chain(std::iter::once(head.len()))
+        .map(|end| &head[..end])
+        .collect();
+    if !candidates.iter().any(|candidate| is_wt_name(candidate)) {
+        return false;
     }
-    false
+    let bare_first = !candidates[0].contains(['\\', '/', ':']);
+    if candidates.len() == 1 || (bare_first && is_wt_name(candidates[0])) {
+        return true;
+    }
+    candidates
+        .iter()
+        .find(|candidate| exists(candidate))
+        .is_none_or(|candidate| is_wt_name(candidate))
+}
+
+/// Whether `CreateProcessW` would find `candidate` as the executable (`.exe` is added to a name
+/// without an extension).
+fn program_exists(candidate: &str) -> bool {
+    let mut file = candidate.trim_end().to_string();
+    let bare = !file.contains(['\\', '/', ':']);
+    let name = file.rsplit(['\\', '/', ':']).next().unwrap_or_default();
+    if !name.contains('.') {
+        file.push_str(".exe");
+    }
+    if bare {
+        resolve_program(&file).is_some()
+    } else {
+        // Not followed: an app execution alias is a reparse point that does not open as a file.
+        Path::new(&file)
+            .symlink_metadata()
+            .is_ok_and(|metadata| !metadata.is_dir())
+    }
 }
 
 /// Whether the file name of `path` is `wt` or `wt.exe`. Trailing dots and spaces are dropped, as
@@ -821,6 +847,15 @@ mod tests {
     /// a name with a stray `\` (a file that does not exist).
     #[test]
     fn windows_terminal_is_recognized_by_the_executable_name() {
+        let existing = [
+            "notepad.exe",
+            r"C:\app\viewer.exe",
+            r"C:\app\viewer",
+            r"C:\apps\wt tools\viewer.exe",
+            r"C:\app\run.cmd",
+            r"C:\tools\wt",
+            r"C:\tools\wt ..\nvim.exe",
+        ];
         for (head, expected) in [
             ("wt", true),
             ("wt.exe", true),
@@ -831,7 +866,12 @@ mod tests {
             (r#""C:\Program Files\WT\wt.exe" -d"#, true),
             (r"C:\Program Files\WT\wt.exe -d", true),
             (r"C:\Program Files\WT\wt", true),
+            (r"C:\x.exe dir\wt.exe -d", true),
+            (r"My Tools\wt.exe", true),
+            (r#"C:\My Apps\wt.exe -p "a b""#, true),
+            (r"C:\apps\wt.exe C:\app\viewer.exe", true),
             ("C:/apps/wt nvim", true),
+            (r"C:\tools\wt ..\nvim.exe", true),
             ("C:wt.exe", true),
             ("", false),
             ("wtd.exe", false),
@@ -839,16 +879,35 @@ mod tests {
             ("wt.com", false),
             (r"C:\wt.exe\notepad.exe", false),
             (r"C:\wt\notepad.exe", false),
+            (r"C:\apps\wt tools\viewer.exe -r", false),
             ("notepad.exe wt.exe", false),
+            (r"notepad.exe ..\wt", false),
             (r"C:\app\viewer.exe C:\app\wt.exe", false),
-            (r"C:\app\viewer C:\app\wt.exe", false),
+            (r"C:\app\viewer /wt", false),
+            (r"C:\app\run.cmd ..\wt", false),
             (r#"C:\app\viewer "wt.exe""#, false),
             (r#""C:\app\viewer.exe" wt.exe"#, false),
             ("cmd.exe /c wt -d", false),
         ] {
             let wide: Vec<u16> = head.encode_utf16().collect();
-            assert_eq!(launches_windows_terminal(&wide), expected, "{head}");
+            let result = launches_windows_terminal_with(&wide, &|c| existing.contains(&c));
+            assert_eq!(result, expected, "{head}");
         }
+    }
+
+    /// The probe adds `.exe` to a name without an extension, as `CreateProcessW` does, for a bare
+    /// name and for a path alike (#3243). Without it, `C:\app\viewer /wt` would count as `wt`.
+    #[test]
+    fn the_program_probe_adds_the_extension() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        std::fs::write(dir.path().join("viewer.exe"), b"").expect("a file");
+        let path = |name: &str| dir.path().join(name).display().to_string();
+
+        assert!(program_exists(&path("viewer")));
+        assert!(program_exists(&path("viewer.exe")));
+        assert!(!program_exists(&path("viewer.com")));
+        assert!(program_exists("powershell") || program_exists("cmd"));
+        assert!(!program_exists("nextfiler-no-such-program"));
     }
 
     // ===== Opening as administrator (#1360) =====

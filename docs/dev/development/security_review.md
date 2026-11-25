@@ -246,7 +246,7 @@ Accepted:
 - A user command or open rule that the user points at `cmd /c` or a `.bat` with a file-name macro
   lets `&` in a file name reach `cmd`. Neither the defaults nor the documented examples do this.
   The same goes for `;` when `wt` is launched indirectly (`cmd /c wt …`, #3243), and for another
-  executable name of Windows Terminal (`WindowsTerminal.exe`; not measured).
+  executable name of Windows Terminal (`WindowsTerminal.exe`, `wtd.exe`; not measured).
 - Opening a `.lnk` from an archive or a remote folder resolves and runs its target with no
   arguments; a UNC target makes Windows contact that server, as Explorer does.
 - `open_uri` has no scheme allowlist. Its URLs come from fixed builders, from first-party APIs
