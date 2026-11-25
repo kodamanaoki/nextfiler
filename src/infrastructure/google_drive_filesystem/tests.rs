@@ -4617,6 +4617,144 @@ fn quick_wait(deadline_ms: u64) -> super::reader::DownloadWait {
     }
 }
 
+/// A cancellation that follows from something the test observed, so that a test cannot pass
+/// without reaching the step it is about (#3268). Counting the calls of `cancelled` instead lets
+/// the count run out in an earlier step.
+#[derive(Clone, Default)]
+struct CancelOnEvent {
+    due: std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
+    seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CancelOnEvent {
+    /// The awaited step was reached; the first call counts.
+    fn fire(&self) {
+        self.due.get_or_init(std::time::Instant::now);
+    }
+
+    fn is_due(&self) -> bool {
+        let due = self.due.get().is_some();
+        if due {
+            self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        due
+    }
+
+    /// How many times the call was told that it is cancelled. A call that ends at the first time
+    /// asks no more; one that goes on into another wait asks again, even if what it started there
+    /// was dropped before it reached a server.
+    fn times_seen(&self) -> usize {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The time since the cancellation became due; panics if the step was never reached.
+    fn elapsed(&self) -> std::time::Duration {
+        self.due
+            .get()
+            .expect("the step that cancels was never reached")
+            .elapsed()
+    }
+}
+
+/// What [`StallingServer`] answers to one request.
+enum StallingAnswer {
+    /// The whole answer at once.
+    Now(u16, &'static str),
+    /// The headers at once, the body 3 s later.
+    StalledBody(&'static str),
+}
+
+/// A server for a test that abandons a stalled body. Dropping it closes the listener and every
+/// connection.
+///
+/// mockito is not usable here (#3268): it serves each server on one thread and, when a connection
+/// with a chunked body is dropped, joins the thread that writes the body there. The server then
+/// stands still until the body closure returns, and the pool hands it to another test meanwhile.
+struct StallingServer {
+    url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl StallingServer {
+    /// `answer` is given `METHOD target` of a request; `stalled` fires when a stalled body begins.
+    fn start(
+        stalled: CancelOnEvent,
+        answer: impl Fn(&str) -> StallingAnswer + Send + Sync + 'static,
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime for the stalling server");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind a local listener");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let answer = std::sync::Arc::new(answer);
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (seen, answer, stalled) = (seen.clone(), answer.clone(), stalled.clone());
+                tokio::spawn(async move {
+                    let _ = Self::serve(stream, &seen, &*answer, &stalled).await;
+                });
+            }
+        });
+        Self {
+            url,
+            requests,
+            _runtime: runtime,
+        }
+    }
+
+    /// Reads one request without a body, answers it and closes the connection.
+    async fn serve(
+        mut stream: tokio::net::TcpStream,
+        seen: &std::sync::Mutex<Vec<String>>,
+        answer: &(impl Fn(&str) -> StallingAnswer + Send + Sync),
+        stalled: &CancelOnEvent,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut head = Vec::new();
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            if stream.read_buf(&mut head).await? == 0 {
+                return Ok(());
+            }
+        }
+        let head = String::from_utf8_lossy(&head);
+        let request = head
+            .lines()
+            .next()
+            .and_then(|line| line.strip_suffix(" HTTP/1.1"))
+            .unwrap_or_default()
+            .to_string();
+        seen.lock().unwrap().push(request.clone());
+        let (status, body, stalls) = match answer(&request) {
+            StallingAnswer::Now(status, body) => (status, body, false),
+            StallingAnswer::StalledBody(body) => (200, body, true),
+        };
+        let headers = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        if stalls {
+            stalled.fire();
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        stream.write_all(body.as_bytes()).await
+    }
+
+    /// The requests received so far, as `METHOD target`.
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
 /// `POST /files/{id}/download?mimeType=video/mp4` with an explicit `Content-Length: 0` (reqwest
 /// sends none for an empty body, and Google answers 411 without it).
 fn gd_download_start(server: &mut Server, id: &str, body: &str) -> mockito::Mock {
@@ -4780,42 +4918,60 @@ fn vids_download_reports_a_failed_operation() {
     probe.assert();
 }
 
-/// **A cancellation stops the wait, and the content is never fetched** (#3079). The operation
-/// never finishes here; without the check during the pause the call would run to the deadline.
+/// **A cancellation during the pause before a poll stops the wait** (#3079): nothing more is sent.
+///
+/// The tick is longer than the test, so the waits for an answer never ask `cancelled`; the pause
+/// (10 s) is the first to ask it after the start was answered. If the pause did not, the call
+/// would return only after it.
 #[test]
 fn vids_download_stops_when_cancelled() {
+    use std::time::Duration;
+
     let mut server = Server::new();
     let url = server.url();
-    let _start = gd_download_start(
-        &mut server,
-        "VID",
-        r#"{"name":"operations/OP1","done":false}"#,
-    );
-    let _poll = server
-        .mock("GET", "/operations/OP1")
+    let cancel = CancelOnEvent::default();
+    let reached = cancel.clone();
+    let start = server
+        .mock(
+            "POST",
+            Matcher::Regex(r"^/files/VID/download\?mimeType=video%2Fmp4$".to_string()),
+        )
         .with_status(200)
         .with_header("content-type", "application/json")
-        .with_body(r#"{"name":"operations/OP1","done":false}"#)
-        .expect_at_least(0)
+        .with_body_from_request(move |_| {
+            reached.fire();
+            br#"{"name":"operations/OP1","done":false}"#.to_vec()
+        })
+        .expect(1)
+        .create();
+    let poll = server
+        .mock("GET", Matcher::Regex(r"^/operations/".to_string()))
+        .expect(0)
         .create();
     let content = server
         .mock("GET", Matcher::Regex(r"^/dl/".to_string()))
         .expect(0)
         .create();
 
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    // Cancelled after a few checks, i.e. in the middle of the wait.
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let timing = super::reader::DownloadWait {
+        first_interval: Duration::from_secs(10),
+        max_interval: Duration::from_secs(10),
+        deadline: Duration::from_secs(60),
+        tick: Duration::from_secs(60),
+    };
+    let cancelled = || cancel.is_due();
     let client = client();
-    let started = std::time::Instant::now();
-    let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
+    let err = open_vids(&http!(client, url), &cancelled, &timing)
         .err()
         .expect("a cancelled wait should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(30),
-        "the cancellation must cut the wait short, not run to the deadline"
+        cancel.elapsed() < Duration::from_secs(5),
+        "the cancellation must cut the pause short ({:?})",
+        cancel.elapsed()
     );
+    start.assert();
+    poll.assert();
     content.assert();
 }
 
@@ -5084,40 +5240,70 @@ fn vids_download_treats_a_null_done_as_not_done() {
 /// cancellation must end the call long before that.
 #[test]
 fn vids_download_cancels_a_stalled_request() {
-    let mut server = Server::new();
-    let url = server.url();
-    let _start = server
-        .mock(
-            "POST",
-            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
-        )
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_chunked_body(|w| {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            w.write_all(br#"{"name":"operations/OP1","done":false}"#)
-        })
-        .create();
-    let probe = server
-        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
-        .expect(0)
-        .create();
+    let cancel = CancelOnEvent::default();
+    let server = StallingServer::start(cancel.clone(), |request| match request {
+        "POST /files/VID/download?mimeType=video%2Fmp4" => {
+            StallingAnswer::StalledBody(r#"{"name":"operations/OP1","done":false}"#)
+        }
+        _ => StallingAnswer::Now(404, "{}"),
+    });
+    let url = server.url.clone();
 
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5;
+    let cancelled = || cancel.is_due();
     let client = client();
-    let started = std::time::Instant::now();
     let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
         .err()
         .expect("a cancelled request should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        cancel.elapsed() < std::time::Duration::from_secs(2),
         "the cancellation must not wait for the stalled answer ({:?})",
-        started.elapsed()
+        cancel.elapsed()
     );
     // Cancelling the start is the answer for the item, not a reason to look for a shortcut.
-    probe.assert();
+    assert_eq!(cancel.times_seen(), 1, "the call went on after the stop");
+    assert_eq!(
+        server.requests(),
+        ["POST /files/VID/download?mimeType=video%2Fmp4"]
+    );
+}
+
+/// **A start whose answer fails once a cancellation is due is stopped, not refused** (#3268): the
+/// same boundary as the timeout test below, reached by an event instead of a time. The tick is
+/// longer than the test, so only the failed answer can find the cancellation.
+#[test]
+fn vids_download_start_failing_after_a_cancellation_is_not_a_refusal() {
+    use std::time::Duration;
+
+    let cancel = CancelOnEvent::default();
+    let reached = cancel.clone();
+    let server = StallingServer::start(CancelOnEvent::default(), move |request| {
+        if request.starts_with("POST ") {
+            reached.fire();
+        }
+        StallingAnswer::Now(
+            403,
+            r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#,
+        )
+    });
+    let url = server.url.clone();
+
+    let timing = super::reader::DownloadWait {
+        first_interval: Duration::from_millis(5),
+        max_interval: Duration::from_millis(10),
+        deadline: Duration::from_secs(60),
+        tick: Duration::from_secs(60),
+    };
+    let cancelled = || cancel.is_due();
+    let client = client();
+    let err = open_vids(&http!(client, url), &cancelled, &timing)
+        .err()
+        .expect("a start that failed after the cancellation should be Err");
+    assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
+    assert_eq!(
+        server.requests(),
+        ["POST /files/VID/download?mimeType=video%2Fmp4"]
+    );
 }
 
 /// **A start that ends by its own request timeout is the deadline, not a refused start**
@@ -5128,24 +5314,13 @@ fn vids_download_cancels_a_stalled_request() {
 fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
     use std::time::Duration;
 
-    let mut server = Server::new();
-    let url = server.url();
-    let _start = server
-        .mock(
-            "POST",
-            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
-        )
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_chunked_body(|w| {
-            std::thread::sleep(Duration::from_secs(3));
-            w.write_all(br#"{"name":"operations/OP1","done":false}"#)
-        })
-        .create();
-    let probe = server
-        .mock("GET", Matcher::Regex(r"^/files/VID\?fields=".to_string()))
-        .expect(0)
-        .create();
+    let server = StallingServer::start(CancelOnEvent::default(), |request| match request {
+        "POST /files/VID/download?mimeType=video%2Fmp4" => {
+            StallingAnswer::StalledBody(r#"{"name":"operations/OP1","done":false}"#)
+        }
+        _ => StallingAnswer::Now(404, "{}"),
+    });
+    let url = server.url.clone();
 
     let timing = super::reader::DownloadWait {
         first_interval: Duration::from_millis(5),
@@ -5170,7 +5345,11 @@ fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
         "the call must end at the deadline ({:?})",
         started.elapsed()
     );
-    probe.assert();
+    let requests = server.requests();
+    assert!(
+        !requests.iter().any(|r| r.starts_with("GET ")),
+        "the deadline must not lead to the shortcut lookup: {requests:?}"
+    );
 }
 
 /// **The shortcut lookup after a refused start is bounded too** (PR#3189 review P2): the first
@@ -5180,47 +5359,40 @@ fn vids_download_start_timing_out_is_the_deadline_not_a_refusal() {
 fn vids_download_cancels_a_stalled_shortcut_lookup() {
     use std::time::Duration;
 
-    let mut server = Server::new();
-    let url = server.url();
-    let _start = server
-        .mock(
-            "POST",
-            Matcher::Regex(r"^/files/VID/download\?mimeType=".to_string()),
-        )
-        .with_status(403)
-        .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
-        .create();
-    let _probe = server
-        .mock(
-            "GET",
-            Matcher::Regex(r"^/files/VID\?fields=.*shortcutDetails".to_string()),
-        )
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_chunked_body(|w| {
-            std::thread::sleep(Duration::from_secs(3));
-            w.write_all(br#"{"id":"VID","name":"video"}"#)
-        })
-        .create();
+    let cancel = CancelOnEvent::default();
+    let server = StallingServer::start(cancel.clone(), |request| {
+        if request.starts_with("POST /files/VID/download?mimeType=") {
+            StallingAnswer::Now(
+                403,
+                r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#,
+            )
+        } else if request.starts_with("GET /files/VID?fields=")
+            && request.contains("shortcutDetails")
+        {
+            StallingAnswer::StalledBody(r#"{"id":"VID","name":"video"}"#)
+        } else {
+            StallingAnswer::Now(404, "{}")
+        }
+    });
+    let url = server.url.clone();
 
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5;
+    let cancelled = || cancel.is_due();
     let client = client();
-    let started = std::time::Instant::now();
     let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
         .err()
         .expect("a cancelled lookup should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        cancel.elapsed() < Duration::from_secs(2),
         "the cancellation must not wait for the stalled lookup ({:?})",
-        started.elapsed()
+        cancel.elapsed()
     );
 }
 
-/// A server that accepts one connection and never answers. The receiver gets `true` once the
-/// client closes that connection, `false` if it is still open after 5 s.
-fn silent_server() -> (String, std::sync::mpsc::Receiver<bool>) {
+/// A server that accepts one connection and never answers; `received` fires when a request arrives.
+/// The receiver gets `true` once the client closes that connection, `false` if it is still open
+/// after 5 s.
+fn silent_server(received: CancelOnEvent) -> (String, std::sync::mpsc::Receiver<bool>) {
     use std::io::Read;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
@@ -5235,7 +5407,7 @@ fn silent_server() -> (String, std::sync::mpsc::Receiver<bool>) {
         let closed = loop {
             match stream.read(&mut buf) {
                 Ok(0) => break true,
-                Ok(_) => continue,
+                Ok(_) => received.fire(),
                 Err(e) => {
                     break !matches!(
                         e.kind(),
@@ -5256,7 +5428,8 @@ fn silent_server() -> (String, std::sync::mpsc::Receiver<bool>) {
 fn vids_download_cancels_a_download_uri_that_never_answers() {
     use std::time::Duration;
 
-    let (silent_base, closed) = silent_server();
+    let cancel = CancelOnEvent::default();
+    let (silent_base, closed) = silent_server(cancel.clone());
     let silent = format!("{silent_base}/dl/VID");
 
     let mut server = Server::new();
@@ -5269,18 +5442,16 @@ fn vids_download_cancels_a_download_uri_that_never_answers() {
         ),
     );
 
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let cancelled = || cancel.is_due();
     let client = client();
-    let started = std::time::Instant::now();
     let err = open_vids(&http!(client, url), &cancelled, &quick_wait(60_000))
         .err()
         .expect("a cancelled wait for the headers should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        cancel.elapsed() < Duration::from_secs(2),
         "the cancellation must not wait for the silent downloadUri ({:?})",
-        started.elapsed()
+        cancel.elapsed()
     );
     assert_eq!(
         closed.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
@@ -5294,9 +5465,9 @@ fn vids_download_cancels_a_download_uri_that_never_answers() {
 /// not left on its thread.
 #[test]
 fn vids_download_drops_an_abandoned_operation_request() {
-    let (silent_base, closed) = silent_server();
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let cancel = CancelOnEvent::default();
+    let (silent_base, closed) = silent_server(cancel.clone());
+    let cancelled = || cancel.is_due();
     let client = client();
     let err = open_vids(&http!(client, silent_base), &cancelled, &quick_wait(60_000))
         .err()
@@ -5323,15 +5494,16 @@ fn vids_download_bounds_the_first_token_too() {
         .expect(0)
         .create();
 
+    let cancel = CancelOnEvent::default();
+    let reached = cancel.clone();
     let slow_token: crate::infrastructure::rest_cloud_filesystem::FreshToken =
-        std::sync::Arc::new(|| {
+        std::sync::Arc::new(move || {
+            reached.fire();
             std::thread::sleep(Duration::from_secs(3));
             Ok("late".to_string())
         });
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 20;
+    let cancelled = || cancel.is_due();
     let client = client();
-    let started = std::time::Instant::now();
     let err = super::reader::open_export_with(
         &http!(client, url),
         Path::new("gdrive://VID"),
@@ -5347,9 +5519,9 @@ fn vids_download_bounds_the_first_token_too() {
     .expect("a cancelled wait for the first token should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        cancel.elapsed() < Duration::from_secs(2),
         "the cancellation must not wait out the first token ({:?})",
-        started.elapsed()
+        cancel.elapsed()
     );
     start.assert();
 }
@@ -5357,9 +5529,9 @@ fn vids_download_bounds_the_first_token_too() {
 /// **A token refresh during the wait is bounded too, and no Drive request follows a stop**
 /// (PR#3189 review P2). The first token is handed out at once, so the start is sent; the token
 /// for the first poll then blocks for 3 s (a refresh waiting for the shared lock and the token
-/// endpoint). The cancellation must end the call long before that, and the poll it was fetched
-/// for must not be sent. (The first token alone is covered by
-/// `vids_download_bounds_the_first_token_too`.)
+/// endpoint). The cancellation, due once that second token is requested, must end the call long
+/// before that, and the poll it was fetched for must not be sent. (The first token alone is covered
+/// by `vids_download_bounds_the_first_token_too`.)
 #[test]
 fn vids_download_does_not_wait_out_a_token_refresh_after_a_cancellation() {
     use std::time::Duration;
@@ -5376,18 +5548,19 @@ fn vids_download_does_not_wait_out_a_token_refresh_after_a_cancellation() {
         .expect(0)
         .create();
 
+    let cancel = CancelOnEvent::default();
+    let reached = cancel.clone();
     let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let slow_token: crate::infrastructure::rest_cloud_filesystem::FreshToken =
         std::sync::Arc::new(move || {
             if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                reached.fire();
                 std::thread::sleep(Duration::from_secs(3));
             }
             Ok("dummy_token".to_string())
         });
-    let checks = std::sync::atomic::AtomicUsize::new(0);
-    let cancelled = || checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 40;
+    let cancelled = || cancel.is_due();
     let client = client();
-    let started = std::time::Instant::now();
     let err = super::reader::open_export_with(
         &http!(client, url),
         Path::new("gdrive://VID"),
@@ -5403,9 +5576,9 @@ fn vids_download_does_not_wait_out_a_token_refresh_after_a_cancellation() {
     .expect("a cancelled wait for the token should be Err");
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        cancel.elapsed() < Duration::from_secs(2),
         "the cancellation must not wait out the token refresh ({:?})",
-        started.elapsed()
+        cancel.elapsed()
     );
     start.assert();
     poll.assert();
