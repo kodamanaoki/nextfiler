@@ -559,10 +559,11 @@ impl DialogHelper {
 
     /// Shows a Yes/No confirmation message box. Returns true if "Yes" is pressed.
     ///
-    /// Use it right before an **operation that cannot be undone**, such as accepting a TOFU (an
-    /// unknown host key or certificate) or deleting a saved connection. The default is not on the
-    /// "No" side (`MB_DEFBUTTON2` is not specified) — to match the behavior of the existing TOFU
-    /// confirmation.
+    /// Use it right before an **operation that cannot be undone**, such as accepting an unknown
+    /// host key or certificate (TOFU, first use) or deleting a saved connection. The default is
+    /// "Yes" (`MB_DEFBUTTON2` is not specified). When what is asked contradicts what was recorded
+    /// or hints at an attack, use
+    /// [`confirm_yes_no_default_no`](Self::confirm_yes_no_default_no) instead.
     pub fn confirm_yes_no(parent: HWND, title: &str, message: &str) -> bool {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -586,7 +587,7 @@ impl DialogHelper {
     /// Same as [`confirm_yes_no`](Self::confirm_yes_no), but the default button is "No"
     /// (`MB_DEFBUTTON2`), so that a stray Enter does not approve. For confirmations that put
     /// something the user may not have intended at stake (e.g. importing settings that run
-    /// programs, #3217).
+    /// programs, #3217, or a host key or certificate that differs from the recorded one, #3222).
     ///
     /// `MessageBoxW` is written in this body rather than shared through a helper: the modal-borrow
     /// scanner (`tests/modal_dialog_borrow_test.rs`) takes a function as an OS-modal origin only

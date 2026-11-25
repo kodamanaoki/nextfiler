@@ -209,7 +209,7 @@ is why the agent round trips have a limit at all.
 | --- | --- | --- | --- |
 | `New` | no record for `host:port` | rejected: `error-detail-host-key-unknown` | *Verify SFTP Host Key*: the fingerprint and *Are you sure you want to continue connecting?* |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected: `error-detail-host-key-mismatch` | the warning with both fingerprints |
+| `Mismatch { stored }` | differs from the record | rejected: `error-detail-host-key-mismatch` | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes) |
 
 The probe (`probe_host_key`, mode `CaptureOnly`) accepts any key so that the handshake completes
 without a credential, records what it saw, and disconnects. On *Yes* to a `New` or `Mismatch` key,

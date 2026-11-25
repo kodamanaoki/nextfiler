@@ -194,7 +194,7 @@ its safe default protocol versions, and a custom `ServerCertVerifier` (`TofuCert
 | --- | --- | --- | --- |
 | `New` | no record for `host:port` | rejected: `unknown server certificate (not yet trusted)` | *Verify FTPS Server Certificate*: the host and the fingerprint |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected: `server certificate mismatch (possible man-in-the-middle)` | the warning with both fingerprints |
+| `Mismatch { stored }` | differs from the record | rejected: `server certificate mismatch (possible man-in-the-middle)` | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes) |
 
 The verifier's rejection travels through the socket, so it reaches the caller as
 `AppError::Io` of kind `InvalidData` carrying the message above (measured against pyftpdlib), not
