@@ -17,7 +17,7 @@
 //!   only the user, and remote clients are rejected.
 //! - The client reads the **owner of the pipe it opened** before writing anything. Another ordinary
 //!   account cannot make the user the owner of its pipe. When the owner cannot be confirmed
-//!   ([`SendError::Unverified`]) nothing is sent and the caller starts standalone.
+//!   ([`SendError::Unverified`]) nothing is sent and the launch starts standalone.
 //! - The server reads at most [`MAX_MESSAGE`] bytes within [`READ_TIMEOUT`] per connection.
 //!
 //! # Transport
@@ -61,8 +61,9 @@ use windows::core::{Owned, PCWSTR};
 /// Chunk size of the pipe receive buffer (a command is about a dozen to a few hundred bytes).
 const READ_CHUNK: usize = 4096;
 
-/// Largest message accepted from one connection. A command line holds at most 32767 characters, so
-/// no real command comes near it.
+/// Largest message accepted from one connection. An ordinary command is far smaller: a command line
+/// holds at most 32767 characters, and only thousands of relative arguments, each made absolute,
+/// could come near this.
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// How long one connection may take in total, from being accepted to EOF. A client writes its
@@ -79,8 +80,8 @@ const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// The server has a single pipe instance, and before its receive loop starts (the whole startup of
 /// the first instance) one connection can be buffered, but the next one gets `ERROR_PIPE_BUSY`
 /// until the first is read and disconnected. Once the loop runs, [`READ_TIMEOUT`] bounds each
-/// connection. A squatter can keep its own pipe busy forever, so the wait ends in
-/// [`SendError::Unverified`].
+/// connection. A squatter can keep its own pipe busy forever, so the launch does not wait on it for
+/// good; a first instance that takes longer to start costs a second process.
 const BUSY_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the command that follows a hint keeps waiting while the pipe is busy (#3055). The hint
@@ -110,7 +111,7 @@ fn format_pipe_name(sid: &str, session: u32) -> String {
 }
 
 /// Which side of the single-instance arrangement this process is on.
-pub enum InstanceRole {
+enum InstanceRole {
     /// The first instance. It runs the receive loop on the server it holds.
     Primary(PipeServer),
     /// A pipe of that name already exists (`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`). Whether it
@@ -173,7 +174,7 @@ impl Drop for SecurityDescriptor {
 
 /// Decides the single-instance role. If this is the first instance, it creates and returns the pipe
 /// server.
-pub fn acquire(pipe_name: &str) -> InstanceRole {
+fn acquire(pipe_name: &str) -> InstanceRole {
     let Some(sid) = current_user_sid() else {
         log::warn!("The user SID is unavailable; cannot determine instance");
         return InstanceRole::Undetermined;
@@ -406,55 +407,75 @@ fn parse_message(buf: &[u8]) -> Option<Incoming> {
 
 /// Why a message did not reach the first instance.
 #[derive(Debug)]
-pub enum SendError {
-    /// The pipe could not be confirmed as this user's own (owned by another account, refused,
-    /// busy for too long, or gone). Nothing was sent (#3221).
+enum SendError {
+    /// The pipe is not confirmed as this user's own (owned by another account, refused, or gone).
+    /// Nothing was sent to it (#3221).
     Unverified(String),
+    /// The pipe stayed busy, so its owner could not be read. Treated as `Unverified` unless the
+    /// instance was confirmed just before.
+    Busy(std::io::Error),
     /// The first instance is confirmed, but the message could not be handed over.
     Failed(AppError),
 }
 
-impl std::fmt::Display for SendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unverified(reason) => f.write_str(reason),
-            Self::Failed(e) => e.fmt(f),
-        }
-    }
+/// What this launch does after the single-instance decision.
+pub enum Launch {
+    /// Start. With a server this is the first instance; without one it is standalone, because no
+    /// instance of this user is confirmed (undetermined, or the pipe is not confirmed as ours).
+    Start(Option<PipeServer>),
+    /// The running instance took over (or, with nothing to hand over, is confirmed). Exit.
+    Exit,
+    /// The running instance is confirmed but could not be reached. A second one is not started
+    /// (the single-instance guarantee, #487); report the failure and exit.
+    ExitWithError(AppError),
 }
 
-/// Hands a launch over to the instance that holds the pipe.
-///
-/// - `None`: there is nothing to hand over (a launch with only `--tray`), so it only confirms that
-///   the pipe is this user's instance.
-/// - `Some`: sends the command. The hosts this process already found unreachable go first, so the
-///   first instance does not spend the probe budget again (#3055); a failure of that hint only
-///   costs the duplicate probe, unless the pipe turned out not to be ours.
-pub fn forward(
-    pipe_name: &str,
+/// Decides what this launch does. `pipe_name` is [`pipe_name`]; for `command` and
+/// `unreachable_hosts`, see [`PipeClient::forward`].
+pub fn settle(
+    pipe_name: Option<&str>,
     command: Option<&IpcCommand>,
     unreachable_hosts: &[String],
-) -> Result<(), SendError> {
-    let client = PipeClient::new(pipe_name)?;
-    let Some(command) = command else {
-        return client.connect(BUSY_WAIT).map(drop);
+) -> Launch {
+    let Some(pipe_name) = pipe_name else {
+        log::warn!("The pipe name is unavailable; starting standalone");
+        return Launch::Start(None);
     };
-    let mut busy_wait = BUSY_WAIT;
-    if !unreachable_hosts.is_empty() {
-        let hint = IpcHint::UnreachableHosts(unreachable_hosts.to_vec());
-        match client.send_hint(&hint) {
-            Ok(()) => busy_wait = HINTED_COMMAND_BUSY_WAIT,
-            Err(e @ SendError::Unverified(_)) => return Err(e),
-            Err(e) => log::warn!("Failed to send the unreachable-host hint: {e}"),
+    match acquire(pipe_name) {
+        InstanceRole::Primary(server) => Launch::Start(Some(server)),
+        // So that the request is not silently lost (#487 P2).
+        InstanceRole::Undetermined => Launch::Start(None),
+        InstanceRole::Secondary => {
+            let sent = PipeClient::new(pipe_name)
+                .and_then(|client| client.forward(command, unreachable_hosts));
+            match sent {
+                Ok(()) => Launch::Exit,
+                Err(e) => {
+                    let reason = match e {
+                        SendError::Failed(e) => return Launch::ExitWithError(e),
+                        SendError::Unverified(reason) => reason,
+                        SendError::Busy(e) => e.to_string(),
+                    };
+                    log::warn!("Pipe not confirmed as ours ({reason}); starting here");
+                    // The pipe may be gone by now (the first instance was exiting), so take the
+                    // name if it is free; a standalone process would leave it to a later launch.
+                    match acquire(pipe_name) {
+                        InstanceRole::Primary(server) => Launch::Start(Some(server)),
+                        _ => Launch::Start(None),
+                    }
+                }
+            }
         }
     }
-    client.send_command(command, busy_wait)
 }
 
 /// The client side: one pipe name and the SID that has to own it.
 struct PipeClient<'a> {
     pipe_name: &'a str,
     owner_sid: &'a str,
+    /// [`BUSY_WAIT`] and [`HINTED_COMMAND_BUSY_WAIT`], shortened by tests.
+    busy_wait: Duration,
+    hinted_busy_wait: Duration,
 }
 
 impl<'a> PipeClient<'a> {
@@ -464,7 +485,44 @@ impl<'a> PipeClient<'a> {
         Ok(Self {
             pipe_name,
             owner_sid,
+            busy_wait: BUSY_WAIT,
+            hinted_busy_wait: HINTED_COMMAND_BUSY_WAIT,
         })
+    }
+
+    /// Hands a launch over to the instance that holds the pipe.
+    ///
+    /// - `None`: there is nothing to hand over (a launch with only `--tray`), so it only confirms
+    ///   that the pipe is this user's instance.
+    /// - `Some`: sends the command. The hosts this process already found unreachable go first, so
+    ///   the first instance does not spend the probe budget again (#3055); a failure of that hint
+    ///   only costs the duplicate probe, unless the pipe turned out not to be ours.
+    fn forward(
+        &self,
+        command: Option<&IpcCommand>,
+        unreachable_hosts: &[String],
+    ) -> Result<(), SendError> {
+        let Some(command) = command else {
+            return self.connect(self.busy_wait).map(drop);
+        };
+        let mut hinted = false;
+        if !unreachable_hosts.is_empty() {
+            match self.send_hint(&IpcHint::UnreachableHosts(unreachable_hosts.to_vec())) {
+                Ok(()) => hinted = true,
+                Err(SendError::Failed(e)) => {
+                    log::warn!("Failed to send the unreachable-host hint: {e}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !hinted {
+            return self.send_command(command, self.busy_wait);
+        }
+        match self.send_command(command, self.hinted_busy_wait) {
+            // The hint confirmed the instance just now, and the hint itself is what keeps it busy.
+            Err(SendError::Busy(e)) => Err(SendError::Failed(AppError::Io(e))),
+            sent => sent,
+        }
     }
 
     /// Sends a command. `busy_wait` bounds the wait for a busy pipe.
@@ -475,7 +533,7 @@ impl<'a> PipeClient<'a> {
     /// Sends a hint ahead of the command (#3055). It is a separate pipe connection, so
     /// [`IpcCommand`]'s wire shape stays unchanged.
     fn send_hint(&self, hint: &IpcHint) -> Result<(), SendError> {
-        self.send_json(hint.serialize(), BUSY_WAIT)
+        self.send_json(hint.serialize(), self.busy_wait)
     }
 
     /// Writes one JSON message over one pipe connection.
@@ -525,10 +583,14 @@ impl<'a> PipeClient<'a> {
                 }
                 Err(e) => e,
             };
-            let code = error.raw_os_error().map(|c| WIN32_ERROR(c as u32));
-            let give_up = match code {
+            let give_up = match error.raw_os_error().map(|c| WIN32_ERROR(c as u32)) {
+                Some(ERROR_PIPE_BUSY) => {
+                    if start.elapsed() >= busy_wait {
+                        return Err(SendError::Busy(error));
+                    }
+                    false
+                }
                 Some(ERROR_ACCESS_DENIED) => true,
-                Some(ERROR_PIPE_BUSY) => start.elapsed() >= busy_wait,
                 _ => {
                     failures += 1;
                     failures >= CLIENT_RETRIES
@@ -656,7 +718,7 @@ mod tests {
         let cmd = IpcCommand::ShowFolders(vec![PathBuf::from(r"\\srv\share")]);
         let sender = {
             let (name, cmd) = (name.clone(), cmd.clone());
-            std::thread::spawn(move || forward(&name, Some(&cmd), &["srv".to_string()]))
+            std::thread::spawn(move || own(&name).forward(Some(&cmd), &["srv".to_string()]))
         };
         // Longer than CLIENT_RETRIES * CLIENT_RETRY_INTERVAL: the retries alone would give up.
         std::thread::sleep(CLIENT_RETRY_INTERVAL * (CLIENT_RETRIES + 10));
@@ -746,11 +808,27 @@ mod tests {
         let name = test_pipe_name("sd");
         let server = primary(&name);
         let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let to_sddl = |psd: &SecurityDescriptor| {
+            let mut raw = PWSTR::null();
+            // SAFETY: the descriptor is valid, and the string is freed after it is copied.
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    psd.0,
+                    SDDL_REVISION_1,
+                    info,
+                    &mut raw,
+                    None,
+                )
+                .expect("to string");
+                let text = raw.to_string().expect("UTF-16");
+                let _ = LocalFree(Some(HLOCAL(raw.0.cast())));
+                text
+            }
+        };
         let mut psd = PSECURITY_DESCRIPTOR::default();
-        let mut raw = PWSTR::null();
-        // SAFETY: the pipe handle is valid, and both allocations are freed in this block.
-        let sddl = unsafe {
-            let status = GetSecurityInfo(
+        // SAFETY: the pipe handle is valid, and the descriptor is freed by `SecurityDescriptor`.
+        let status = unsafe {
+            GetSecurityInfo(
                 *server.handle,
                 SE_KERNEL_OBJECT,
                 info,
@@ -759,23 +837,14 @@ mod tests {
                 None,
                 None,
                 Some(&mut psd),
-            );
-            assert_eq!(status, ERROR_SUCCESS);
-            let psd = SecurityDescriptor(psd);
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                psd.0,
-                SDDL_REVISION_1,
-                info,
-                &mut raw,
-                None,
             )
-            .expect("to string");
-            let text = raw.to_string().expect("UTF-16");
-            let _ = LocalFree(Some(HLOCAL(raw.0.cast())));
-            text
         };
+        assert_eq!(status, ERROR_SUCCESS);
         let sid = current_user_sid().expect("SID");
-        assert_eq!(sddl, format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        // The expectation goes through the same API, since it abbreviates well-known accounts.
+        let expected = SecurityDescriptor::parse(&format!("O:{sid}D:P(A;;FA;;;{sid})"))
+            .expect("expected descriptor");
+        assert_eq!(to_sddl(&SecurityDescriptor(psd)), to_sddl(&expected));
     }
 
     /// Nothing is written to a pipe whose owner is not the expected account (#3221). The pipe is
@@ -787,6 +856,7 @@ mod tests {
         let client = PipeClient {
             pipe_name: &name,
             owner_sid: "S-1-5-18",
+            ..own(&name)
         };
         assert_unverified(client.send_command(&IpcCommand::Activate, BUSY_WAIT));
         assert_eq!(server.accept_one(), None, "the squatter received a message");
@@ -814,19 +884,28 @@ mod tests {
         };
         assert!(!squatter.is_invalid(), "squatting pipe");
         assert!(matches!(acquire(&name), InstanceRole::Secondary));
-        assert_unverified(forward(&name, Some(&IpcCommand::Activate), &[]));
-        assert_unverified(forward(&name, None, &[]));
+        assert_unverified(own(&name).forward(Some(&IpcCommand::Activate), &[]));
+        assert_unverified(own(&name).forward(None, &[]));
+        // A refused hint ends there too.
+        assert_unverified(own(&name).forward(Some(&IpcCommand::Activate), &["srv".to_string()]));
+        for command in [Some(&IpcCommand::Activate), None] {
+            assert!(matches!(
+                settle(Some(&name), command, &[]),
+                Launch::Start(None)
+            ));
+        }
     }
 
-    /// A pipe kept busy is waited for, and then not taken for our instance (#3221).
+    /// A pipe kept busy is waited for, and then given up as busy (#3221).
     #[test]
-    fn busy_pipe_is_unverified_after_the_wait() {
+    fn busy_pipe_is_given_up_after_the_wait() {
         let name = test_pipe_name("busy");
         let _server = primary(&name);
         let _holder = raw_client(&name);
         let wait = CLIENT_RETRY_INTERVAL * 4;
         let start = Instant::now();
-        assert_unverified(own(&name).send_command(&IpcCommand::Activate, wait));
+        let sent = own(&name).send_command(&IpcCommand::Activate, wait);
+        assert!(matches!(sent, Err(SendError::Busy(_))), "{sent:?}");
         assert!(start.elapsed() >= wait, "gave up before the wait was over");
     }
 
@@ -835,14 +914,89 @@ mod tests {
     fn probe_confirms_our_instance_without_a_message() {
         let name = test_pipe_name("probe");
         let server = primary(&name);
-        forward(&name, None, &["srv".to_string()]).expect("our own pipe");
+        own(&name)
+            .forward(None, &["srv".to_string()])
+            .expect("our own pipe");
         assert_eq!(server.accept_one(), None);
     }
 
     /// A pipe that is gone is not taken for our instance (#3221).
     #[test]
     fn missing_pipe_is_unverified() {
-        assert_unverified(forward(&test_pipe_name("missing"), None, &[]));
+        assert_unverified(own(&test_pipe_name("missing")).forward(None, &[]));
+    }
+
+    /// Once the hint was delivered the instance is confirmed, so a pipe that stays busy is a
+    /// failure to report and not a reason to start a second instance.
+    #[test]
+    fn busy_after_a_delivered_hint_is_a_failure() {
+        let name = test_pipe_name("hint-busy");
+        let _server = primary(&name);
+        let client = PipeClient {
+            hinted_busy_wait: CLIENT_RETRY_INTERVAL,
+            ..own(&name)
+        };
+        let sent = client.forward(Some(&IpcCommand::Activate), &["srv".to_string()]);
+        assert!(matches!(sent, Err(SendError::Failed(_))), "{sent:?}");
+    }
+
+    /// The whole decision with an instance of our own: start with the server, then hand over, and
+    /// with nothing to hand over just exit.
+    #[test]
+    fn settle_starts_first_and_hands_over_later() {
+        let name = test_pipe_name("settle");
+        let Launch::Start(Some(server)) = settle(Some(&name), None, &[]) else {
+            panic!("the first launch starts with the server");
+        };
+        assert!(matches!(
+            settle(Some(&name), Some(&IpcCommand::Activate), &[]),
+            Launch::Exit
+        ));
+        assert_eq!(
+            server.accept_one(),
+            Some(Incoming::Command(IpcCommand::Activate))
+        );
+        std::thread::scope(|scope| {
+            let tray = scope.spawn(|| settle(Some(&name), None, &[]));
+            assert_eq!(server.accept_one(), None);
+            assert!(matches!(tray.join().expect("tray"), Launch::Exit));
+        });
+        assert!(matches!(settle(None, None, &[]), Launch::Start(None)));
+    }
+
+    /// When the first instance disappears while a launch is trying to reach it, that launch takes
+    /// the name instead of starting without a server.
+    #[test]
+    fn settle_takes_the_name_of_an_instance_that_exits() {
+        let name = test_pipe_name("exits");
+        let server = primary(&name);
+        let holder = raw_client(&name);
+        std::thread::scope(|scope| {
+            let launch = scope.spawn(|| settle(Some(&name), Some(&IpcCommand::Activate), &[]));
+            // Busy until here, so the launch has seen the pipe.
+            std::thread::sleep(CLIENT_RETRY_INTERVAL * 6);
+            drop(holder);
+            drop(server);
+            assert!(matches!(
+                launch.join().expect("launch"),
+                Launch::Start(Some(_))
+            ));
+        });
+    }
+
+    /// A confirmed instance that drops the connection in the middle of the message is reported.
+    #[test]
+    fn write_failure_to_our_instance_is_a_failure() {
+        let name = test_pipe_name("write");
+        let server = primary(&name);
+        let big = IpcCommand::ShowFolders(vec![PathBuf::from("x".repeat(MAX_MESSAGE * 2))]);
+        let sender = {
+            let name = name.clone();
+            std::thread::spawn(move || own(&name).send_command(&big, BUSY_WAIT))
+        };
+        assert_eq!(server.accept_one(), None);
+        let sent = sender.join().expect("sender");
+        assert!(matches!(sent, Err(SendError::Failed(_))), "{sent:?}");
     }
 
     /// Sends `body` from a thread and returns what the server received.

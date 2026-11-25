@@ -3059,7 +3059,8 @@ hotkey = "Ctrl+Shift+F9"
   the position the OS moved it to is used as it is. A launch with only `--tray` (no path) while an
   instance is already running returns `None` from `single_instance::command_to_forward`, sends
   nothing to the existing instance and exits once the pipe is confirmed as the user's own (#3221);
-  the existing window is not pulled to the front. If it is not confirmed, NextFiler starts normally.
+  the existing window is not pulled to the front. If it is not confirmed, this launch goes
+  on as the first one would (hidden in the tray).
   `--tray <path…>` with paths is forwarded as usual. An old `Run` value without the switch is
   rewritten with the current executable at every OK in the settings dialog (above), so it is
   brought into line with `--tray` there.

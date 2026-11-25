@@ -265,7 +265,7 @@ changes its own current directory.
 ## 7. IPC and argv
 
 Entry points read: `src/infrastructure/single_instance/pipe.rs` (`pipe_name`, `acquire`,
-`accept_one`, `serve`, `read_message`, `forward`, `PipeClient::connect`), `single_instance/protocol.rs`,
+`settle`, `accept_one`, `serve`, `read_message`, `PipeClient::connect`), `single_instance/protocol.rs`,
 `single_instance.rs` (`split_switches`, `command_from_args`), `src/main.rs` (forwarding),
 `explorer_verb.rs` (registered verbs). The receiving instance can only show folders or items,
 open properties, open a new window, activate, and record unreachable hosts — no command and no
@@ -278,10 +278,13 @@ squat the name (the victim's launches sent their paths there and exited) or hold
 
 Accepted: the name is still predictable, so another account can still take it. It receives nothing;
 the cost is that the victim's launches start standalone (after 10 s when the squatter keeps its pipe
-busy) and no longer share one process.
+busy) and no longer share one process. A busy pipe looks the same when the user's own first instance
+is still starting and one launch (or the confirmation of a `--tray` launch) is already waiting in it,
+so a start-up longer than 10 s can also end in a second process.
 
 Accepted: a process of the same user that is not elevated can reach the pipe of an elevated
-NextFiler, since both have the same SID. The messages can only do what is listed above.
+NextFiler, since both have the same SID. The messages can only do what is listed above. Likewise a
+process of the same user, at any integrity level, can take the name and receive the paths.
 
 Hardening in place: `FILE_FLAG_FIRST_PIPE_INSTANCE`; typed JSON messages, unknown ones dropped; an
 undecided state starts standalone. Since #3221: the name carries the user SID and the session id;

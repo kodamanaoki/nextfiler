@@ -314,7 +314,7 @@ src/
 │   ├── device_eject.rs            # Request to safely remove a drive (#1495)
 │   ├── path_identity.rs           # Identity check of paths that does not touch the file system
 │   ├── win32_path.rs              # UTF-16 conversion when handing a path to Win32
-│   ├── user_sid.rs                # Getting the user SID of the current process
+│   ├── user_sid.rs                # User SID and session of the current process
 │   ├── filetime_utils.rs          # File time utilities
 │   └── i18n.rs                    # Internationalization (multi-language support)
 ├── presentation/                   # Presentation layer
@@ -765,7 +765,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `overlay.rs` (`overlay/`)                   | Concrete implementations of the providers of item state overlays (#479) (`overlay/git_status.rs` and others) |
 | `app_paths.rs` / `tag_repository.rs`        | Where the app's data files (`config.toml` / `tags.toml` / `tab_sets.toml` / `folder_sizes.toml`) live (#1317), and the persistence of tags (`tags.toml`) |
 | `archive_wiring.rs` / `code_page.rs` / `dos_time.rs` | Wiring around archives—the wiring that hands per-archive values (encoding #1502, key #1397) to the provider (#1972), decoding names by Windows code page (#1502 / #1633), and converting MS-DOS date and time |
-| `path_identity.rs` / `win32_path.rs` / `user_sid.rs` | Identity check of paths that does not touch the file system, how to build UTF-16 paths to hand to Win32 (#1198 / #1327), and getting the user SID of the current process |
+| `path_identity.rs` / `win32_path.rs` / `user_sid.rs` | Identity check of paths that does not touch the file system, how to build UTF-16 paths to hand to Win32 (#1198 / #1327), and getting the user SID and the session of the current process |
 | `network_path.rs` / `network_reachability.rs` / `known_network_hosts.rs` | I/O-free check of whether a path goes over the network (#1374), the reachability probe of network shares (#1376), and the known SMB servers added to the "Network" folder (#2561) |
 | `known_folder_names.rs`                     | The table from the real path of a known folder (Downloads, Documents, etc.) to its localized display name (#2320) |
 | `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | The common part of launching external processes (a direct `CreateProcessW` call), and the launches that ride on it—registered external apps (viewer #855, editor #1490), Explorer (#1360), and user-defined external commands (#867) |

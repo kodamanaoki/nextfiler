@@ -1,7 +1,8 @@
 //! Getting the user SID and the session of the current process.
 //!
-//! A neutral home shared by the Recycle Bin, synced-folder detection and tests (putting it in a
-//! specific feature module would make unrelated users depend on that feature).
+//! A neutral home shared by the Recycle Bin, synced-folder detection, the single-instance pipe and
+//! tests (putting it in a specific feature module would make unrelated users depend on that
+//! feature).
 
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -16,7 +17,8 @@ use windows::core::{Owned, PWSTR};
 /// It never changes for the lifetime of the process, so it is looked up only once. It is used to
 /// identify one's own share of the Recycle Bin (`$Recycle.Bin\<SID>`), by the test that builds an
 /// ACE aimed at oneself (`create_links_tests`; #2359), and to pick out one's own share of the
-/// synced-folder registrations (the value names of `UserSyncRoots` are SIDs; #1508).
+/// synced-folder registrations (the value names of `UserSyncRoots` are SIDs; #1508), and to name and
+/// own the single-instance pipe (#3221).
 pub fn current_user_sid() -> Option<&'static str> {
     static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SID.get_or_init(query_user_sid).as_deref()

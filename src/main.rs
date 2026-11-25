@@ -154,59 +154,35 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
     // before `MainWindow::new` (below).
     let (startup_command, launch_switches, unreachable_hosts) =
         single_instance::command_from_args();
-    // The first instance holds the server. Falling back to a standalone launch is done only when
-    // an existing instance of this user is not confirmed: Undetermined, or a pipe that could not be
-    // verified as ours (#3221 — another account may hold the name). When it is confirmed, a second
-    // one is not started (keeping the single-instance guarantee, #487 P2 re-review).
-    let ipc_role = ipc_pipe_name.as_deref().map_or(
-        single_instance::InstanceRole::Undetermined,
-        single_instance::acquire,
+    // A launch with only `--tray` (the automatic launch at sign-in) has nothing to forward — it
+    // does not pull an already running window to the front (#2191).
+    let forwarded = single_instance::command_to_forward(startup_command.clone(), launch_switches);
+    let launch = single_instance::settle(
+        ipc_pipe_name.as_deref(),
+        forwarded.as_ref(),
+        &unreachable_hosts,
     );
-    let ipc_server: Option<single_instance::PipeServer> = match ipc_role {
-        single_instance::InstanceRole::Primary(server) => {
+    let ipc_server: Option<single_instance::PipeServer> = match launch {
+        single_instance::Launch::Start(Some(server)) => {
             log::info!("This is the primary NextFiler instance");
             Some(server)
         }
-        single_instance::InstanceRole::Secondary => {
-            // Forward the launch request to the existing instance. A launch with only `--tray`
-            // (the automatic launch at sign-in) is not forwarded — it does not pull an already
-            // running window to the front (#2191) — but the instance is still confirmed.
-            let command =
-                single_instance::command_to_forward(startup_command.clone(), launch_switches);
-            let sent = single_instance::forward(
-                ipc_pipe_name.as_deref().unwrap_or_default(),
-                command.as_ref(),
-                &unreachable_hosts,
-            );
-            match sent {
-                Ok(()) if command.is_none() => {
-                    log::info!("Tray launch while an instance is running; exiting");
-                    return Ok(());
-                }
-                Ok(()) => {
-                    log::info!("Forwarded command to existing instance; exiting");
-                    return Ok(());
-                }
-                Err(single_instance::SendError::Failed(e)) => {
-                    // The existing instance is confirmed. Launching standalone here would
-                    // start a second one and break the single-instance guarantee, so there is
-                    // no fallback. A request failure is made visible with a dialog and the
-                    // process exits.
-                    log::error!("Failed to forward to existing instance: {e}");
-                    show_forward_error();
-                    return Ok(());
-                }
-                Err(single_instance::SendError::Unverified(reason)) => {
-                    log::warn!("Pipe not confirmed as ours ({reason}); starting standalone");
-                    None
-                }
-            }
-        }
-        single_instance::InstanceRole::Undetermined => {
-            // Whether an existing instance exists cannot be determined. Fall back to a
-            // standalone ordinary launch.
-            log::warn!("Could not determine existing instance; starting standalone");
+        single_instance::Launch::Start(None) => {
+            log::warn!("No instance of this user is confirmed; starting standalone");
             None
+        }
+        single_instance::Launch::Exit => {
+            if forwarded.is_some() {
+                log::info!("Forwarded command to existing instance; exiting");
+            } else {
+                log::info!("Tray launch while an instance is running; exiting");
+            }
+            return Ok(());
+        }
+        single_instance::Launch::ExitWithError(e) => {
+            log::error!("Failed to forward to existing instance: {e}");
+            show_forward_error();
+            return Ok(());
         }
     };
     // If the settings could not be read, set the original aside before a later save overwrites it
