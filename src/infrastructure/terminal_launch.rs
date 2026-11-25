@@ -72,7 +72,7 @@ use crate::domain::error::AppError;
 use crate::infrastructure::elevation_trust;
 use crate::infrastructure::local_filesystem::win32_error_codes::win32_code;
 use crate::infrastructure::process_launch::{
-    push_quoted, resolve_program, spawn_detached, to_wide,
+    find_program_as_create_process, push_quoted, resolve_program, spawn_detached, to_wide,
 };
 use crate::infrastructure::registry::RegKey;
 use std::ffi::{OsStr, OsString};
@@ -232,8 +232,9 @@ fn command_line_for(program: &OsStr, candidate: &TerminalCandidate, dir: &Path) 
 ///
 /// Built in UTF-16 so that a name that is not valid UTF-16 survives (the reason is in
 /// [`process_launch`](crate::infrastructure::process_launch)). Only `wt.exe` reads `;` this way,
-/// so only its `-d` value goes through here.
-fn escape_wt_delimiters(value: &OsStr) -> OsString {
+/// so only a value that reaches it goes through here: our own `-d` value, and the values inserted
+/// into a command line the user registered, when [`launches_windows_terminal`] (#3243).
+pub fn escape_wt_delimiters(value: &OsStr) -> OsString {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const BACKSLASH: u16 = b'\\' as u16;
@@ -246,6 +247,73 @@ fn escape_wt_delimiters(value: &OsStr) -> OsString {
         escaped.push(unit);
     }
     OsString::from_wide(&escaped)
+}
+
+/// Whether a command line starting with `head` launches Windows Terminal (`wt` / `wt.exe`, #3243).
+///
+/// `head` is the part the user registered (the executable, possibly with arguments), as it is
+/// passed to `CreateProcessW` with `lpApplicationName` as `None`. The executable is read the way
+/// `CreateProcessW` documents:
+///
+/// - if it starts with `"`, up to the closing quote;
+/// - otherwise up to whitespace, extended word by word (`C:\Program Files\WT\wt.exe -d`): the first
+///   candidate that exists is launched (`C:\app\viewer.exe ..\wt` is the viewer). If none exists,
+///   nothing launches, and a candidate named `wt` is taken as it is.
+///
+/// The disk is looked at only when an unquoted command line of several words has a candidate named
+/// `wt` that is not just the bare first word, so an ordinary registration costs nothing.
+///
+/// The decision is by file name alone, whatever the folder and the letter case. An indirect launch
+/// (`cmd /c wt …`) is out of scope: the program that receives the value there is `cmd`, which has
+/// metacharacters of its own.
+pub fn launches_windows_terminal(head: &[u16]) -> bool {
+    launches_windows_terminal_with(head, &program_exists)
+}
+
+fn launches_windows_terminal_with(head: &[u16], exists: &dyn Fn(&str) -> bool) -> bool {
+    let head = String::from_utf16_lossy(head);
+    let head = head.trim();
+    if let Some(quoted) = head.strip_prefix('"') {
+        return is_wt_name(quoted.split('"').next().unwrap_or_default());
+    }
+
+    // A quote cannot be part of a path, so the executable ends before it.
+    let head = head.split('"').next().unwrap_or_default();
+    let candidates: Vec<&str> = head
+        .match_indices([' ', '\t'])
+        .map(|(index, _)| index)
+        .chain(std::iter::once(head.len()))
+        .map(|end| &head[..end])
+        .collect();
+    if !candidates.iter().any(|candidate| is_wt_name(candidate)) {
+        return false;
+    }
+    let bare_first = !candidates[0].contains(['\\', '/', ':']);
+    if candidates.len() == 1 || (bare_first && is_wt_name(candidates[0])) {
+        return true;
+    }
+    candidates
+        .iter()
+        .find(|candidate| exists(candidate))
+        .is_none_or(|candidate| is_wt_name(candidate))
+}
+
+/// Whether `CreateProcessW` would find `candidate` as the executable.
+fn program_exists(candidate: &str) -> bool {
+    find_program_as_create_process(candidate.trim_end()).is_some_and(|found| {
+        // Not followed: an app execution alias is a reparse point that does not open as a file.
+        Path::new(&found)
+            .symlink_metadata()
+            .is_ok_and(|metadata| !metadata.is_dir())
+    })
+}
+
+/// Whether the file name of `path` is `wt` or `wt.exe`. Trailing dots and spaces are dropped, as
+/// Win32 path normalization does.
+fn is_wt_name(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/', ':']).next().unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case("wt") || name.eq_ignore_ascii_case(WINDOWS_TERMINAL)
 }
 
 /// Opens a terminal with `dir` as the working directory.
@@ -762,6 +830,82 @@ mod tests {
                 command_line_for(OsStr::new(r"C:\wt\wt.exe"), &CANDIDATES[0], Path::new(dir));
             assert_eq!(text(&command_line), expected, "{dir}");
         }
+    }
+
+    /// A registered command line is recognized as Windows Terminal by the executable alone (#3243).
+    ///
+    /// Too narrow, and a folder name runs a command again; too wide, and another program receives
+    /// a name with a stray `\` (a file that does not exist).
+    #[test]
+    fn windows_terminal_is_recognized_by_the_executable_name() {
+        let existing = [
+            "notepad.exe",
+            r"C:\app\viewer.exe",
+            r"C:\app\viewer",
+            r"C:\apps\wt tools\viewer.exe",
+            r"C:\app\run.cmd",
+            r"C:\tools\wt",
+            r"C:\tools\wt ..\nvim.exe",
+        ];
+        for (head, expected) in [
+            ("wt", true),
+            ("wt.exe", true),
+            ("WT.EXE -d", true),
+            ("  wt\t-d", true),
+            ("wt.exe.", true),
+            (r#""wt.exe" -d"#, true),
+            (r#""C:\Program Files\WT\wt.exe" -d"#, true),
+            (r"C:\Program Files\WT\wt.exe -d", true),
+            (r"C:\Program Files\WT\wt", true),
+            (r"C:\x.exe dir\wt.exe -d", true),
+            (r"My Tools\wt.exe", true),
+            (r#"C:\My Apps\wt.exe -p "a b""#, true),
+            (r"C:\apps\wt.exe C:\app\viewer.exe", true),
+            ("C:/apps/wt nvim", true),
+            (r"C:\tools\wt ..\nvim.exe", true),
+            ("C:wt.exe", true),
+            ("", false),
+            ("wtd.exe", false),
+            ("notwt.exe", false),
+            ("wt.com", false),
+            (r"C:\wt.exe\notepad.exe", false),
+            (r"C:\wt\notepad.exe", false),
+            (r"C:\apps\wt tools\viewer.exe -r", false),
+            ("notepad.exe wt.exe", false),
+            (r"notepad.exe ..\wt", false),
+            (r"C:\app\viewer.exe C:\app\wt.exe", false),
+            (r"C:\app\viewer /wt", false),
+            (r"C:\app\run.cmd ..\wt", false),
+            (r#"C:\app\viewer "wt.exe""#, false),
+            (r#""C:\app\viewer.exe" wt.exe"#, false),
+            ("cmd.exe /c wt -d", false),
+        ] {
+            let wide: Vec<u16> = head.encode_utf16().collect();
+            let result = launches_windows_terminal_with(&wide, &|c| existing.contains(&c));
+            assert_eq!(result, expected, "{head}");
+        }
+    }
+
+    /// The probe adds `.exe` to a name without an extension, as `CreateProcessW` does, for a bare
+    /// name and for a path alike (#3243). Without it, `C:\app\viewer /wt` would count as `wt`.
+    ///
+    /// It also looks in our own executable's folder, which [`resolve_program`] does not: a viewer
+    /// placed there is what `viewer.exe .\wt` launches.
+    #[test]
+    fn the_program_probe_adds_the_extension() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        std::fs::write(dir.path().join("viewer.exe"), b"").expect("a file");
+        let path = |name: &str| dir.path().join(name).display().to_string();
+
+        assert!(program_exists(&path("viewer")));
+        assert!(program_exists(&path("viewer.exe")));
+        assert!(!program_exists(&path("viewer.com")));
+        assert!(program_exists("powershell") || program_exists("cmd"));
+        assert!(!program_exists("nextfiler-no-such-program"));
+        let own = std::env::current_exe().expect("the test executable");
+        let own = own.file_name().expect("a name").to_string_lossy();
+        assert!(resolve_program(&own).is_none(), "only in our folder");
+        assert!(program_exists(&own));
     }
 
     // ===== Opening as administrator (#1360) =====

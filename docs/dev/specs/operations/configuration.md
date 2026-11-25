@@ -513,6 +513,9 @@ commands = ['"C:\tools\binviewer.exe"']
   this string is placed at the head as it is, and the **quoted path of the target file** is added at
   the end. Therefore a registration with arguments passes as it is, while the quoting on the prefix
   side is the user's responsibility (enclose an executable whose path contains spaces in `"` yourself).
+  When the prefix launches `wt` / `wt.exe`, every `;` in the added paths is passed as `\;` (#3243, the
+  same rule as [user commands](user_commands.md#53-environment-variables-and-quoting)); a `;` in the
+  prefix is left as it is.
   When the file is chosen with "Browse..." under "External apps > Viewer" in the settings dialog, it
   is enclosed automatically if necessary. **This convention is the same for every row of `rules`**
   (the implementation is in the one place `executable_prefix`).

@@ -40,7 +40,7 @@ use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsD
 use windows::Win32::System::Threading::{
     CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows::core::{Owned, PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR, w};
 
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
@@ -121,22 +121,39 @@ pub fn to_wide(value: &OsStr) -> Vec<u16> {
 /// directory. The system directory is put first so that `powershell.exe` is settled to the real
 /// one in System32 even if `PATH` is polluted.
 pub fn resolve_program(program: &str) -> Option<OsString> {
+    let search_path = safe_search_path();
+    search_program(PCWSTR(search_path.as_ptr()), program, PCWSTR::null())
+}
+
+/// Finds `program` in the locations `CreateProcessW` searches when `lpApplicationName` is `None`,
+/// adding `.exe` to a name without an extension as it does. A path is looked up as it is.
+///
+/// **Not for choosing what to launch**: unlike [`resolve_program`], it includes the folder of our
+/// executable and the current directory. It answers which program a command line the user
+/// registered will launch (#3243).
+pub fn find_program_as_create_process(program: &str) -> Option<OsString> {
+    // With no path given, `SearchPathW` searches our executable's folder, the current directory,
+    // the system directories and `PATH`.
+    search_program(PCWSTR::null(), program, w!(".exe"))
+}
+
+/// Calls `SearchPathW`. A null `search_path` is the system's own search order.
+fn search_program(search_path: PCWSTR, program: &str, extension: PCWSTR) -> Option<OsString> {
     use std::os::windows::ffi::OsStringExt;
 
-    let search_path = safe_search_path();
     let file = to_wide(OsStr::new(program));
 
     let mut buffer = vec![0u16; 512];
     // If the first call is not enough, the required length is returned, so one retry is enough.
     for _ in 0..2 {
-        // SAFETY: both inputs are NUL-terminated wide strings that live during the call.
+        // SAFETY: the inputs are null or NUL-terminated wide strings that live during the call.
         //         `lpbuffer` is the write destination, and the return value tells the actual
         //         length.
         let written = unsafe {
             SearchPathW(
-                PCWSTR(search_path.as_ptr()),
+                search_path,
                 PCWSTR(file.as_ptr()),
-                PCWSTR::null(),
+                extension,
                 Some(&mut buffer),
                 None,
             )
