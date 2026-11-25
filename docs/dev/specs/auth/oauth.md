@@ -23,15 +23,18 @@ User action
     ▼
 [1] Generate code_verifier (32 random bytes → Base64URL)          * used only with PKCE
 [2] Generate code_challenge (SHA-256(verifier) → Base64URL)       * used only with PKCE
+    Generate state (32 random bytes → Base64URL)                  * separate from the verifier
 [3] Start a TCP listener (random port, or a fixed port per service)
 [4] Build the auth URL → open the browser with ShellExecuteW
         {authorize endpoint}
         ?client_id=...&response_type=code&redirect_uri=http://localhost:{port}
-        &scope=...[&code_challenge={challenge}&code_challenge_method=S256][&additional parameters]
+        &scope=...&state={state}[&code_challenge={challenge}&code_challenge_method=S256][&additional parameters]
 [5] Wait for the callback (timeout: 120 seconds)
-        GET /?code=AUTH_CODE          → return the success page, which closes the tab automatically after 1.5 seconds
+        GET /?code=AUTH_CODE&state=…  → state matches: return the success page, which closes the tab automatically after 1.5 seconds
+                                        state is missing or differs: return the failure page (the tab is not closed)
         GET /?error=access_denied     → return the canceled page (the tab is not closed)
-        GET / (neither code nor error) → return the failure page (the tab is not closed)
+        GET /?error=(anything else)   → return the failure page (the tab is not closed)
+        GET / (neither code nor error) → return 404 and keep listening
 [6] POST to the token endpoint
         grant_type=authorization_code, client_id, scope, code, redirect_uri
         [, code_verifier][, client_secret]
@@ -58,9 +61,9 @@ code does not compile until its page is written.
 
 | Outcome | Determination | Page | App side |
 |---|---|---|---|
-| `Success` | `code` is present | ✓ green; closes automatically after 1.5 seconds | Proceeds to the token exchange with the authorization code |
+| `Success` | `code` is present and `state` matches | ✓ green; closes automatically after 1.5 seconds | Proceeds to the token exchange with the authorization code |
 | `Denied` | `error=access_denied` (RFC 6749 §4.1.2.1) | ✕ gray; does not close | `AuthenticationCancelled` (`Notice` = informational toast) |
-| `Failed` | `error` other than `access_denied` | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
+| `Failed` | `code` with a missing or different `state` (#3220), or `error` other than `access_denied` | ! red; does not close | `AuthenticationError` (`Blocking` = modal) |
 
 A request with neither `code` nor `error` (`/favicon.ico`, a bare `/`, an unparsable request) is not
 an authorization response: it gets 404 and the listener keeps accepting, so it never settles the
@@ -134,6 +137,10 @@ than Microsoft do not put a tenant in the URL, so `tenant_segment()` returns an 
 | Box | **No** | **Required** (BYO) | **Fixed 48485** | None |
 | pCloud | **No** (token flow) | Not sent (has none) | **Fixed 48486** | `response_type=token`, `state` |
 
+- **`state`**: sent by every service. In the code flow, a `code` whose `state` is missing or differs
+  is a failure that ends the sign-in (login CSRF, RFC 6749 §10.12; #3220). Box depends on this check,
+  because it has no PKCE to make an injected code fail at the token exchange. A refusal or an error
+  response saves nothing, so `state` is not checked for it.
 - **PKCE**: whether `code_challenge` / `code_verifier` are sent. Only Box does not support it (its
   authorize endpoint defines no `code_challenge` parameter, and as a confidential client it secures
   trust with `client_secret`). The determination is `OAuthTokenProvider::uses_pkce()`.

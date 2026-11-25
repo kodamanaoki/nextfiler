@@ -520,6 +520,9 @@ Scopes are defined as `*_SCOPES` constants.
 > \* The listener binds both `127.0.0.1` and `[::1]` on that port, because `localhost` resolves to `::1` first on Windows
 > (#3218). If either is taken, sign-in fails before the browser opens.
 >
+> Every service also gets a random `state`, and a code (or the pCloud token) whose `state` is missing or differs is refused
+> (#3220); for Box, which has no PKCE, this is the only protection against an injected code.
+>
 > `is_ready()` requires both `client_id` and `client_secret` only for Google Drive / Box.
 > With the BYO credentials approach, the official `client_secret` is not bundled; each user registers it from the settings dialog and
 > it is protected with DPAPI. For details, see [`docs/dev/specs/filesystem/box.md`](../specs/filesystem/box.md).

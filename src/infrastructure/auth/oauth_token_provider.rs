@@ -221,7 +221,12 @@ impl OAuthTokenProvider {
     /// something like "This page isn't working". Making it a total function cannot even express the
     /// state "there is nothing to return", and a page always corresponds to one of the
     /// [`CallbackOutcome`]s (the `match` of `oauth_callback_page::response_for` is exhaustive).
-    fn interpret_callback(request: &str) -> CallbackOutcome {
+    ///
+    /// **A code whose `state` is missing or differs is made a failure** (#3220, the login CSRF of
+    /// RFC 6749 §10.12): someone else's code sent to the listening port would sign the app in to
+    /// their account. PKCE makes such a code fail at the exchange, but Box has no PKCE. A decline
+    /// or error response saves nothing, so `state` is not asked of it.
+    fn interpret_callback(request: &str, expected_state: &str) -> CallbackOutcome {
         // Extract the parameters from the form GET /?code=AUTH_CODE&...
         let first_line = request.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
@@ -236,6 +241,9 @@ impl OAuthTokenProvider {
         };
 
         if let Some(code) = param("code") {
+            if param("state").as_deref() != Some(expected_state) {
+                return CallbackOutcome::Failed("state mismatch".to_string());
+            }
             return CallbackOutcome::Success(code);
         }
         // Declining or canceling on the consent screen. `access_denied` is a value defined in the
@@ -395,6 +403,7 @@ impl OAuthTokenProvider {
     /// authorization response (answered with 404) leaves the outcome open (#3218).
     async fn serve_code_connection(
         stream: &mut tokio::net::TcpStream,
+        expected_state: &str,
         read_timeout: Duration,
     ) -> Option<Result<String, AppError>> {
         use tokio::io::AsyncWriteExt;
@@ -402,7 +411,7 @@ impl OAuthTokenProvider {
         // No request arrived, so there is nobody to answer.
         let request = Self::read_request(stream, read_timeout).await?;
         let (response, result) = if Self::is_authorization_response(&request) {
-            let outcome = Self::interpret_callback(&request);
+            let outcome = Self::interpret_callback(&request, expected_state);
             (
                 oauth_callback_page::response_for(&outcome),
                 Some(Self::outcome_into_result(outcome)),
@@ -419,6 +428,7 @@ impl OAuthTokenProvider {
     /// returns the authorization code (#3218). The deadline is applied from outside by the caller.
     async fn await_authorization_code(
         listener: &CallbackListener,
+        expected_state: &str,
         read_timeout: Duration,
     ) -> Result<String, AppError> {
         loop {
@@ -426,7 +436,9 @@ impl OAuthTokenProvider {
                 .accept()
                 .await
                 .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-            if let Some(result) = Self::serve_code_connection(&mut stream, read_timeout).await {
+            if let Some(result) =
+                Self::serve_code_connection(&mut stream, expected_state, read_timeout).await
+            {
                 return result;
             }
         }
@@ -718,6 +730,37 @@ impl OAuthTokenProvider {
     /// client). The other services use PKCE as well.
     fn uses_pkce(config: &AuthConfig) -> bool {
         !matches!(config.service_type, ServiceType::Box)
+    }
+
+    /// The authorization URL of the code flow. Every service gets `state` (#3220).
+    fn code_auth_url(
+        config: &AuthConfig,
+        redirect_uri: &str,
+        state: &str,
+        challenge: &str,
+    ) -> String {
+        let extra_params = match config.service_type {
+            ServiceType::GoogleDrive => "&access_type=offline&prompt=consent",
+            ServiceType::Dropbox => "&token_access_type=offline",
+            _ => "",
+        };
+        // Box does not support PKCE, so code_challenge is not sent.
+        let pkce_params = if Self::uses_pkce(config) {
+            format!("&code_challenge={}&code_challenge_method=S256", challenge)
+        } else {
+            String::new()
+        };
+        format!(
+            "{}?\
+             client_id={}&response_type=code&redirect_uri={}&scope={}&state={}{}{}",
+            Self::auth_endpoint_url(config),
+            config.client_id,
+            urlencoding::encode(redirect_uri),
+            urlencoding::encode(&config.scopes.join(" ")),
+            state,
+            pkce_params,
+            extra_params
+        )
     }
 
     /// Exchanges the authorization_code for a token.
@@ -1168,6 +1211,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
             }
             let verifier = Self::generate_code_verifier();
             let challenge = Self::generate_code_challenge(&verifier);
+            let state = Self::generate_code_verifier();
 
             // 1. Start the local server (started first to obtain the port), on both loopback
             // addresses (#3218).
@@ -1183,27 +1227,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let redirect_uri = format!("http://localhost:{}", listener.port());
 
             // 2. Build the authentication URL and open the browser.
-            let extra_params = match config.service_type {
-                ServiceType::GoogleDrive => "&access_type=offline&prompt=consent",
-                ServiceType::Dropbox => "&token_access_type=offline",
-                _ => "",
-            };
-            // Box does not support PKCE, so code_challenge is not sent.
-            let pkce_params = if Self::uses_pkce(config) {
-                format!("&code_challenge={}&code_challenge_method=S256", challenge)
-            } else {
-                String::new()
-            };
-            let auth_url = format!(
-                "{}?\
-                 client_id={}&response_type=code&redirect_uri={}&scope={}{}{}",
-                Self::auth_endpoint_url(config),
-                config.client_id,
-                urlencoding::encode(&redirect_uri),
-                urlencoding::encode(&config.scopes.join(" ")),
-                pkce_params,
-                extra_params
-            );
+            let auth_url = Self::code_auth_url(config, &redirect_uri, &state, &challenge);
             Self::open_browser(&auth_url)?;
 
             // 3. Wait for the authorization response (120-second timeout). Its connection always
@@ -1211,7 +1235,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
             // the authorization response do not settle the sign-in (#3218).
             let code = tokio::time::timeout(
                 CALLBACK_DEADLINE,
-                Self::await_authorization_code(&listener, CALLBACK_READ_TIMEOUT),
+                Self::await_authorization_code(&listener, &state, CALLBACK_READ_TIMEOUT),
             )
             .await
             .map_err(|_| {
@@ -1998,7 +2022,7 @@ mod tests {
     #[test]
     fn a_callback_with_a_code_is_a_success() {
         assert_eq!(
-            OAuthTokenProvider::interpret_callback(&get_request("?code=AUTH_CODE&state=x")),
+            OAuthTokenProvider::interpret_callback(&get_request("?code=AUTH_CODE&state=S"), "S"),
             CallbackOutcome::Success("AUTH_CODE".to_string())
         );
     }
@@ -2009,7 +2033,7 @@ mod tests {
     fn a_declined_consent_is_told_apart_from_a_failure() {
         let request = get_request("?error=access_denied&error_description=The+user+denied");
         assert_eq!(
-            OAuthTokenProvider::interpret_callback(&request),
+            OAuthTokenProvider::interpret_callback(&request, "S"),
             CallbackOutcome::Denied
         );
     }
@@ -2019,7 +2043,7 @@ mod tests {
     fn a_provider_error_is_a_failure_carrying_its_description() {
         let request = get_request("?error=server_error&error_description=boom");
         assert_eq!(
-            OAuthTokenProvider::interpret_callback(&request),
+            OAuthTokenProvider::interpret_callback(&request, "S"),
             CallbackOutcome::Failed("boom".to_string())
         );
     }
@@ -2032,7 +2056,10 @@ mod tests {
     #[test]
     fn a_provider_error_without_a_description_still_names_the_error() {
         assert_eq!(
-            OAuthTokenProvider::interpret_callback(&get_request("?error=temporarily_unavailable")),
+            OAuthTokenProvider::interpret_callback(
+                &get_request("?error=temporarily_unavailable"),
+                "S"
+            ),
             CallbackOutcome::Failed("temporarily_unavailable".to_string())
         );
     }
@@ -2042,8 +2069,120 @@ mod tests {
     #[test]
     fn a_callback_without_a_code_is_a_failure() {
         assert_eq!(
-            OAuthTokenProvider::interpret_callback(&get_request("")),
+            OAuthTokenProvider::interpret_callback(&get_request(""), "S"),
             CallbackOutcome::Failed("authorization code not found".to_string())
+        );
+    }
+
+    /// **A code whose `state` is missing or differs does not sign in** (#3220). Dropping the
+    /// comparison turns this red.
+    #[test]
+    fn a_code_with_a_missing_or_different_state_is_a_failure() {
+        for query in [
+            "?code=AUTH_CODE",
+            "?code=AUTH_CODE&state=",
+            "?code=AUTH_CODE&state=OTHER",
+            "?code=AUTH_CODE&state=s",
+        ] {
+            assert_eq!(
+                OAuthTokenProvider::interpret_callback(&get_request(query), "S"),
+                CallbackOutcome::Failed("state mismatch".to_string()),
+                "{query}"
+            );
+        }
+    }
+
+    /// A decline or error response saves nothing, so it keeps its own outcome without a matching
+    /// `state` (#3220). Asking `state` of every response turns this red.
+    #[test]
+    fn a_decline_or_error_is_reported_without_a_state() {
+        for state in ["", "&state=OTHER"] {
+            assert_eq!(
+                OAuthTokenProvider::interpret_callback(
+                    &get_request(&format!("?error=access_denied{state}")),
+                    "S"
+                ),
+                CallbackOutcome::Denied,
+                "{state:?}"
+            );
+            assert_eq!(
+                OAuthTokenProvider::interpret_callback(
+                    &get_request(&format!("?error=server_error{state}")),
+                    "S"
+                ),
+                CallbackOutcome::Failed("server_error".to_string()),
+                "{state:?}"
+            );
+        }
+    }
+
+    /// Every code-flow service is sent the `state` it is checked against, Box — which has no
+    /// PKCE — included (#3220). Leaving it out of the URL would refuse every sign-in.
+    #[test]
+    fn every_code_flow_sends_the_state() {
+        for config in [
+            AuthConfig::from_microsoft_business_config(&None),
+            AuthConfig::from_onedrive_personal_config(&None),
+            google_test_config(),
+            AuthConfig::from_dropbox_config(&None),
+            box_test_config(),
+        ] {
+            let service = config.service_type.clone();
+            let url = OAuthTokenProvider::code_auth_url(
+                &config,
+                "http://localhost:1",
+                "THE-STATE",
+                "THE-CHALLENGE",
+            );
+            let url = url::Url::parse(&url).expect("the authorization URL should parse");
+            let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(
+                params.get("state").map(String::as_str),
+                Some("THE-STATE"),
+                "{service:?}"
+            );
+            assert_eq!(
+                params.contains_key("code_challenge"),
+                service != ServiceType::Box,
+                "{service:?}"
+            );
+        }
+    }
+
+    /// A mismatched `state` is refused through the listener as well, and the browser gets the
+    /// failure page (#3220). Not handing `expected_state` down to the comparison turns this red.
+    #[tokio::test]
+    async fn a_mismatched_state_is_refused_over_the_socket() {
+        use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
+
+        let listener = CallbackListener::bind(0)
+            .await
+            .expect("should be able to bind to loopback");
+        let browser = tokio::spawn(exchange(
+            loopback_v4(listener.port()),
+            get_request("?code=AUTH_CODE&state=S"),
+        ));
+        let result = tokio::time::timeout(
+            ASYNC_RESULT_TIMEOUT,
+            OAuthTokenProvider::await_authorization_code(
+                &listener,
+                "EXPECTED",
+                ASYNC_RESULT_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("a mismatched state settles the sign-in");
+        assert!(
+            matches!(result, Err(AppError::AuthenticationError(_))),
+            "{result:?}"
+        );
+        let page = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
+            .await
+            .expect("the browser role should finish reading")
+            .expect("the browser role panicked");
+        assert_eq!(
+            page,
+            oauth_callback_page::response_for(&CallbackOutcome::Failed(String::new()))
         );
     }
 
@@ -2093,7 +2232,7 @@ mod tests {
 
         // (query to send, expected result) — pass success, decline and failure through one by one.
         let cases = [
-            ("?code=AUTH_CODE", Ok("AUTH_CODE".to_string())),
+            ("?code=AUTH_CODE&state=S", Ok("AUTH_CODE".to_string())),
             ("?error=access_denied", Err("cancelled")),
             ("?error=server_error&error_description=boom", Err("error")),
         ];
@@ -2126,7 +2265,7 @@ mod tests {
                 .expect("the callback connection should arrive")
                 .expect("accept should succeed");
             let result =
-                OAuthTokenProvider::serve_code_connection(&mut stream, ASYNC_RESULT_TIMEOUT)
+                OAuthTokenProvider::serve_code_connection(&mut stream, "S", ASYNC_RESULT_TIMEOUT)
                     .await
                     .expect("an authorization response settles the sign-in");
             // Close this side first so that the peer can read EOF.
@@ -2639,10 +2778,10 @@ mod tests {
         let port = listener.port();
 
         for addr in [loopback_v6(port), loopback_v4(port)] {
-            let browser = tokio::spawn(exchange(addr, get_request("?code=AUTH_CODE")));
+            let browser = tokio::spawn(exchange(addr, get_request("?code=AUTH_CODE&state=S")));
             let code = tokio::time::timeout(
                 ASYNC_RESULT_TIMEOUT,
-                OAuthTokenProvider::await_authorization_code(&listener, ASYNC_RESULT_TIMEOUT),
+                OAuthTokenProvider::await_authorization_code(&listener, "S", ASYNC_RESULT_TIMEOUT),
             )
             .await
             .unwrap_or_else(|_| panic!("the callback on {addr} was not received"));
@@ -2674,14 +2813,18 @@ mod tests {
             let silent = tokio::net::TcpStream::connect(addr)
                 .await
                 .expect("should be able to connect");
-            let page = exchange(addr, get_request("?code=AUTH_CODE")).await;
+            let page = exchange(addr, get_request("?code=AUTH_CODE&state=S")).await;
             drop(silent);
             page
         });
 
         let code = tokio::time::timeout(
             ASYNC_RESULT_TIMEOUT,
-            OAuthTokenProvider::await_authorization_code(&listener, Duration::from_millis(200)),
+            OAuthTokenProvider::await_authorization_code(
+                &listener,
+                "S",
+                Duration::from_millis(200),
+            ),
         )
         .await
         .expect("the silent connection held the callback behind it");
@@ -2709,7 +2852,7 @@ mod tests {
 
         let browser = tokio::spawn(async move {
             let mut pages = Vec::new();
-            for path in ["/favicon.ico", "/", "/?code=AUTH_CODE"] {
+            for path in ["/favicon.ico", "/", "/?code=AUTH_CODE&state=S"] {
                 pages.push(exchange(addr, get_path(path)).await);
             }
             pages
@@ -2717,7 +2860,7 @@ mod tests {
 
         let code = tokio::time::timeout(
             ASYNC_RESULT_TIMEOUT,
-            OAuthTokenProvider::await_authorization_code(&listener, ASYNC_RESULT_TIMEOUT),
+            OAuthTokenProvider::await_authorization_code(&listener, "S", ASYNC_RESULT_TIMEOUT),
         )
         .await
         .expect("it should settle on the 3rd connection");
@@ -2756,7 +2899,7 @@ mod tests {
             client.set_nodelay(true).expect("should set TCP_NODELAY");
             for piece in [
                 "GET /?co",
-                "de=AUTH_CODE HTTP/1.1\r\nHost: local",
+                "de=AUTH_CODE&state=S HTTP/1.1\r\nHost: local",
                 "host\r\n\r\n",
             ] {
                 client
@@ -2776,7 +2919,7 @@ mod tests {
 
         let code = tokio::time::timeout(
             ASYNC_RESULT_TIMEOUT,
-            OAuthTokenProvider::await_authorization_code(&listener, ASYNC_RESULT_TIMEOUT),
+            OAuthTokenProvider::await_authorization_code(&listener, "S", ASYNC_RESULT_TIMEOUT),
         )
         .await
         .expect("the split callback was not received");
