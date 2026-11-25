@@ -16,7 +16,7 @@ that is already in place and must not be lost.
 | # | Area | Verdict | Filed |
 | --- | --- | --- | --- |
 | 1 | Credentials | No exploitable issue; one defensive gap | #3225 |
-| 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues | #3222, #3223 |
+| 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues — the default of the changed-key warning fixed by #3222 | #3222, #3223 |
 | 3 | OAuth flows | Issues in the loopback callback — the listener on one loopback family fixed by #3218 | #3218, #3219, #3220 |
 | 4 | Untrusted names | **Path traversal on copy-out (high; fixed in #3211)** | #3211, #3212 |
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
@@ -134,7 +134,8 @@ setting that disables validation: zero hits.
 Filed:
 
 - **#3222** — the "key / certificate changed" warning is a Yes/No box whose default is Yes; one
-  Enter replaces the pin and the next step sends the password.
+  Enter replaces the pin and the next step sends the password. Fixed by making No the default of
+  that warning (SFTP, FTPS and WebDAV); the first-use prompt still defaults to Yes.
 - **#3223** — for `davs://` and `ftps://` the TOFU pin replaces CA and host-name validation, and
   the prompt looks the same for a certificate Windows validates and for an unknown self-signed one;
   pinning the leaf makes every renewal warn.

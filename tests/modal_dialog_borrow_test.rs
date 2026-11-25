@@ -436,6 +436,7 @@ fn the_scanner_seeds_os_modals() {
         ("show_error_message", "dialogs/dialog_helper.rs"),
         ("show_login_confirm", "dialogs/dialog_helper.rs"),
         ("confirm_yes_no", "dialogs/dialog_helper.rs"),
+        ("confirm_yes_no_default_no", "dialogs/dialog_helper.rs"),
         ("confirm_sweep", "windows/window_state/tag_controller.rs"),
     ] {
         assert!(

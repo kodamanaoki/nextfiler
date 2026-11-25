@@ -306,7 +306,7 @@ impl ConnectFlow {
                             connections.known_hosts().load_problem().as_ref(),
                         ),
                     ),
-                    HostKeyStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
+                    HostKeyStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                         parent,
                         &crate::fl!("sftp-tofu-title"),
                         &crate::fl!(
@@ -437,7 +437,7 @@ impl ConnectFlow {
                                 connections.trusted_certs().load_problem().as_ref(),
                             ),
                         ),
-                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
+                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                             parent,
                             &crate::fl!("ftp-tofu-title"),
                             &crate::fl!(
@@ -575,7 +575,7 @@ impl ConnectFlow {
                                 connections.trusted_certs().load_problem().as_ref(),
                             ),
                         ),
-                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no(
+                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                             parent,
                             &crate::fl!("webdav-tofu-title"),
                             &crate::fl!(
@@ -1074,6 +1074,35 @@ fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A changed host key or certificate must not be accepted with a bare Enter, while the
+    /// first-use prompt keeps its default (#3222). The prompts are modal message boxes, so the
+    /// source is checked: every arm that asks has to call the expected function.
+    #[test]
+    fn changed_identity_prompts_default_to_no() {
+        let source = include_str!("connect_flow.rs");
+        let production = source
+            .split_once("#[cfg(test)]")
+            .expect("the tests module follows the production code")
+            .0;
+        // The whitespace is dropped so that rustfmt line breaks do not matter.
+        let code: String = production.split_whitespace().collect();
+        let count = |needle: &str| code.matches(needle).count();
+
+        // The arms themselves, so that a new or reshaped prompt is noticed.
+        assert_eq!(count("Status::Mismatch"), 3, "arms of a changed key");
+        assert_eq!(count("Status::New"), 3, "arms of an unknown key");
+        assert_eq!(
+            count("Status::Mismatch{stored}=>DialogHelper::confirm_yes_no_default_no("),
+            3,
+            "a changed key or certificate must default to No"
+        );
+        assert_eq!(
+            count("Status::New=>DialogHelper::confirm_yes_no("),
+            3,
+            "the first-use prompt is unchanged"
+        );
+    }
 
     /// A write refusal (NotWritable) was already announced in the confirmation dialog, so the
     /// save-failure notification is not shown on top of it (#2876).
