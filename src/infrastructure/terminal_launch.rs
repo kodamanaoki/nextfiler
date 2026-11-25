@@ -72,7 +72,7 @@ use crate::domain::error::AppError;
 use crate::infrastructure::elevation_trust;
 use crate::infrastructure::local_filesystem::win32_error_codes::win32_code;
 use crate::infrastructure::process_launch::{
-    push_quoted, resolve_program, spawn_detached, to_wide,
+    find_program_as_create_process, push_quoted, resolve_program, spawn_detached, to_wide,
 };
 use crate::infrastructure::registry::RegKey;
 use std::ffi::{OsStr, OsString};
@@ -298,23 +298,14 @@ fn launches_windows_terminal_with(head: &[u16], exists: &dyn Fn(&str) -> bool) -
         .is_none_or(|candidate| is_wt_name(candidate))
 }
 
-/// Whether `CreateProcessW` would find `candidate` as the executable (`.exe` is added to a name
-/// without an extension).
+/// Whether `CreateProcessW` would find `candidate` as the executable.
 fn program_exists(candidate: &str) -> bool {
-    let mut file = candidate.trim_end().to_string();
-    let bare = !file.contains(['\\', '/', ':']);
-    let name = file.rsplit(['\\', '/', ':']).next().unwrap_or_default();
-    if !name.contains('.') {
-        file.push_str(".exe");
-    }
-    if bare {
-        resolve_program(&file).is_some()
-    } else {
+    find_program_as_create_process(candidate.trim_end()).is_some_and(|found| {
         // Not followed: an app execution alias is a reparse point that does not open as a file.
-        Path::new(&file)
+        Path::new(&found)
             .symlink_metadata()
             .is_ok_and(|metadata| !metadata.is_dir())
-    }
+    })
 }
 
 /// Whether the file name of `path` is `wt` or `wt.exe`. Trailing dots and spaces are dropped, as
@@ -897,6 +888,9 @@ mod tests {
 
     /// The probe adds `.exe` to a name without an extension, as `CreateProcessW` does, for a bare
     /// name and for a path alike (#3243). Without it, `C:\app\viewer /wt` would count as `wt`.
+    ///
+    /// It also looks in our own executable's folder, which [`resolve_program`] does not: a viewer
+    /// placed there is what `viewer.exe .\wt` launches.
     #[test]
     fn the_program_probe_adds_the_extension() {
         let dir = tempfile::tempdir().expect("a temporary folder");
@@ -908,6 +902,10 @@ mod tests {
         assert!(!program_exists(&path("viewer.com")));
         assert!(program_exists("powershell") || program_exists("cmd"));
         assert!(!program_exists("nextfiler-no-such-program"));
+        let own = std::env::current_exe().expect("the test executable");
+        let own = own.file_name().expect("a name").to_string_lossy();
+        assert!(resolve_program(&own).is_none(), "only in our folder");
+        assert!(program_exists(&own));
     }
 
     // ===== Opening as administrator (#1360) =====
