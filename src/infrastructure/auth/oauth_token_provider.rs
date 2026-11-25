@@ -2127,7 +2127,7 @@ mod tests {
             AuthConfig::from_dropbox_config(&None),
             box_test_config(),
         ] {
-            let service = config.service_type.clone();
+            let service = config.service_type;
             let url = OAuthTokenProvider::code_auth_url(
                 &config,
                 "http://localhost:1",
