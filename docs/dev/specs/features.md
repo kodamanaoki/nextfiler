@@ -910,7 +910,10 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   consent dialog; if you do not consent, nothing happens).
 - **Open in Explorer**: opens the current folder in Windows Explorer. It can run only on local
   (including UNC shares).
-- **Single instance + IPC**: consolidates startup into one process with a named pipe. Paths handed over
+- **Single instance + IPC**: consolidates startup into one process per user and sign-in session with a
+  named pipe. The launch is handed over only after the pipe is confirmed to be owned by the user;
+  otherwise (another account took the name, or the pipe stays busy for 10 seconds) NextFiler starts as
+  a process of its own and sends nothing. Paths handed over
   from the command line or Explorer's "Send to" are handled by opening them as a tab in the existing
   window / selecting them — a path that names a file, local or remote, opens its parent with the file
   selected. When multiple windows are open, it opens in the window last operated.

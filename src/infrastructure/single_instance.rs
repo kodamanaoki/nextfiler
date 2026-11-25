@@ -12,9 +12,7 @@
 pub mod pipe;
 pub mod protocol;
 
-pub use pipe::{
-    InstanceRole, PipeServer, acquire, pipe_name, send_command, send_command_after_hint, send_hint,
-};
+pub use pipe::{Launch, PipeServer, pipe_name, settle};
 pub use protocol::{IpcCommand, IpcHint};
 
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path, unc_server_root};
