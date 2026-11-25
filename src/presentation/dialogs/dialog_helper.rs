@@ -561,8 +561,9 @@ impl DialogHelper {
     ///
     /// Use it right before an **operation that cannot be undone**, such as accepting an unknown
     /// host key or certificate (TOFU, first use) or deleting a saved connection. The default is
-    /// "Yes" (`MB_DEFBUTTON2` is not specified); where a stray Enter must not approve, use
-    /// [`confirm_yes_no_default_no`](Self::confirm_yes_no_default_no).
+    /// "Yes" (`MB_DEFBUTTON2` is not specified). When what is asked contradicts what was recorded
+    /// or hints at an attack, use
+    /// [`confirm_yes_no_default_no`](Self::confirm_yes_no_default_no) instead.
     pub fn confirm_yes_no(parent: HWND, title: &str, message: &str) -> bool {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{

@@ -1080,7 +1080,7 @@ mod tests {
     /// source is checked: every arm that asks has to call the expected function.
     #[test]
     fn changed_identity_prompts_default_to_no() {
-        let source = include_str!("connect_flow.rs");
+        let source = crate::source_of!("connect_flow.rs");
         let production = source
             .split_once("#[cfg(test)]")
             .expect("the tests module follows the production code")
@@ -1101,6 +1101,21 @@ mod tests {
             count("Status::New=>DialogHelper::confirm_yes_no("),
             3,
             "the first-use prompt is unchanged"
+        );
+
+        // The function the arms call really puts the default on No.
+        let helper: String = crate::source_of!("dialog_helper.rs")
+            .split_once("pub fn confirm_yes_no_default_no(")
+            .expect("the helper exists")
+            .1
+            .split_once("result == IDYES")
+            .expect("the helper compares with IDYES")
+            .0
+            .split_whitespace()
+            .collect();
+        assert!(
+            helper.contains("MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2"),
+            "the helper must make No the default button"
         );
     }
 

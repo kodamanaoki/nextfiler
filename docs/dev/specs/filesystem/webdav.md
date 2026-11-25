@@ -277,7 +277,7 @@ provider and its safe default protocol versions (TLS 1.2 and 1.3), and a custom 
 | --- | --- | --- | --- |
 | `New` | no record for `host:port` | rejected (the verifier says `unknown server certificate (not yet trusted)`; the caller sees `Io(ConnectionRefused)`, [§8.3](#83-errors)) | *Verify WebDAV Server Certificate*: the host and the fingerprint |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected (`server certificate mismatch (possible man-in-the-middle)`; likewise `Io(ConnectionRefused)`) | the warning with both fingerprints |
+| `Mismatch { stored }` | differs from the record | rejected (`server certificate mismatch (possible man-in-the-middle)`; likewise `Io(ConnectionRefused)`) | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes) |
 
 The probe (`probe_cert`, `CaptureOnly`) accepts any certificate so that the handshake completes
 without a credential, then keeps what it saw. Unlike FTP it does send a request after the handshake
