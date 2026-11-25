@@ -65,10 +65,13 @@ Add-Type -Namespace NfStall -Name Win32 -MemberDefinition @'
 
 # Common code for counting "whether there are other instances". Because of the single-instance
 # IPC (#487), a second launch forwards its arguments to the earlier instance and exits at once,
-# so if a NextFiler of another session appears during the measurement, "it was launched but no
-# window appears" and "the window of another process is measured" happen.
+# so if another NextFiler appears during the measurement, "it was launched but no window appears"
+# and "the window of another process is measured" happen. The pipe name carries the Windows sign-in
+# session (#3221), so a NextFiler in another Windows session receives nothing and is not counted.
 function Get-NextFilerProcesses {
-    @(Get-Process -Name nextfiler -ErrorAction SilentlyContinue)
+    $session = (Get-Process -Id $PID).SessionId
+    @(Get-Process -Name nextfiler -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq $session })
 }
 
 # Wait for the top-level window of the given PID. It is looked up by PID, not by title, so it never

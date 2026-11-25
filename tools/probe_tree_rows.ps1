@@ -230,7 +230,9 @@ $SB_VERT = 1; $SIF_ALL = 0x17
 $ID_ADDRESS_BAR = 1; $ID_STATUS_BAR = 3; $ID_TREE_VIEW = 4
 
 function Get-NfInstances {
-    @(Get-CimInstance Win32_Process -Filter "Name='nextfiler.exe'" | Select-Object ProcessId, ExecutablePath)
+    # A NextFiler in another Windows session does not receive our launch (#3221).
+    $session = (Get-Process -Id $PID).SessionId
+    @(Get-CimInstance Win32_Process -Filter "Name='nextfiler.exe' AND SessionId=$session" | Select-Object ProcessId, ExecutablePath)
 }
 
 function Get-Children([IntPtr]$root) {

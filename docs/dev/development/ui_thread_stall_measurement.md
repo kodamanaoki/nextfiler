@@ -44,11 +44,11 @@ If you add `SMTO_ABORTIFHUNG` to the `fuFlags` of `SendMessageTimeoutW`, it retu
 ### Contamination by single-instance IPC
 
 NextFiler runs only one instance per user and session (#487, the pipe
-`\\.\pipe\nextfiler-<SID>-<session>`). If another session's NextFiler is running, our launch forwards its
+`\\.\pipe\nextfiler-<SID>-<session>`). If another NextFiler is running in the same Windows session, our launch forwards its
 arguments to the earlier instance and exits immediately. As a result "the window does not appear" or "the window of a different process is
 measured" happens.
 
-The script checks for other instances before launching, **recounts them at every sample too**, and
+The script checks for other instances in the same Windows session before launching, **recounts them at every sample too**, and
 reports it as `contaminated`. Do not trust a measurement result where this is not 0.
 
 ### Startup time is not a basis for A/B discrimination

@@ -549,6 +549,16 @@ impl<'a> PipeClient<'a> {
             )))
         })?;
         let mut file = self.connect(busy_wait)?;
+        // The receiver would drop it as a whole, possibly after the last byte was accepted by the
+        // pipe, so the loss would look like a success here.
+        if json.len() > MAX_MESSAGE {
+            return Err(SendError::Failed(AppError::Unknown(
+                ErrorDetail::with_diagnostic(
+                    "error-detail-unexpected-state",
+                    format!("IPC message of {} bytes is over {MAX_MESSAGE}", json.len()),
+                ),
+            )));
+        }
         // drop(file) closes the write end, and the server side detects EOF and completes the read.
         file.write_all(json.as_bytes())
             .and_then(|()| file.flush())
@@ -636,6 +646,7 @@ mod tests {
     use super::*;
 
     use std::path::PathBuf;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
 
     /// A unique pipe name for tests only (the process ID + a suffix avoids collisions).
     fn test_pipe_name(suffix: &str) -> String {
@@ -989,14 +1000,53 @@ mod tests {
     fn write_failure_to_our_instance_is_a_failure() {
         let name = test_pipe_name("write");
         let server = primary(&name);
-        let big = IpcCommand::ShowFolders(vec![PathBuf::from("x".repeat(MAX_MESSAGE * 2))]);
+        // Larger than the pipe buffer, so the write waits for a reader.
+        let big = IpcCommand::ShowFolders(vec![PathBuf::from("x".repeat(MAX_MESSAGE / 2))]);
         let sender = {
             let name = name.clone();
             std::thread::spawn(move || own(&name).send_command(&big, BUSY_WAIT))
         };
-        assert_eq!(server.accept_one(), None);
+        crate::tests::wait::until(
+            || {
+                let mut available = 0u32;
+                // SAFETY: the pipe handle is valid, and `available` lives during the call.
+                let peeked = unsafe {
+                    PeekNamedPipe(*server.handle, None, 0, None, Some(&mut available), None)
+                };
+                peeked.is_ok() && available > 0
+            },
+            "the first bytes of the message",
+        );
+        drop(server);
         let sent = sender.join().expect("sender");
         assert!(matches!(sent, Err(SendError::Failed(_))), "{sent:?}");
+    }
+
+    /// A command just over the limit is reported, and not taken as handed over because the pipe
+    /// accepted its last byte; one at the limit arrives.
+    #[test]
+    fn command_over_the_limit_is_a_failure() {
+        let name = test_pipe_name("send-limit");
+        let server = primary(&name);
+        let overhead = IpcCommand::ShowFolders(vec![PathBuf::new()])
+            .serialize()
+            .expect("json")
+            .len();
+        for (len, fits) in [(MAX_MESSAGE, true), (MAX_MESSAGE + 1, false)] {
+            let cmd = IpcCommand::ShowFolders(vec![PathBuf::from("x".repeat(len - overhead))]);
+            let (sent, received) = std::thread::scope(|scope| {
+                let sender = scope.spawn(|| own(&name).send_command(&cmd, BUSY_WAIT));
+                let received = server.accept_one();
+                (sender.join().expect("sender"), received)
+            });
+            if fits {
+                assert!(sent.is_ok(), "{sent:?}");
+                assert!(received == Some(Incoming::Command(cmd)), "not received");
+            } else {
+                assert!(matches!(sent, Err(SendError::Failed(_))), "{sent:?}");
+                assert!(received.is_none());
+            }
+        }
     }
 
     /// Sends `body` from a thread and returns what the server received.
