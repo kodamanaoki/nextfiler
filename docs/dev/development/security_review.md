@@ -265,7 +265,7 @@ changes its own current directory.
 ## 7. IPC and argv
 
 Entry points read: `src/infrastructure/single_instance/pipe.rs` (`pipe_name`, `acquire`,
-`accept_one`, `serve`, `read_message`, `forward`, `Client::connect`), `single_instance/protocol.rs`,
+`accept_one`, `serve`, `read_message`, `forward`, `PipeClient::connect`), `single_instance/protocol.rs`,
 `single_instance.rs` (`split_switches`, `command_from_args`), `src/main.rs` (forwarding),
 `explorer_verb.rs` (registered verbs). The receiving instance can only show folders or items,
 open properties, open a new window, activate, and record unreachable hosts — no command and no

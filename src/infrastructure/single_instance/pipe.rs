@@ -435,7 +435,7 @@ pub fn forward(
     command: Option<&IpcCommand>,
     unreachable_hosts: &[String],
 ) -> Result<(), SendError> {
-    let client = Client::new(pipe_name)?;
+    let client = PipeClient::new(pipe_name)?;
     let Some(command) = command else {
         return client.connect(BUSY_WAIT).map(drop);
     };
@@ -452,12 +452,12 @@ pub fn forward(
 }
 
 /// The client side: one pipe name and the SID that has to own it.
-struct Client<'a> {
+struct PipeClient<'a> {
     pipe_name: &'a str,
     owner_sid: &'a str,
 }
 
-impl<'a> Client<'a> {
+impl<'a> PipeClient<'a> {
     fn new(pipe_name: &'a str) -> Result<Self, SendError> {
         let owner_sid = current_user_sid()
             .ok_or_else(|| SendError::Unverified("the user SID is unavailable".to_string()))?;
@@ -710,8 +710,8 @@ mod tests {
         assert_eq!(pipe_name(), Some(expected));
     }
 
-    fn own(name: &str) -> Client<'_> {
-        Client::new(name).expect("the SID can be looked up")
+    fn own(name: &str) -> PipeClient<'_> {
+        PipeClient::new(name).expect("the SID can be looked up")
     }
 
     fn primary(name: &str) -> PipeServer {
@@ -784,7 +784,7 @@ mod tests {
     fn foreign_owner_is_not_sent_to() {
         let name = test_pipe_name("foreign");
         let server = primary(&name);
-        let client = Client {
+        let client = PipeClient {
             pipe_name: &name,
             owner_sid: "S-1-5-18",
         };
@@ -908,7 +908,9 @@ mod tests {
         let client = raw_client(&name);
         let (done, released) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            let timed_out = released.recv_timeout(Duration::from_secs(20)).is_ok();
+            let timed_out = released
+                .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+                .is_ok();
             drop(client);
             timed_out
         });
@@ -930,7 +932,7 @@ mod tests {
         let (done, released) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(20) {
+            while start.elapsed() < crate::tests::wait::ASYNC_RESULT_TIMEOUT {
                 let _ = client.write_all(b" ");
                 if released.recv_timeout(Duration::from_millis(20)).is_ok() {
                     return true;
