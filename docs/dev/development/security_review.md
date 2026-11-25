@@ -17,7 +17,7 @@ that is already in place and must not be lost.
 | --- | --- | --- | --- |
 | 1 | Credentials | No exploitable issue; one defensive gap | #3225 |
 | 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues — the default of the changed-key warning fixed by #3222 | #3222, #3223 |
-| 3 | OAuth flows | Issues in the loopback callback — the listener on one loopback family fixed by #3218 | #3218, #3219, #3220 |
+| 3 | OAuth flows | Issues in the loopback callback — the listener on one loopback family fixed by #3218, the missing `state` of the code flow by #3220 | #3218, #3219, #3220 |
 | 4 | Untrusted names | **Path traversal on copy-out (high; fixed in #3211)** | #3211, #3212 |
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
 | 6 | IPC and argv | Multi-account squatting / blocking | #3221 |
@@ -175,9 +175,12 @@ Filed:
   the redirect URL `http://localhost:48486/#access_token=…` still stays in the history, as a limit
   of the token flow (a page cannot delete history).
 - **#3220** — the code flow sends no `state`; Box has no PKCE, so a login CSRF is possible.
+  Fixed by #3220: every code flow sends a random `state`, and a code whose `state` is missing or
+  differs fails the sign-in.
 
 Hardening in place: the PKCE verifier is 32 bytes from the OS-seeded RNG with `S256`; the pCloud
-`state` is checked on every token-bearing response; listeners bind loopback only (both
+`state` is checked on every token-bearing response, and that of the code flow on every code-bearing
+one; listeners bind loopback only (both
 `127.0.0.1` and `[::1]`) with a 120 s overall limit, a 5 s read deadline per connection and a
 4 KiB read; the callback pages put no server-provided detail into the HTML and escape
 catalogue text; token endpoints are fixed `https://` URLs; the authorization URL is opened with a
