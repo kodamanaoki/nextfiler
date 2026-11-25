@@ -150,73 +150,65 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
     // right after the config is read (#1376).
     infrastructure::network_reachability::set_timeout_ms(config.network_reachability_timeout_ms());
     // `unreachable_hosts` are the hosts this process already found unreachable while classifying;
-    // a forwarding Secondary hands them over, and Primary/Undetermined record them again right
+    // a forwarding Secondary hands them over, and a process that starts records them again right
     // before `MainWindow::new` (below).
     let (startup_command, launch_switches, unreachable_hosts) =
         single_instance::command_from_args();
-    // The first instance holds the server. Falling back to a standalone launch is done only for
-    // Undetermined (it is unknown whether an existing instance exists). Secondary (an existing
-    // instance is confirmed) does not start a second one (keeping the single-instance guarantee,
-    // #487 P2 re-review).
-    let ipc_server: Option<single_instance::PipeServer> =
-        match single_instance::acquire(&ipc_pipe_name) {
-            single_instance::InstanceRole::Primary(server) => {
-                log::info!("This is the primary NextFiler instance (pipe: {ipc_pipe_name})");
-                Some(server)
-            }
-            single_instance::InstanceRole::Secondary => {
-                // Forward the launch request to the existing instance (send_command retries a few
-                // times internally). A launch with only `--tray` (the automatic launch at sign-in)
-                // is not forwarded — it does not pull an already running window to the front
-                // (#2191).
-                match single_instance::command_to_forward(startup_command, launch_switches) {
-                    None => log::info!("Tray launch while an instance is running; exiting"),
-                    Some(command) => {
-                        // Hand over the unreachable verdicts first so the primary does not spend
-                        // the probe budget again (#3055). Primary/Undetermined ignore the hosts:
-                        // the same process's cache already holds the verdict. A failure only
-                        // costs the duplicate probe. A delivered hint may hold the primary's single
-                        // pipe instance until its receive loop starts, so the command then waits
-                        // for a busy pipe instead of giving up after the usual retries.
-                        let hinted = !unreachable_hosts.is_empty()
-                            && match single_instance::send_hint(
-                                &ipc_pipe_name,
-                                &single_instance::IpcHint::UnreachableHosts(unreachable_hosts),
-                            ) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    log::warn!("Failed to send the unreachable-host hint: {e}");
-                                    false
-                                }
-                            };
-                        let sent = if hinted {
-                            single_instance::send_command_after_hint(&ipc_pipe_name, &command)
-                        } else {
-                            single_instance::send_command(&ipc_pipe_name, &command)
-                        };
-                        match sent {
-                            Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
-                            Err(e) => {
-                                // The existing instance is confirmed. Launching standalone here
-                                // would start a second one and break the single-instance
-                                // guarantee, so there is no fallback. A request failure is made
-                                // visible with a dialog and the process exits.
-                                log::error!("Failed to forward to existing instance: {e}");
-                                show_forward_error();
-                            }
-                        }
-                    }
+    // The first instance holds the server. Falling back to a standalone launch is done only when
+    // an existing instance of this user is not confirmed: Undetermined, or a pipe that could not be
+    // verified as ours (#3221 — another account may hold the name). When it is confirmed, a second
+    // one is not started (keeping the single-instance guarantee, #487 P2 re-review).
+    let ipc_role = ipc_pipe_name.as_deref().map_or(
+        single_instance::InstanceRole::Undetermined,
+        single_instance::acquire,
+    );
+    let ipc_server: Option<single_instance::PipeServer> = match ipc_role {
+        single_instance::InstanceRole::Primary(server) => {
+            log::info!("This is the primary NextFiler instance");
+            Some(server)
+        }
+        single_instance::InstanceRole::Secondary => {
+            // Forward the launch request to the existing instance. A launch with only `--tray`
+            // (the automatic launch at sign-in) is not forwarded — it does not pull an already
+            // running window to the front (#2191) — but the instance is still confirmed.
+            let command =
+                single_instance::command_to_forward(startup_command.clone(), launch_switches);
+            let sent = single_instance::forward(
+                ipc_pipe_name.as_deref().unwrap_or_default(),
+                command.as_ref(),
+                &unreachable_hosts,
+            );
+            match sent {
+                Ok(()) if command.is_none() => {
+                    log::info!("Tray launch while an instance is running; exiting");
+                    return Ok(());
                 }
-                // A second instance is not started whether it succeeded or failed.
-                return Ok(());
+                Ok(()) => {
+                    log::info!("Forwarded command to existing instance; exiting");
+                    return Ok(());
+                }
+                Err(single_instance::SendError::Failed(e)) => {
+                    // The existing instance is confirmed. Launching standalone here would
+                    // start a second one and break the single-instance guarantee, so there is
+                    // no fallback. A request failure is made visible with a dialog and the
+                    // process exits.
+                    log::error!("Failed to forward to existing instance: {e}");
+                    show_forward_error();
+                    return Ok(());
+                }
+                Err(single_instance::SendError::Unverified(reason)) => {
+                    log::warn!("Pipe not confirmed as ours ({reason}); starting standalone");
+                    None
+                }
             }
-            single_instance::InstanceRole::Undetermined => {
-                // Whether an existing instance exists cannot be determined. Fall back to a
-                // standalone ordinary launch.
-                log::warn!("Could not determine existing instance; starting standalone");
-                None
-            }
-        };
+        }
+        single_instance::InstanceRole::Undetermined => {
+            // Whether an existing instance exists cannot be determined. Fall back to a
+            // standalone ordinary launch.
+            log::warn!("Could not determine existing instance; starting standalone");
+            None
+        }
+    };
     // If the settings could not be read, set the original aside before a later save overwrites it
     // (#1290). The config that fell back to the defaults is written back in the middle of this
     // startup (for example, the initialization of `zip_filename_encoding`), so by the time the

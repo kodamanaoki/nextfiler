@@ -3058,7 +3058,8 @@ hotkey = "Ctrl+Shift+F9"
   would show the window with `SW_RESTORE` if maximized) is not done for a window built hidden, and
   the position the OS moved it to is used as it is. A launch with only `--tray` (no path) while an
   instance is already running returns `None` from `single_instance::command_to_forward`, sends
-  nothing to the existing instance and exits (the existing window is not pulled to the front).
+  nothing to the existing instance and exits once the pipe is confirmed as the user's own (#3221);
+  the existing window is not pulled to the front. If it is not confirmed, NextFiler starts normally.
   `--tray <path…>` with paths is forwarded as usual. An old `Run` value without the switch is
   rewritten with the current executable at every OK in the settings dialog (above), so it is
   brought into line with `--tray` there.

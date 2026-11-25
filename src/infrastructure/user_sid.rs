@@ -1,13 +1,15 @@
-//! Getting the user SID of the current process.
+//! Getting the user SID and the session of the current process.
 //!
 //! A neutral home shared by the Recycle Bin, synced-folder detection and tests (putting it in a
 //! specific feature module would make unrelated users depend on that feature).
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{
+    GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::PWSTR;
+use windows::core::{Owned, PWSTR};
 
 /// The user SID of this process (in the `S-1-5-21-…` form). `None` if it cannot be looked up.
 ///
@@ -20,18 +22,57 @@ pub fn current_user_sid() -> Option<&'static str> {
     SID.get_or_init(query_user_sid).as_deref()
 }
 
-/// Looks up the user SID from the process token.
-fn query_user_sid() -> Option<String> {
+/// The id of the sign-in session this process runs in. `None` if it cannot be looked up.
+pub fn current_session_id() -> Option<u32> {
+    let token = process_token()?;
+    let mut session = 0u32;
+    let mut len = 0u32;
+    // SAFETY: `token` has `TOKEN_QUERY`, and `TokenSessionId` writes one `u32` into `session`.
+    unsafe {
+        GetTokenInformation(
+            *token,
+            TokenSessionId,
+            Some((&raw mut session).cast()),
+            std::mem::size_of::<u32>() as u32,
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(session)
+}
+
+/// Opens the token of this process with `TOKEN_QUERY`.
+fn process_token() -> Option<Owned<HANDLE>> {
     let mut token = HANDLE::default();
     // SAFETY: `GetCurrentProcess` only returns a pseudo handle and does not fail. `token` is a
-    //         valid destination, and its contents are filled in only on success.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-    // SAFETY: `token` is a valid handle with `TOKEN_QUERY` returned by the `OpenProcessToken`
-    //         just above.
-    let sid = unsafe { token_user_sid(token) };
-    // SAFETY: Same as above. This is the only place that closes it.
-    let _ = unsafe { CloseHandle(token) };
-    sid
+    //         valid destination, filled in only on success, and is owned by the returned value.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        Some(Owned::new(token))
+    }
+}
+
+/// Looks up the user SID from the process token.
+fn query_user_sid() -> Option<String> {
+    let token = process_token()?;
+    // SAFETY: `token` is a valid handle with `TOKEN_QUERY`.
+    unsafe { token_user_sid(*token) }
+}
+
+/// Turns a SID into its `S-1-5-…` string.
+///
+/// # Safety
+/// `sid` must point at a valid SID.
+pub(crate) unsafe fn sid_to_string(sid: PSID) -> Option<String> {
+    let mut raw = PWSTR::null();
+    // SAFETY: by the caller's contract `sid` is valid. `raw` is allocated only on success and is
+    //         freed on the spot.
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut raw).ok()?;
+        let text = raw.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut std::ffi::c_void)));
+        text
+    }
 }
 
 /// Reads `TokenUser` and turns the SID into a string.
@@ -41,8 +82,7 @@ fn query_user_sid() -> Option<String> {
 unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
     // SAFETY: By the caller's contract `token` is valid. The first call only asks for the length
     //         (it returns `Err` because the buffer is too small, so we swallow it), and the second
-    //         makes it write into an area allocated for that length. `raw` is allocated only on
-    //         success and is freed with `LocalFree` on the spot.
+    //         makes it write into an area allocated for that length, where the SID also lives.
     unsafe {
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
@@ -59,11 +99,7 @@ unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
         )
         .ok()?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut raw = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut raw).ok()?;
-        let text = raw.to_string().ok();
-        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut std::ffi::c_void)));
-        text
+        sid_to_string(user.User.Sid)
     }
 }
 
