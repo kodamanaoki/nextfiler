@@ -19,6 +19,7 @@
 (generated) -> THIRD-PARTY-LICENSES.md
 packaging/README.dist.md -> README.md
 config.toml.example -> config.toml.example
+CHANGELOG.md -> CHANGELOG.md
 LICENSE -> LICENSE
 THIRD-PARTY-NOTICES.md -> THIRD-PARTY-NOTICES.md
 docs/user/ -> docs/

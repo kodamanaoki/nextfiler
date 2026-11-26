@@ -23,6 +23,7 @@ Instructions for installing, operating and configuring the application are in th
 | [Glossary](glossary.md)                         | Japanese-English term correspondence and the translations not to use (English) |
 | [CONTRIBUTING](../../CONTRIBUTING.md)           | How bugs are reported and Pull Requests are accepted (repository root) |
 | [SECURITY](../../SECURITY.md)                   | How to report a vulnerability privately, and a summary of how credentials are stored (repository root) |
+| [CHANGELOG](../../CHANGELOG.md)                 | The changes of each release; how it is updated is in the [Release Procedure](development/release.md#step-3-update-the-changelog) (repository root) |
 | [Test Strategy in Detail](development/testing_strategy.md) | Test categories and how to write them |
 | [Accessibility](development/accessibility.md)   | MSAA exposure and the status of owner-draw controls |
 | [Measuring UI Thread Stalls](development/ui_thread_stall_measurement.md) | How to measure the time the application stops responding |
