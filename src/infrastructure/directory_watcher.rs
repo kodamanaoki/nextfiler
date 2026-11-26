@@ -55,8 +55,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
@@ -541,27 +541,53 @@ fn watch_loop(
 /// raw event sequence of `(Action, name)` (list differential update #548). It is a non-recursive
 /// watch, so `FileName` is the base name directly under the watch root. This is the plain event
 /// sequence before pairing, and the combining is done by [`pair_events`].
+///
+/// The records are not trusted: on a network share they are relayed from the server's
+/// CHANGE_NOTIFY response (#3224). Every field is read through bounds-checked indexing, `bytes` is
+/// capped at the buffer length, and a record whose name does not fit in the written bytes, or a
+/// `NextEntryOffset` that is not DWORD-aligned, lands inside the current record or runs past the
+/// written bytes, drops the rest of the buffer.
 fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
+    /// `NextEntryOffset`, `Action` and `FileNameLength`; `FileName` follows.
+    const HEADER: usize = 12;
+    // SAFETY: a `u32` slice is valid to view as bytes of four times its length (any bit pattern is
+    // a valid `u8`, and `u8` has no alignment requirement).
+    let all = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), std::mem::size_of_val(buf))
+    };
+    let data = &all[..bytes.min(all.len())];
+    let read_u32 = |at: usize| {
+        u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize
+    };
+
     let mut out = Vec::new();
-    let base = buf.as_ptr() as *const u8;
     let mut offset = 0usize;
     loop {
-        if offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > bytes {
+        let remaining = data.len() - offset;
+        if remaining < HEADER {
             break;
         }
-        // SAFETY: offset is within the buffer range, and FILE_NOTIFY_INFORMATION is DWORD-aligned.
-        let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
-        let name_len = info.FileNameLength as usize / std::mem::size_of::<u16>();
-        let name_ptr = info.FileName.as_ptr();
-        // SAFETY: FileName is a UTF-16 sequence of FileNameLength bytes that is contiguous in the
-        // buffer.
-        let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
-        let rel = String::from_utf16_lossy(name);
-        if !rel.is_empty() {
-            out.push((info.Action, rel));
+        let next = read_u32(offset);
+        let action = FILE_ACTION(read_u32(offset + 4) as u32);
+        let name_bytes = read_u32(offset + 8);
+        if name_bytes > remaining - HEADER {
+            break;
         }
-        let next = info.NextEntryOffset as usize;
-        if next == 0 {
+        let name_start = offset + HEADER;
+        let name: Vec<u16> = data[name_start..name_start + name_bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let rel = String::from_utf16_lossy(&name);
+        if !rel.is_empty() {
+            out.push((action, rel));
+        }
+        // The next record has to start after this one's name: overlapping records would let a
+        // 64 KiB buffer yield thousands of near-full-length names (quadratic work and memory).
+        // The length check at the top of the loop stops the walk once it passes the written bytes.
+        if next == 0 || next % 4 != 0 || next < HEADER + name_bytes || next > remaining {
             break;
         }
         offset += next;
@@ -627,6 +653,171 @@ mod tests {
 
     fn raw(action: FILE_ACTION, name: &str) -> (FILE_ACTION, String) {
         (action, name.to_string())
+    }
+
+    /// One `FILE_NOTIFY_INFORMATION` record as bytes, with the header fields given explicitly so a
+    /// test can lie about them. The name is padded to a DWORD boundary.
+    fn record(next: u32, action: FILE_ACTION, name_len_field: u32, name: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&next.to_le_bytes());
+        b.extend_from_slice(&action.0.to_le_bytes());
+        b.extend_from_slice(&name_len_field.to_le_bytes());
+        for u in name.encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b
+    }
+
+    /// The bytes as the DWORD-aligned buffer `ReadDirectoryChangesW` writes into, padded with
+    /// `0xFF` so a read past the record would show up as a garbage name rather than as zeros.
+    fn notify_buffer(bytes: &[u8], words: usize) -> Vec<u32> {
+        let mut padded = bytes.to_vec();
+        padded.resize(words * 4, 0xFF);
+        padded
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn name_bytes(name: &str) -> u32 {
+        (name.encode_utf16().count() * 2) as u32
+    }
+
+    /// A well-formed chain of two records is read in full (#3224 rewrote the walk).
+    #[test]
+    fn parse_reads_well_formed_chain() {
+        let first = record(0, FILE_ACTION_ADDED, name_bytes("a.txt"), "a.txt");
+        let first = record(
+            first.len() as u32,
+            FILE_ACTION_ADDED,
+            name_bytes("a.txt"),
+            "a.txt",
+        );
+        let second = record(0, FILE_ACTION_REMOVED, name_bytes("bb"), "bb");
+        let bytes = [first, second].concat();
+        let buf = notify_buffer(&bytes, 64);
+        assert_eq!(
+            parse_raw_events(&buf, bytes.len()),
+            vec![
+                raw(FILE_ACTION_ADDED, "a.txt"),
+                raw(FILE_ACTION_REMOVED, "bb")
+            ]
+        );
+    }
+
+    /// A `FileNameLength` that runs past the written bytes drops the record instead of reading the
+    /// bytes that follow it (#3224).
+    #[test]
+    fn parse_drops_record_whose_name_overruns_bytes() {
+        let first = record(0, FILE_ACTION_ADDED, name_bytes("ok"), "ok");
+        let first = record(
+            first.len() as u32,
+            FILE_ACTION_ADDED,
+            name_bytes("ok"),
+            "ok",
+        );
+        let liar = record(0, FILE_ACTION_ADDED, 200, "x");
+        let bytes = [first, liar].concat();
+        let buf = notify_buffer(&bytes, 256);
+        assert_eq!(
+            parse_raw_events(&buf, bytes.len()),
+            vec![raw(FILE_ACTION_ADDED, "ok")]
+        );
+        // Even a length far beyond the buffer itself is rejected.
+        let huge = record(0, FILE_ACTION_ADDED, u32::MAX, "x");
+        let buf = notify_buffer(&huge, 4);
+        assert!(parse_raw_events(&buf, huge.len()).is_empty());
+    }
+
+    /// A record whose header is cut off by `bytes` is dropped, keeping the records before it.
+    #[test]
+    fn parse_drops_truncated_header() {
+        let first = record(0, FILE_ACTION_ADDED, name_bytes("ok"), "ok");
+        let first = record(
+            first.len() as u32,
+            FILE_ACTION_ADDED,
+            name_bytes("ok"),
+            "ok",
+        );
+        let second = record(0, FILE_ACTION_ADDED, name_bytes("lost"), "lost");
+        let bytes = [first.clone(), second].concat();
+        let buf = notify_buffer(&bytes, 64);
+        assert_eq!(
+            parse_raw_events(&buf, first.len() + 8),
+            vec![raw(FILE_ACTION_ADDED, "ok")]
+        );
+    }
+
+    /// A `NextEntryOffset` that is not DWORD-aligned ends the walk (#3224).
+    #[test]
+    fn parse_stops_on_misaligned_next_offset() {
+        let first = record(0, FILE_ACTION_ADDED, name_bytes("ok"), "ok");
+        let first = record(
+            first.len() as u32 + 2,
+            FILE_ACTION_ADDED,
+            name_bytes("ok"),
+            "ok",
+        );
+        let second = record(0, FILE_ACTION_ADDED, name_bytes("lost"), "lost");
+        let bytes = [first, vec![0, 0], second, vec![0, 0]].concat();
+        let buf = notify_buffer(&bytes, 64);
+        assert_eq!(
+            parse_raw_events(&buf, bytes.len()),
+            vec![raw(FILE_ACTION_ADDED, "ok")]
+        );
+    }
+
+    /// A `NextEntryOffset` that lands inside the current record's name ends the walk, so
+    /// overlapping records cannot multiply the work over one buffer (#3224).
+    #[test]
+    fn parse_stops_on_overlapping_next_offset() {
+        // Every DWORD is 4, so the record at any 4-byte offset reads as `NextEntryOffset = 4`,
+        // `Action = 4`, `FileNameLength = 4` with a non-empty name: without the overlap check the
+        // walk yields one event per DWORD.
+        let buf = vec![4u32; 64];
+        let events = parse_raw_events(&buf, 64 * 4);
+        assert_eq!(events.len(), 1, "{events:?}");
+
+        // Past the fixed header but still inside the name: the first record's 16-byte name
+        // carries a well-formed record at offset 16, which must not be read as a second event.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // NextEntryOffset: inside the name
+        bytes.extend_from_slice(&FILE_ACTION_ADDED.0.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // FileNameLength: bytes 12..28
+        bytes.extend_from_slice(&[b'a', 0, b'b', 0]);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // hidden record: NextEntryOffset = 0
+        bytes.extend_from_slice(&FILE_ACTION_ADDED.0.to_le_bytes());
+        bytes.extend_from_slice(&name_bytes("xy").to_le_bytes());
+        bytes.extend_from_slice(&[b'x', 0, b'y', 0]);
+        let buf = notify_buffer(&bytes, 16);
+        let events = parse_raw_events(&buf, bytes.len());
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_ne!(events[0].1, "xy");
+    }
+
+    /// A `NextEntryOffset` that jumps past the written bytes ends the walk, and a `bytes` larger
+    /// than the buffer is capped at the buffer instead of being trusted.
+    #[test]
+    fn parse_clamps_bytes_and_offsets_to_buffer() {
+        let jump = record(4096, FILE_ACTION_ADDED, name_bytes("ok"), "ok");
+        let buf = notify_buffer(&jump, 8);
+        assert_eq!(
+            parse_raw_events(&buf, jump.len()),
+            vec![raw(FILE_ACTION_ADDED, "ok")]
+        );
+        assert_eq!(
+            parse_raw_events(&buf, usize::MAX),
+            vec![raw(FILE_ACTION_ADDED, "ok")]
+        );
+        // A name that fits the claimed `bytes` but not the buffer is dropped.
+        let long = record(0, FILE_ACTION_ADDED, 64, "x");
+        let buf = notify_buffer(&long, 4);
+        assert!(parse_raw_events(&buf, usize::MAX).is_empty());
     }
 
     /// The millisecond conversion of the debounce window does not turn into `INFINITE` (#1375).
