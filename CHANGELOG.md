@@ -61,8 +61,8 @@ not listed.
     restored without a token request (#3167, #3174).
   - A network blip while the app runs no longer signs a service out (#3173).
   - Token refresh: a session signed in from any window or restored at startup is refreshed in the
-    background (#3142), a refresh that never answers no longer
-    blocks file operations (#3164), a token without a refresh token is used until it expires
+    background (#3142), after a refresh that never answers the later calls no longer wait it out
+    again (#3164), a token without a refresh token is used until it expires
     (#3162), a session is dropped when the server refuses a token that cannot be renewed (#3187),
     and a late refresh failure no longer clears a new session (#3161).
   - Every window updates its cloud status icons, tree nodes and tabs on sign-in, sign-out and
@@ -102,8 +102,10 @@ not listed.
 - Copying, syncing and extracting keep every name inside the destination folder, including names
   with a drive prefix in archives (#3211, #3212).
 - Files extracted or copied in from archives and remote file systems carry the Mark of the Web,
-  and files dragged or pasted out to Explorer carry the zone of their source (#3213, #3259,
-  #3260).
+  and files dragged or pasted out of them to Explorer are given the zone of their source where the
+  transfer allows it (#3213, #3259, #3260). A file whose name is too long for the mark, a transfer
+  broken off midway, and receivers other than Explorer for all but the first file can still leave
+  a file unmarked.
 - The git overlay no longer runs commands configured by the repository (#3214).
 - `;` in a folder or value passed to Windows Terminal is escaped, so that it cannot start another
   command (#3215, #3243).

@@ -11,6 +11,9 @@ mod common;
 
 use std::fs;
 
+/// The repository the links of `CHANGELOG.md` point into.
+const REPOSITORY: &str = "https://github.com/kodamanaoki/nextfiler";
+
 /// The versions of the `## [x]` headings, in the order they appear.
 fn section_versions(text: &str) -> Vec<String> {
     text.lines()
@@ -91,21 +94,20 @@ fn changelog_sections_have_compare_links() {
         "the section right below Unreleased must be the version in Cargo.toml"
     );
 
-    // Each link compares the version with the one below it; the oldest points at its tag.
+    // Each link compares the version with the one below it; the oldest points at its tag. The
+    // whole URL is compared, so a link to another repository or host fails too.
     for (i, label) in sections.iter().enumerate() {
         let line = text
             .lines()
             .find(|line| line.starts_with(&format!("[{label}]: ")))
             .expect("checked above");
-        let expected = match (i, sections.get(i + 1)) {
-            (0, Some(older)) => format!("/compare/v{older}...HEAD"),
-            (_, Some(older)) => format!("/compare/v{older}...v{label}"),
-            (_, None) => format!("/tree/v{label}"),
+        let path = match (i, sections.get(i + 1)) {
+            (0, Some(older)) => format!("compare/v{older}...HEAD"),
+            (_, Some(older)) => format!("compare/v{older}...v{label}"),
+            (_, None) => format!("tree/v{label}"),
         };
-        assert!(
-            line.ends_with(&expected),
-            "the link of [{label}] must end with `{expected}`: {line}"
-        );
+        let expected = format!("[{label}]: {REPOSITORY}/{path}");
+        assert_eq!(line, expected, "the link of [{label}] is not the expected URL");
     }
 }
 
