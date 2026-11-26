@@ -84,7 +84,8 @@ version = "0.2.0"
 
 [CHANGELOG.md](../../../CHANGELOG.md) is the record of every release, in the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style, and the GitHub release notes are
-made from it (Step 7). Its `Unreleased` section collects the changes merged since the last release.
+made from it (Step 7). Its `Unreleased` section holds the changes merged since the last release.
+An ordinary PR does not have to edit it: the section is brought up to date at release time.
 
 In the same version-update PR:
 
@@ -109,6 +110,11 @@ After review, merge the version-update PR into the `main` branch.
 ### Step 5: Create and push the tag
 
 With the `main` branch at the commit to be released, run the five CI steps on that commit, then create a tag with the `v` prefix and push it. Other PRs may have been merged since Step 1, and nothing runs the tests later, so this is the only check of the commit that is actually released.
+
+For the same reason, compare `git log --oneline v<last>..HEAD` with the version's section of
+`CHANGELOG.md` before tagging. A user-visible change merged after the version-update PR would
+otherwise be in the release but in no section (the next release reads the log from this tag on).
+If one is missing, add it in a PR and start this step again.
 
 ```bash
 git checkout main

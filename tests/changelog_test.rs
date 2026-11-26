@@ -85,14 +85,28 @@ fn changelog_sections_have_compare_links() {
         "the `## [x]` sections and the `[x]: https://...` links at the bottom differ \
          (or are in a different order)"
     );
-    let unreleased = text
-        .lines()
-        .find(|line| line.starts_with("[Unreleased]: "))
-        .expect("no link of Unreleased");
-    assert!(
-        unreleased.ends_with(&format!("/compare/v{}...HEAD", sections[1])),
-        "the link of Unreleased must compare the latest version with HEAD: {unreleased}"
+    assert_eq!(
+        sections[1],
+        env!("CARGO_PKG_VERSION"),
+        "the section right below Unreleased must be the version in Cargo.toml"
     );
+
+    // Each link compares the version with the one below it; the oldest points at its tag.
+    for (i, label) in sections.iter().enumerate() {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("[{label}]: ")))
+            .expect("checked above");
+        let expected = match (i, sections.get(i + 1)) {
+            (0, Some(older)) => format!("/compare/v{older}...HEAD"),
+            (_, Some(older)) => format!("/compare/v{older}...v{label}"),
+            (_, None) => format!("/tree/v{label}"),
+        };
+        assert!(
+            line.ends_with(&expected),
+            "the link of [{label}] must end with `{expected}`: {line}"
+        );
+    }
 }
 
 #[test]

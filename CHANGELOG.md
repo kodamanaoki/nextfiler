@@ -27,9 +27,10 @@ not listed.
 - Dependencies are updated, among them sevenz-rust2 0.25, russh 0.65, russh-sftp 4.0, suppaftp 13,
   resvg 0.50, url 2.5.9 and heapless 0.9.4 (#3123, #3197, #3207). The third-party license notice
   now carries every license text that zstd-sys bundles (#3125).
+- The application manifest declares `asInvoker` (#3240).
 - The user documentation and `config.toml.example` are corrected where they described behavior
   that differs from the app, and cover features they left out (#3033, #3034, #3036, #3037, #3038,
-  #3039, #3040, #3041, #3095, #3188, #3236).
+  #3039, #3040, #3041).
 
 ### Fixed
 
@@ -47,24 +48,28 @@ not listed.
   - Pasting a clipboard history entry no longer reads the clipboard back (#3053).
   - Archive entry names with `.` segments are read correctly in zip, 7z, rar and tar (#3050,
     #3078, #3193), and a content-only encrypted 7z asks for its key (#3051).
-- Crashes when a window is closed or a shell operation runs
-  - Closing the window while a Recycle Bin confirmation, the security warning of `E`, a remote
-    edit or the Properties sheet is open no longer crashes or uses freed state (#3047, #3073,
-    #3082, #3170), and a second Recycle Bin operation inside its dialog is refused (#3092).
-  - A crash when Windows' UI settings were read on a thread without COM is fixed (#3135).
+  - Extracting a 7z stops at the first failure and reports that failure (#3123).
+- Crashes
+  - Closing the window while a Recycle Bin confirmation, the security warning of a file being
+    opened, a remote edit or the Properties sheet is open no longer crashes or uses freed state
+    (#3047, #3073, #3082, #3170), and a second Recycle Bin operation inside its dialog is refused
+    (#3092).
+  - A saved location nested too deeply no longer crashes the app at every start (#3247).
   - Cancelling the security warning of `E` is not reported as an error (#3077).
 - Cloud services and connections
   - A network failure at startup no longer deletes the saved sign-in, and a saved sign-in is
     restored without a token request (#3167, #3174).
   - A network blip while the app runs no longer signs a service out (#3173).
-  - Token refresh: refresh runs from every window (#3142), a refresh that never answers no longer
+  - Token refresh: a session signed in from any window or restored at startup is refreshed in the
+    background (#3142), a refresh that never answers no longer
     blocks file operations (#3164), a token without a refresh token is used until it expires
     (#3162), a session is dropped when the server refuses a token that cannot be renewed (#3187),
     and a late refresh failure no longer clears a new session (#3161).
   - Every window updates its cloud status icons, tree nodes and tabs on sign-in, sign-out and
     disconnect (#3058, #3141, #3151, #3152).
-  - Cloud file operations end on a connection that stops answering (#3184), and uploads to WebDAV,
-    S3, Seafile and MEGA are no longer cut off after 30 seconds (#3185).
+  - Cloud file operations end on a connection that stops answering (#3184), and transfers with
+    WebDAV, S3, Seafile and MEGA are no longer cut off after 30 seconds while data still moves
+    (#3185).
   - Signing out on a worker clears the stored token (#3181), and the plain-text `client_secret` is
     kept until an encrypted copy exists (#3107).
   - A remote file passed as a launch argument, or a file passed with `--new-window`, opens its
@@ -78,7 +83,7 @@ not listed.
   - Tabs restored in the background keep their cursor (#3054).
   - Space on a group heading collapses the group (#3122).
   - The breadcrumb shows only the share name below its server (#3060), and a bare server UNC
-    opens as the share list (#3057).
+    passed as a launch argument opens as the share list (#3057).
   - The address bar keeps the typed text when its candidates close (#3045), and a migemo search
     left undecided by the candidate limit tries the next key (#3063).
   - `..` under the cursor is no longer counted as a command target, and the item menu grays out the
@@ -87,7 +92,6 @@ not listed.
   - Cycling drives skips drives with no media (#3046).
   - The safe-removal toasts name the drive by its display name (#3061).
   - The modified time of a portable device (MTP) is read as the device's local time (#3062).
-  - Unread back and forward history is dropped (#3059).
 - Settings and text
   - An unset font size stays unset when the settings are saved (#3028).
   - A count of one is shown in the singular in English, German, Spanish, Brazilian Portuguese and
@@ -116,7 +120,7 @@ not listed.
   watched folder are refused (#3224, #3284).
 - A reply from Everything without a payload is treated as empty (#3226).
 - The release executable is built with Control Flow Guard and CET shadow stack compatibility
-  (#3204), declares `asInvoker` (#3240), and carries no paths of the build machine (#3239).
+  (#3204), and carries no paths of the build machine (#3239).
 
 ## [0.1.1] - 2026-11-09 [YANKED]
 
@@ -154,4 +158,4 @@ remains.
 
 [Unreleased]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/kodamanaoki/nextfiler/releases/tag/v0.1.0
+[0.1.0]: https://github.com/kodamanaoki/nextfiler/tree/v0.1.0
