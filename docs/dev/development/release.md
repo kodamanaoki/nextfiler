@@ -82,11 +82,25 @@ version = "0.2.0"
 
 ### Step 3: Update the CHANGELOG
 
-Add the contents of this release to `CHANGELOG.md` (if it exists). A guide to what to include:
+[CHANGELOG.md](../../../CHANGELOG.md) is the record of every release, in the
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style, and the GitHub release notes are
+made from it (Step 7). Its `Unreleased` section collects the changes merged since the last release.
 
-- Features added
-- Bugs fixed
-- Breaking changes (for a MAJOR version bump)
+In the same version-update PR:
+
+1. Check `Unreleased` against the merged PRs since the last tag
+   (`git log --oneline v<last>..origin/main`) and add what is missing. A change is listed when a
+   user can see it: features (`Added`), changed behavior or updated dependencies (`Changed`), bug
+   fixes (`Fixed`), and fixes of a security weakness (`Security`), with the Issue number. Changes
+   that only touch the developer documentation, the tests or the workflow are left out, and a
+   breaking change (a MAJOR version bump) is said first in its group.
+2. Rename `## [Unreleased]` to `## [0.2.0] - <date>` and put an empty `## [Unreleased]` above it.
+3. At the bottom, point `[Unreleased]` at `compare/v0.2.0...HEAD` and add
+   `[0.2.0]: .../compare/v<last>...v0.2.0`.
+
+`tests/changelog_test.rs` fails while the version in `Cargo.toml` has no section or a section has
+no link. A release whose downloads are withdrawn later keeps its section and gets `[YANKED]` after
+its date, with one line saying so.
 
 ### Step 4: Merge into `main`
 
@@ -152,7 +166,8 @@ Moving the tag is safe only because no release was published from it. Once a rel
 
 ### Step 7: Make the draft release
 
-Write the release notes to a file outside the worktree, then:
+Write the release notes to a file outside the worktree: copy the body of this version's section of
+`CHANGELOG.md` (the groups below its heading) as it is, so that the two never disagree. Then:
 
 ```powershell
 pwsh packaging/publish_release.ps1 -Version v0.2.0 -NotesFile ..\notes.md
@@ -243,6 +258,7 @@ The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the 
 | `nextfiler.exe` | The release build made by the packaging script (the path Cargo reports for it) |
 | `README.md` | [packaging/README.dist.md](../../../packaging/README.dist.md) |
 | `config.toml.example` | The repository root |
+| `CHANGELOG.md` | The repository root (as of the tag, so it holds the section of the release; it lets a user who replaces the exe read what changed offline) |
 | `docs/` | The contents of `docs/user/` |
 | `LICENSE` | The repository root |
 | `THIRD-PARTY-NOTICES.md` | The repository root (items with their own terms and items that require the full text to be reproduced) |
@@ -344,7 +360,8 @@ From here on it is the same as a normal release: follow [section 2](#2-release-p
 [ ] cargo deny check advisories bans sources passes (or every failure is accepted in deny.toml with a reason)
 [ ] The version in Cargo.toml has been updated correctly
 [ ] Cargo.lock has been updated to match the change to Cargo.toml
-[ ] The CHANGELOG describes the changes in this release
+[ ] CHANGELOG.md has the section of this version with its date and compare link, and an empty Unreleased
+[ ] The release notes are the body of that section
 [ ] The version-update PR has been merged into main
 [ ] The tag has been created and pushed in the v<version number> form
 [ ] package_release.ps1 -Version <tag> completed in a clean checkout of the tag
