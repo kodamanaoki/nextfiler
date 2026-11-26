@@ -1501,10 +1501,11 @@ fn sync_apply_names_the_items_whose_names_cannot_be_placed() {
         unreachable!()
     };
     use crate::domain::error::ErrorDetail;
-    let ErrorDetail::Localized { key, args } = cause else {
+    let ErrorDetail::Localized { key, args } = &**cause else {
         panic!("the cause is a translatable detail: {cause:?}");
     };
-    assert_eq!(*key, "error-invalid-file-name", "{cause:?}");
+    let invalid_name = AppError::InvalidFileName(ErrorDetail::Raw(String::new()));
+    assert_eq!(*key, invalid_name.message_key(), "{cause:?}");
     assert!(
         matches!(
             args.as_slice(),

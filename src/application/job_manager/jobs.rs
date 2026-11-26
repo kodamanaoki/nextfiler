@@ -6832,7 +6832,7 @@ fn not_synced_result(
     };
     Err(AppError::ItemsNotSynced {
         names: crate::domain::error::summarize_names(rejected.iter().map(|(n, _)| n)),
-        cause,
+        cause: Box::new(cause),
         mixed,
     })
 }

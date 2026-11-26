@@ -525,11 +525,12 @@ pub enum AppError {
     /// cannot be placed under the destination (#3211). `names` are the paths relative to the sync
     /// roots ([`summarize_names`]), and `cause` is the reason of the first one, already lowered to
     /// a detail because the transfer reports its rows that way. The meaning of `mixed`, and the
-    /// reason it is a modal, are the same as for [`AppError::AttributesNotChanged`].
+    /// reason it is a modal, are the same as for [`AppError::AttributesNotChanged`]. The cause is
+    /// boxed so that it does not widen every `AppError`.
     #[error("Items were not synchronized: {names} (cause: {cause:?})")]
     ItemsNotSynced {
         names: String,
-        cause: ErrorDetail,
+        cause: Box<ErrorDetail>,
         mixed: bool,
     },
 
@@ -1543,7 +1544,10 @@ impl AppError {
                 ]
             }
             AppError::ItemsNotSynced { names, cause, .. } => {
-                vec![("names", names.clone().into()), ("cause", cause.clone())]
+                vec![
+                    ("names", names.clone().into()),
+                    ("cause", (**cause).clone()),
+                ]
             }
             AppError::TextUndecodable { encoding } => vec![("encoding", encoding.clone().into())],
             AppError::TextUnmappable { ch, target } => {
@@ -2375,7 +2379,7 @@ mod tests {
         let cause = AppError::Unsupported.as_detail();
         let make = |mixed| AppError::ItemsNotSynced {
             names: "x/..".into(),
-            cause: cause.clone(),
+            cause: Box::new(cause.clone()),
             mixed,
         };
         let plain = make(false);
