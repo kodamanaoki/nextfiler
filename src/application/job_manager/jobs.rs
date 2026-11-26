@@ -6792,6 +6792,12 @@ fn rejected_rows(
     unfinished: Vec<crate::domain::file_system::UnfinishedItem>,
 ) -> Vec<(String, crate::domain::file_system::FailureDetail)> {
     use crate::domain::file_system::UnfinishedKind;
+    if unfinished.is_empty() {
+        return Vec::new();
+    }
+    // Looked up once per row, so it is an index rather than a scan of the group (a group can hold
+    // every item of one destination folder; PR review P3).
+    let copy_of: HashMap<&PathBuf, &SyncCopy> = srcs.iter().zip(items.iter().copied()).collect();
     unfinished
         .into_iter()
         .filter_map(|row| {
@@ -6803,10 +6809,8 @@ fn rejected_rows(
             // parent is what remains after **taking off the top item's name**, not the part
             // before the last `/` — an id-based FS allows `/` inside a name (`2024/Q1`, #1855).
             let top_name = row.rel_dir.first().unwrap_or(&row.name).clone();
-            let parent = srcs
-                .iter()
-                .position(|s| *s == row.top_src)
-                .and_then(|i| items.get(i))
+            let parent = copy_of
+                .get(&row.top_src)
                 .and_then(|c| c.relative.strip_suffix(top_name.as_str()))
                 .and_then(|p| p.strip_suffix('/'))
                 .map(str::to_string);
