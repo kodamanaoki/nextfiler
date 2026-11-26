@@ -782,6 +782,22 @@ mod tests {
         let buf = vec![4u32; 64];
         let events = parse_raw_events(&buf, 64 * 4);
         assert_eq!(events.len(), 1, "{events:?}");
+
+        // Past the fixed header but still inside the name: the first record's 16-byte name
+        // carries a well-formed record at offset 16, which must not be read as a second event.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // NextEntryOffset: inside the name
+        bytes.extend_from_slice(&FILE_ACTION_ADDED.0.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // FileNameLength: bytes 12..28
+        bytes.extend_from_slice(&[b'a', 0, b'b', 0]);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // hidden record: NextEntryOffset = 0
+        bytes.extend_from_slice(&FILE_ACTION_ADDED.0.to_le_bytes());
+        bytes.extend_from_slice(&name_bytes("xy").to_le_bytes());
+        bytes.extend_from_slice(&[b'x', 0, b'y', 0]);
+        let buf = notify_buffer(&bytes, 16);
+        let events = parse_raw_events(&buf, bytes.len());
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_ne!(events[0].1, "xy");
     }
 
     /// A `NextEntryOffset` that jumps past the written bytes ends the walk, and a `bytes` larger
