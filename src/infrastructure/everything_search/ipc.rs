@@ -67,7 +67,7 @@ const COPYDATA_QUERY2W: usize = 18;
 /// The `dwData` of the reply. A value that is put in the request and that Everything returns as it
 /// is. It is a mark so that a `WM_COPYDATA` arriving from something other than Everything is not
 /// mistaken for the reply; the value itself has no meaning.
-const REPLY_ID: usize = 0x4E46_3635; // "NF65"
+pub(super) const REPLY_ID: usize = 0x4E46_3635; // "NF65"
 
 /// The `wParam` values for the version numbers that `EVERYTHING_WM_IPC` (`WM_USER`) can look up.
 const IPC_GET_MAJOR_VERSION: usize = 0;
@@ -431,6 +431,24 @@ fn reply_window_class() -> PCWSTR {
     name
 }
 
+/// Copies the payload of a `WM_COPYDATA` out of the sender's buffer (#3226).
+///
+/// Any process on the desktop can send `cbData == 0` with `lpData == NULL`, and
+/// `slice::from_raw_parts` requires a non-null pointer even for length 0, so an empty length or a
+/// null pointer is an empty payload. Whether the bytes form a reply is `parse_reply`'s job.
+///
+/// # Safety
+///
+/// When `lpData` is non-null and `cbData` is non-zero, `lpData` must point to `cbData` readable
+/// bytes (the system guarantees this for a received `WM_COPYDATA`).
+pub(super) unsafe fn copydata_payload(cds: &COPYDATASTRUCT) -> Vec<u8> {
+    if cds.cbData == 0 || cds.lpData.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: non-null and `cbData` readable bytes, by the caller's contract.
+    unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }.to_vec()
+}
+
 /// Copies the reply that arrived by `WM_COPYDATA` into the slot. Anything else gets the default
 /// handling.
 unsafe extern "system" fn reply_wnd_proc(
@@ -449,11 +467,10 @@ unsafe extern "system" fn reply_wnd_proc(
             // before it is set is dropped.
             let slot = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ReplySlot;
             if let Some(slot) = unsafe { slot.as_ref() } {
-                // SAFETY: `lpData` is a valid readable region of `cbData` bytes.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
-                };
-                slot.0.set(Some(bytes.to_vec()));
+                // SAFETY: `cds` is the sender's `COPYDATASTRUCT`; the system marshals `lpData` into
+                // this process as `cbData` readable bytes whenever it is non-null.
+                let bytes = unsafe { copydata_payload(cds) };
+                slot.0.set(Some(bytes));
                 return LRESULT(1);
             }
         }
@@ -488,6 +505,18 @@ impl ReplyWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*slot as *const ReplySlot as isize);
         }
         Ok(Self { hwnd, slot })
+    }
+
+    /// The reply window, for tests that send it messages directly.
+    #[cfg(test)]
+    pub(super) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Takes what the window procedure stored, for tests.
+    #[cfg(test)]
+    pub(super) fn take_reply(&self) -> Option<Vec<u8>> {
+        self.slot.0.take()
     }
 
     /// Queries one page and waits for the reply.
