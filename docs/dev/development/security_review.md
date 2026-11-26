@@ -193,7 +193,7 @@ fixed scheme and host.
 | Consumer (name → local path) | Check | Result |
 | --- | --- | --- |
 | Extraction `local_filesystem/archive.rs:extract_items` → `extract_entry` → `safe_out_path` | lexical check plus real-path containment | Safe; tar links are skipped, zip / 7z links are written as files |
-| Copy / move / folder sync out of an archive or a remote FS, `job_manager.rs:copy_one_item` | `fs_boundary_path::check_transfer_child_name` on every placed name (#3211) | Safe; a rejected item is not carried and a move keeps its source. Copy and move list it as failed; folder sync only logs it (sync drops the per-item rows) |
+| Copy / move / folder sync out of an archive or a remote FS, `job_manager.rs:copy_one_item` | `fs_boundary_path::check_transfer_child_name` on every placed name (#3211) | Safe; a rejected item is not carried and a move keeps its source. Copy and move list it as failed; folder sync carries the rest and ends as a partial failure naming it (`AppError::ItemsNotSynced`, #3234) |
 | Subfolders of a narrowed copy (held filter, conditional copy, exclusion), `flatten_descend.rs:expand_masked` / `expand_excluded` → `jobs.rs:ensure_dest_subdir` | the destination's `TransferNameRule` on every folder name put into `rel_dir`, and `check_transfer_child_name` again on each segment joined (#3211) | Safe; a rejected folder is listed as failed and not descended |
 | Nested-archive spill, `scheme_provider.rs:spill_to_temp` | `file_name()` only | **Escapes on a `C:` leaf → #3212** |
 | Open / edit / diff temporary copies, `diff_temp::sanitize_file_name` | leaf only, reserved characters and device names neutralised | Safe |

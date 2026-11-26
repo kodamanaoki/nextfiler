@@ -6799,12 +6799,17 @@ fn rejected_rows(
                 return None;
             };
             // The row's top-level item is one of this group's copies; its relative path's parent
-            // is where the row's own `rel_dir` (which starts with the top item's name) hangs.
+            // is where the row's own `rel_dir` (which starts with the top item's name) hangs. The
+            // parent is what remains after **taking off the top item's name**, not the part
+            // before the last `/` — an id-based FS allows `/` inside a name (`2024/Q1`, #1855).
+            let top_name = row.rel_dir.first().unwrap_or(&row.name).clone();
             let parent = srcs
                 .iter()
                 .position(|s| *s == row.top_src)
                 .and_then(|i| items.get(i))
-                .and_then(|c| c.relative.rsplit_once('/').map(|(p, _)| p.to_string()));
+                .and_then(|c| c.relative.strip_suffix(top_name.as_str()))
+                .and_then(|p| p.strip_suffix('/'))
+                .map(str::to_string);
             let name = parent
                 .into_iter()
                 .chain(row.rel_dir)

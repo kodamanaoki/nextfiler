@@ -76,6 +76,7 @@ The main ones are listed (the definition of `AppError` is authoritative for the 
 | `WriteAccessDenied(String)` | Path | Access denied in a local write that does not go through the shell (#2343). Created by `local_filesystem::write_denied` only at the place of the write (not used for a denied read) |
 | `ItemsNotTransferred(String)` / `UnaddressableDestination(String)` / `AclNotAdjusted(String)` | Item name / destination folder name / item name | Items that were not transferred (#1720), a name of an ancestor of the destination that the shell cannot point to (#1720), the transfer finished but only the adjustment of access rights failed (#1583) |
 | `AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` | `{ names, cause, mixed }` | A partial failure of an attribute change (#2668), a timestamp change (#2672) and a text conversion (#1369). The list of names does not fit in a toast, so it is modal |
+| `ItemsNotSynced` | `{ names, cause, mixed }` | A folder sync left out items whose source name cannot be placed at the destination (#3234 / #3211). `names` are relative to the sync roots. Unlike the variants above, `cause` is a `Box<ErrorDetail>` already lowered from the transfer row's `FailureDetail` (the row holds no `AppError`). Modal for the same reason |
 | `TextUndecodable` / `TextUnmappable` / `TextFileTooLarge` | Encoding name, character, limit | Individual failures of a text conversion (#1369) |
 | `DecryptKeyUnavailable` | — | Decrypting EFS encryption failed with access denied (#2668). The guidance to elevate would mislead, so it is separated from `WriteAccessDenied` |
 | `ArchiveEntryTooLarge(String)` / `UnsupportedArchiveFormat(String)` | Path in the archive / archive name | A bounded read exceeded its limit (#1094), a format that cannot be extracted (view-only formats, #1275) |
@@ -168,7 +169,8 @@ The **arguments** of `ErrorDetail::Localized` are also `ErrorDetail`s and can be
 wrap a partial failure (`AttributesNotChanged` / `TimestampsNotChanged` / `TextNotConverted` /
 `ImageNotRotated` / `LinkReplaceKeptAside`) insert the causing error into `{$cause}` as a key and arguments through `AppError::as_detail()`,
 and `ErrorPresenter::localize_detail` resolves even the inside in the same
-locale. Do not flatten the cause with `to_string()` and insert it (a raw key would appear).
+locale. `ItemsNotSynced` (#3234) carries its cause already as that detail (taken from the transfer's
+`FailureDetail`), and inserts it as is. Do not flatten the cause with `to_string()` and insert it (a raw key would appear).
 The arguments of `ErrorDetail::key_with` are strings that are not translated, so they are carried as `Raw`.
 
 Also do not create a consumer that **holds** an already-resolved string. `ViewPlaceholder::Error` holds the key and arguments and

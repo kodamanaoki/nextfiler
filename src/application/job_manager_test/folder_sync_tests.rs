@@ -1443,7 +1443,10 @@ fn hostile_sync(new_txt_readable: bool) -> (tempfile::TempDir, SyncApplyJob) {
         item("C:evil_3234.txt", r"C:\src\d\drive", false),
     ];
     let up = vec![item("inner.txt", r"C:\src\d\up\inner", false)];
-    let both = vec![item("new.txt", r"C:\src\both\new.txt", false)];
+    let both = vec![
+        item("new.txt", r"C:\src\both\new.txt", false),
+        item("C:both_3234.txt", r"C:\src\both\drive", false),
+    ];
     left.set_directory_listing(PathBuf::from(r"C:\src"), root);
     left.set_directory_listing(PathBuf::from(r"C:\src\d"), d);
     left.set_directory_listing(PathBuf::from(r"C:\src\d\up"), up);
@@ -1453,6 +1456,7 @@ fn hostile_sync(new_txt_readable: bool) -> (tempfile::TempDir, SyncApplyJob) {
         r"C:\src\d\ok",
         r"C:\src\d\drive",
         r"C:\src\d\up\inner",
+        r"C:\src\both\drive",
     ] {
         left.set_read_data(PathBuf::from(path), b"data".to_vec());
     }
@@ -1492,14 +1496,17 @@ fn sync_apply_names_the_items_whose_names_cannot_be_placed() {
         not_synced_names(&result),
         vec![
             "..\\evil_3234.txt".to_string(),
+            "both/C:both_3234.txt".to_string(),
             "d/..".to_string(),
             "d/C:evil_3234.txt".to_string(),
         ]
     );
     // The reason is the name check's own wording (it names the rejected name), not a generic one.
-    let Err(AppError::ItemsNotSynced { cause, .. }) = &result else {
+    // The rejections name different names, so the wording says it is the first one's cause.
+    let Err(AppError::ItemsNotSynced { cause, mixed, .. }) = &result else {
         unreachable!()
     };
+    assert!(*mixed);
     use crate::domain::error::ErrorDetail;
     let ErrorDetail::Localized { key, args } = &**cause else {
         panic!("the cause is a translatable detail: {cause:?}");
@@ -1548,6 +1555,48 @@ fn sync_apply_prefers_the_transfer_error_over_the_rejected_names() {
     assert!(
         matches!(result, Err(AppError::Io(_))),
         "the read failure of new.txt is returned: {result:?}"
+    );
+}
+
+/// Rejections with the same cause (two folders named `..` under `p\` and `q\`) are one cause, so
+/// the wording does not say "the first failure". Fails when: `mixed` is always true, or compares
+/// something other than the rows' details.
+#[test]
+fn sync_apply_reports_one_cause_when_every_rejection_is_the_same() {
+    let left = Arc::new(MockFileSystem::new(vec![]));
+    let mut root = Vec::new();
+    for top in ["p", "q"] {
+        let top_path = format!(r"C:\src\{top}");
+        let up_path = format!(r"{top_path}\up");
+        left.mark_as_dir(PathBuf::from(&top_path));
+        left.mark_as_dir(PathBuf::from(&up_path));
+        left.set_item_name(PathBuf::from(&top_path), top);
+        left.set_item_name(PathBuf::from(&up_path), "..");
+        root.push(dir(top, r"C:\src"));
+        left.set_directory_listing(
+            PathBuf::from(&top_path),
+            vec![FileItem::new(
+                "..".to_string(),
+                PathBuf::from(&up_path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )],
+        );
+        left.set_directory_listing(PathBuf::from(&up_path), vec![]);
+    }
+    left.set_directory_listing(PathBuf::from(r"C:\src"), root);
+    let tmp = tempfile::tempdir().unwrap();
+    let job = streaming_sync(left, tmp.path());
+    let result = run_job(&job).0;
+    assert_eq!(
+        not_synced_names(&result),
+        vec!["p/..".to_string(), "q/..".to_string()]
+    );
+    assert!(
+        matches!(result, Err(AppError::ItemsNotSynced { mixed: false, .. })),
+        "{result:?}"
     );
 }
 
