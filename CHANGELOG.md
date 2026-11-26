@@ -1,0 +1,157 @@
+# Changelog
+
+All notable changes to NextFiler are recorded in this file. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version numbers follow
+[Semantic Versioning](https://semver.org/). The numbers in parentheses are the GitHub Issues.
+
+Changes that only touch the developer documentation, the tests or the development workflow are
+not listed.
+
+## [Unreleased]
+
+### Added
+
+- Spanish, Brazilian Portuguese and French user interface languages (#3018, #3019, #3020).
+- Google Docs, Sheets, Slides and other Google-native files are shown with their own icons, from
+  the icons that Google Drive for desktop registers or, without it, from the Drive API (#3066,
+  #3067).
+- Google Vids files are downloaded as MP4 (#3079).
+- The version of a file that a mirror sync overwrites can be restored from the Virtual Trash
+  (#3088).
+
+### Changed
+
+- The menu bar is regrouped into submenus, so that every menu fits on a small screen (#3016).
+- When a folder sync leaves items out because of their name, it names them when it finishes
+  (#3234).
+- Dependencies are updated, among them sevenz-rust2 0.25, russh 0.65, russh-sftp 4.0, suppaftp 13,
+  resvg 0.50, url 2.5.9 and heapless 0.9.4 (#3123, #3197, #3207). The third-party license notice
+  now carries every license text that zstd-sys bundles (#3125).
+- The user documentation and `config.toml.example` are corrected where they described behavior
+  that differs from the app, and cover features they left out (#3033, #3034, #3036, #3037, #3038,
+  #3039, #3040, #3041, #3095, #3188, #3236).
+
+### Fixed
+
+- File operations and the Recycle Bin
+  - Paths too long for the Recycle Bin are no longer deleted permanently without a warning
+    (#3048).
+  - Recycle Bin restore, delete and empty are recorded in the operation log (#3030).
+  - Mirror sync deletions can be restored (#3072), and Update sync keeps a newer destination file
+    when the sizes differ (#3029).
+  - Taking items out of an archive creates a missing destination folder (#3098), and so does
+    creating a link (#3097).
+  - A relative or root-relative destination is resolved against the dialog's folder or pane
+    (#3035, #3099).
+  - Extracting a drive row of This PC is refused (#3052).
+  - Pasting a clipboard history entry no longer reads the clipboard back (#3053).
+  - Archive entry names with `.` segments are read correctly in zip, 7z, rar and tar (#3050,
+    #3078, #3193), and a content-only encrypted 7z asks for its key (#3051).
+- Crashes when a window is closed or a shell operation runs
+  - Closing the window while a Recycle Bin confirmation, the security warning of `E`, a remote
+    edit or the Properties sheet is open no longer crashes or uses freed state (#3047, #3073,
+    #3082, #3170), and a second Recycle Bin operation inside its dialog is refused (#3092).
+  - A crash when Windows' UI settings were read on a thread without COM is fixed (#3135).
+  - Cancelling the security warning of `E` is not reported as an error (#3077).
+- Cloud services and connections
+  - A network failure at startup no longer deletes the saved sign-in, and a saved sign-in is
+    restored without a token request (#3167, #3174).
+  - A network blip while the app runs no longer signs a service out (#3173).
+  - Token refresh: refresh runs from every window (#3142), a refresh that never answers no longer
+    blocks file operations (#3164), a token without a refresh token is used until it expires
+    (#3162), a session is dropped when the server refuses a token that cannot be renewed (#3187),
+    and a late refresh failure no longer clears a new session (#3161).
+  - Every window updates its cloud status icons, tree nodes and tabs on sign-in, sign-out and
+    disconnect (#3058, #3141, #3151, #3152).
+  - Cloud file operations end on a connection that stops answering (#3184), and uploads to WebDAV,
+    S3, Seafile and MEGA are no longer cut off after 30 seconds (#3185).
+  - Signing out on a worker clears the stored token (#3181), and the plain-text `client_secret` is
+    kept until an encrypted copy exists (#3107).
+  - A remote file passed as a launch argument, or a file passed with `--new-window`, opens its
+    parent folder (#3147, #3153).
+  - A path on an unreachable host is not looked up as an archive (#3171), and a second launch
+    hands the unreachable-host verdict to the running instance (#3055).
+- Views, navigation and input
+  - The tree is rebuilt when tags are turned on or off (#3031), tags on an unplugged drive are kept
+    (#3032), and right-clicking a tree row keeps the pane in place (#3044).
+  - The tree shows the registered icon of a sync root that has no `desktop.ini` (#3064).
+  - Tabs restored in the background keep their cursor (#3054).
+  - Space on a group heading collapses the group (#3122).
+  - The breadcrumb shows only the share name below its server (#3060), and a bare server UNC
+    opens as the share list (#3057).
+  - The address bar keeps the typed text when its candidates close (#3045), and a migemo search
+    left undecided by the candidate limit tries the next key (#3063).
+  - `..` under the cursor is no longer counted as a command target, and the item menu grays out the
+    entries that need one (#3049, #3106).
+  - Move and copy tab to the other pane appear in the command palette (#3043).
+  - Cycling drives skips drives with no media (#3046).
+  - The safe-removal toasts name the drive by its display name (#3061).
+  - The modified time of a portable device (MTP) is read as the device's local time (#3062).
+  - Unread back and forward history is dropped (#3059).
+- Settings and text
+  - An unset font size stays unset when the settings are saved (#3028).
+  - A count of one is shown in the singular in English, German, Spanish, Brazilian Portuguese and
+    French (#3056, #3085).
+
+### Security
+
+- Copying, syncing and extracting keep every name inside the destination folder, including names
+  with a drive prefix in archives (#3211, #3212).
+- Files extracted or copied in from archives and remote file systems carry the Mark of the Web,
+  and files dragged or pasted out to Explorer carry the zone of their source (#3213, #3259,
+  #3260).
+- The git overlay no longer runs commands configured by the repository (#3214).
+- `;` in a folder or value passed to Windows Terminal is escaped, so that it cannot start another
+  command (#3215, #3243).
+- DLLs placed next to the executable are not loaded (#3216).
+- Importing a configuration shows the programs it runs and the cloud sign-in apps it changes
+  before the settings are replaced (#3217, #3246).
+- The OAuth sign-in listens on both loopback addresses (#3218), the authorization code flow sends
+  and checks `state` (#3220), and the pCloud token is posted to the listener instead of being put
+  in a URL (#3219).
+- The single-instance pipe is used only when it belongs to the same user (#3221).
+- The warning for a changed host key or certificate, and the first-use prompt while the trust
+  records cannot be read, default to No (#3222, #3277).
+- Folder change notifications are bounded to the written buffer, and names that point outside the
+  watched folder are refused (#3224, #3284).
+- A reply from Everything without a payload is treated as empty (#3226).
+- The release executable is built with Control Flow Guard and CET shadow stack compatibility
+  (#3204), declares `asInvoker` (#3240), and carries no paths of the build machine (#3239).
+
+## [0.1.1] - 2026-11-09 [YANKED]
+
+The downloads of this pre-release were withdrawn before the repository was made public; the tag
+remains.
+
+### Added
+
+- An Apply button in the Settings dialog (#3003).
+- Individual top-level sections of the folder tree can be hidden (#2999).
+
+### Changed
+
+- The Settings dialog has one outer margin and one panel top (#3004).
+- An empty removable drive is reported in a toast instead of a modal dialog (#3000).
+
+### Fixed
+
+- The app is built for the GUI subsystem, so no console window opens, and panics are logged
+  (#2998).
+- The "…" rows of the command bar show the bar's icons (#3001).
+- The up-down control of the font size is placed next to its edit box (#3010).
+- Cancelled bookmark edits are kept out of the shared list (#3002).
+
+## [0.1.0] - 2026-11-08 [YANKED]
+
+The downloads of this pre-release were withdrawn before the repository was made public; the tag
+remains.
+
+### Added
+
+- The first alpha pre-release of NextFiler, a keyboard-driven file manager for Windows. What it
+  does is described in the
+  [feature overview](https://github.com/kodamanaoki/nextfiler/blob/main/docs/user/features.md).
+
+[Unreleased]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/kodamanaoki/nextfiler/releases/tag/v0.1.0
