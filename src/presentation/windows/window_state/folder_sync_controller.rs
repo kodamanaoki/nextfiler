@@ -444,7 +444,9 @@ impl FolderSyncController {
         //   (`ConflictResolver::for_policy(.., None, ..)`). An approved overwrite is not asked
         //   about, so the only question left is "a conflict that was not in the preview".
         // - **No completion list (#1904) is built.** The sync shows its result in its own preview
-        //   (it does not pass display names to `cross_fs_copy_items` in `jobs.rs`).
+        //   (it does not pass display names to `cross_fs_copy_items` in `jobs.rs`). Items left out
+        //   because their name cannot be placed at the destination are named instead in the
+        //   partial failure the sync ends with (`AppError::ItemsNotSynced`, #3234).
         //
         // **To whoever adds the next gatekeeper to the merge point**: decide whether this route
         // needs it too, and if you decide it does not, add the reason here in the form above. The

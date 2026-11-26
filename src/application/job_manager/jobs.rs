@@ -6702,6 +6702,9 @@ impl SyncApplyJob {
         // mark would be decided by different rules.
         let mut unexpected =
             ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
+        // Items left out because their name cannot be placed at the destination (#3234). The
+        // other groups are still carried; the sync then ends as a partial failure naming them.
+        let mut rejected = Vec::new();
         for (dest_dir, overwrite, direction, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {
                 &mut preapproved
@@ -6739,9 +6742,12 @@ impl SyncApplyJob {
             } else {
                 let count = srcs.len();
                 // Folder sync has its own preview and confirmation flow, so the transfer list
-                // (#1904) is not built here (the same reason as `preserve_dir_timestamps`).
-                let (_, _, res) = cross_fs_copy_items(
-                    srcs,
+                // (#1904) is not built here (the same reason as `preserve_dir_timestamps`). The
+                // rows of items left out because of their own name are kept, though (#3234): they
+                // are named in the sync's result below.
+                let (_, unfinished, res) = cross_fs_copy_items(
+                    // Kept to tie each row back to its copy (`rejected_rows`).
+                    srcs.clone(),
                     // Sync does not build a list, so no display names are needed either.
                     None,
                     // Sync is a mirror, so nothing is renamed (#1479).
@@ -6761,14 +6767,74 @@ impl SyncApplyJob {
                     // Folder sync does not verify (#1387).
                     None,
                 );
+                // An error that stopped the transfer takes priority (it is the thing to fix
+                // first); the left-out items of this run are in the log.
                 res?;
+                rejected.extend(rejected_rows(&items, &srcs, unfinished));
                 done.fetch_add(count, Ordering::Relaxed);
                 continue;
             }
             done.fetch_add(srcs.len(), Ordering::Relaxed);
         }
-        Ok(())
+        not_synced_result(rejected)
     }
+}
+
+/// The items a streaming transfer of one sync group left out while it went on (#3234): the
+/// `Failed` rows, which `cross_fs_copy_items` notes only for a name that cannot be placed under the
+/// destination (#3211). Each is named by its path relative to the sync roots — the form of the
+/// preview's path column — because a rejected name such as `..` alone does not say which item it
+/// was. The other kinds are not reported: `Skipped` is the user's choice in a conflict dialog, and
+/// `NotAttempted` only accompanies an error that stops the sync anyway.
+fn rejected_rows(
+    items: &[&SyncCopy],
+    srcs: &[PathBuf],
+    unfinished: Vec<crate::domain::file_system::UnfinishedItem>,
+) -> Vec<(String, crate::domain::file_system::FailureDetail)> {
+    use crate::domain::file_system::UnfinishedKind;
+    unfinished
+        .into_iter()
+        .filter_map(|row| {
+            let UnfinishedKind::Failed { detail } = row.kind else {
+                return None;
+            };
+            // The row's top-level item is one of this group's copies; its relative path's parent
+            // is where the row's own `rel_dir` (which starts with the top item's name) hangs.
+            let parent = srcs
+                .iter()
+                .position(|s| *s == row.top_src)
+                .and_then(|i| items.get(i))
+                .and_then(|c| c.relative.rsplit_once('/').map(|(p, _)| p.to_string()));
+            let name = parent
+                .into_iter()
+                .chain(row.rel_dir)
+                .chain(std::iter::once(row.name))
+                .collect::<Vec<_>>()
+                .join("/");
+            Some((name, detail))
+        })
+        .collect()
+}
+
+/// Folds the items a sync left out (#3234) into its result: `Ok` when there are none, otherwise a
+/// partial failure naming them with the first one's reason (the same shape as #2668).
+fn not_synced_result(
+    rejected: Vec<(String, crate::domain::file_system::FailureDetail)>,
+) -> Result<(), AppError> {
+    use crate::domain::file_system::FailureDetail;
+    let Some((_, first)) = rejected.first() else {
+        return Ok(());
+    };
+    let mixed = rejected.iter().any(|(_, d)| d != first);
+    let cause = match first.clone() {
+        FailureDetail::Raw(text) => ErrorDetail::Raw(text),
+        FailureDetail::Localized { key, args } => ErrorDetail::Localized { key, args },
+    };
+    Err(AppError::ItemsNotSynced {
+        names: crate::domain::error::summarize_names(rejected.iter().map(|(n, _)| n)),
+        cause,
+        mixed,
+    })
 }
 
 impl FileJob for SyncApplyJob {

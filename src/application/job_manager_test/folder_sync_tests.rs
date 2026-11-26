@@ -1370,3 +1370,199 @@ fn sync_apply_job_discards_the_set_aside_when_the_deletions_fail() {
         fs.get_calls()
     );
 }
+
+// ---- Items whose source name cannot be placed at the destination (#3234) ----
+
+/// Scans and builds the apply job of an update-mode sync from `left` (a mock remote, rooted at
+/// `C:\src`) into the real local folder `right_root`. Left and right are different FSs, so the
+/// copies take the streaming route (`cross_fs_copy_items`), where #3211 rejects names.
+fn streaming_sync(left: Arc<MockFileSystem>, right_root: &std::path::Path) -> SyncApplyJob {
+    let right: Arc<dyn crate::domain::FileSystem> =
+        Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    let scan_job = SyncScanJob {
+        source_root: vpath(r"C:\src"),
+        target_root: VirtualPath::from_physical(right_root.to_path_buf()),
+        source_fs: left.clone(),
+        target_fs: right.clone(),
+        collected: collected.clone(),
+        timestamp_tolerance: Default::default(),
+        compare_content: false,
+    };
+    run_job(&scan_job).0.expect("the scan succeeds");
+    let scan = collected.lock().unwrap().clone();
+    SyncApplyJob {
+        plan: SyncPlan::from_scan(&scan, SyncMode::Update),
+        source_fs: left,
+        target_fs: right,
+        hwnd: None,
+        timestamp_tolerance: Default::default(),
+        virtual_trash: None,
+    }
+}
+
+/// A left side (a mock remote) holding names a local destination rejects (#3211), synced into a
+/// real local folder on the right (`<tmp>\a\right`).
+///
+/// - `d\` exists only on the left and is copied whole: `ok.txt`, a folder named `..` (with a
+///   child) and a file named `C:evil_3234.txt`.
+/// - A top-level file named `..\evil_3234.txt`.
+/// - `both\` exists on both sides; its `new.txt` is only on the left, so it is copied by **a
+///   second group** (another destination folder) after the root's group.
+///
+/// `new_txt_readable = false` leaves `new.txt` without data, so the second group's transfer fails
+/// for another reason.
+fn hostile_sync(new_txt_readable: bool) -> (tempfile::TempDir, SyncApplyJob) {
+    let left = Arc::new(MockFileSystem::new(vec![]));
+    let item = |name: &str, path: &str, is_dir: bool| {
+        if is_dir {
+            left.mark_as_dir(PathBuf::from(path));
+        }
+        left.set_item_name(PathBuf::from(path), name);
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            if is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            },
+            4,
+            Some(UNIX_EPOCH + Duration::from_secs(100)),
+            0,
+        )
+    };
+    let root = vec![
+        item("d", r"C:\src\d", true),
+        item("..\\evil_3234.txt", r"C:\src\t", false),
+        item("both", r"C:\src\both", true),
+    ];
+    let d = vec![
+        item("ok.txt", r"C:\src\d\ok", false),
+        item("..", r"C:\src\d\up", true),
+        item("C:evil_3234.txt", r"C:\src\d\drive", false),
+    ];
+    let up = vec![item("inner.txt", r"C:\src\d\up\inner", false)];
+    let both = vec![item("new.txt", r"C:\src\both\new.txt", false)];
+    left.set_directory_listing(PathBuf::from(r"C:\src"), root);
+    left.set_directory_listing(PathBuf::from(r"C:\src\d"), d);
+    left.set_directory_listing(PathBuf::from(r"C:\src\d\up"), up);
+    left.set_directory_listing(PathBuf::from(r"C:\src\both"), both);
+    for path in [
+        r"C:\src\t",
+        r"C:\src\d\ok",
+        r"C:\src\d\drive",
+        r"C:\src\d\up\inner",
+    ] {
+        left.set_read_data(PathBuf::from(path), b"data".to_vec());
+    }
+    if new_txt_readable {
+        left.set_read_data(PathBuf::from(r"C:\src\both\new.txt"), b"new".to_vec());
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let right_root = tmp.path().join("a").join("right");
+    std::fs::create_dir_all(right_root.join("both")).unwrap();
+    let job = streaming_sync(left, &right_root);
+    (tmp, job)
+}
+
+/// The names in a partial failure, split back into a sorted list.
+fn not_synced_names(result: &Result<(), AppError>) -> Vec<String> {
+    match result {
+        Err(AppError::ItemsNotSynced { names, .. }) => {
+            let mut out: Vec<String> = names.split(", ").map(str::to_string).collect();
+            out.sort();
+            out
+        }
+        other => panic!("expected ItemsNotSynced: {other:?}"),
+    }
+}
+
+/// The reproduction of #3234: a sync from a source holding names rejected by #3211 ended as a
+/// success and the items were missing without a word. Fails when: `copy_differences` drops the
+/// rows of `cross_fs_copy_items` again (the result is `Ok`).
+#[test]
+fn sync_apply_names_the_items_whose_names_cannot_be_placed() {
+    let (tmp, job) = hostile_sync(true);
+    let result = run_job(&job).0;
+
+    // Named by their paths relative to the sync roots, so that `..` says which item it was.
+    assert_eq!(
+        not_synced_names(&result),
+        vec![
+            "..\\evil_3234.txt".to_string(),
+            "d/..".to_string(),
+            "d/C:evil_3234.txt".to_string(),
+        ]
+    );
+    // The reason is the name check's own wording (it names the rejected name), not a generic one.
+    let Err(AppError::ItemsNotSynced { cause, .. }) = &result else {
+        unreachable!()
+    };
+    use crate::domain::error::ErrorDetail;
+    let ErrorDetail::Localized { key, args } = cause else {
+        panic!("the cause is a translatable detail: {cause:?}");
+    };
+    assert_eq!(*key, "error-invalid-file-name", "{cause:?}");
+    assert!(
+        matches!(
+            args.as_slice(),
+            [("name", ErrorDetail::Localized { key, .. })] if key.starts_with("error-detail-name-")
+        ),
+        "{cause:?}"
+    );
+    // The rest was carried, and nothing landed outside the right folder.
+    let right = tmp.path().join("a").join("right");
+    assert!(right.join("d").join("ok.txt").is_file());
+    assert!(!tmp.path().join("a").join("evil_3234.txt").exists());
+    assert!(!tmp.path().join("a").join("inner.txt").exists());
+}
+
+/// A rejected name does not stop the sync: the groups after it are still carried before the
+/// partial failure is returned. Fails when: the rejection is returned from inside the loop.
+#[test]
+fn sync_apply_keeps_carrying_the_other_groups_after_a_rejected_name() {
+    let (tmp, job) = hostile_sync(true);
+    let result = run_job(&job).0;
+    assert!(
+        matches!(result, Err(AppError::ItemsNotSynced { .. })),
+        "{result:?}"
+    );
+    let new_txt = tmp
+        .path()
+        .join("a")
+        .join("right")
+        .join("both")
+        .join("new.txt");
+    assert_eq!(std::fs::read(new_txt).unwrap(), b"new");
+}
+
+/// An error that stops the transfer takes priority over the left-out names — it is the thing to
+/// fix first. Fails when: the collected names replace the transfer's own error.
+#[test]
+fn sync_apply_prefers_the_transfer_error_over_the_rejected_names() {
+    let (_tmp, job) = hostile_sync(false);
+    let result = run_job(&job).0;
+    assert!(
+        matches!(result, Err(AppError::Io(_))),
+        "the read failure of new.txt is returned: {result:?}"
+    );
+}
+
+/// Control: a streaming sync without rejected names still ends as a success. Fails when: the
+/// result is a partial failure regardless of the rows.
+#[test]
+fn sync_apply_without_rejected_names_still_succeeds() {
+    let left = Arc::new(MockFileSystem::new(vec![]));
+    left.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("plain.txt", r"C:\src", 4, 100)],
+    );
+    left.set_read_data(PathBuf::from(r"C:\src\plain.txt"), b"data".to_vec());
+    let tmp = tempfile::tempdir().unwrap();
+    let job = streaming_sync(left, tmp.path());
+    let result = run_job(&job).0;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(tmp.path().join("plain.txt").is_file());
+}
