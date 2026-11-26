@@ -107,7 +107,10 @@ fn changelog_sections_have_compare_links() {
             (_, None) => format!("tree/v{label}"),
         };
         let expected = format!("[{label}]: {REPOSITORY}/{path}");
-        assert_eq!(line, expected, "the link of [{label}] is not the expected URL");
+        assert_eq!(
+            line, expected,
+            "the link of [{label}] is not the expected URL"
+        );
     }
 }
 
