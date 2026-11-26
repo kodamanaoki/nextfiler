@@ -12,6 +12,7 @@ use crate::domain::search_backend::SearchIndex;
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 
 fn q(text: &str) -> SearchQuery {
     SearchQuery::parse_omnibar_text(text)
@@ -332,6 +333,54 @@ fn only_everything_1_4_is_accepted_for_the_index() {
     assert!(!ipc::is_supported_version([1, 5, 0, 1391]));
     assert!(!ipc::is_supported_version([1, 3, 4, 686]));
     assert!(!ipc::is_supported_version([2, 0, 0, 0]));
+}
+
+// ─── WM_COPYDATA payload (#3226) ─────────────────────────────────────────
+
+fn copydata(cb: u32, data: *const u8) -> COPYDATASTRUCT {
+    COPYDATASTRUCT {
+        dwData: ipc::REPLY_ID,
+        cbData: cb,
+        lpData: data as *mut _,
+    }
+}
+
+/// Any process can send a `WM_COPYDATA` with a null pointer. It is an empty payload, not a slice
+/// built from null (which aborts a debug build inside the window procedure).
+#[test]
+fn copydata_payload_null_pointer_is_empty() {
+    // SAFETY: a null pointer is never dereferenced.
+    assert!(unsafe { ipc::copydata_payload(&copydata(0, std::ptr::null())) }.is_empty());
+    assert!(unsafe { ipc::copydata_payload(&copydata(4, std::ptr::null())) }.is_empty());
+}
+
+/// A non-empty payload is copied as it is (the empty case must not swallow real replies).
+#[test]
+fn copydata_payload_copies_bytes() {
+    let bytes = [1u8, 2, 3, 4, 5];
+    // SAFETY: `bytes` lives for the call and has `cbData` bytes.
+    let payload = unsafe { ipc::copydata_payload(&copydata(5, bytes.as_ptr())) };
+    assert_eq!(payload, bytes);
+}
+
+/// The reply window itself takes a null `WM_COPYDATA` and answers it, so the window procedure goes
+/// through the null-safe copy.
+#[test]
+fn reply_window_accepts_null_copydata() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPYDATA};
+    let window = ipc::ReplyWindow::new().unwrap();
+    let cds = copydata(0, std::ptr::null());
+    // SAFETY: a window of this thread, so the procedure runs synchronously while `cds` lives.
+    let result = unsafe {
+        SendMessageW(
+            window.hwnd(),
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+        )
+    };
+    assert_eq!(result.0, 1);
 }
 
 /// A switch can start with `/` too (the official command line specification). A prefix match does
