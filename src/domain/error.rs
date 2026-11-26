@@ -521,6 +521,19 @@ pub enum AppError {
         mixed: bool,
     },
 
+    /// A folder sync carried everything else but left these items out (#3234): their source name
+    /// cannot be placed under the destination (#3211). `names` are the paths relative to the sync
+    /// roots ([`summarize_names`]), and `cause` is the reason of the first one, already lowered to
+    /// a detail because the transfer reports its rows that way. The meaning of `mixed`, and the
+    /// reason it is a modal, are the same as for [`AppError::AttributesNotChanged`]. The cause is
+    /// boxed so that it does not widen every `AppError`.
+    #[error("Items were not synchronized: {names} (cause: {cause:?})")]
+    ItemsNotSynced {
+        names: String,
+        cause: Box<ErrorDetail>,
+        mixed: bool,
+    },
+
     /// Text encoding conversion (#1369): contains a byte sequence that cannot be read without
     /// loss as the source encoding. `encoding` is the display name of the source encoding (a
     /// proper noun, so it is not translated).
@@ -1315,6 +1328,8 @@ impl AppError {
             AppError::TimestampsNotChanged { mixed: true, .. } => {
                 "error-timestamps-not-changed-mixed"
             }
+            AppError::ItemsNotSynced { mixed: false, .. } => "error-items-not-synced",
+            AppError::ItemsNotSynced { mixed: true, .. } => "error-items-not-synced-mixed",
             AppError::TextUndecodable { .. } => "error-text-undecodable",
             AppError::TextUnmappable { .. } => "error-text-unmappable",
             AppError::TextFileTooLarge { .. } => "error-text-file-too-large",
@@ -1526,6 +1541,12 @@ impl AppError {
                 vec![
                     ("names", names.clone().into()),
                     ("cause", cause.as_detail()),
+                ]
+            }
+            AppError::ItemsNotSynced { names, cause, .. } => {
+                vec![
+                    ("names", names.clone().into()),
+                    ("cause", (**cause).clone()),
                 ]
             }
             AppError::TextUndecodable { encoding } => vec![("encoding", encoding.clone().into())],
@@ -2346,6 +2367,28 @@ mod tests {
             make(true).message_key(),
             "error-timestamps-not-changed-mixed"
         );
+        assert_eq!(plain.severity(), ErrorSeverity::Blocking);
+        assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
+    }
+
+    /// Items a folder sync left out (#3234). The cause arrives as a detail (the transfer's row), is
+    /// passed through as is so that it is still translated at display time, and the key switches
+    /// on `mixed`. A name list does not fit in a toast, so it is a modal.
+    #[test]
+    fn items_not_synced_carries_cause_and_switches_key_on_mixed() {
+        let cause = AppError::Unsupported.as_detail();
+        let make = |mixed| AppError::ItemsNotSynced {
+            names: "x/..".into(),
+            cause: Box::new(cause.clone()),
+            mixed,
+        };
+        let plain = make(false);
+        assert_eq!(plain.message_key(), "error-items-not-synced");
+        assert_eq!(
+            plain.message_args(),
+            vec![("names", "x/..".into()), ("cause", cause.clone())]
+        );
+        assert_eq!(make(true).message_key(), "error-items-not-synced-mixed");
         assert_eq!(plain.severity(), ErrorSeverity::Blocking);
         assert_eq!(make(true).severity(), ErrorSeverity::Blocking);
     }

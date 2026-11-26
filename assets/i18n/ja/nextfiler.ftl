@@ -1410,6 +1410,9 @@ error-attributes-not-changed-mixed = 次の項目の属性を変更できませ�
 # タイムスタンプ変更の部分失敗（#2672）。原因が複数ありうるので、最初の失敗の原因だけを添える。
 error-timestamps-not-changed = 次の項目の日時を変更できませんでした: {$names}。原因: {$cause}
 error-timestamps-not-changed-mixed = 次の項目の日時を変更できませんでした: {$names}。最初に失敗した項目の原因: {$cause}
+# フォルダー同期で、元の名前を宛先に置けず運ばなかった項目（#3234）。名前は同期の起点からの相対パス。最初の項目の原因だけを添える。
+error-items-not-synced = 次の項目は同期できませんでした: {$names}。原因: {$cause}
+error-items-not-synced-mixed = 次の項目は同期できませんでした: {$names}。最初に失敗した項目の原因: {$cause}
 error-text-undecodable = {$encoding} として読めないバイト列を含んでいます。変換元の文字コードを指定し直してください
 error-text-unmappable = {$target} で表せない文字「{$ch}」を含んでいます
 error-text-file-too-large = {$limit_mib} MiB を超えるファイルは変換できません

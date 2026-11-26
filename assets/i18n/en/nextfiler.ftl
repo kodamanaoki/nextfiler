@@ -1445,6 +1445,9 @@ error-attributes-not-changed-mixed = The attributes of these items were not chan
 # Partial failure of a timestamp change (#2672). Several causes are possible, so only the first failure's cause is attached.
 error-timestamps-not-changed = The timestamps of these items were not changed: {$names}. Cause: {$cause}
 error-timestamps-not-changed-mixed = The timestamps of these items were not changed: {$names}. Cause of the first failure: {$cause}
+# Items a folder sync left out because their source name cannot be placed at the destination (#3234). The names are relative to the sync roots; only the first one's reason is attached.
+error-items-not-synced = These items were not synchronized: {$names}. Cause: {$cause}
+error-items-not-synced-mixed = These items were not synchronized: {$names}. Cause of the first failure: {$cause}
 error-text-undecodable = Contains bytes that cannot be read as {$encoding}. Specify the source encoding again
 error-text-unmappable = Contains a character that cannot be represented in {$target}: "{$ch}"
 error-text-file-too-large = Files larger than {$limit_mib} MiB cannot be converted
