@@ -6,7 +6,7 @@ NextFiler has no installer. It runs by simply placing one executable file.
 
 | Item | Details |
 | --- | --- |
-| OS | Windows 10 / Windows 11 |
+| OS | Windows 10 / Windows 11 (64-bit, x64) |
 | Installation | Not needed (just place the executable) |
 | Additional runtimes | Not needed |
 
