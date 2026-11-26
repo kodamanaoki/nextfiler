@@ -4372,24 +4372,42 @@ mod tests {
             r"sub\..\..\outside.txt",
             "D:outside.txt",
         ] {
-            let (mut state, fs) = watchable_state();
-            enable_role_resolve_jobs(&mut state);
-            let window = HWND(std::ptr::null_mut());
-            show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
-            DirWatcherController::reattach_watcher(&mut state, window, 0);
-            state.ui.search_watchers[0].as_ref().unwrap().roots[0]
-                .events
-                .lock()
-                .unwrap()
-                .push(FsEvent::Added(name.into()));
-
-            DirWatcherController::apply_fs_events(&mut state, window, 0);
-
             assert!(
-                in_flight_listing(&state),
+                search_event_relists(FsEvent::Added(name.into())),
                 "{name:?} should fall to a full re-listing instead of being re-matched"
             );
         }
+    }
+
+    /// The origin watch is recursive, so a name below a subfolder is a contained relative path and
+    /// goes on to the re-matching (#3284). If the search drain checked names as a non-recursive
+    /// watch does, every change below the origin would re-list the whole search — on a search from
+    /// `C:\` that is a full walk for each change.
+    #[test]
+    fn search_watch_rematches_names_below_a_subfolder() {
+        assert!(
+            !search_event_relists(FsEvent::Added(r"sub\x.txt".into())),
+            r"sub\x.txt should be re-matched, not re-listed"
+        );
+    }
+
+    /// Feeds `event` to the origin watch of a search pane and reports whether draining it fell to a
+    /// full re-listing.
+    fn search_event_relists(event: FsEvent) -> bool {
+        let (mut state, fs) = watchable_state();
+        enable_role_resolve_jobs(&mut state);
+        let window = HWND(std::ptr::null_mut());
+        show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        state.ui.search_watchers[0].as_ref().unwrap().roots[0]
+            .events
+            .lock()
+            .unwrap()
+            .push(event);
+
+        DirWatcherController::apply_fs_events(&mut state, window, 0);
+
+        in_flight_listing(&state)
     }
 
     /// A result whose re-matching failed (`needs_refresh`) falls to a full re-listing (#2250).
