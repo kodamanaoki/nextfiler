@@ -513,6 +513,12 @@ impl ReplyWindow {
         self.hwnd
     }
 
+    /// Takes what the window procedure stored, for tests.
+    #[cfg(test)]
+    pub(super) fn take_reply(&self) -> Option<Vec<u8>> {
+        self.slot.0.take()
+    }
+
     /// Queries one page and waits for the reply.
     ///
     /// The request is sent with `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`, `deadline`), so that we

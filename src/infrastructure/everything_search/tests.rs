@@ -363,8 +363,8 @@ fn copydata_payload_copies_bytes() {
     assert_eq!(payload, bytes);
 }
 
-/// The reply window itself takes a null `WM_COPYDATA` and answers it, so the window procedure goes
-/// through the null-safe copy.
+/// The reply window itself takes a null `WM_COPYDATA`, answers it and stores an empty payload (which
+/// `parse_reply` then rejects), so the window procedure goes through the null-safe copy.
 #[test]
 fn reply_window_accepts_null_copydata() {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -381,6 +381,7 @@ fn reply_window_accepts_null_copydata() {
         )
     };
     assert_eq!(result.0, 1);
+    assert_eq!(window.take_reply(), Some(Vec::new()));
 }
 
 /// A switch can start with `/` too (the official command line specification). A prefix match does
