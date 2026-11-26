@@ -209,7 +209,7 @@ is why the agent round trips have a limit at all.
 | --- | --- | --- | --- |
 | `New` | no record for `host:port` | rejected: `error-detail-host-key-unknown` | *Verify SFTP Host Key*: the fingerprint and *Are you sure you want to continue connecting?* |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected: `error-detail-host-key-mismatch` | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes) |
+| `Mismatch { stored }` | differs from the record | rejected: `error-detail-host-key-mismatch` | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes, or No while the records could not be read, #3277) |
 
 The probe (`probe_host_key`, mode `CaptureOnly`) accepts any key so that the handshake completes
 without a credential, records what it saw, and disconnects. On *Yes* to a `New` or `Mismatch` key,
@@ -236,7 +236,9 @@ refuses every write and removal for the rest of the process and leaves the origi
 way the store starts empty, so every host is `New`, and a key that changed can no longer be told
 apart from a first connection. To say so, the *Verify SFTP Host Key* prompt for a `New` key gets one
 more paragraph: the records could not be read, a host trusted before may be presented as new, and
-where the unreadable file was kept (or that accepting will not be saved this session). The note keeps
+where the unreadable file was kept (or that accepting will not be saved this session). A prompt with
+the note also defaults to **No**, for both kinds of problem, so that Enter alone does not accept a key
+that may have changed (#3277); without the note the default stays Yes. The note keeps
 appearing in later sessions as long as a set-aside copy exists, even after the main file has been
 rewritten: a host recorded only in the copy is still `New`. Deleting the copy ends it.
 
