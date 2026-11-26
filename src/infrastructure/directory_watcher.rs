@@ -580,10 +580,10 @@ fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        let rel = String::from_utf16_lossy(&name);
-        if !rel.is_empty() {
-            out.push((action, rel));
-        }
+        // An empty name is kept, not skipped: the receivers' `contain_events` turns it into an
+        // overflow (#3284). Skipping it here would lose the change silently — an empty NEW side of
+        // a rename would leave only the OLD side, applied as a removal with no re-listing.
+        out.push((action, String::from_utf16_lossy(&name)));
         // The next record has to start after this one's name: overlapping records would let a
         // 64 KiB buffer yield thousands of near-full-length names (quadratic work and memory).
         // The length check at the top of the loop stops the walk once it passes the written bytes.
@@ -707,6 +707,45 @@ mod tests {
                 raw(FILE_ACTION_ADDED, "a.txt"),
                 raw(FILE_ACTION_REMOVED, "bb")
             ]
+        );
+    }
+
+    /// A record with an empty name is passed on rather than skipped, so the receivers refuse it
+    /// as an overflow instead of losing the change (#3284 review). With the skip, the empty NEW
+    /// side of a rename vanished and the OLD side was applied alone as a removal.
+    #[test]
+    fn parse_keeps_empty_names_so_they_become_an_overflow() {
+        let old = record(
+            0,
+            FILE_ACTION_RENAMED_OLD_NAME,
+            name_bytes("a.txt"),
+            "a.txt",
+        );
+        let old = record(
+            old.len() as u32,
+            FILE_ACTION_RENAMED_OLD_NAME,
+            name_bytes("a.txt"),
+            "a.txt",
+        );
+        let new = record(0, FILE_ACTION_RENAMED_NEW_NAME, 0, "");
+        let bytes = [old, new].concat();
+        let buf = notify_buffer(&bytes, 64);
+
+        let raw_events = parse_raw_events(&buf, bytes.len());
+        assert_eq!(
+            raw_events,
+            vec![
+                raw(FILE_ACTION_RENAMED_OLD_NAME, "a.txt"),
+                raw(FILE_ACTION_RENAMED_NEW_NAME, "")
+            ]
+        );
+        let mut pending_old = None;
+        let mut out = Vec::new();
+        pair_events(&raw_events, &mut pending_old, &mut out);
+        assert_eq!(pending_old, None, "the empty NEW side completes the pair");
+        assert_eq!(
+            crate::domain::watcher::contain_events(out, false),
+            vec![FsEvent::Overflow]
         );
     }
 
