@@ -2373,6 +2373,9 @@ impl TreeController {
             .iter()
             .filter_map(|(path, w)| {
                 let evs = w.events.lock().ok().map(|mut g| std::mem::take(&mut *g))?;
+                // A name that points outside the parent becomes an overflow before it is stat-ed
+                // or inserted (#3284). The tree watch is non-recursive.
+                let evs = crate::domain::watcher::contain_events(evs, false);
                 (!evs.is_empty()).then(|| (path.clone(), evs))
             })
             .collect::<Vec<_>>()
@@ -4635,6 +4638,39 @@ mod tests {
             vec!["a"],
             "the stat should run in the background, so no child is added on the spot"
         );
+    }
+
+    /// A name from a tree watch that points outside the parent is neither stat-ed nor inserted: it
+    /// becomes an overflow, which re-fetches the parent on the spot (#3284). Before the fix each of
+    /// these was stat-ed as `C:\p` joined with the name and inserted as a child node `outside`
+    /// (measured).
+    #[test]
+    fn tree_watch_refuses_escaping_names_with_a_refresh() {
+        for name in [
+            r"D:\outside",
+            r"..\outside",
+            "D:outside",
+            r"\\srv\share\outside",
+        ] {
+            let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+            fs.mark_as_dir(Path::new("C:\\p").join(name));
+            fs.set_directory_listing(PathBuf::from("C:\\p"), vec![dir_item("C:\\p\\c")]);
+            state.ui.tree_watch.watchers.insert(
+                PathBuf::from("C:\\p"),
+                crate::presentation::windows::window_state::state::TreeNodeWatcher {
+                    watcher: Box::new(StubWatch),
+                    events: Arc::new(std::sync::Mutex::new(vec![FsEvent::Added(name.into())])),
+                },
+            );
+
+            TreeController::handle_tree_fs_change(&mut state, HWND(std::ptr::null_mut()));
+
+            assert_eq!(
+                child_names(&state, parent),
+                vec!["c"],
+                "{name:?} should re-fetch the parent on the spot instead of being stat-ed"
+            );
+        }
     }
 
     /// A removal-only batch needs no stat, so it is applied on the spot instead of being sent to

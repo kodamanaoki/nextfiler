@@ -139,6 +139,11 @@ pub enum FsEvent {
 The OLD/NEW of a rename is paired on the watcher thread side before notification. An OLD for which no NEW arrives within the debounce window is
 finalized as a deletion.
 
+The names are data from the watched file system, not trusted paths: over a network share they come from the server (#3224). Each of the three
+receivers (the list, the tree and the live search) passes the batch it drains through `contain_events` (`src/domain/watcher.rs`) before it stats or
+joins a name. A name that would point outside the watch root (absolute, UNC, drive-relative `C:x`, a `.` / `..` / empty segment, `/` or `:`;
+for a non-recursive watch also any `\`) is replaced with `Overflow`, so the folder is listed again instead (#3284).
+
 The receive buffer is 4 KiB for non-recursive and 64 KiB for recursive (`subtree = true`). The recursive one picks up changes of the whole subtree, so it is enlarged
 to avoid missed events (`Overflow` → full re-listing), but `ReadDirectoryChangesW` over a network share fails with `ERROR_INVALID_PARAMETER` for a buffer length above
 64 KiB, so that upper limit is not exceeded.
