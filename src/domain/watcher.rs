@@ -13,6 +13,7 @@
 //! re-enumeration.
 
 use crate::domain::error::AppError;
+use crate::domain::fs_boundary_path::is_plain_child_name;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +25,11 @@ use std::time::Duration;
 /// a direct child). `Renamed` is composed into one entry by the watch implementation by pairing
 /// OLD/NEW. `Overflow` is a loss of information (buffer overflow / cursor reset and the like), and
 /// the receiving side falls back to a full re-enumeration.
+///
+/// The names are **data from the watched file system, not a trusted path**: over a network share
+/// they are relayed from the server's CHANGE_NOTIFY response (#3224). Joined to the watch root as is,
+/// an absolute name, a drive-relative `C:x` or a `..` segment would point outside it. Every
+/// receiver passes a drained batch through [`contain_events`] before it joins a name to anything.
 ///
 /// [`watch`]: WatchableFileSystem::watch
 /// [`watch_subtree`]: WatchableFileSystem::watch_subtree
@@ -40,6 +46,42 @@ pub enum FsEvent {
     /// A loss of information. Makes the receiver fall back to a full re-enumeration because a
     /// differential application is impossible.
     Overflow,
+}
+
+/// Whether a name an [`FsEvent`] carries points inside the watch root (#3284).
+///
+/// For a non-recursive watch (`subtree = false`) the name must be one plain segment
+/// ([`is_plain_child_name`]). For a recursive watch it is a relative path with `\` separators, and
+/// every segment must be plain. Either way an absolute path, a UNC path, a drive-relative `C:x`, a
+/// leading `\`, an empty segment, `.`, `..`, `/` and `:` are refused. `:` costs nothing locally:
+/// NTFS reports a write to an alternate data stream under the file's own name (measured).
+pub fn is_contained_event_name(name: &str, subtree: bool) -> bool {
+    if subtree {
+        name.split('\\').all(is_plain_child_name)
+    } else {
+        is_plain_child_name(name)
+    }
+}
+
+/// Replaces every event of `events` whose name points outside the watch root
+/// ([`is_contained_event_name`]) with [`FsEvent::Overflow`], keeping the order (#3284).
+///
+/// A refused name is treated as lost information rather than dropped: the receiver falls back to a
+/// full re-enumeration of the watched folder, so a real change behind the odd name is still picked
+/// up from the listing. A `Renamed` is replaced when either of its names is refused.
+pub fn contain_events(events: Vec<FsEvent>, subtree: bool) -> Vec<FsEvent> {
+    let ok = |name: &str| is_contained_event_name(name, subtree);
+    events
+        .into_iter()
+        .map(|ev| {
+            let contained = match &ev {
+                FsEvent::Added(n) | FsEvent::Removed(n) | FsEvent::Modified(n) => ok(n),
+                FsEvent::Renamed { old_name, new_name } => ok(old_name) && ok(new_name),
+                FsEvent::Overflow => true,
+            };
+            if contained { ev } else { FsEvent::Overflow }
+        })
+        .collect()
 }
 
 /// A handle to a running folder watch. `Drop` requests a stop, and the implementation side completes
@@ -162,5 +204,90 @@ pub trait WatchableFileSystem: Send + Sync {
         _debounce: Duration,
     ) -> Result<Box<dyn DirectoryWatch>, AppError> {
         Err(AppError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names a real watch reports stay accepted: a direct child for both kinds of watch, and a
+    /// relative path below the root for a recursive one. Refusing them would turn every ordinary
+    /// change into a full re-enumeration.
+    #[test]
+    fn contained_names_accept_children_and_relative_subpaths() {
+        for name in ["a.txt", "folder", ".gitignore", "a b.txt", "x..y"] {
+            assert!(
+                is_contained_event_name(name, false),
+                "{name:?} non-recursive"
+            );
+            assert!(is_contained_event_name(name, true), "{name:?} recursive");
+        }
+        assert!(is_contained_event_name(r"sub\x.txt", true));
+        assert!(is_contained_event_name(r"a\b\c", true));
+        // A non-recursive watch reports only direct children, so a separator is not one of them.
+        assert!(!is_contained_event_name(r"sub\x.txt", false));
+    }
+
+    /// Names that would point outside the watch root once joined to it are refused for both kinds
+    /// of watch (#3284).
+    #[test]
+    fn escaping_names_are_refused() {
+        for name in [
+            r"C:\Windows\x.txt",
+            "C:x.txt",
+            r"\\srv\share\x.txt",
+            r"\x.txt",
+            "..",
+            ".",
+            "",
+            r"..\x.txt",
+            r"sub\..\..\x.txt",
+            r"sub\\x.txt",
+            r"sub\",
+            "sub/x.txt",
+            "../x.txt",
+            "a.txt:stream",
+        ] {
+            assert!(
+                !is_contained_event_name(name, false),
+                "{name:?} non-recursive"
+            );
+            assert!(!is_contained_event_name(name, true), "{name:?} recursive");
+        }
+    }
+
+    /// Only the events with a refused name become `Overflow`, in place; the others and their order
+    /// are kept. A rename is refused when either side is.
+    #[test]
+    fn contain_events_turns_escaping_events_into_overflow() {
+        let renamed = |old: &str, new: &str| FsEvent::Renamed {
+            old_name: old.into(),
+            new_name: new.into(),
+        };
+        let events = vec![
+            FsEvent::Added("a.txt".into()),
+            FsEvent::Added(r"C:\outside.txt".into()),
+            FsEvent::Removed(r"..\x".into()),
+            FsEvent::Modified("b.txt".into()),
+            renamed("c.txt", "d.txt"),
+            renamed("e.txt", "D:e.txt"),
+            renamed(r"\\srv\s\e.txt", "e.txt"),
+            FsEvent::Overflow,
+        ];
+
+        assert_eq!(
+            contain_events(events, false),
+            vec![
+                FsEvent::Added("a.txt".into()),
+                FsEvent::Overflow,
+                FsEvent::Overflow,
+                FsEvent::Modified("b.txt".into()),
+                renamed("c.txt", "d.txt"),
+                FsEvent::Overflow,
+                FsEvent::Overflow,
+                FsEvent::Overflow,
+            ]
+        );
     }
 }

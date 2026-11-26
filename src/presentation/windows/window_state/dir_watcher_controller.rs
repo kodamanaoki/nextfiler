@@ -1004,6 +1004,9 @@ impl DirWatcherController {
             };
             std::mem::take(&mut *g)
         };
+        // A name that points outside the watched folder becomes an overflow before anything joins
+        // or stats it (#3284). The list watch is non-recursive.
+        let events = crate::domain::watcher::contain_events(events, false);
         if events.is_empty() {
             return;
         }
@@ -1404,6 +1407,9 @@ impl DirWatcherController {
                 };
                 std::mem::take(&mut *g)
             };
+            // A name that points outside the origin becomes an overflow before the exclusion check
+            // or `rematch` joins it to the origin (#3284). The origin watch is recursive.
+            let drained = crate::domain::watcher::contain_events(drained, true);
             // Apply the folders that are not watched (`[watch] excludes` of #1375) not only to the
             // origin but also to the events beneath it. Even for a search whose origin is `C:\`,
             // changes in an excluded noisy place are not picked up.
@@ -2927,6 +2933,35 @@ mod tests {
         );
     }
 
+    /// A name from the list watch that points outside the watched folder is neither stat-ed nor
+    /// inserted: it turns the batch into an overflow, which re-lists the folder on the spot
+    /// (#3284). Before the fix each of these went to the background stat as `C:\` joined with the
+    /// name, and a successful stat inserted a row pointing outside (measured).
+    #[test]
+    fn list_watch_refuses_escaping_names_with_a_full_relisting() {
+        for name in [
+            r"D:\outside.txt",
+            r"..\outside.txt",
+            "D:outside.txt",
+            r"\\srv\share\x.txt",
+        ] {
+            let fs = std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
+            let mut state =
+                crate::presentation::windows::window_state::pane_test_support::create_test_state_with_fs(
+                    fs,
+                );
+            enable_role_resolve_jobs(&mut state);
+            attach_watcher(&mut state, vec![FsEvent::Added(name.into())]);
+
+            DirWatcherController::apply_fs_events(&mut state, HWND(std::ptr::null_mut()), 0);
+
+            assert!(
+                in_flight_listing(&state) && !stat_in_flight(&state),
+                "{name:?} should re-list the folder instead of being stat-ed"
+            );
+        }
+    }
+
     /// An item whose stat result could not be obtained falls to a full re-listing **on the side
     /// that receives the result** (preserving the #536 route).
     ///
@@ -4321,6 +4356,38 @@ mod tests {
             assert!(
                 in_flight_listing(&state),
                 "a batch of {len} items (containing Overflow / over the limit) should fall to a full re-listing"
+            );
+        }
+    }
+
+    /// A name from an origin's recursive watch that points outside the origin re-lists the search
+    /// instead of reaching `rematch` (#3284). Before the fix `rematch` joined it to the origin and
+    /// added the file it named — outside the origin — to the results (measured with `..\x` and an
+    /// absolute path).
+    #[test]
+    fn search_watch_refuses_escaping_names_with_a_full_relisting() {
+        for name in [
+            r"D:\outside.txt",
+            r"..\outside.txt",
+            r"sub\..\..\outside.txt",
+            "D:outside.txt",
+        ] {
+            let (mut state, fs) = watchable_state();
+            enable_role_resolve_jobs(&mut state);
+            let window = HWND(std::ptr::null_mut());
+            show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), r"x in:C:\root1");
+            DirWatcherController::reattach_watcher(&mut state, window, 0);
+            state.ui.search_watchers[0].as_ref().unwrap().roots[0]
+                .events
+                .lock()
+                .unwrap()
+                .push(FsEvent::Added(name.into()));
+
+            DirWatcherController::apply_fs_events(&mut state, window, 0);
+
+            assert!(
+                in_flight_listing(&state),
+                "{name:?} should fall to a full re-listing instead of being re-matched"
             );
         }
     }
