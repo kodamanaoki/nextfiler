@@ -545,7 +545,8 @@ fn watch_loop(
 /// The records are not trusted: on a network share they are relayed from the server's
 /// CHANGE_NOTIFY response (#3224). Every field is read through bounds-checked indexing, `bytes` is
 /// capped at the buffer length, and a record whose name does not fit in the written bytes, or a
-/// `NextEntryOffset` that is not DWORD-aligned, drops the rest of the buffer.
+/// `NextEntryOffset` that is not DWORD-aligned, lands inside the current record or runs past the
+/// written bytes, drops the rest of the buffer.
 fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
     /// `NextEntryOffset`, `Action` and `FileNameLength`; `FileName` follows.
     const HEADER: usize = 12;
@@ -583,9 +584,10 @@ fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
         if !rel.is_empty() {
             out.push((action, rel));
         }
-        // `next > 0` keeps the walk moving forward; the length check at the top of the loop
-        // stops it once it passes the written bytes.
-        if next == 0 || next % 4 != 0 || next > remaining {
+        // The next record has to start after this one's name: overlapping records would let a
+        // 64 KiB buffer yield thousands of near-full-length names (quadratic work and memory).
+        // The length check at the top of the loop stops the walk once it passes the written bytes.
+        if next == 0 || next % 4 != 0 || next < HEADER + name_bytes || next > remaining {
             break;
         }
         offset += next;
@@ -768,6 +770,18 @@ mod tests {
             parse_raw_events(&buf, bytes.len()),
             vec![raw(FILE_ACTION_ADDED, "ok")]
         );
+    }
+
+    /// A `NextEntryOffset` that lands inside the current record's name ends the walk, so
+    /// overlapping records cannot multiply the work over one buffer (#3224).
+    #[test]
+    fn parse_stops_on_overlapping_next_offset() {
+        // Every DWORD is 4, so the record at any 4-byte offset reads as `NextEntryOffset = 4`,
+        // `Action = 4`, `FileNameLength = 4` with a non-empty name: without the overlap check the
+        // walk yields one event per DWORD.
+        let buf = vec![4u32; 64];
+        let events = parse_raw_events(&buf, 64 * 4);
+        assert_eq!(events.len(), 1, "{events:?}");
     }
 
     /// A `NextEntryOffset` that jumps past the written bytes ends the walk, and a `bytes` larger
