@@ -294,17 +294,15 @@ impl ConnectFlow {
             Ok(captured) => {
                 let accept = match &captured.status {
                     HostKeyStatus::Match => true,
-                    HostKeyStatus::New => DialogHelper::confirm_yes_no(
+                    HostKeyStatus::New => confirm_first_use(
                         parent,
                         &crate::fl!("sftp-tofu-title"),
-                        &with_trust_store_notice(
-                            crate::fl!(
-                                "sftp-tofu-unknown-host",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                            connections.known_hosts().load_problem().as_ref(),
+                        crate::fl!(
+                            "sftp-tofu-unknown-host",
+                            host = result.host.clone(),
+                            fingerprint = captured.fingerprint.clone()
                         ),
+                        connections.known_hosts().load_problem().as_ref(),
                     ),
                     HostKeyStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                         parent,
@@ -425,17 +423,15 @@ impl ConnectFlow {
                 Ok(captured) => {
                     let accept = match &captured.status {
                         CertStatus::Match => true,
-                        CertStatus::New => DialogHelper::confirm_yes_no(
+                        CertStatus::New => confirm_first_use(
                             parent,
                             &crate::fl!("ftp-tofu-title"),
-                            &with_trust_store_notice(
-                                crate::fl!(
-                                    "ftp-tofu-unknown-cert",
-                                    host = result.host.clone(),
-                                    fingerprint = captured.fingerprint.clone()
-                                ),
-                                connections.trusted_certs().load_problem().as_ref(),
+                            crate::fl!(
+                                "ftp-tofu-unknown-cert",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
                             ),
+                            connections.trusted_certs().load_problem().as_ref(),
                         ),
                         CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                             parent,
@@ -563,17 +559,15 @@ impl ConnectFlow {
                 Ok(captured) => {
                     let accept = match &captured.status {
                         CertStatus::Match => true,
-                        CertStatus::New => DialogHelper::confirm_yes_no(
+                        CertStatus::New => confirm_first_use(
                             parent,
                             &crate::fl!("webdav-tofu-title"),
-                            &with_trust_store_notice(
-                                crate::fl!(
-                                    "webdav-tofu-unknown-cert",
-                                    host = result.host.clone(),
-                                    fingerprint = captured.fingerprint.clone()
-                                ),
-                                connections.trusted_certs().load_problem().as_ref(),
+                            crate::fl!(
+                                "webdav-tofu-unknown-cert",
+                                host = result.host.clone(),
+                                fingerprint = captured.fingerprint.clone()
                             ),
+                            connections.trusted_certs().load_problem().as_ref(),
                         ),
                         CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                             parent,
@@ -1031,6 +1025,34 @@ fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) 
     format!("{message}\n\n{notice}")
 }
 
+/// Asks whether to trust an unregistered host key or certificate (the first-use prompt).
+///
+/// While the trust records could not be read, a key that changed is indistinguishable from a new
+/// one, so the prompt carries the notice of [`with_trust_store_notice`] and its default button is
+/// No: one Enter must not accept a key that may have changed (#3277). Both kinds of problem count;
+/// with `Preserved` an accepted key is even saved. The notice and the default come from the same
+/// `problem`, so one cannot change without the other. Without a problem the default stays Yes.
+fn confirm_first_use(
+    parent: HWND,
+    title: &str,
+    message: String,
+    problem: Option<&StoreLoadProblem>,
+) -> bool {
+    let defaults_to_no = first_use_defaults_to_no(problem);
+    let message = with_trust_store_notice(message, problem);
+    if defaults_to_no {
+        DialogHelper::confirm_yes_no_default_no(parent, title, &message)
+    } else {
+        DialogHelper::confirm_yes_no(parent, title, &message)
+    }
+}
+
+/// Whether the first-use prompt defaults to No: whenever the trust records had a load problem,
+/// the same condition under which [`with_trust_store_notice`] adds its notice.
+fn first_use_defaults_to_no(problem: Option<&StoreLoadProblem>) -> bool {
+    problem.is_some()
+}
+
 /// The kind of trust record that could not be saved (selects the wording of the notification).
 enum TrustTarget {
     HostKey,
@@ -1075,9 +1097,10 @@ fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
 mod tests {
     use super::*;
 
-    /// A changed host key or certificate must not be accepted with a bare Enter, while the
-    /// first-use prompt keeps its default (#3222). The prompts are modal message boxes, so the
-    /// source is checked: every arm that asks has to call the expected function.
+    /// A changed host key or certificate must not be accepted with a bare Enter (#3222), nor may a
+    /// first-use prompt shown while the trust records could not be read (#3277). The prompts are
+    /// modal message boxes, so the source is checked: every arm that asks has to call the expected
+    /// function.
     #[test]
     fn changed_identity_prompts_default_to_no() {
         let source = crate::source_of!("connect_flow.rs");
@@ -1098,9 +1121,30 @@ mod tests {
             "a changed key or certificate must default to No"
         );
         assert_eq!(
-            count("Status::New=>DialogHelper::confirm_yes_no("),
+            count("Status::New=>confirm_first_use("),
             3,
-            "the first-use prompt is unchanged"
+            "the first-use prompt must choose its default from the load problem"
+        );
+
+        // `confirm_first_use` picks the No default exactly when `first_use_defaults_to_no` says
+        // so, and the plain prompt otherwise.
+        let first_use: String = production
+            .split_once("fn confirm_first_use(")
+            .expect("the first-use helper exists")
+            .1
+            .split_once("\nfn ")
+            .expect("another function follows")
+            .0
+            .split_whitespace()
+            .collect();
+        assert!(
+            first_use.contains(
+                "letdefaults_to_no=first_use_defaults_to_no(problem);\
+                 letmessage=with_trust_store_notice(message,problem);\
+                 ifdefaults_to_no{DialogHelper::confirm_yes_no_default_no(parent,title,&message)\
+                 }else{DialogHelper::confirm_yes_no(parent,title,&message)}"
+            ),
+            "the first-use prompt must default to No exactly when the notice is added: {first_use}"
         );
 
         // The function the arms call really puts the default on No.
@@ -1117,6 +1161,21 @@ mod tests {
             helper.contains("MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2"),
             "the helper must make No the default button"
         );
+    }
+
+    /// The first-use prompt defaults to No for both kinds of load problem and keeps Yes when the
+    /// records were read (#3277). A set-aside file (`Preserved`) lasts across restarts and an
+    /// accepted key is saved, so it is not exempted.
+    #[test]
+    fn first_use_prompt_defaults_to_no_while_records_are_unreadable() {
+        assert!(!first_use_defaults_to_no(None));
+        let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
+        assert!(first_use_defaults_to_no(Some(
+            &StoreLoadProblem::Preserved(backup)
+        )));
+        assert!(first_use_defaults_to_no(Some(
+            &StoreLoadProblem::NotWritable
+        )));
     }
 
     /// A write refusal (NotWritable) was already announced in the confirmation dialog, so the

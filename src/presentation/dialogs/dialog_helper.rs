@@ -587,7 +587,8 @@ impl DialogHelper {
     /// Same as [`confirm_yes_no`](Self::confirm_yes_no), but the default button is "No"
     /// (`MB_DEFBUTTON2`), so that a stray Enter does not approve. For confirmations that put
     /// something the user may not have intended at stake (e.g. importing settings that run
-    /// programs, #3217, or a host key or certificate that differs from the recorded one, #3222).
+    /// programs, #3217, a host key or certificate that differs from the recorded one, #3222, or
+    /// one that is unregistered while the trust records could not be read, #3277).
     ///
     /// `MessageBoxW` is written in this body rather than shared through a helper: the modal-borrow
     /// scanner (`tests/modal_dialog_borrow_test.rs`) takes a function as an OS-modal origin only
