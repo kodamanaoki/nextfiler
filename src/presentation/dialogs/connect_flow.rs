@@ -1170,9 +1170,9 @@ mod tests {
     fn first_use_prompt_defaults_to_no_while_records_are_unreadable() {
         assert!(!first_use_defaults_to_no(None));
         let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
-        assert!(first_use_defaults_to_no(Some(&StoreLoadProblem::Preserved(
-            backup
-        ))));
+        assert!(first_use_defaults_to_no(Some(
+            &StoreLoadProblem::Preserved(backup)
+        )));
         assert!(first_use_defaults_to_no(Some(
             &StoreLoadProblem::NotWritable
         )));

@@ -16,7 +16,7 @@ that is already in place and must not be lost.
 | # | Area | Verdict | Filed |
 | --- | --- | --- | --- |
 | 1 | Credentials | No exploitable issue; one defensive gap | #3225 |
-| 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues — the default of the changed-key warning fixed by #3222 (and by #3277 while the records cannot be read) | #3222, #3223 |
+| 2 | Transport identity (TLS, SSH host keys) | No bypass or downgrade; two presentation issues — the default of the changed-key warning fixed by #3222 (and by #3277 while the records cannot be read) | #3222, #3223, #3277 |
 | 3 | OAuth flows | Issues in the loopback callback — the listener on one loopback family fixed by #3218, the missing `state` of the code flow by #3220 | #3218, #3219, #3220 |
 | 4 | Untrusted names | **Path traversal on copy-out (high; fixed in #3211)** | #3211, #3212 |
 | 5 | Process launch | **Code execution from a browsed folder (high)**; terminal argument injection | #3214, #3215 |
