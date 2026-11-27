@@ -6,8 +6,10 @@ NextFiler is written in Rust and calls the Win32 API directly, which keeps it li
 responsive.
 
 > **Status: alpha.** Features, settings and default key bindings may still change between
-> versions, and bugs remain to be found. Please report problems as
+> versions, and bugs remain to be found. Please report bugs as
 > [Issues](https://github.com/kodamanaoki/nextfiler/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+> Report a security vulnerability privately as described in [SECURITY.md](SECURITY.md), not in a
+> public Issue.
 
 ## Main features
 
