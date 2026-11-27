@@ -28,8 +28,7 @@ responsive.
   paste.
 - **Customizable display**: Details view and grid / icon views, a preview (which can also be shown
   in a separate window), and toggles for hidden files and columns. The settings are remembered for
-  each folder, and the Settings dialog changes the display, operation, key bindings and more on
-  screen.
+  each folder. Most settings can be changed on screen in the Settings dialog.
 - **File organizing tools**: Batch rename, folder compare / sync, duplicate file search, file
   split / join, and checksum calculation.
 - **Tags**: Tag files and open all files with a tag together as one list.
