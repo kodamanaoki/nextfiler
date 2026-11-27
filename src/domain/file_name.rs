@@ -180,8 +180,7 @@ mod tests {
     fn device_name_look_alikes_stay_allowed() {
         for name in [
             "CONSOLE", "COM10", "LPT", "COM", "CONIN", "CONTACT", "COM0", "LPT0", "CLOCK$",
-            "CONERR$", "LPT¹0",
-            // Byte 3 falls inside `¹`, which must not panic
+            "CONERR$", "LPT¹0", // Byte 3 falls inside `¹`, which must not panic
             "CO¹",
         ] {
             for form in [name.to_string(), format!("{name}.txt")] {
