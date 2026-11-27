@@ -33,7 +33,11 @@ fn archive_internal_join(internal_path: &Path, child: &str) -> PathBuf {
         return internal_path.join(child);
     }
     let mut joined = internal_path.as_os_str().to_os_string();
-    if !internal_path.as_os_str().to_string_lossy().ends_with(['\\', '/']) {
+    if !internal_path
+        .as_os_str()
+        .to_string_lossy()
+        .ends_with(['\\', '/'])
+    {
         joined.push("\\");
     }
     joined.push(child);

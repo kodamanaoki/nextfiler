@@ -2703,10 +2703,7 @@ mod tests {
             );
             assert_eq!(
                 format!("{:?}", listed.map(|_| ())),
-                format!(
-                    "{:?}",
-                    Err::<(), _>(unusable_internal_name_error(&spelled))
-                ),
+                format!("{:?}", Err::<(), _>(unusable_internal_name_error(&spelled))),
             );
         }
 

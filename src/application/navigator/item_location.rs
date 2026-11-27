@@ -1214,7 +1214,10 @@ mod tests {
             .expect("a row in an archive folder");
         let at_root =
             item_identity_key(&root, &item("C:x.txt", "C:x.txt")).expect("a row at the root");
-        assert_ne!(in_folder, at_root, "the row in `d` took the root entry's key");
+        assert_ne!(
+            in_folder, at_root,
+            "the row in `d` took the root entry's key"
+        );
         assert!(
             in_folder.contains("/d/"),
             "the key must keep the parent folder: {in_folder}"
