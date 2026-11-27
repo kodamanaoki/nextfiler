@@ -464,7 +464,11 @@ impl ConnectFlow {
                     if !accept {
                         return None;
                     }
-                    match captured.record_after_accept() {
+                    match captured.record_after_accept(
+                        !connections
+                            .trusted_certs()
+                            .is_session_only(&result.host, result.port),
+                    ) {
                         TrustRecord::Keep => {}
                         TrustRecord::ApprovedByUser => {
                             if let Err(e) = connections.trust_cert(
@@ -649,7 +653,11 @@ impl ConnectFlow {
                     if !accept {
                         return None;
                     }
-                    match captured.record_after_accept() {
+                    match captured.record_after_accept(
+                        !connections
+                            .trusted_certs()
+                            .is_session_only(&result.host, result.port),
+                    ) {
                         TrustRecord::Keep => {}
                         TrustRecord::ApprovedByUser => {
                             if let Err(e) = connections.trust_cert(

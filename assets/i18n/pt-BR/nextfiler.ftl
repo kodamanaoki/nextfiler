@@ -2047,7 +2047,7 @@ tofu-cert-not-saved = Não foi possível salvar o certificado: { $message }
     Ele é confiável somente nesta sessão. Depois que o NextFiler for reiniciado, você precisará verificá-lo novamente.
 tofu-cert-accepted-by-windows-not-saved = Não foi possível registrar o certificado: { $message }
 
-    O Windows verifica este certificado, portanto você ainda pode se conectar sem um registro. Enquanto ele não for registrado, uma troca posterior para um certificado que o Windows não consegue verificar não poderá ser informada como uma alteração.
+    O Windows verifica este certificado, portanto você ainda pode se conectar sem um registro. Ele é mantido apenas nesta sessão: após reiniciar o NextFiler, uma troca para um certificado que o Windows não consegue verificar não poderá ser informada como uma alteração até que ele seja registrado.
 tofu-cert-self-signed = autoassinado
 tofu-cert-name-unknown = (desconhecido)
 sftp-connect-error-title = Erro de conexão SFTP

@@ -133,12 +133,22 @@ impl CapturedCert {
     /// A certificate accepted without a prompt is recorded with the `WIN:` mark so that it never
     /// counts as one the user approved: once Windows stops verifying it (expiry, revocation), the
     /// record alone must not let Strict through.
-    pub fn record_after_accept(&self) -> TrustRecord {
+    ///
+    /// `persisted` says whether the record the store holds now is saved in the file (a
+    /// session-only record is not). A failed save leaves the certificate trusted for this session
+    /// only (#2876); a record that merely matches would then never be saved again, so while the
+    /// store holds only a session-only record the save is retried at the next connection dialog,
+    /// once the destination is writable again.
+    pub fn record_after_accept(&self, persisted: bool) -> TrustRecord {
         if self.status == CertStatus::Match {
-            return TrustRecord::Keep;
+            return if persisted {
+                TrustRecord::Keep
+            } else {
+                TrustRecord::ApprovedByUser
+            };
         }
         if self.accepted_without_prompt() {
-            if self.status == CertStatus::AcceptedByWindows {
+            if self.status == CertStatus::AcceptedByWindows && persisted {
                 TrustRecord::Keep
             } else {
                 TrustRecord::AcceptedByWindows
@@ -273,6 +283,11 @@ impl TrustedCertsStore {
     /// Trusts for this session only (not written to the file; gone after a restart).
     pub fn trust_for_session(&self, host: &str, port: u16, fingerprint: &str) {
         self.inner.trust_for_session(host, port, fingerprint);
+    }
+
+    /// Whether the server's current record is a session-only trust (not saved in the file).
+    pub fn is_session_only(&self, host: &str, port: u16) -> bool {
+        self.inner.is_session_only(host, port)
     }
 
     /// Like [`Self::trust_for_session`], with the `WIN:` mark.
@@ -937,39 +952,59 @@ mod tests {
         };
         // Match: the record is already right, with or without Windows' verdict.
         assert_eq!(
-            cert(CertStatus::Match, false).record_after_accept(),
+            cert(CertStatus::Match, false).record_after_accept(true),
             TrustRecord::Keep
         );
         assert_eq!(
-            cert(CertStatus::Match, true).record_after_accept(),
+            cert(CertStatus::Match, true).record_after_accept(true),
             TrustRecord::Keep
         );
         // Accepted without a prompt: marked record, unless the marked record exists already.
         assert_eq!(
-            cert(CertStatus::New, true).record_after_accept(),
+            cert(CertStatus::New, true).record_after_accept(true),
             TrustRecord::AcceptedByWindows
         );
         assert_eq!(
-            cert(mismatch(), true).record_after_accept(),
+            cert(mismatch(), true).record_after_accept(true),
             TrustRecord::AcceptedByWindows
         );
         assert_eq!(
-            cert(CertStatus::AcceptedByWindows, true).record_after_accept(),
+            cert(CertStatus::AcceptedByWindows, true).record_after_accept(true),
             TrustRecord::Keep
         );
         // A prompt was shown and the user said yes.
         assert_eq!(
-            cert(CertStatus::New, false).record_after_accept(),
+            cert(CertStatus::New, false).record_after_accept(true),
             TrustRecord::ApprovedByUser
         );
         assert_eq!(
-            cert(mismatch(), false).record_after_accept(),
+            cert(mismatch(), false).record_after_accept(true),
             TrustRecord::ApprovedByUser
         );
         assert_eq!(
-            cert(CertStatus::AcceptedByWindows, false).record_after_accept(),
+            cert(CertStatus::AcceptedByWindows, false).record_after_accept(true),
             TrustRecord::ApprovedByUser
         );
+        // The held record is session-only (an earlier save failed): try the save again.
+        assert_eq!(
+            cert(CertStatus::Match, false).record_after_accept(false),
+            TrustRecord::ApprovedByUser
+        );
+        assert_eq!(
+            cert(CertStatus::AcceptedByWindows, true).record_after_accept(false),
+            TrustRecord::AcceptedByWindows
+        );
+    }
+
+    #[test]
+    fn is_session_only_follows_trust_for_session_and_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustedCertsStore::with_path(dir.path().join("certs.json"));
+        assert!(!store.is_session_only("h", 443), "no record");
+        store.trust_for_session("h", 443, "SHA256:AA");
+        assert!(store.is_session_only("h", 443));
+        store.insert("h", 443, "SHA256:AA").unwrap();
+        assert!(!store.is_session_only("h", 443), "saved");
     }
 
     #[test]

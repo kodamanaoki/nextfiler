@@ -106,6 +106,16 @@ impl FingerprintStore {
             .insert(endpoint_key(host, port), fingerprint.to_string());
     }
 
+    /// Whether a session-only trust exists for the server (it is the one `get` returns, and it is
+    /// not in the file). A successful `insert` or `remove` clears it.
+    pub fn is_session_only(&self, host: &str, port: u16) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .session_only
+            .contains_key(&endpoint_key(host, port))
+    }
+
     /// Removes the record. Does nothing if there is none.
     ///
     /// A session-only record needs no file, so it is always dropped. A saved record is refused
@@ -225,6 +235,20 @@ mod tests {
         assert_eq!(store.get("h", 22).as_deref(), Some("SHA256:y"));
         let reloaded = FingerprintStore::with_path(path, "test");
         assert_eq!(reloaded.get("h", 22).as_deref(), Some("SHA256:y"));
+    }
+
+    #[test]
+    fn is_session_only_follows_the_session_only_slot() {
+        let (_d, _path, store) = ok_store();
+        assert!(!store.is_session_only("h", 22), "no record");
+        store.trust_for_session("h", 22, "SHA256:s");
+        assert!(store.is_session_only("h", 22));
+        assert!(!store.is_session_only("h", 23), "another port");
+        store.insert("h", 22, "SHA256:y").unwrap();
+        assert!(
+            !store.is_session_only("h", 22),
+            "saved by a successful insert"
+        );
     }
 
     #[test]
