@@ -310,8 +310,8 @@ During the same handshake it asks Windows (`CertGetCertificateChain` +
 valid **for this host name** as a server-authentication certificate, and stores the answer in
 `CapturedCert::platform_trusted`. The answer also decides whether the connection is accepted
 (#3223): a certificate Windows verifies is accepted whatever the record says, `Strict` included,
-and the connect dialog skips its prompt for it. The verifier keeps the answer for one leaf
-fingerprint at a time, so the decision is fixed for the life of the client. It was first added
+and the connect dialog skips its prompt for it. The chain is judged on every full handshake, so
+an expiry or a cached revocation counts on the next connection of the same client. It was first added
 because Office, unlike NextFiler, verifies the certificate itself and fails silently on one that
 only TOFU accepted ([§10](#10-opening-an-item-and-external-open)). No public key is pinned:
 `certbot` creates a new key at each renewal by default, so pinning would not silence renewals. The

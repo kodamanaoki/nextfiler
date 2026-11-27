@@ -261,43 +261,31 @@ pub struct TofuCertVerifier {
     /// A verifier that also verifies the chain with the OS's trust settings (#1035). If `None`, no
     /// verification is done (= `platform_trusted` is always false).
     chain_verifier: Option<Arc<dyn ChainVerifier>>,
-    /// The latest chain verdict and names, keyed by the leaf fingerprint. FTPS redoes the TLS
-    /// handshake for every data connection against the same verifier, so the chain build is not
-    /// repeated for the same leaf. WebDAV keeps one verifier for the life of its client, so there
-    /// the verdict is fixed for the connection too: a certificate that expires or is found revoked
-    /// mid-connection stays accepted until the client is rebuilt. That matches rustls, which also
-    /// does not re-verify a resumed session, and the leaf itself cannot change unnoticed (a new
-    /// leaf is judged again).
-    chain_memo: Mutex<Option<ChainMemo>>,
+    /// The names of the latest leaf, keyed by its fingerprint. FTPS redoes the TLS handshake for
+    /// every data connection against the same verifier, and the names of one leaf never change, so
+    /// they are not extracted again. The Windows verdict is **not** kept: it accepts the connection,
+    /// and an expiry, a changed intermediate or a revocation that reaches the cache must count on
+    /// the next full handshake (WebDAV keeps one verifier for the life of its client).
+    name_memo: Mutex<Option<NameMemo>>,
 }
 
-/// The chain verdict and the names of one leaf certificate (see [`TofuCertVerifier::chain_memo`]).
+/// The names of one leaf certificate (see [`TofuCertVerifier::name_memo`]).
 #[derive(Debug, Clone)]
-struct ChainMemo {
+struct NameMemo {
     fingerprint: String,
-    platform_trusted: bool,
     subject: String,
     issuer: String,
 }
 
 impl TofuCertVerifier {
-    /// Returns `(platform_trusted, subject, issuer)` of the presented leaf, reusing the latest
-    /// result when the leaf is the same.
+    /// Returns `(platform_trusted, subject, issuer)` of the presented leaf. The chain is judged
+    /// on every handshake; only the names are reused when the leaf is the same.
     fn judge_chain(
         &self,
         fingerprint: &str,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
     ) -> (bool, String, String) {
-        if let Some(memo) = self.chain_memo.lock().unwrap().as_ref()
-            && memo.fingerprint == fingerprint
-        {
-            return (
-                memo.platform_trusted,
-                memo.subject.clone(),
-                memo.issuer.clone(),
-            );
-        }
         // The OS-side verification is done here (during the handshake). The presented chain is at
         // hand only at this moment, and trying to decide later would mean redoing the connection
         // (#1035).
@@ -307,11 +295,20 @@ impl TofuCertVerifier {
             chain.extend(intermediates.iter().map(|der| der.as_ref()));
             verifier.is_trusted(&chain, &self.host)
         });
+        let mut memo = self.name_memo.lock().unwrap();
+        if let Some(names) = memo.as_ref()
+            && names.fingerprint == fingerprint
+        {
+            return (
+                platform_trusted,
+                names.subject.clone(),
+                names.issuer.clone(),
+            );
+        }
         let (subject, issuer) =
             platform_trust::certificate_names(end_entity.as_ref()).unwrap_or_default();
-        *self.chain_memo.lock().unwrap() = Some(ChainMemo {
+        *memo = Some(NameMemo {
             fingerprint: fingerprint.to_string(),
-            platform_trusted,
             subject: subject.clone(),
             issuer: issuer.clone(),
         });
@@ -403,8 +400,7 @@ impl ServerCertVerifier for TofuCertVerifier {
 /// separately from TOFU, and the result is put in [`CapturedCert::platform_trusted`] (#1035). A
 /// certificate it verifies is accepted by [`CertMode::Strict`] without a record (#3223). Both
 /// protocols pass [`WindowsChainVerifier`](platform_trust::WindowsChainVerifier) (`None` is for
-/// tests). The verdict is remembered per leaf, so the repeated handshakes of one FTPS session do
-/// not rebuild the chain.
+/// tests). The chain is judged on every full handshake; only the leaf's names are reused.
 pub fn build_tofu_tls_config(
     store: Arc<TrustedCertsStore>,
     host: &str,
@@ -422,7 +418,7 @@ pub fn build_tofu_tls_config(
         captured: captured.clone(),
         provider: provider.clone(),
         chain_verifier,
-        chain_memo: Mutex::new(None),
+        name_memo: Mutex::new(None),
     });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -645,7 +641,7 @@ mod tests {
             captured: Arc::new(Mutex::new(None)),
             provider: ring_provider(),
             chain_verifier,
-            chain_memo: Mutex::new(None),
+            name_memo: Mutex::new(None),
         }
     }
 
@@ -776,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn test_chain_verdict_is_reused_for_the_same_leaf() {
+    fn test_chain_verdict_is_judged_on_every_handshake() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let verifier = verifier_with_chain_verifier(
             CertMode::Strict,
@@ -785,9 +781,12 @@ mod tests {
         let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
         handshake(&verifier, b"leaf-a").unwrap();
         handshake(&verifier, b"leaf-a").unwrap();
-        assert_eq!(count(), 1, "the same leaf reuses the verdict");
-        handshake(&verifier, b"leaf-b").unwrap();
-        assert_eq!(count(), 2, "a different leaf is judged again");
+        assert_eq!(
+            count(),
+            2,
+            "the verdict accepts the connection, so the same leaf is judged again (an expiry or a \
+             revocation must count on the next handshake)"
+        );
     }
 
     #[test]

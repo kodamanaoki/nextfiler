@@ -189,8 +189,8 @@ its safe default protocol versions, and a custom `ServerCertVerifier` (`TofuCert
   the handshake Windows says whether the chain is valid **for this host name**, and the answer is
   stored in `CapturedCert::platform_trusted` (#1035, #3223). A certificate Windows verifies is
   accepted whatever the record says (`New`, `Match` or `Mismatch`), `Strict` included, so a
-  renewed public certificate raises no warning. The verifier remembers the answer for one leaf
-  fingerprint at a time, for the life of the data connections of the session. The check does not
+  renewed public certificate raises no warning. The chain is judged on every full handshake, the
+  data connections' included, so an expiry or a cached revocation counts at once. The check does not
   go to the network: AIA is not fetched, revocation is read from the cache only and an unknown
   status passes. No public key is pinned: `certbot` creates a new key at each renewal by default.
 - Fingerprints are stored per `host:port` in `%APPDATA%\nextfiler\ftp_trusted_certs.json` (plain

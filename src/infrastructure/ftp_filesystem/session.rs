@@ -201,8 +201,8 @@ pub(crate) fn establish(
 
     let mut captured = None;
     if secure {
-        // A certificate Windows can verify is accepted without a prompt (#3223). The per-data-
-        // connection decision is remembered per leaf by the verifier.
+        // A certificate Windows can verify is accepted without a prompt (#3223). The chain is
+        // judged again on every data connection's handshake.
         let (tls_config, captured_cell) = build_tofu_tls_config(
             trusted_certs,
             host,
