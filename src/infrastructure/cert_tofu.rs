@@ -16,8 +16,10 @@
 //!   explicit warning (acceptance is asked for again even for a certificate renewal).
 //! - **Verifiable by Windows** ([`CapturedCert::platform_trusted`]): a certificate that the Windows
 //!   certificate store verifies for this host name is accepted **without a prompt**, whether it is
-//!   New, Match or Mismatch (#3223). The fingerprint is still recorded, so if the server later
-//!   switches to a certificate Windows cannot verify, that is reported as a changed certificate.
+//!   New, Match or Mismatch (#3223). When it is accepted through the connection dialog the
+//!   fingerprint is still recorded, so if the server later switches to a certificate Windows cannot
+//!   verify, that is reported as a changed certificate. The verifier itself records nothing: a
+//!   host only ever reached by Strict connections (a saved profile) has no record.
 //!
 //! The fingerprint itself is not confidential information, so it is saved as plain-text JSON
 //! (credentials are encrypted separately with DPAPI; see [`crate::infrastructure::credential`]).
@@ -260,8 +262,12 @@ pub struct TofuCertVerifier {
     /// verification is done (= `platform_trusted` is always false).
     chain_verifier: Option<Arc<dyn ChainVerifier>>,
     /// The latest chain verdict and names, keyed by the leaf fingerprint. FTPS redoes the TLS
-    /// handshake for every data connection against the same verifier, and the verdict does not
-    /// change for the same leaf, so the chain build is not repeated.
+    /// handshake for every data connection against the same verifier, so the chain build is not
+    /// repeated for the same leaf. WebDAV keeps one verifier for the life of its client, so there
+    /// the verdict is fixed for the connection too: a certificate that expires or is found revoked
+    /// mid-connection stays accepted until the client is rebuilt. That matches rustls, which also
+    /// does not re-verify a resumed session, and the leaf itself cannot change unnoticed (a new
+    /// leaf is judged again).
     chain_memo: Mutex<Option<ChainMemo>>,
 }
 

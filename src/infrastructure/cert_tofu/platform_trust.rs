@@ -14,6 +14,11 @@
 //! [`CapturedCert`](super::CapturedCert). A direct Office link is shown only for connections where
 //! this can be decided ([`WebDavFileSystem`](crate::infrastructure::webdav_filesystem)).
 //!
+//! Since #3223 the verdict also **accepts the connection**: a certificate Windows verifies for the
+//! host name is accepted without the TOFU prompt, in the connection dialog and in Strict
+//! connections alike. A false "true" therefore no longer only misroutes an Office link; it skips
+//! the prompt. A false "false" still falls to the safe side (the ordinary TOFU prompt).
+//!
 //! # Structure
 //!
 //! - [`ChainVerifier`] — an abstraction that receives only the DER chain and the host name. The
@@ -47,8 +52,9 @@ use windows_core::{PCSTR, PSTR, PWSTR};
 /// The arguments are only the DER leaf + intermediate certificates (in the order the server
 /// presented them) and the host name, and it depends on neither rustls nor Win32. It returns true
 /// only when it can be asserted that "**even if handed to an external app, the app will make the
-/// same decision**", and if it cannot decide, it falls to false (the safe side = the browser
-/// route).
+/// same decision**", and if it cannot decide, it falls to false. False is the safe side: the
+/// browser route for Office links, and the ordinary TOFU prompt for the connection (#3223). True
+/// accepts the connection without a prompt.
 pub trait ChainVerifier: Debug + Send + Sync {
     /// Returns whether, taking `chain[0]` as the leaf and the rest as intermediate certificates, it
     /// can be verified as a server certificate for `host`.
@@ -64,8 +70,8 @@ impl ChainVerifier for WindowsChainVerifier {
         match verify_chain(chain, Some(host)) {
             Ok(()) => true,
             Err(reason) => {
-                // Failure is routine (a self-signed NAS is typical). The connection itself holds
-                // via TOFU, so it is not made a warning.
+                // Failure is routine (a self-signed NAS is typical). The connection then goes
+                // through the TOFU prompt, so it is not made a warning.
                 log::debug!("certificate chain is not trusted by Windows for {host}: {reason}");
                 false
             }
@@ -178,14 +184,19 @@ fn to_wide_nul(value: &str) -> Vec<u16> {
 /// revocation check is done with `CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY` = **only the cached
 /// information**. The decision runs during the handshake, so starting an outbound fetch here would
 /// make the connection wait that long. A server that does not send intermediate certificates gets
-/// "cannot be verified", but the consequence is a fallback to the browser route, so it falls to the
-/// safe side.
+/// "cannot be verified", but the consequence is a fallback to the browser route and to the TOFU
+/// prompt, so it falls to the safe side.
 ///
 /// Revocation is handled asymmetrically — **those known to be revoked are rejected, and unknown
 /// ones are passed** (`CERT_CHAIN_POLICY_IGNORE_*_REV_UNKNOWN_FLAG`). Since we do not go to fetch,
 /// "unknown" happens routinely, and making that a failure would drop even normal certificates to
 /// the browser route and kill the feature. On the other hand, passing one known from the cache to
 /// be revoked would be a false positive to avoid, where schannel refuses but this side is true.
+///
+/// Since a true verdict accepts the connection without a prompt (#3223), this soft-fail means a
+/// revoked public certificate whose revocation is not in the cache is accepted silently. That is
+/// the same as a browser that does not fetch revocation online, and it is recorded as an accepted
+/// risk in `docs/dev/development/security_review.md`.
 fn verify_chain(chain: &[&[u8]], server_name: Option<&str>) -> Result<(), String> {
     verify_chain_with(chain, server_name, szOID_PKIX_KP_SERVER_AUTH, None)
 }

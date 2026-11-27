@@ -337,6 +337,7 @@ impl ConnectFlow {
                         TrustTarget::HostKey,
                         &e,
                         connections.known_hosts().load_problem().as_ref(),
+                        true,
                     );
                 }
             }
@@ -422,8 +423,8 @@ impl ConnectFlow {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
                     // A certificate Windows verifies for this host name is accepted without a
-                    // prompt. It is still recorded, so a later switch to one Windows cannot verify
-                    // is reported as a change (#3223).
+                    // prompt. It is still recorded here, so a later switch to one Windows cannot
+                    // verify is reported as a change (#3223).
                     let (subject, issuer) = cert_names(&captured);
                     let accept = captured.accepted_without_prompt()
                         || match &captured.status {
@@ -477,6 +478,7 @@ impl ConnectFlow {
                             TrustTarget::Certificate,
                             &e,
                             connections.trusted_certs().load_problem().as_ref(),
+                            !captured.accepted_without_prompt(),
                         );
                     }
                 }
@@ -569,8 +571,8 @@ impl ConnectFlow {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
                     // A certificate Windows verifies for this host name is accepted without a
-                    // prompt. It is still recorded, so a later switch to one Windows cannot verify
-                    // is reported as a change (#3223).
+                    // prompt. It is still recorded here, so a later switch to one Windows cannot
+                    // verify is reported as a change (#3223).
                     let (subject, issuer) = cert_names(&captured);
                     let accept = captured.accepted_without_prompt()
                         || match &captured.status {
@@ -624,6 +626,7 @@ impl ConnectFlow {
                             TrustTarget::Certificate,
                             &e,
                             connections.trusted_certs().load_problem().as_ref(),
+                            !captured.accepted_without_prompt(),
                         );
                     }
                 }
@@ -1114,24 +1117,27 @@ fn trust_not_saved_message(target: TrustTarget, e: &AppError) -> String {
 ///
 /// When the trust records could not be read and writing is refused (`NotWritable`), the notice of
 /// the confirmation dialog ([`with_trust_store_notice`]) has already warned that "it will not be
-/// saved", so this is not shown on top of it.
+/// saved", so this is not shown on top of it. `prompted` is false when the certificate was accepted
+/// without a prompt (Windows verifies it, #3223): no notice was shown then, so this is the only
+/// place the user learns of it.
 fn notify_trust_not_saved(
     parent: HWND,
     title: &str,
     target: TrustTarget,
     e: &AppError,
     problem: Option<&StoreLoadProblem>,
+    prompted: bool,
 ) {
-    if !should_notify_trust_not_saved(problem) {
+    if !should_notify_trust_not_saved(problem, prompted) {
         return;
     }
     DialogHelper::show_error_message(parent, title, &trust_not_saved_message(target, e));
 }
 
 /// Whether to notify of the save failure. `NotWritable` was already announced in the
-/// confirmation dialog, so it is not notified.
-fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
-    !matches!(problem, Some(StoreLoadProblem::NotWritable))
+/// confirmation dialog, so it is not notified when that dialog was shown (`prompted`).
+fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>, prompted: bool) -> bool {
+    !(prompted && matches!(problem, Some(StoreLoadProblem::NotWritable)))
 }
 
 #[cfg(test)]
@@ -1252,14 +1258,43 @@ mod tests {
     /// save-failure notification is not shown on top of it (#2876).
     #[test]
     fn trust_not_saved_is_not_notified_again_when_store_is_not_writable() {
-        assert!(should_notify_trust_not_saved(None));
+        assert!(should_notify_trust_not_saved(None, true));
         let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
-        assert!(should_notify_trust_not_saved(Some(
-            &StoreLoadProblem::Preserved(backup)
-        )));
-        assert!(!should_notify_trust_not_saved(Some(
-            &StoreLoadProblem::NotWritable
-        )));
+        assert!(should_notify_trust_not_saved(
+            Some(&StoreLoadProblem::Preserved(backup)),
+            true
+        ));
+        assert!(!should_notify_trust_not_saved(
+            Some(&StoreLoadProblem::NotWritable),
+            true
+        ));
+    }
+
+    /// A certificate accepted without a prompt (#3223) never showed the notice, so a refused save
+    /// is notified even when the store is not writable.
+    #[test]
+    fn trust_not_saved_is_notified_when_no_prompt_was_shown() {
+        assert!(should_notify_trust_not_saved(
+            Some(&StoreLoadProblem::NotWritable),
+            false
+        ));
+        assert!(should_notify_trust_not_saved(None, false));
+    }
+
+    /// The two certificate flows tell the notification whether a prompt was shown.
+    #[test]
+    fn certificate_flows_pass_whether_a_prompt_was_shown() {
+        let source = crate::source_of!("connect_flow.rs");
+        let production = source
+            .split_once("#[cfg(test)]")
+            .expect("the tests module follows the production code")
+            .0;
+        let code: String = production.split_whitespace().collect();
+        assert_eq!(
+            code.matches("load_problem().as_ref(),!captured.accepted_without_prompt(),);")
+                .count(),
+            2
+        );
     }
 
     /// The cause is inserted into the save-failure notification, and the host key and the

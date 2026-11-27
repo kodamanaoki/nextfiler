@@ -972,9 +972,9 @@ fn live_exclusive_create_keeps_existing_content() {
 }
 
 /// A publicly trusted HTTPS certificate is recognized as such, and a Strict client completes the
-/// TLS handshake without any trust record (#3223). Any public HTTPS host serves: only the
-/// certificate matters, so the HTTP answer to `OPTIONS /` is not looked at. The store is a
-/// temporary one, so nothing is recorded.
+/// TLS handshake without any trust record (#3223). The host is one whose `OPTIONS /` succeeds
+/// (measured 2026-11-27), so the request completing proves the handshake was accepted. The store is
+/// a temporary one, so nothing is recorded.
 #[test]
 #[ignore = "requires network access to a public HTTPS host"]
 fn live_public_https_certificate_needs_no_trust_record() {
@@ -1006,12 +1006,8 @@ fn live_public_https_certificate_needs_no_trust_record() {
     .expect("client builds");
     let result = block_on_async(client.probe_handshake()).expect("runtime");
     eprintln!("OPTIONS / over a Strict client: {result:?}");
-    if let Err(e) = &result {
-        let text = format!("{e:?}");
-        assert!(
-            !text.contains("certificate"),
-            "the Strict handshake must not be refused over the certificate: {text}"
-        );
-    }
+    // The host answers `OPTIONS /` with a success, so an error of any kind (a refused
+    // certificate, a timeout before the handshake) fails the test instead of passing unchecked.
+    result.expect("a Strict client completes OPTIONS / without a trust record");
     assert!(store.get(PUBLIC_HOST, 443).is_none());
 }
