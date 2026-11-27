@@ -442,7 +442,12 @@ So a real sender reaches the route and offers a zone. With #3263 the zone is ask
 (`lindex = -1`, as the shell asks) after the bodies, and written to every file of the group, not
 only to the first as the shell does: the format carries one zone for the transfer, and a missing
 mark loses the protection while an extra one costs a prompt. The block is read only up to its
-`GlobalSize`. A limit: NextFiler's own sender answers the zone of its first entry, so a group of
+`GlobalSize`. NextFiler's own refusal over an unmarked zip reaches the other window, and another
+process, as `CLIPBRD_E_BAD_DATA` rather than `DV_E_FORMATETC` (the OLE clipboard renders the format
+through `WM_RENDERFORMAT`), so both count as "no zone"; the first build read it as unreadable and
+marked the file Internet. Measured in the running app after the fix: zone `3` from the probe, from
+a marked zip in another window, and on every file of a folder-first group from a marked zip (the
+folders unmarked); no mark from the probe with no zone or zone `0`, nor from an unmarked zip. A limit: NextFiler's own sender answers the zone of its first entry, so a group of
 mixed origins copied in one window (a tag view) and pasted in another gets the first entry's zone
 on every file — no mark when the first is unmarked, and a weaker zone than a later file's own when
 the first is, say, Trusted. The per-file descriptors of #3260 go to Explorer only. Not measured: mail clients (Outlook's attachments), browsers and Remote Desktop as

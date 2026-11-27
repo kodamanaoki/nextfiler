@@ -27,7 +27,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{DV_E_FORMATETC, S_OK};
+use windows::Win32::Foundation::{CLIPBRD_E_BAD_DATA, DV_E_FORMATETC, S_OK};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::StructuredStorage::{IStorage, StgCreateDocfile};
 use windows::Win32::System::Com::{
@@ -211,7 +211,7 @@ fn read_descriptors(data: &IDataObject) -> Option<Vec<GroupEntry>> {
 enum ZoneAnswer<'a> {
     /// The format is not offered (`QueryGetData` declines it).
     NotOffered,
-    /// Offered, but `GetData` refuses it with `DV_E_FORMATETC`: the sender says there is no zone
+    /// Offered, but `GetData` refuses it ([`answer_for_error`]): the sender says there is no zone
     /// (NextFiler's own sender answers an unmarked origin so, #3259).
     Refused,
     /// Offered, but it could not be fetched otherwise (another error, another medium).
@@ -249,6 +249,20 @@ fn zone_from_answer(answer: ZoneAnswer<'_>) -> Option<crate::domain::zone_identi
     }
 }
 
+/// Classifies a failed `GetData` of the zone.
+///
+/// A refusal reaches a paster in another process **as `CLIPBRD_E_BAD_DATA`**, not as the
+/// sender's `DV_E_FORMATETC`: the OLE clipboard renders the format through `WM_RENDERFORMAT`, and
+/// a render that fails leaves no data (measured in #3263 with NextFiler's own sender over an
+/// unmarked zip, between two windows and from another process). Both are the sender's "none".
+fn answer_for_error(code: windows::core::HRESULT) -> ZoneAnswer<'static> {
+    if code == DV_E_FORMATETC || code == CLIPBRD_E_BAD_DATA {
+        ZoneAnswer::Refused
+    } else {
+        ZoneAnswer::Failed
+    }
+}
+
 /// Asks `data` once for the zone it offers (`CFSTR_ZONEIDENTIFIER`, `lindex = -1`, as the shell
 /// asks, #3236) and interprets it with [`zone_from_answer`].
 fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifier::ZoneId> {
@@ -269,8 +283,7 @@ fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifie
         }
         let mut medium = match data.GetData(&fmt) {
             Ok(medium) => medium,
-            Err(e) if e.code() == DV_E_FORMATETC => return zone_from_answer(ZoneAnswer::Refused),
-            Err(_) => return zone_from_answer(ZoneAnswer::Failed),
+            Err(e) => return zone_from_answer(answer_for_error(e.code())),
         };
         let zone = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
             let size = GlobalSize(medium.u.hGlobal);
@@ -639,6 +652,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The refusal of NextFiler's sender over an unmarked origin arrives as `CLIPBRD_E_BAD_DATA`
+    /// in another window or process (measured in #3263). Fails when that is read as an unreadable
+    /// zone, which would mark the file Internet.
+    #[test]
+    fn a_refusal_through_the_ole_clipboard_is_still_a_refusal() {
+        assert!(matches!(
+            answer_for_error(CLIPBRD_E_BAD_DATA),
+            ZoneAnswer::Refused
+        ));
+        assert!(matches!(
+            answer_for_error(DV_E_FORMATETC),
+            ZoneAnswer::Refused
+        ));
+        assert!(matches!(
+            answer_for_error(windows::Win32::Foundation::E_FAIL),
+            ZoneAnswer::Failed
+        ));
     }
 
     /// The rules of [`zone_from_answer`]. Fails when an answer the shell leaves unmarked gets a
