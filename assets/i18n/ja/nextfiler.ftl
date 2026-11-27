@@ -2022,6 +2022,8 @@ tofu-host-key-not-saved = ホスト鍵を保存できませんでした: { $mess
 tofu-cert-not-saved = 証明書を保存できませんでした: { $message }
 
     このセッションの間だけ信頼して接続を続けます。NextFiler を再起動した後は、もう一度確認を求めます。
+tofu-cert-self-signed = 自己署名
+tofu-cert-name-unknown = （不明）
 sftp-connect-error-title = SFTP 接続エラー
 sftp-connect-error-failed = 接続に失敗しました: { $message }
 
@@ -2043,11 +2045,15 @@ webdav-connect-dialog-error-empty-user = ユーザー名を入力してくださ
 webdav-connect-dialog-error-empty-password = パスワードを入力してください
 menu-webdav-connect = WebDAV サーバーへ接続(&W)...
 webdav-tofu-title = WebDAV サーバー証明書の確認
-webdav-tofu-unknown-cert = サーバー '{ $host }' の証明書を検証できません (未登録)。
+webdav-tofu-unknown-cert = サーバー '{ $host }' の証明書を Windows で検証できません (このホスト名用として、Windows が信頼する発行元から発行されたものではありません)。まだ信頼されていません。
+    対象: { $subject }
+    発行者: { $issuer }
     証明書のフィンガープリント: { $fingerprint }
     この証明書を信頼して接続を続けますか?
 webdav-tofu-mismatch = 警告: サーバー '{ $host }' の証明書が変更されています!
-    中間者攻撃の可能性があります。
+    中間者攻撃の可能性があります。新しい証明書は、このホスト名用として Windows で検証できません。
+    対象: { $subject }
+    発行者: { $issuer }
     記録済み: { $stored }
     提示された: { $fingerprint }
     新しい証明書を信頼して接続を続けますか?
@@ -2071,11 +2077,15 @@ ftp-connect-dialog-error-empty-user = ユーザー名を入力してください
 ftp-connect-dialog-error-empty-password = パスワードを入力してください
 menu-ftp-connect = FTP サーバーへ接続(&T)...
 ftp-tofu-title = FTPS サーバー証明書の確認
-ftp-tofu-unknown-cert = サーバー '{ $host }' の証明書を検証できません（未登録）。
+ftp-tofu-unknown-cert = サーバー '{ $host }' の証明書を Windows で検証できません（このホスト名用として、Windows が信頼する発行元から発行されたものではありません）。まだ信頼されていません。
+    対象: { $subject }
+    発行者: { $issuer }
     証明書のフィンガープリント: { $fingerprint }
     この証明書を信頼して接続を続行しますか？
 ftp-tofu-mismatch = 警告: サーバー '{ $host }' の証明書が変更されています。
-    中間者攻撃の可能性があります。
+    中間者攻撃の可能性があります。新しい証明書は、このホスト名用として Windows で検証できません。
+    対象: { $subject }
+    発行者: { $issuer }
     記録済み: { $stored }
     提示:     { $fingerprint }
     新しい証明書を信頼して続行しますか？

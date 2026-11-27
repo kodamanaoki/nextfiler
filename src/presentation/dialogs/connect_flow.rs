@@ -23,7 +23,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
-use crate::infrastructure::cert_tofu::CertStatus;
+use crate::infrastructure::cert_tofu::{CapturedCert, CertStatus};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::json_file::StoreLoadProblem;
 use crate::infrastructure::mega_filesystem::{LoginOutcome as MegaLoginOutcome, MegaConnections};
@@ -421,29 +421,40 @@ impl ConnectFlow {
         if result.secure {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
-                    let accept = match &captured.status {
-                        CertStatus::Match => true,
-                        CertStatus::New => confirm_first_use(
-                            parent,
-                            &crate::fl!("ftp-tofu-title"),
-                            crate::fl!(
-                                "ftp-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
+                    // A certificate Windows verifies for this host name is accepted without a
+                    // prompt. It is still recorded, so a later switch to one Windows cannot verify
+                    // is reported as a change (#3223).
+                    let (subject, issuer) = cert_names(&captured);
+                    let accept = captured.accepted_without_prompt()
+                        || match &captured.status {
+                            CertStatus::Match => true,
+                            CertStatus::New => confirm_first_use(
+                                parent,
+                                &crate::fl!("ftp-tofu-title"),
+                                crate::fl!(
+                                    "ftp-tofu-unknown-cert",
+                                    host = result.host.clone(),
+                                    subject = subject.clone(),
+                                    issuer = issuer.clone(),
+                                    fingerprint = captured.fingerprint.clone()
+                                ),
+                                connections.trusted_certs().load_problem().as_ref(),
                             ),
-                            connections.trusted_certs().load_problem().as_ref(),
-                        ),
-                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
-                            parent,
-                            &crate::fl!("ftp-tofu-title"),
-                            &crate::fl!(
-                                "ftp-tofu-mismatch",
-                                host = result.host.clone(),
-                                stored = stored.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                    };
+                            CertStatus::Mismatch { stored } => {
+                                DialogHelper::confirm_yes_no_default_no(
+                                    parent,
+                                    &crate::fl!("ftp-tofu-title"),
+                                    &crate::fl!(
+                                        "ftp-tofu-mismatch",
+                                        host = result.host.clone(),
+                                        subject = subject.clone(),
+                                        issuer = issuer.clone(),
+                                        stored = stored.clone(),
+                                        fingerprint = captured.fingerprint.clone()
+                                    ),
+                                )
+                            }
+                        };
                     if !accept {
                         return None;
                     }
@@ -557,29 +568,40 @@ impl ConnectFlow {
         if result.secure {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
-                    let accept = match &captured.status {
-                        CertStatus::Match => true,
-                        CertStatus::New => confirm_first_use(
-                            parent,
-                            &crate::fl!("webdav-tofu-title"),
-                            crate::fl!(
-                                "webdav-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
+                    // A certificate Windows verifies for this host name is accepted without a
+                    // prompt. It is still recorded, so a later switch to one Windows cannot verify
+                    // is reported as a change (#3223).
+                    let (subject, issuer) = cert_names(&captured);
+                    let accept = captured.accepted_without_prompt()
+                        || match &captured.status {
+                            CertStatus::Match => true,
+                            CertStatus::New => confirm_first_use(
+                                parent,
+                                &crate::fl!("webdav-tofu-title"),
+                                crate::fl!(
+                                    "webdav-tofu-unknown-cert",
+                                    host = result.host.clone(),
+                                    subject = subject.clone(),
+                                    issuer = issuer.clone(),
+                                    fingerprint = captured.fingerprint.clone()
+                                ),
+                                connections.trusted_certs().load_problem().as_ref(),
                             ),
-                            connections.trusted_certs().load_problem().as_ref(),
-                        ),
-                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
-                            parent,
-                            &crate::fl!("webdav-tofu-title"),
-                            &crate::fl!(
-                                "webdav-tofu-mismatch",
-                                host = result.host.clone(),
-                                stored = stored.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                    };
+                            CertStatus::Mismatch { stored } => {
+                                DialogHelper::confirm_yes_no_default_no(
+                                    parent,
+                                    &crate::fl!("webdav-tofu-title"),
+                                    &crate::fl!(
+                                        "webdav-tofu-mismatch",
+                                        host = result.host.clone(),
+                                        subject = subject.clone(),
+                                        issuer = issuer.clone(),
+                                        stored = stored.clone(),
+                                        fingerprint = captured.fingerprint.clone()
+                                    ),
+                                )
+                            }
+                        };
                     if !accept {
                         return None;
                     }
@@ -1025,6 +1047,25 @@ fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) 
     format!("{message}\n\n{notice}")
 }
 
+/// The subject and issuer of a captured certificate as shown in the confirmation (#3223): an
+/// unreadable name becomes "(unknown)", and an issuer equal to the subject is "self-signed".
+fn cert_names(captured: &CapturedCert) -> (String, String) {
+    let unknown = || crate::fl!("tofu-cert-name-unknown");
+    let subject = if captured.subject.is_empty() {
+        unknown()
+    } else {
+        captured.subject.clone()
+    };
+    let issuer = if captured.issuer.is_empty() {
+        unknown()
+    } else if captured.issuer == captured.subject {
+        crate::fl!("tofu-cert-self-signed")
+    } else {
+        captured.issuer.clone()
+    };
+    (subject, issuer)
+}
+
 /// Asks whether to trust an unregistered host key or certificate (the first-use prompt).
 ///
 /// While the trust records could not be read, a key that changed is indistinguishable from a new
@@ -1097,6 +1138,27 @@ fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cert_names_marks_self_signed_and_unknown() {
+        let cert = |subject: &str, issuer: &str| CapturedCert {
+            fingerprint: String::new(),
+            status: CertStatus::New,
+            platform_trusted: false,
+            subject: subject.to_string(),
+            issuer: issuer.to_string(),
+        };
+        let unknown = crate::fl!("tofu-cert-name-unknown");
+        assert_eq!(
+            cert_names(&cert("nas", "nas")),
+            ("nas".to_string(), crate::fl!("tofu-cert-self-signed"))
+        );
+        assert_eq!(
+            cert_names(&cert("a", "CA")),
+            ("a".to_string(), "CA".to_string())
+        );
+        assert_eq!(cert_names(&cert("", "")), (unknown.clone(), unknown));
+    }
+
     /// A changed host key or certificate must not be accepted with a bare Enter (#3222), nor may a
     /// first-use prompt shown while the trust records could not be read (#3277). The prompts are
     /// modal message boxes, so the source is checked: every arm that asks has to call the expected
@@ -1116,7 +1178,14 @@ mod tests {
         assert_eq!(count("Status::Mismatch"), 3, "arms of a changed key");
         assert_eq!(count("Status::New"), 3, "arms of an unknown key");
         assert_eq!(
-            count("Status::Mismatch{stored}=>DialogHelper::confirm_yes_no_default_no("),
+            count("captured.accepted_without_prompt()||match&captured.status"),
+            2,
+            "a certificate Windows verifies is accepted without a prompt (#3223)"
+        );
+        assert_eq!(
+            // Two of the three arms sit inside the `||match` and so rustfmt wraps them in a block.
+            count("Status::Mismatch{stored}=>DialogHelper::confirm_yes_no_default_no(")
+                + count("Status::Mismatch{stored}=>{DialogHelper::confirm_yes_no_default_no("),
             3,
             "a changed key or certificate must default to No"
         );

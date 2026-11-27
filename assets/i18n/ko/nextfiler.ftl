@@ -1877,6 +1877,8 @@ tofu-host-key-not-saved = 호스트 키를 저장하지 못했습니다: { $mess
 tofu-cert-not-saved = 인증서를 저장하지 못했습니다: { $message }
 
     이번 세션에서만 신뢰합니다. NextFiler를 다시 시작하면 다시 확인하라는 메시지가 표시됩니다.
+tofu-cert-self-signed = 자체 서명
+tofu-cert-name-unknown = (알 수 없음)
 sftp-connect-error-title = SFTP 연결 오류
 sftp-connect-error-failed = 연결하지 못했습니다: { $message }
 webdav-connect-dialog-title = WebDAV 서버에 연결
@@ -1896,11 +1898,15 @@ webdav-connect-dialog-error-empty-user = 사용자 이름을 입력하십시오(
 webdav-connect-dialog-error-empty-password = 암호를 입력하십시오
 menu-webdav-connect = WebDAV 서버에 연결(&W)...
 webdav-tofu-title = WebDAV 서버 인증서 확인
-webdav-tofu-unknown-cert = 서버 '{ $host }'의 인증서를 확인할 수 없습니다(아직 신뢰하지 않음).
+webdav-tofu-unknown-cert = Windows에서 서버 '{ $host }'의 인증서를 확인할 수 없으며(이 호스트 이름용으로 Windows가 신뢰하는 기관에서 발급한 인증서가 아닙니다) 아직 신뢰하지 않습니다.
+    주체: { $subject }
+    발급자: { $issuer }
     인증서 지문: { $fingerprint }
     이 인증서를 신뢰하고 계속 연결하시겠습니까?
 webdav-tofu-mismatch = 경고: 서버 '{ $host }'의 인증서가 변경되었습니다!
-    중간자 공격일 수 있습니다.
+    중간자 공격일 수 있습니다. Windows에서 이 호스트 이름에 대한 새 인증서를 확인할 수 없습니다.
+    주체: { $subject }
+    발급자: { $issuer }
     저장됨:    { $stored }
     제시됨: { $fingerprint }
     새 인증서를 신뢰하고 계속하시겠습니까?
@@ -1922,11 +1928,15 @@ ftp-connect-dialog-error-empty-user = 사용자 이름을 입력하십시오(또
 ftp-connect-dialog-error-empty-password = 암호를 입력하십시오
 menu-ftp-connect = FTP 서버에 연결(&T)...
 ftp-tofu-title = FTPS 서버 인증서 확인
-ftp-tofu-unknown-cert = 서버 '{ $host }'의 인증서를 확인할 수 없습니다(아직 신뢰하지 않음).
+ftp-tofu-unknown-cert = Windows에서 서버 '{ $host }'의 인증서를 확인할 수 없으며(이 호스트 이름용으로 Windows가 신뢰하는 기관에서 발급한 인증서가 아닙니다) 아직 신뢰하지 않습니다.
+    주체: { $subject }
+    발급자: { $issuer }
     인증서 지문: { $fingerprint }
     이 인증서를 신뢰하고 계속 연결하시겠습니까?
 ftp-tofu-mismatch = 경고: 서버 '{ $host }'의 인증서가 변경되었습니다!
-    중간자 공격일 수 있습니다.
+    중간자 공격일 수 있습니다. Windows에서 이 호스트 이름에 대한 새 인증서를 확인할 수 없습니다.
+    주체: { $subject }
+    발급자: { $issuer }
     저장됨:    { $stored }
     제시됨: { $fingerprint }
     새 인증서를 신뢰하고 계속하시겠습니까?

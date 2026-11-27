@@ -2045,6 +2045,8 @@ tofu-host-key-not-saved = Não foi possível salvar a chave do host: { $message 
 tofu-cert-not-saved = Não foi possível salvar o certificado: { $message }
 
     Ele é confiável somente nesta sessão. Depois que o NextFiler for reiniciado, você precisará verificá-lo novamente.
+tofu-cert-self-signed = autoassinado
+tofu-cert-name-unknown = (desconhecido)
 sftp-connect-error-title = Erro de conexão SFTP
 sftp-connect-error-failed = Não foi possível conectar: { $message }
 webdav-connect-dialog-title = Conectar a servidor WebDAV
@@ -2064,11 +2066,15 @@ webdav-connect-dialog-error-empty-user = Informe um nome de usuário (ou conecte
 webdav-connect-dialog-error-empty-password = Informe uma senha
 menu-webdav-connect = Conectar a servidor WebDAV(&W)...
 webdav-tofu-title = Verificar certificado do servidor WebDAV
-webdav-tofu-unknown-cert = Não é possível verificar o certificado do servidor '{ $host }' (ainda não é confiável).
+webdav-tofu-unknown-cert = O Windows não consegue verificar o certificado do servidor '{ $host }' (ele não foi emitido para este nome de host por uma autoridade em que o Windows confia) e ainda não é confiável.
+    Assunto: { $subject }
+    Emissor: { $issuer }
     Impressão digital do certificado: { $fingerprint }
     Deseja confiar neste certificado e continuar conectando?
 webdav-tofu-mismatch = AVISO: O certificado do servidor '{ $host }' foi alterado!
-    Isso pode indicar um ataque man-in-the-middle.
+    Isso pode indicar um ataque man-in-the-middle. O Windows não consegue verificar o novo certificado para este nome de host.
+    Assunto: { $subject }
+    Emissor: { $issuer }
     Armazenado: { $stored }
     Apresentado: { $fingerprint }
     Deseja confiar no novo certificado e continuar?
@@ -2090,11 +2096,15 @@ ftp-connect-dialog-error-empty-user = Informe um nome de usuário (ou selecione 
 ftp-connect-dialog-error-empty-password = Informe uma senha
 menu-ftp-connect = Conectar a servidor FTP(&T)...
 ftp-tofu-title = Verificar certificado do servidor FTPS
-ftp-tofu-unknown-cert = Não é possível verificar o certificado do servidor '{ $host }' (ainda não é confiável).
+ftp-tofu-unknown-cert = O Windows não consegue verificar o certificado do servidor '{ $host }' (ele não foi emitido para este nome de host por uma autoridade em que o Windows confia) e ainda não é confiável.
+    Assunto: { $subject }
+    Emissor: { $issuer }
     Impressão digital do certificado: { $fingerprint }
     Deseja confiar neste certificado e continuar conectando?
 ftp-tofu-mismatch = AVISO: O certificado do servidor '{ $host }' foi alterado!
-    Isso pode indicar um ataque man-in-the-middle.
+    Isso pode indicar um ataque man-in-the-middle. O Windows não consegue verificar o novo certificado para este nome de host.
+    Assunto: { $subject }
+    Emissor: { $issuer }
     Armazenado: { $stored }
     Apresentado: { $fingerprint }
     Deseja confiar no novo certificado e continuar?

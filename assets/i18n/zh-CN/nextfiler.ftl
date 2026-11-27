@@ -1842,6 +1842,8 @@ tofu-host-key-not-saved = 无法保存主机密钥：{ $message }
 tofu-cert-not-saved = 无法保存证书：{ $message }
 
     仅在本次会话中信任。NextFiler 重启后，将再次要求您验证。
+tofu-cert-self-signed = 自签名
+tofu-cert-name-unknown = （未知）
 sftp-connect-error-title = SFTP 连接错误
 sftp-connect-error-failed = 无法连接：{ $message }
 webdav-connect-dialog-title = 连接到 WebDAV 服务器
@@ -1861,11 +1863,15 @@ webdav-connect-dialog-error-empty-user = 请输入用户名（或不使用凭据
 webdav-connect-dialog-error-empty-password = 请输入密码
 menu-webdav-connect = 连接到 WebDAV 服务器(&W)...
 webdav-tofu-title = 验证 WebDAV 服务器证书
-webdav-tofu-unknown-cert = 无法验证服务器“{ $host }”的证书（尚未信任）。
+webdav-tofu-unknown-cert = Windows 无法验证服务器“{ $host }”的证书（它不是由 Windows 信任的机构为此主机名颁发的），且尚未信任。
+    使用者：{ $subject }
+    颁发者：{ $issuer }
     证书指纹：{ $fingerprint }
     要信任此证书并继续连接吗？
 webdav-tofu-mismatch = 警告：服务器“{ $host }”的证书已更改！
-    这可能表示存在中间人攻击。
+    这可能表示存在中间人攻击。Windows 无法为此主机名验证新证书。
+    使用者：{ $subject }
+    颁发者：{ $issuer }
     已存储：    { $stored }
     当前提供： { $fingerprint }
     要信任新证书并继续吗？
@@ -1887,11 +1893,15 @@ ftp-connect-dialog-error-empty-user = 请输入用户名（或选择匿名连接
 ftp-connect-dialog-error-empty-password = 请输入密码
 menu-ftp-connect = 连接到 FTP 服务器(&T)...
 ftp-tofu-title = 验证 FTPS 服务器证书
-ftp-tofu-unknown-cert = 无法验证服务器“{ $host }”的证书（尚未信任）。
+ftp-tofu-unknown-cert = Windows 无法验证服务器“{ $host }”的证书（它不是由 Windows 信任的机构为此主机名颁发的），且尚未信任。
+    使用者：{ $subject }
+    颁发者：{ $issuer }
     证书指纹：{ $fingerprint }
     要信任此证书并继续连接吗？
 ftp-tofu-mismatch = 警告：服务器“{ $host }”的证书已更改！
-    这可能表示存在中间人攻击。
+    这可能表示存在中间人攻击。Windows 无法为此主机名验证新证书。
+    使用者：{ $subject }
+    颁发者：{ $issuer }
     已存储：    { $stored }
     当前提供： { $fingerprint }
     要信任新证书并继续吗？

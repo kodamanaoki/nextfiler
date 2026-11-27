@@ -2000,6 +2000,8 @@ tofu-host-key-not-saved = No se pudo guardar la clave de host: { $message }
 tofu-cert-not-saved = No se pudo guardar el certificado: { $message }
 
     Solo se confía en él durante esta sesión. Cuando NextFiler se reinicie, se le pedirá que lo verifique de nuevo.
+tofu-cert-self-signed = autofirmado
+tofu-cert-name-unknown = (desconocido)
 sftp-connect-error-title = Error de conexión SFTP
 sftp-connect-error-failed = Error al conectar: { $message }
 webdav-connect-dialog-title = Conectar a servidor WebDAV
@@ -2019,11 +2021,15 @@ webdav-connect-dialog-error-empty-user = Escriba un nombre de usuario (o conecte
 webdav-connect-dialog-error-empty-password = Escriba una contraseña
 menu-webdav-connect = Conectar a servidor WebDAV(&W)...
 webdav-tofu-title = Verificar certificado del servidor WebDAV
-webdav-tofu-unknown-cert = No se puede verificar el certificado del servidor '{ $host }' (aún no es de confianza).
+webdav-tofu-unknown-cert = Windows no puede verificar el certificado del servidor '{ $host }' (no lo ha emitido para este nombre de host una entidad en la que Windows confía) y aún no es de confianza.
+    Sujeto: { $subject }
+    Emisor: { $issuer }
     Huella digital del certificado: { $fingerprint }
     ¿Desea confiar en este certificado y continuar con la conexión?
 webdav-tofu-mismatch = ADVERTENCIA: ¡el certificado del servidor '{ $host }' ha cambiado!
-    Esto podría indicar un ataque de intermediario (man-in-the-middle).
+    Esto podría indicar un ataque de intermediario (man-in-the-middle). Windows no puede verificar el nuevo certificado para este nombre de host.
+    Sujeto: { $subject }
+    Emisor: { $issuer }
     Almacenado: { $stored }
     Presentado: { $fingerprint }
     ¿Desea confiar en el nuevo certificado y continuar?
@@ -2045,11 +2051,15 @@ ftp-connect-dialog-error-empty-user = Escriba un nombre de usuario (o seleccione
 ftp-connect-dialog-error-empty-password = Escriba una contraseña
 menu-ftp-connect = Conectar a servidor FTP(&T)...
 ftp-tofu-title = Verificar certificado del servidor FTPS
-ftp-tofu-unknown-cert = No se puede verificar el certificado del servidor '{ $host }' (aún no es de confianza).
+ftp-tofu-unknown-cert = Windows no puede verificar el certificado del servidor '{ $host }' (no lo ha emitido para este nombre de host una entidad en la que Windows confía) y aún no es de confianza.
+    Sujeto: { $subject }
+    Emisor: { $issuer }
     Huella digital del certificado: { $fingerprint }
     ¿Desea confiar en este certificado y continuar con la conexión?
 ftp-tofu-mismatch = ADVERTENCIA: ¡el certificado del servidor '{ $host }' ha cambiado!
-    Esto podría indicar un ataque de intermediario (man-in-the-middle).
+    Esto podría indicar un ataque de intermediario (man-in-the-middle). Windows no puede verificar el nuevo certificado para este nombre de host.
+    Sujeto: { $subject }
+    Emisor: { $issuer }
     Almacenado: { $stored }
     Presentado: { $fingerprint }
     ¿Desea confiar en el nuevo certificado y continuar?

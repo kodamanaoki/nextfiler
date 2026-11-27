@@ -2008,6 +2008,8 @@ tofu-host-key-not-saved = Der Hostschlüssel konnte nicht gespeichert werden: { 
 tofu-cert-not-saved = Das Zertifikat konnte nicht gespeichert werden: { $message }
 
     Ihm wird nur für diese Sitzung vertraut. Nach einem Neustart von NextFiler werden Sie erneut aufgefordert, es zu überprüfen.
+tofu-cert-self-signed = selbstsigniert
+tofu-cert-name-unknown = (unbekannt)
 sftp-connect-error-title = SFTP-Verbindungsfehler
 sftp-connect-error-failed = Verbindung fehlgeschlagen: { $message }
 webdav-connect-dialog-title = Mit WebDAV-Server verbinden
@@ -2027,11 +2029,15 @@ webdav-connect-dialog-error-empty-user = Bitte geben Sie einen Benutzernamen ein
 webdav-connect-dialog-error-empty-password = Bitte geben Sie ein Kennwort ein
 menu-webdav-connect = Mit WebDAV-Server verbinden(&W)...
 webdav-tofu-title = WebDAV-Serverzertifikat überprüfen
-webdav-tofu-unknown-cert = Das Zertifikat des Servers „{ $host }“ kann nicht überprüft werden (noch nicht als vertrauenswürdig eingestuft).
+webdav-tofu-unknown-cert = Windows kann das Zertifikat des Servers „{ $host }“ nicht überprüfen (es wurde für diesen Hostnamen nicht von einer Stelle ausgestellt, der Windows vertraut), und es ist noch nicht als vertrauenswürdig eingestuft.
+    Antragsteller: { $subject }
+    Aussteller: { $issuer }
     Zertifikatfingerabdruck: { $fingerprint }
     Möchten Sie diesem Zertifikat vertrauen und die Verbindung fortsetzen?
 webdav-tofu-mismatch = WARNUNG: Das Zertifikat des Servers „{ $host }“ hat sich geändert!
-    Dies könnte auf einen Man-in-the-Middle-Angriff hindeuten.
+    Dies könnte auf einen Man-in-the-Middle-Angriff hindeuten. Windows kann das neue Zertifikat für diesen Hostnamen nicht überprüfen.
+    Antragsteller: { $subject }
+    Aussteller: { $issuer }
     Gespeichert: { $stored }
     Vorgelegt:   { $fingerprint }
     Möchten Sie dem neuen Zertifikat vertrauen und fortfahren?
@@ -2053,11 +2059,15 @@ ftp-connect-dialog-error-empty-user = Bitte geben Sie einen Benutzernamen ein (o
 ftp-connect-dialog-error-empty-password = Bitte geben Sie ein Kennwort ein
 menu-ftp-connect = Mit FTP-Server verbinden(&T)...
 ftp-tofu-title = FTPS-Serverzertifikat überprüfen
-ftp-tofu-unknown-cert = Das Zertifikat des Servers „{ $host }“ kann nicht überprüft werden (noch nicht als vertrauenswürdig eingestuft).
+ftp-tofu-unknown-cert = Windows kann das Zertifikat des Servers „{ $host }“ nicht überprüfen (es wurde für diesen Hostnamen nicht von einer Stelle ausgestellt, der Windows vertraut), und es ist noch nicht als vertrauenswürdig eingestuft.
+    Antragsteller: { $subject }
+    Aussteller: { $issuer }
     Zertifikatfingerabdruck: { $fingerprint }
     Möchten Sie diesem Zertifikat vertrauen und die Verbindung fortsetzen?
 ftp-tofu-mismatch = WARNUNG: Das Zertifikat des Servers „{ $host }“ hat sich geändert!
-    Dies könnte auf einen Man-in-the-Middle-Angriff hindeuten.
+    Dies könnte auf einen Man-in-the-Middle-Angriff hindeuten. Windows kann das neue Zertifikat für diesen Hostnamen nicht überprüfen.
+    Antragsteller: { $subject }
+    Aussteller: { $issuer }
     Gespeichert: { $stored }
     Vorgelegt:   { $fingerprint }
     Möchten Sie dem neuen Zertifikat vertrauen und fortfahren?
