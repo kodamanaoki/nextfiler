@@ -9,6 +9,10 @@
 //! files (#873). The reason for fitting this shape is that the existing cross-FS transfer can be
 //! used as it is even when the destination is a cloud.
 //!
+//! The zone the sender offers (`CFSTR_ZONEIDENTIFIER`) is written to every materialized file as
+//! its Mark of the Web, which the transfer then carries (#3263). NextFiler's own sender offers it,
+//! and a paste into another NextFiler window comes through here (measured in #3263).
+//!
 //! Materialization is done **synchronously on the UI thread**. An `IDataObject` belongs to the
 //! apartment it was obtained in, and handing it to a worker thread needs marshaling
 //! (`CoMarshalInterThreadInterfaceInStream`), whereas the real data on this route is mostly mail
@@ -23,6 +27,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::{DV_E_FORMATETC, S_OK};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::StructuredStorage::{IStorage, StgCreateDocfile};
 use windows::Win32::System::Com::{
@@ -33,7 +38,7 @@ use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterC
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
 use windows::Win32::UI::Shell::{
-    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FILEDESCRIPTORW,
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_ZONEIDENTIFIER, FD_ATTRIBUTES, FILEDESCRIPTORW,
 };
 use windows::core::HSTRING;
 
@@ -72,7 +77,18 @@ pub fn clipboard_has_file_group() -> bool {
 /// Call it from a UI thread on which COM/OLE is initialized (`OleGetClipboard` requires STA COM).
 pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
     let data = unsafe { OleGetClipboard() }.ok()?;
-    let entries = read_descriptors(&data)?;
+    materialize_file_group(&data)
+}
+
+/// Materializes the virtual files `data` offers into a temporary directory, and marks every file
+/// with the zone the sender offers (`CFSTR_ZONEIDENTIFIER`, #3263). The body of
+/// [`materialize_clipboard_file_group`], split out so that a test can hand it a sender directly.
+///
+/// The mark rides on the later transfer as the source file's own mark: a local copy carries the
+/// stream with the file, and the streaming copy reads it (`LocalFileSystem::fetched_copy_zone`,
+/// #3213).
+fn materialize_file_group(data: &IDataObject) -> Option<MaterializedGroup> {
+    let entries = read_descriptors(data)?;
     if entries.is_empty() {
         return None;
     }
@@ -97,7 +113,7 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
             ok = fs::create_dir_all(&dest).is_ok();
         } else {
             ok = dest.parent().is_none_or(|p| fs::create_dir_all(p).is_ok())
-                && write_contents(&data, index, single, &dest);
+                && write_contents(data, index, single, &dest);
         }
         if !ok {
             log::warn!(
@@ -112,6 +128,28 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
         // created.
         let _ = fs::remove_dir_all(&temp_dir);
         return None;
+    }
+
+    // One zone covers the whole group, so it marks every file, not only the first as the shell
+    // does (#3236): a missing mark loses the protection, while an extra one costs only a prompt
+    // and an Unblock checkbox. Folders are not marked, as in extraction (#3213).
+    if let Some(zone) = read_offered_zone(data) {
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.is_dir {
+                continue;
+            }
+            let dest = temp_dir
+                .join(bucket_of[index].to_string())
+                .join(&entry.rel_path);
+            // Best effort, as in extraction and copy (#3213): a temporary folder that cannot
+            // hold the stream would otherwise make every paste of virtual files fail.
+            if let Err(e) = crate::infrastructure::zone_identifier::write(&dest, zone) {
+                log::warn!(
+                    "clipboard file group: could not write the Mark of the Web on {}: {e}",
+                    entry.rel_path.display()
+                );
+            }
+        }
     }
 
     let paths: Vec<PathBuf> = top_names
@@ -161,6 +199,89 @@ fn read_descriptors(data: &IDataObject) -> Option<Vec<GroupEntry>> {
         };
         ReleaseStgMedium(&mut medium);
         entries
+    }
+}
+
+/// What the sender answered for `CFSTR_ZONEIDENTIFIER`.
+enum ZoneAnswer<'a> {
+    /// The format is not offered (`QueryGetData` declines it).
+    NotOffered,
+    /// Offered, but `GetData` refuses it with `DV_E_FORMATETC`: the sender says there is no zone
+    /// (NextFiler's own sender answers an unmarked origin so, #3259).
+    Refused,
+    /// Offered, but it could not be fetched otherwise (another error, another medium).
+    Failed,
+    /// The bytes of the `HGLOBAL` (a `DWORD` `URLZONE_*`; `GlobalSize` may round the block up).
+    Block(&'a [u8]),
+}
+
+/// Turns the sender's answer into the zone to mark the pasted files with (#3263). `None` puts no
+/// mark.
+///
+/// - Not offered, or refused: no mark, as the shell does for the same answer (measured in #3263).
+/// - `0` (the local machine): no mark, as the shell does (measured in #3236).
+/// - `1`..=`4`: that zone.
+/// - Anything else the sender offered but that cannot be read (out of range, shorter than a
+///   `DWORD`, a failed fetch): Internet. The sender meant to mark the files, and an origin that
+///   cannot be told is not trusted (the same rule as [`ZoneId::Unknown`], #2896).
+///
+/// [`ZoneId::Unknown`]: crate::domain::zone_identifier::ZoneId::Unknown
+fn zone_from_answer(answer: ZoneAnswer<'_>) -> Option<crate::domain::zone_identifier::ZoneId> {
+    use crate::domain::zone_identifier::ZoneId;
+    match answer {
+        ZoneAnswer::NotOffered | ZoneAnswer::Refused => None,
+        ZoneAnswer::Failed => Some(ZoneId::Internet),
+        ZoneAnswer::Block(bytes) => {
+            let Some(id) = bytes.first_chunk::<4>().map(|b| u32::from_le_bytes(*b)) else {
+                return Some(ZoneId::Internet);
+            };
+            match ZoneId::from_id(id) {
+                ZoneId::LocalMachine => None,
+                ZoneId::Unknown => Some(ZoneId::Internet),
+                zone => Some(zone),
+            }
+        }
+    }
+}
+
+/// Asks `data` once for the zone it offers (`CFSTR_ZONEIDENTIFIER`, `lindex = -1`, as the shell
+/// asks, #3236) and interprets it with [`zone_from_answer`].
+fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifier::ZoneId> {
+    let cf = unsafe { RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER) } as u16;
+    if cf == 0 {
+        return None;
+    }
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        if data.QueryGetData(&fmt) != S_OK {
+            return zone_from_answer(ZoneAnswer::NotOffered);
+        }
+        let mut medium = match data.GetData(&fmt) {
+            Ok(medium) => medium,
+            Err(e) if e.code() == DV_E_FORMATETC => return zone_from_answer(ZoneAnswer::Refused),
+            Err(_) => return zone_from_answer(ZoneAnswer::Failed),
+        };
+        let zone = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let size = GlobalSize(medium.u.hGlobal);
+            let p = GlobalLock(medium.u.hGlobal) as *const u8;
+            if p.is_null() {
+                zone_from_answer(ZoneAnswer::Failed)
+            } else {
+                let zone = zone_from_answer(ZoneAnswer::Block(std::slice::from_raw_parts(p, size)));
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                zone
+            }
+        } else {
+            zone_from_answer(ZoneAnswer::Failed)
+        };
+        ReleaseStgMedium(&mut medium);
+        zone
     }
 }
 
@@ -404,6 +525,161 @@ fn create_temp_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::zone_identifier::ZoneId;
+    use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
+    use crate::presentation::itemviews::virtual_data_object::{
+        VirtualEntry, make_virtual_clipboard_data_object,
+    };
+    use crate::tests::mocks::file_system_mock::MockFileSystem;
+    use std::sync::Arc;
+
+    fn virtual_entry(rel_name: &str, is_dir: bool) -> VirtualEntry {
+        VirtualEntry {
+            path: PathBuf::from(if is_dir { "" } else { "gdrive://body" }),
+            rel_name: rel_name.to_string(),
+            size: if is_dir { None } else { Some(4) },
+            is_dir,
+            export: None,
+        }
+    }
+
+    /// Pastes the group NextFiler's own clipboard sender offers over `entries` (every file has the
+    /// body `body`), whose file system answers `zone`, and returns each file's mark keyed by its
+    /// path relative to its bucket, plus each folder's mark.
+    ///
+    /// It asks from another thread than the sender's, as another window or process does; on the
+    /// owner thread the sender would answer Internet for a zone still being resolved after a
+    /// second (#3259), which could hide a missing "none".
+    fn paste_marks(
+        zone: Option<ZoneId>,
+        entries: Vec<VirtualEntry>,
+    ) -> Vec<(PathBuf, Option<ZoneId>)> {
+        let fs = MockFileSystem::new(vec!["gdrive://body"]).with_fetched_copy_zone(zone);
+        fs.set_read_data(PathBuf::from("gdrive://body"), b"body".to_vec());
+        let data = make_virtual_clipboard_data_object(Arc::new(fs), EntrySet::ready(entries));
+        let agile = windows::core::AgileReference::new(&data).expect("agile");
+        let group = std::thread::spawn(move || {
+            let data = agile.resolve().expect("resolve");
+            materialize_file_group(&data).map(|g| g.temp_dir)
+        })
+        .join()
+        .expect("join")
+        .expect("materialized");
+        let mut marks = Vec::new();
+        for bucket in fs::read_dir(&group).expect("buckets") {
+            let bucket = bucket.expect("bucket").path();
+            let mut stack = vec![bucket.clone()];
+            while let Some(dir) = stack.pop() {
+                for item in fs::read_dir(&dir).expect("dir") {
+                    let path = item.expect("item").path();
+                    let rel = path.strip_prefix(&bucket).expect("rel").to_path_buf();
+                    if path.is_dir() {
+                        stack.push(path.clone());
+                    }
+                    marks.push((rel, crate::infrastructure::zone_identifier::read(&path)));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&group);
+        marks.sort_by(|a, b| a.0.cmp(&b.0));
+        marks
+    }
+
+    /// The zone the sender offers lands on the pasted file. Fails when the format is not read.
+    #[test]
+    fn pasted_file_gets_the_zone_the_sender_offers() {
+        let marks = paste_marks(
+            Some(ZoneId::Restricted),
+            vec![virtual_entry("a.txt", false)],
+        );
+        assert_eq!(
+            marks,
+            vec![(PathBuf::from("a.txt"), Some(ZoneId::Restricted))]
+        );
+    }
+
+    /// A sender that refuses the zone (an unmarked origin) leaves the file unmarked. Fails when a
+    /// zone is made up for it.
+    #[test]
+    fn no_zone_from_the_sender_leaves_no_mark() {
+        let marks = paste_marks(None, vec![virtual_entry("a.txt", false)]);
+        assert_eq!(marks, vec![(PathBuf::from("a.txt"), None)]);
+    }
+
+    /// The one zone covers every file of the group, those inside a folder and those after it
+    /// included, while folders stay unmarked. Fails when only the first entry is marked (the
+    /// shell's behavior, #3236), or when a folder is marked.
+    #[test]
+    fn zone_covers_every_file_of_the_group_but_no_folder() {
+        let marks = paste_marks(
+            Some(ZoneId::Internet),
+            vec![
+                virtual_entry("dir", true),
+                virtual_entry("dir/a.txt", false),
+                virtual_entry("dir/sub", true),
+                virtual_entry("dir/sub/b.txt", false),
+                virtual_entry("c.txt", false),
+            ],
+        );
+        assert_eq!(
+            marks,
+            vec![
+                (PathBuf::from("c.txt"), Some(ZoneId::Internet)),
+                (PathBuf::from("dir"), None),
+                (PathBuf::from("dir").join("a.txt"), Some(ZoneId::Internet)),
+                (PathBuf::from("dir").join("sub"), None),
+                (
+                    PathBuf::from("dir").join("sub").join("b.txt"),
+                    Some(ZoneId::Internet)
+                ),
+            ]
+        );
+    }
+
+    /// The rules of [`zone_from_answer`]. Fails when an answer the shell leaves unmarked gets a
+    /// mark, or when a value the sender offered but that cannot be read is dropped instead of
+    /// being treated as Internet.
+    #[test]
+    fn zone_answer_rules() {
+        let block = |id: u32| id.to_le_bytes();
+        assert_eq!(zone_from_answer(ZoneAnswer::NotOffered), None);
+        assert_eq!(zone_from_answer(ZoneAnswer::Refused), None);
+        assert_eq!(zone_from_answer(ZoneAnswer::Block(&block(0))), None);
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&block(1))),
+            Some(ZoneId::Intranet)
+        );
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&block(2))),
+            Some(ZoneId::Trusted)
+        );
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&block(3))),
+            Some(ZoneId::Internet)
+        );
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&block(4))),
+            Some(ZoneId::Restricted)
+        );
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&block(5))),
+            Some(ZoneId::Internet)
+        );
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&block(u32::MAX))),
+            Some(ZoneId::Internet)
+        );
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&[4, 0, 0])),
+            Some(ZoneId::Internet)
+        );
+        assert_eq!(zone_from_answer(ZoneAnswer::Failed), Some(ZoneId::Internet));
+        // A block rounded up past the `DWORD` reads its first four bytes.
+        assert_eq!(
+            zone_from_answer(ZoneAnswer::Block(&[2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])),
+            Some(ZoneId::Trusted)
+        );
+    }
 
     fn entry(rel: &str, is_dir: bool) -> GroupEntry {
         GroupEntry {

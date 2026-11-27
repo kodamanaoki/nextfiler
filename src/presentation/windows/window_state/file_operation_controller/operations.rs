@@ -8117,6 +8117,9 @@ impl FileOperationController {
     /// directory, and from then on it rides the same route as pasting local files (the
     /// destination may be a cloud). The temporary directory is deleted when the transfer job
     /// completes (`pending_paste_temp`). If it could not be submitted, it is removed on the spot.
+    /// The realized files carry the zone the sender offers as their Mark of the Web, which the
+    /// transfer takes along (#3263). Another NextFiler window's copy also comes here: the record
+    /// of our own virtual copy is per window.
     ///
     /// Called only when a `FileGroupDescriptor` is present ([`paste_to`](Self::paste_to) checks
     /// first).
