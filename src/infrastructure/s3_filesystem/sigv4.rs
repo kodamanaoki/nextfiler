@@ -32,8 +32,12 @@
 //! [`OAuthTokenProvider`]: crate::infrastructure::auth::oauth_token_provider::OAuthTokenProvider
 //! [`RestCloudFileSystem`]: crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem
 
+use std::fmt;
+
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+
+use crate::domain::auth::REDACTED;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -50,13 +54,32 @@ pub const EMPTY_PAYLOAD_SHA256: &str =
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 /// The credentials and the scope used for signing.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented by hand so that the secret is redacted (#3225).
+#[derive(Clone)]
 pub struct SigningCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     /// The region of the credential scope (`ap-northeast-1` etc. for AWS, `auto` for Cloudflare
     /// R2).
     pub region: String,
+}
+
+impl fmt::Debug for SigningCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let SigningCredentials {
+            access_key_id,
+            secret_access_key: _,
+            region,
+        } = self;
+        f.debug_struct("SigningCredentials")
+            .field("access_key_id", access_key_id)
+            .field("secret_access_key", &REDACTED)
+            .field("region", region)
+            .finish()
+    }
 }
 
 /// The request to sign. All strings are passed as **unencoded** raw values (this module does the
@@ -78,12 +101,30 @@ pub struct SignableRequest<'a> {
 
 /// The signing result. The caller puts these two into the headers (`x-amz-content-sha256` uses
 /// [`SignableRequest::payload_hash`] as it is).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is implemented by hand so that the `Authorization` value, which carries the
+/// signature, is redacted (#3225).
+#[derive(Clone, PartialEq, Eq)]
 pub struct SignedRequest {
     /// The value of the `Authorization` header.
     pub authorization: String,
     /// The value of the `x-amz-date` header (`YYYYMMDDTHHMMSSZ`).
     pub amz_date: String,
+}
+
+impl fmt::Debug for SignedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructured without `..` so that a new field fails to compile until it is decided
+        // whether it is a secret.
+        let SignedRequest {
+            authorization: _,
+            amz_date,
+        } = self;
+        f.debug_struct("SignedRequest")
+            .field("authorization", &REDACTED)
+            .field("amz_date", amz_date)
+            .finish()
+    }
 }
 
 /// Percent-encodes everything except the RFC 3986 unreserved characters (`A-Za-z0-9-._~`).
