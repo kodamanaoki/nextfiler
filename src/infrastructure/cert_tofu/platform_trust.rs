@@ -19,6 +19,7 @@
 //! - [`ChainVerifier`] — an abstraction that receives only the DER chain and the host name. The
 //!   caller (rustls's verifier) can stay ignorant of Win32, and tests can plug in a fake
 //!   implementation.
+//! - [`certificate_names`] — the leaf's subject and issuer display names, for the confirmation text.
 //! - [`WindowsChainVerifier`] — the implementation with crypt32 (`CertGetCertificateChain` +
 //!   `CertVerifyCertificateChainPolicy`). The Win32 dependency is confined within this type.
 
@@ -31,10 +32,11 @@ use windows::Win32::Security::Cryptography::{
     CERT_CHAIN_POLICY_IGNORE_END_REV_UNKNOWN_FLAG, CERT_CHAIN_POLICY_IGNORE_ROOT_REV_UNKNOWN_FLAG,
     CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
     CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-    CERT_CONTEXT, CERT_OPEN_STORE_FLAGS, CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY,
-    CERT_USAGE_MATCH, CTL_USAGE, CertAddEncodedCertificateToStore, CertCloseStore,
-    CertCreateCertificateContext, CertFreeCertificateChain, CertFreeCertificateContext,
-    CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy, HCERTCHAINENGINE,
+    CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_OPEN_STORE_FLAGS,
+    CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CERT_USAGE_MATCH, CTL_USAGE,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext,
+    CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain,
+    CertGetNameStringW, CertOpenStore, CertVerifyCertificateChainPolicy, HCERTCHAINENGINE,
     HCERTSTORE, HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, USAGE_MATCH_TYPE_AND,
     X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
 };
@@ -99,6 +101,52 @@ struct CertChainGuard(*mut CERT_CHAIN_CONTEXT);
 impl Drop for CertChainGuard {
     fn drop(&mut self) {
         unsafe { CertFreeCertificateChain(self.0) }
+    }
+}
+
+/// Returns the `(subject, issuer)` display names of a leaf certificate (DER), for the TOFU
+/// confirmation text (#3223).
+///
+/// Uses `CertGetNameStringW` with `CERT_NAME_SIMPLE_DISPLAY_TYPE`, which picks the most readable
+/// name (CN, then SAN, ...). Returns `None` if the DER cannot be parsed. A name the certificate
+/// does not carry comes back as an empty string.
+pub fn certificate_names(der: &[u8]) -> Option<(String, String)> {
+    unsafe {
+        let context = CertCreateCertificateContext(X509_ASN_ENCODING, der);
+        if context.is_null() {
+            return None;
+        }
+        let context = CertContextGuard(context);
+        Some((
+            display_name(context.0, 0),
+            display_name(context.0, CERT_NAME_ISSUER_FLAG),
+        ))
+    }
+}
+
+/// One `CertGetNameStringW` query: the length first, then the text (without the trailing NUL).
+///
+/// # Safety
+///
+/// `context` must be a valid certificate context.
+unsafe fn display_name(context: *const CERT_CONTEXT, flags: u32) -> String {
+    unsafe {
+        let len = CertGetNameStringW(context, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, None, None);
+        if len <= 1 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; len as usize];
+        let written = CertGetNameStringW(
+            context,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            flags,
+            None,
+            Some(&mut buffer),
+        );
+        let written = (written as usize).min(buffer.len());
+        let text = &buffer[..written];
+        let text = text.strip_suffix(&[0]).unwrap_or(text);
+        String::from_utf16_lossy(text)
     }
 }
 
@@ -320,6 +368,23 @@ mod tests {
         base64::engine::general_purpose::STANDARD
             .decode(SELF_SIGNED_DER_BASE64)
             .expect("fixture is valid base64")
+    }
+
+    #[test]
+    fn test_names_of_self_signed_cert() {
+        let (subject, issuer) =
+            certificate_names(&self_signed_der()).expect("the fixture is a valid certificate");
+        assert_eq!(subject, SELF_SIGNED_HOST);
+        assert_eq!(
+            issuer, subject,
+            "a self-signed certificate is its own issuer"
+        );
+    }
+
+    #[test]
+    fn test_names_of_malformed_der_is_none() {
+        assert!(certificate_names(b"not a certificate").is_none());
+        assert!(certificate_names(&[]).is_none());
     }
 
     /// Enumerates the certificates of the machine's trusted root store as DER.

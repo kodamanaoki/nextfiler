@@ -17,6 +17,7 @@
 
 use crate::domain::credential::Credential;
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::cert_tofu::platform_trust::WindowsChainVerifier;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, build_tofu_tls_config,
 };
@@ -200,10 +201,15 @@ pub(crate) fn establish(
 
     let mut captured = None;
     if secure {
-        // The OS trust decision (#1035) is not needed: there is no route that hands an FTPS URL to
-        // an external app, and the decision costs a chain build on every handshake.
-        let (tls_config, captured_cell) =
-            build_tofu_tls_config(trusted_certs, host, port, cert_mode, None);
+        // A certificate Windows can verify is accepted without a prompt (#3223). The per-data-
+        // connection decision is remembered per leaf by the verifier.
+        let (tls_config, captured_cell) = build_tofu_tls_config(
+            trusted_certs,
+            host,
+            port,
+            cert_mode,
+            Some(Arc::new(WindowsChainVerifier)),
+        );
         let connector = RustlsConnector::from(tls_config);
         // AUTH TLS → TLS handshake (verify_server_cert is called here and captures the fingerprint)
         // → PBSZ/PROT.
@@ -411,6 +417,21 @@ fn is_not_found_idiom(lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FTPS hands the Windows chain verifier to the TLS config, so a certificate Windows can
+    /// verify is accepted without a prompt (#3223).
+    #[test]
+    fn test_ftps_passes_the_windows_chain_verifier() {
+        let source = crate::source_of!("session.rs");
+        let production = source
+            .split_once("#[cfg(test)]")
+            .expect("the tests module follows the production code")
+            .0;
+        let code: String = production.split_whitespace().collect();
+        assert!(code.contains(
+            "build_tofu_tls_config(trusted_certs,host,port,cert_mode,Some(Arc::new(WindowsChainVerifier)),)"
+        ));
+    }
 
     /// Moving the wording to the catalog must not change the `io::ErrorKind` that callers
     /// dispatch on (#2975).

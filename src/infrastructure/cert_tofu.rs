@@ -14,6 +14,10 @@
 //! - **Mismatch**: a certificate different from the recorded one. Either a man-in-the-middle attack
 //!   or a certificate renewal. It is rejected by default, and the UI allows an update only after an
 //!   explicit warning (acceptance is asked for again even for a certificate renewal).
+//! - **Verifiable by Windows** ([`CapturedCert::platform_trusted`]): a certificate that the Windows
+//!   certificate store verifies for this host name is accepted **without a prompt**, whether it is
+//!   New, Match or Mismatch (#3223). The fingerprint is still recorded, so if the server later
+//!   switches to a certificate Windows cannot verify, that is reported as a changed certificate.
 //!
 //! The fingerprint itself is not confidential information, so it is saved as plain-text JSON
 //! (credentials are encrypted separately with DPAPI; see [`crate::infrastructure::credential`]).
@@ -27,9 +31,10 @@
 //! - [`TofuCertVerifier`] / [`build_tofu_tls_config`] — the layer that connects the above to
 //!   rustls's [`ServerCertVerifier`]. Shared regardless of protocol (FTPS / HTTPS).
 //! - [`platform_trust`] — a layer that looks, **separately** from TOFU, at whether the certificate
-//!   can also be verified by the Windows certificate store (#1035). It does not change whether the
-//!   connection is allowed here, and becomes the material for deciding whether a URL may be handed
-//!   to an external app.
+//!   can also be verified by the Windows certificate store (#1035). A certificate it verifies is
+//!   accepted without a prompt (#3223), and it is also the material for deciding whether a URL may
+//!   be handed to an external app. It also extracts the leaf's subject and issuer names for the
+//!   confirmation text.
 
 pub mod platform_trust;
 
@@ -69,11 +74,31 @@ pub struct CapturedCert {
     /// Whether the presented chain could also be verified by the **Windows certificate store**
     /// (#1035).
     ///
-    /// Independent of the TOFU verdict (`status`), and does not affect whether the connection
-    /// succeeds. It is the material for deciding **whether a URL may be handed to an external app
-    /// (desktop Office)**, and is false for a connection to which no verifier was passed (FTPS) or
-    /// when verification was not possible.
+    /// Independent of the TOFU verdict (`status`). It is the ground for accepting the certificate
+    /// without a prompt: [`CertMode::Strict`] accepts such a certificate even when it is unknown or
+    /// differs from the record, and the connection flow skips the confirmation for it (#3223, see
+    /// [`CapturedCert::accepted_without_prompt`]). It is also the material for deciding **whether
+    /// a URL may be handed to an external app (desktop Office)**. False when no verifier was passed
+    /// or when verification was not possible.
     pub platform_trusted: bool,
+    /// The subject display name of the leaf certificate, for the confirmation text (empty if it
+    /// could not be extracted).
+    pub subject: String,
+    /// The issuer display name of the leaf certificate, for the confirmation text (empty if it
+    /// could not be extracted).
+    pub issuer: String,
+}
+
+impl CapturedCert {
+    /// Whether the certificate is accepted without asking the user.
+    ///
+    /// True when Windows verifies it for this host name. This keeps a public certificate's routine
+    /// renewal from raising a changed-certificate warning every time, which would train the user
+    /// to press "Yes" on such warnings (#3222 / #3223). Whether the status is `Match` is left to
+    /// the caller's `match` on [`CapturedCert::status`] (a `Match` needs no prompt either way).
+    pub fn accepted_without_prompt(&self) -> bool {
+        self.platform_trusted
+    }
 }
 
 /// Returns the SHA256 fingerprint of a leaf certificate (DER) as `SHA256:HEX` (upper-case hex).
@@ -234,6 +259,58 @@ pub struct TofuCertVerifier {
     /// A verifier that also verifies the chain with the OS's trust settings (#1035). If `None`, no
     /// verification is done (= `platform_trusted` is always false).
     chain_verifier: Option<Arc<dyn ChainVerifier>>,
+    /// The latest chain verdict and names, keyed by the leaf fingerprint. FTPS redoes the TLS
+    /// handshake for every data connection against the same verifier, and the verdict does not
+    /// change for the same leaf, so the chain build is not repeated.
+    chain_memo: Mutex<Option<ChainMemo>>,
+}
+
+/// The chain verdict and the names of one leaf certificate (see [`TofuCertVerifier::chain_memo`]).
+#[derive(Debug, Clone)]
+struct ChainMemo {
+    fingerprint: String,
+    platform_trusted: bool,
+    subject: String,
+    issuer: String,
+}
+
+impl TofuCertVerifier {
+    /// Returns `(platform_trusted, subject, issuer)` of the presented leaf, reusing the latest
+    /// result when the leaf is the same.
+    fn judge_chain(
+        &self,
+        fingerprint: &str,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> (bool, String, String) {
+        if let Some(memo) = self.chain_memo.lock().unwrap().as_ref()
+            && memo.fingerprint == fingerprint
+        {
+            return (
+                memo.platform_trusted,
+                memo.subject.clone(),
+                memo.issuer.clone(),
+            );
+        }
+        // The OS-side verification is done here (during the handshake). The presented chain is at
+        // hand only at this moment, and trying to decide later would mean redoing the connection
+        // (#1035).
+        let platform_trusted = self.chain_verifier.as_ref().is_some_and(|verifier| {
+            let mut chain: Vec<&[u8]> = Vec::with_capacity(1 + intermediates.len());
+            chain.push(end_entity.as_ref());
+            chain.extend(intermediates.iter().map(|der| der.as_ref()));
+            verifier.is_trusted(&chain, &self.host)
+        });
+        let (subject, issuer) =
+            platform_trust::certificate_names(end_entity.as_ref()).unwrap_or_default();
+        *self.chain_memo.lock().unwrap() = Some(ChainMemo {
+            fingerprint: fingerprint.to_string(),
+            platform_trusted,
+            subject: subject.clone(),
+            issuer: issuer.clone(),
+        });
+        (platform_trusted, subject, issuer)
+    }
 }
 
 impl ServerCertVerifier for TofuCertVerifier {
@@ -247,23 +324,21 @@ impl ServerCertVerifier for TofuCertVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let fingerprint = fingerprint_of_der(end_entity.as_ref());
         let status = self.store.evaluate(&self.host, self.port, &fingerprint);
-        // The OS-side verification is done here (during the handshake). The presented chain is at
-        // hand only at this moment, and trying to decide later would mean redoing the connection
-        // (#1035).
-        let platform_trusted = self.chain_verifier.as_ref().is_some_and(|verifier| {
-            let mut chain: Vec<&[u8]> = Vec::with_capacity(1 + intermediates.len());
-            chain.push(end_entity.as_ref());
-            chain.extend(intermediates.iter().map(|der| der.as_ref()));
-            verifier.is_trusted(&chain, &self.host)
-        });
+        let (platform_trusted, subject, issuer) =
+            self.judge_chain(&fingerprint, end_entity, intermediates);
         *self.captured.lock().unwrap() = Some(CapturedCert {
             fingerprint,
             status: status.clone(),
             platform_trusted,
+            subject,
+            issuer,
         });
         match self.mode {
             // A TOFU probe accepts any certificate and only captures the fingerprint.
             CertMode::CaptureOnly => Ok(ServerCertVerified::assertion()),
+            // Windows can verify the certificate for this host: accepted whatever the record says
+            // (#3223). Otherwise only a recorded match gets through.
+            CertMode::Strict if platform_trusted => Ok(ServerCertVerified::assertion()),
             CertMode::Strict => match status {
                 CertStatus::Match => Ok(ServerCertVerified::assertion()),
                 CertStatus::New => Err(rustls::Error::General(
@@ -319,10 +394,11 @@ impl ServerCertVerifier for TofuCertVerifier {
 /// probe).
 ///
 /// If `chain_verifier` is passed, verification is also done with the OS's trust settings,
-/// separately from TOFU, and the result is put in [`CapturedCert::platform_trusted`] (#1035).
-/// Whether the connection is allowed does not change. Only protocols that have a route to hand a
-/// URL to an external app pass it (WebDAV passes
-/// [`WindowsChainVerifier`](platform_trust::WindowsChainVerifier), FTPS passes `None`).
+/// separately from TOFU, and the result is put in [`CapturedCert::platform_trusted`] (#1035). A
+/// certificate it verifies is accepted by [`CertMode::Strict`] without a record (#3223). Both
+/// protocols pass [`WindowsChainVerifier`](platform_trust::WindowsChainVerifier) (`None` is for
+/// tests). The verdict is remembered per leaf, so the repeated handshakes of one FTPS session do
+/// not rebuild the chain.
 pub fn build_tofu_tls_config(
     store: Arc<TrustedCertsStore>,
     host: &str,
@@ -340,6 +416,7 @@ pub fn build_tofu_tls_config(
         captured: captured.clone(),
         provider: provider.clone(),
         chain_verifier,
+        chain_memo: Mutex::new(None),
     });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -562,6 +639,7 @@ mod tests {
             captured: Arc::new(Mutex::new(None)),
             provider: ring_provider(),
             chain_verifier,
+            chain_memo: Mutex::new(None),
         }
     }
 
@@ -611,6 +689,117 @@ mod tests {
         // A protocol that passes no verifier (FTPS) is "not judged" = falls to false.
         let verifier = verifier_with_chain_verifier(CertMode::CaptureOnly, None);
         assert!(!capture_through_handshake(&verifier).platform_trusted);
+    }
+
+    // ─── Accepting a platform-trusted certificate without a record (#3223) ──
+
+    fn handshake(
+        verifier: &TofuCertVerifier,
+        leaf: &[u8],
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        verifier.verify_server_cert(
+            &CertificateDer::from(leaf.to_vec()),
+            &[],
+            &ServerName::try_from("nas.local").unwrap(),
+            &[],
+            UnixTime::now(),
+        )
+    }
+
+    #[test]
+    fn test_strict_accepts_platform_trusted_cert_without_record() {
+        let verifier = verifier_with_chain_verifier(
+            CertMode::Strict,
+            Some(Arc::new(FixedChainVerifier(true))),
+        );
+        assert!(handshake(&verifier, b"leaf-der").is_ok());
+        let captured = verifier.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(captured.status, CertStatus::New);
+        assert!(captured.platform_trusted);
+    }
+
+    #[test]
+    fn test_strict_accepts_platform_trusted_cert_after_renewal() {
+        let verifier = verifier_with_chain_verifier(
+            CertMode::Strict,
+            Some(Arc::new(FixedChainVerifier(true))),
+        );
+        verifier
+            .store
+            .insert("nas.local", 443, "SHA256:OLD")
+            .unwrap();
+        assert!(handshake(&verifier, b"leaf-der").is_ok());
+        let captured = verifier.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            captured.status,
+            CertStatus::Mismatch {
+                stored: "SHA256:OLD".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_strict_rejects_untrusted_mismatch() {
+        let verifier = verifier_with_chain_verifier(
+            CertMode::Strict,
+            Some(Arc::new(FixedChainVerifier(false))),
+        );
+        assert!(
+            handshake(&verifier, b"leaf-der").is_err(),
+            "unknown and untrusted"
+        );
+        verifier
+            .store
+            .insert("nas.local", 443, "SHA256:OLD")
+            .unwrap();
+        assert!(
+            handshake(&verifier, b"leaf-der").is_err(),
+            "mismatch and untrusted"
+        );
+    }
+
+    /// Counts how many times the chain was judged.
+    #[derive(Debug)]
+    struct CountingChainVerifier(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ChainVerifier for CountingChainVerifier {
+        fn is_trusted(&self, _chain: &[&[u8]], _host: &str) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[test]
+    fn test_chain_verdict_is_reused_for_the_same_leaf() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verifier = verifier_with_chain_verifier(
+            CertMode::Strict,
+            Some(Arc::new(CountingChainVerifier(calls.clone()))),
+        );
+        let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        handshake(&verifier, b"leaf-a").unwrap();
+        handshake(&verifier, b"leaf-a").unwrap();
+        assert_eq!(count(), 1, "the same leaf reuses the verdict");
+        handshake(&verifier, b"leaf-b").unwrap();
+        assert_eq!(count(), 2, "a different leaf is judged again");
+    }
+
+    #[test]
+    fn test_accepted_without_prompt_follows_platform_trust() {
+        let cert = |status: CertStatus, platform_trusted: bool| CapturedCert {
+            fingerprint: "SHA256:AA".to_string(),
+            status,
+            platform_trusted,
+            subject: String::new(),
+            issuer: String::new(),
+        };
+        let mismatch = || CertStatus::Mismatch {
+            stored: "SHA256:OLD".to_string(),
+        };
+        assert!(cert(CertStatus::New, true).accepted_without_prompt());
+        assert!(cert(mismatch(), true).accepted_without_prompt());
+        assert!(!cert(CertStatus::New, false).accepted_without_prompt());
+        assert!(!cert(mismatch(), false).accepted_without_prompt());
     }
 
     #[test]
