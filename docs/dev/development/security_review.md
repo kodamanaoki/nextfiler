@@ -231,8 +231,8 @@ Hardening in place: two-stage containment on extraction, including dangling link
 stripping before the check; the local FS refuses a `create_dir` / `create_file` name that is not
 a plain child and an `open_write` path with a `..` segment or a drive-relative prefix (#3211);
 `suspicious_name::display_safe` for RTLO and similar characters.
-`domain::file_name::is_reserved_device_name` and `diff_temp`'s copy differ (`CONIN$`, `CONOUT$`,
-superscript `COM` / `LPT` digits); unify them when either is touched.
+`domain::file_name::is_reserved_device_name` is the single reserved-device-name rule (`CONIN$`,
+`CONOUT$` and superscript `COM` / `LPT` digits included); `diff_temp` uses it too (#3252).
 
 ## 6. Process launch
 

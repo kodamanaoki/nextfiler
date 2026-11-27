@@ -72,7 +72,8 @@ pub fn validate_new_file_name(name: &str) -> Result<(), AppError> {
         )));
     }
 
-    // 5. System reserved name check (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    // 5. System reserved name check (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-9 / LPT1-9 including
+    //    the superscript digits)
     //
     // **The decision lives in one place, `domain::file_name`** (#1479 review P2). While the list
     // was kept here, the names that NextFiler builds (the folded name of a flatten copy) went
