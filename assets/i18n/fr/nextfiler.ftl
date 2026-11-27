@@ -2005,6 +2005,11 @@ tofu-host-key-not-saved = La clé d'hôte n'a pas pu être enregistrée : { $me
 tofu-cert-not-saved = Le certificat n'a pas pu être enregistré : { $message }
 
     Il n'est approuvé que pour cette session. Après le redémarrage de NextFiler, il vous sera demandé de le vérifier de nouveau.
+tofu-cert-accepted-by-windows-not-saved = Le certificat n'a pas pu être consigné : { $message }
+
+    Windows vérifie ce certificat, vous pouvez donc vous connecter même sans enregistrement. Cette empreinte n'est conservée que pour cette session et n'est pas utilisée pour la comparaison après un redémarrage de NextFiler.
+tofu-cert-self-signed = auto-signé
+tofu-cert-name-unknown = (inconnu)
 sftp-connect-error-title = Erreur de connexion SFTP
 sftp-connect-error-failed = Échec de la connexion : { $message }
 webdav-connect-dialog-title = Connexion à un serveur WebDAV
@@ -2024,11 +2029,15 @@ webdav-connect-dialog-error-empty-user = Veuillez saisir un nom d'utilisateur (o
 webdav-connect-dialog-error-empty-password = Veuillez saisir un mot de passe
 menu-webdav-connect = Se connecter à un serveur WebDAV(&W)...
 webdav-tofu-title = Vérifier le certificat du serveur WebDAV
-webdav-tofu-unknown-cert = Le certificat du serveur « { $host } » ne peut pas être vérifié (pas encore approuvé).
+webdav-tofu-unknown-cert = Windows ne peut pas vérifier le certificat du serveur « { $host } » pour ce nom d'hôte et il n'est pas encore approuvé.
+    Objet : { $subject }
+    Émetteur : { $issuer }
     Empreinte du certificat : { $fingerprint }
     Voulez-vous approuver ce certificat et continuer à vous connecter ?
 webdav-tofu-mismatch = AVERTISSEMENT : le certificat du serveur « { $host } » a changé !
-    Cela peut indiquer une attaque de l'homme du milieu.
+    Cela peut indiquer une attaque de l'homme du milieu. Windows ne peut pas vérifier le nouveau certificat pour ce nom d'hôte.
+    Objet : { $subject }
+    Émetteur : { $issuer }
     Enregistré : { $stored }
     Présenté : { $fingerprint }
     Voulez-vous approuver le nouveau certificat et continuer ?
@@ -2050,11 +2059,15 @@ ftp-connect-dialog-error-empty-user = Veuillez saisir un nom d'utilisateur (ou c
 ftp-connect-dialog-error-empty-password = Veuillez saisir un mot de passe
 menu-ftp-connect = Se connecter à un serveur FTP(&T)...
 ftp-tofu-title = Vérifier le certificat du serveur FTPS
-ftp-tofu-unknown-cert = Le certificat du serveur « { $host } » ne peut pas être vérifié (pas encore approuvé).
+ftp-tofu-unknown-cert = Windows ne peut pas vérifier le certificat du serveur « { $host } » pour ce nom d'hôte et il n'est pas encore approuvé.
+    Objet : { $subject }
+    Émetteur : { $issuer }
     Empreinte du certificat : { $fingerprint }
     Voulez-vous approuver ce certificat et continuer à vous connecter ?
 ftp-tofu-mismatch = AVERTISSEMENT : le certificat du serveur « { $host } » a changé !
-    Cela peut indiquer une attaque de l'homme du milieu.
+    Cela peut indiquer une attaque de l'homme du milieu. Windows ne peut pas vérifier le nouveau certificat pour ce nom d'hôte.
+    Objet : { $subject }
+    Émetteur : { $issuer }
     Enregistré : { $stored }
     Présenté : { $fingerprint }
     Voulez-vous approuver le nouveau certificat et continuer ?

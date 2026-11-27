@@ -202,6 +202,18 @@ impl WebDavConnections {
         self.trusted_certs.insert(host, port, fingerprint)
     }
 
+    /// Records a server certificate that Windows accepted without a prompt (#3223). The record
+    /// carries the `WIN:` mark, so it is never taken for the user's approval.
+    pub fn trust_cert_accepted_by_windows(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Result<(), AppError> {
+        self.trusted_certs
+            .insert_accepted_by_windows(host, port, fingerprint)
+    }
+
     /// Pre-verifies the credentials and path: it actually sends `PROPFIND Depth: 0` to check.
     ///
     /// [`register`](Self::register) connects lazily, so it does not fail at that point even if the

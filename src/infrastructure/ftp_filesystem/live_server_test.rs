@@ -338,6 +338,33 @@ fn live_ftps_tofu_probe_trust_and_list() {
     );
 }
 
+/// A publicly trusted FTPS certificate is recognized as such, and a Strict connection gets through
+/// without any trust record (#3223). The store is a temporary one, so nothing is recorded.
+#[test]
+#[ignore = "requires network access to test.rebex.net (public FTPS test server)"]
+fn live_ftps_public_certificate_needs_no_trust_record() {
+    let (_d, h) = temp_holder();
+    let captured = h.probe_cert(HOST, PORT).expect("probe cert");
+    println!(
+        "FTPS cert: subject {:?}, issuer {:?}, platform_trusted {}",
+        captured.subject, captured.issuer, captured.platform_trusted
+    );
+    assert!(
+        captured.platform_trusted,
+        "Windows should verify the public certificate of {HOST}"
+    );
+    assert!(captured.accepted_without_prompt());
+    assert!(!captured.subject.is_empty() && !captured.issuer.is_empty());
+    assert_ne!(captured.subject, captured.issuer, "not self-signed");
+
+    // No trust_cert: the Strict connection is accepted on Windows' verdict alone.
+    let fs = h
+        .register(HOST, PORT, USER, true, creds(), false)
+        .expect("register ftps");
+    collect_directory(fs.as_ref(), Path::new("/")).expect("list root over ftps without a record");
+    assert!(h.trusted_certs().get(HOST, PORT).is_none());
+}
+
 /// Measures, on a writable real FTPS server, that a 0-byte `STOR` is finalized promptly (#2901).
 ///
 /// Runs only when `NEXTFILER_FTP_SECURE=1` is added (the certificate is trusted through the TOFU

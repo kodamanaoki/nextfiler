@@ -2078,6 +2078,11 @@ tofu-host-key-not-saved = The host key could not be saved: { $message }
 tofu-cert-not-saved = The certificate could not be saved: { $message }
 
     It is trusted for this session only. After NextFiler restarts, you will be asked to verify it again.
+tofu-cert-accepted-by-windows-not-saved = The certificate could not be recorded: { $message }
+
+    Windows verifies this certificate, so you can still connect without a record. This fingerprint is kept for this session only and is not used for comparison after NextFiler restarts.
+tofu-cert-self-signed = self-signed
+tofu-cert-name-unknown = (unknown)
 sftp-connect-error-title = SFTP Connection Error
 sftp-connect-error-failed = Failed to connect: { $message }
 
@@ -2099,11 +2104,15 @@ webdav-connect-dialog-error-empty-user = Please enter a username (or connect wit
 webdav-connect-dialog-error-empty-password = Please enter a password
 menu-webdav-connect = Connect to WebDAV Server(&W)...
 webdav-tofu-title = Verify WebDAV Server Certificate
-webdav-tofu-unknown-cert = The certificate for server '{ $host }' cannot be verified (not yet trusted).
+webdav-tofu-unknown-cert = Windows cannot verify the certificate for server '{ $host }' for this host name, and it is not yet trusted.
+    Subject: { $subject }
+    Issuer: { $issuer }
     Certificate fingerprint: { $fingerprint }
     Do you want to trust this certificate and continue connecting?
 webdav-tofu-mismatch = WARNING: The certificate for server '{ $host }' has changed!
-    This could indicate a man-in-the-middle attack.
+    This could indicate a man-in-the-middle attack. Windows cannot verify the new certificate for this host name.
+    Subject: { $subject }
+    Issuer: { $issuer }
     Stored:    { $stored }
     Presented: { $fingerprint }
     Do you want to trust the new certificate and continue?
@@ -2127,11 +2136,15 @@ ftp-connect-dialog-error-empty-user = Please enter a username (or select anonymo
 ftp-connect-dialog-error-empty-password = Please enter a password
 menu-ftp-connect = Connect to FTP Server(&T)...
 ftp-tofu-title = Verify FTPS Server Certificate
-ftp-tofu-unknown-cert = The certificate for server '{ $host }' cannot be verified (not yet trusted).
+ftp-tofu-unknown-cert = Windows cannot verify the certificate for server '{ $host }' for this host name, and it is not yet trusted.
+    Subject: { $subject }
+    Issuer: { $issuer }
     Certificate fingerprint: { $fingerprint }
     Do you want to trust this certificate and continue connecting?
 ftp-tofu-mismatch = WARNING: The certificate for server '{ $host }' has changed!
-    This could indicate a man-in-the-middle attack.
+    This could indicate a man-in-the-middle attack. Windows cannot verify the new certificate for this host name.
+    Subject: { $subject }
+    Issuer: { $issuer }
     Stored:    { $stored }
     Presented: { $fingerprint }
     Do you want to trust the new certificate and continue?

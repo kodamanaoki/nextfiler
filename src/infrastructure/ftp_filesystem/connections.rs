@@ -143,6 +143,18 @@ impl FtpConnections {
         self.trusted_certs.insert(host, port, fingerprint)
     }
 
+    /// Records a server certificate that Windows accepted without a prompt (#3223). The record
+    /// carries the `WIN:` mark, so it is never taken for the user's approval.
+    pub fn trust_cert_accepted_by_windows(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Result<(), AppError> {
+        self.trusted_certs
+            .insert_accepted_by_windows(host, port, fingerprint)
+    }
+
     /// Pre-validates the credentials: actually opens one connection, goes through authentication,
     /// and disconnects immediately on success.
     ///

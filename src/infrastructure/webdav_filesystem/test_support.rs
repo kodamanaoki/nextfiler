@@ -46,6 +46,9 @@ pub(crate) fn secure_client_with_platform_trust(
         fingerprint: "SHA256:AA".to_string(),
         status: CertStatus::Match,
         platform_trusted,
+        subject: String::new(),
+        issuer: String::new(),
+        self_signed: false,
     });
     client
 }

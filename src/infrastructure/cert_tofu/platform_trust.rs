@@ -14,14 +14,22 @@
 //! [`CapturedCert`](super::CapturedCert). A direct Office link is shown only for connections where
 //! this can be decided ([`WebDavFileSystem`](crate::infrastructure::webdav_filesystem)).
 //!
+//! Since #3223 the verdict also **accepts the connection**: a certificate Windows verifies for the
+//! host name is accepted without the TOFU prompt, in the connection dialog and in Strict
+//! connections alike. A false "true" therefore no longer only misroutes an Office link; it skips
+//! the prompt. A false "false" still falls to the safe side (the ordinary TOFU prompt).
+//!
 //! # Structure
 //!
 //! - [`ChainVerifier`] — an abstraction that receives only the DER chain and the host name. The
 //!   caller (rustls's verifier) can stay ignorant of Win32, and tests can plug in a fake
 //!   implementation.
+//! - [`certificate_names`] — the leaf's subject and issuer display names and whether it is
+//!   self-signed, for the confirmation text.
 //! - [`WindowsChainVerifier`] — the implementation with crypt32 (`CertGetCertificateChain` +
 //!   `CertVerifyCertificateChainPolicy`). The Win32 dependency is confined within this type.
 
+use std::ffi::c_void;
 use std::fmt::Debug;
 use std::ptr::null_mut;
 use windows::Win32::Security::Cryptography::{
@@ -31,12 +39,14 @@ use windows::Win32::Security::Cryptography::{
     CERT_CHAIN_POLICY_IGNORE_END_REV_UNKNOWN_FLAG, CERT_CHAIN_POLICY_IGNORE_ROOT_REV_UNKNOWN_FLAG,
     CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
     CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-    CERT_CONTEXT, CERT_OPEN_STORE_FLAGS, CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY,
-    CERT_USAGE_MATCH, CTL_USAGE, CertAddEncodedCertificateToStore, CertCloseStore,
+    CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_OPEN_STORE_FLAGS,
+    CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CERT_USAGE_MATCH, CRYPT_VERIFY_CERT_FLAGS,
+    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCompareCertificateName,
     CertCreateCertificateContext, CertFreeCertificateChain, CertFreeCertificateContext,
-    CertGetCertificateChain, CertOpenStore, CertVerifyCertificateChainPolicy, HCERTCHAINENGINE,
-    HCERTSTORE, HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, USAGE_MATCH_TYPE_AND,
-    X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
+    CertGetCertificateChain, CertGetNameStringW, CertOpenStore, CertVerifyCertificateChainPolicy,
+    CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE, HTTPSPolicyCallbackData,
+    HTTPSPolicyCallbackData_0, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
 };
 use windows_core::{PCSTR, PSTR, PWSTR};
 
@@ -45,8 +55,9 @@ use windows_core::{PCSTR, PSTR, PWSTR};
 /// The arguments are only the DER leaf + intermediate certificates (in the order the server
 /// presented them) and the host name, and it depends on neither rustls nor Win32. It returns true
 /// only when it can be asserted that "**even if handed to an external app, the app will make the
-/// same decision**", and if it cannot decide, it falls to false (the safe side = the browser
-/// route).
+/// same decision**", and if it cannot decide, it falls to false. False is the safe side: the
+/// browser route for Office links, and the ordinary TOFU prompt for the connection (#3223). True
+/// accepts the connection without a prompt.
 pub trait ChainVerifier: Debug + Send + Sync {
     /// Returns whether, taking `chain[0]` as the leaf and the rest as intermediate certificates, it
     /// can be verified as a server certificate for `host`.
@@ -62,8 +73,8 @@ impl ChainVerifier for WindowsChainVerifier {
         match verify_chain(chain, Some(host)) {
             Ok(()) => true,
             Err(reason) => {
-                // Failure is routine (a self-signed NAS is typical). The connection itself holds
-                // via TOFU, so it is not made a warning.
+                // Failure is routine (a self-signed NAS is typical). The connection then goes
+                // through the TOFU prompt, so it is not made a warning.
                 log::debug!("certificate chain is not trusted by Windows for {host}: {reason}");
                 false
             }
@@ -102,6 +113,98 @@ impl Drop for CertChainGuard {
     }
 }
 
+/// The names of a leaf certificate, for the TOFU confirmation text (#3223).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertificateNames {
+    /// The subject display name (empty if the certificate carries none).
+    pub subject: String,
+    /// The issuer display name (empty if the certificate carries none).
+    pub issuer: String,
+    /// Whether the certificate is self-signed (see [`certificate_names`]).
+    pub self_signed: bool,
+}
+
+/// Returns the subject and issuer display names of a leaf certificate (DER) and whether it is
+/// self-signed, for the TOFU confirmation text (#3223).
+///
+/// The names use `CertGetNameStringW` with `CERT_NAME_SIMPLE_DISPLAY_TYPE`, which picks the most
+/// readable name (CN, then SAN, ...). Returns `None` if the DER cannot be parsed. A name the
+/// certificate does not carry comes back as an empty string.
+///
+/// `self_signed` is true only when the encoded issuer name equals the encoded subject name
+/// (`CertCompareCertificateName`) **and** the signature verifies with the certificate's own public
+/// key (`CryptVerifyCertificateSignatureEx`). The display names alone cannot tell: an internal CA
+/// may share the leaf's CN.
+pub fn certificate_names(der: &[u8]) -> Option<CertificateNames> {
+    unsafe {
+        let context = CertCreateCertificateContext(X509_ASN_ENCODING, der);
+        if context.is_null() {
+            return None;
+        }
+        let context = CertContextGuard(context);
+        Some(CertificateNames {
+            subject: display_name(context.0, 0),
+            issuer: display_name(context.0, CERT_NAME_ISSUER_FLAG),
+            self_signed: is_self_signed(context.0),
+        })
+    }
+}
+
+/// Whether the certificate names itself as issuer and its signature verifies with its own key.
+///
+/// # Safety
+///
+/// `context` must be a valid certificate context.
+unsafe fn is_self_signed(context: *const CERT_CONTEXT) -> bool {
+    unsafe {
+        let info = (*context).pCertInfo;
+        if info.is_null() {
+            return false;
+        }
+        let same_name =
+            CertCompareCertificateName(X509_ASN_ENCODING, &(*info).Subject, &(*info).Issuer)
+                .as_bool();
+        same_name
+            && CryptVerifyCertificateSignatureEx(
+                None,
+                X509_ASN_ENCODING,
+                CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+                context as *const c_void,
+                CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
+                Some(context as *const c_void),
+                CRYPT_VERIFY_CERT_FLAGS(0),
+                None,
+            )
+            .is_ok()
+    }
+}
+
+/// One `CertGetNameStringW` query: the length first, then the text (without the trailing NUL).
+///
+/// # Safety
+///
+/// `context` must be a valid certificate context.
+unsafe fn display_name(context: *const CERT_CONTEXT, flags: u32) -> String {
+    unsafe {
+        let len = CertGetNameStringW(context, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, None, None);
+        if len <= 1 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; len as usize];
+        let written = CertGetNameStringW(
+            context,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            flags,
+            None,
+            Some(&mut buffer),
+        );
+        let written = (written as usize).min(buffer.len());
+        let text = &buffer[..written];
+        let text = text.strip_suffix(&[0]).unwrap_or(text);
+        String::from_utf16_lossy(text)
+    }
+}
+
 /// Converts to a UTF-16 buffer with a NUL appended at the end (for `PWSTR`).
 fn to_wide_nul(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -130,14 +233,19 @@ fn to_wide_nul(value: &str) -> Vec<u16> {
 /// revocation check is done with `CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY` = **only the cached
 /// information**. The decision runs during the handshake, so starting an outbound fetch here would
 /// make the connection wait that long. A server that does not send intermediate certificates gets
-/// "cannot be verified", but the consequence is a fallback to the browser route, so it falls to the
-/// safe side.
+/// "cannot be verified", but the consequence is a fallback to the browser route and to the TOFU
+/// prompt, so it falls to the safe side.
 ///
 /// Revocation is handled asymmetrically — **those known to be revoked are rejected, and unknown
 /// ones are passed** (`CERT_CHAIN_POLICY_IGNORE_*_REV_UNKNOWN_FLAG`). Since we do not go to fetch,
 /// "unknown" happens routinely, and making that a failure would drop even normal certificates to
 /// the browser route and kill the feature. On the other hand, passing one known from the cache to
 /// be revoked would be a false positive to avoid, where schannel refuses but this side is true.
+///
+/// Since a true verdict accepts the connection without a prompt (#3223), this soft-fail means a
+/// revoked public certificate whose revocation is not in the cache is accepted silently. That is
+/// the same as a browser that does not fetch revocation online, and it is recorded as an accepted
+/// risk in `docs/dev/development/security_review.md`.
 fn verify_chain(chain: &[&[u8]], server_name: Option<&str>) -> Result<(), String> {
     verify_chain_with(chain, server_name, szOID_PKIX_KP_SERVER_AUTH, None)
 }
@@ -320,6 +428,31 @@ mod tests {
         base64::engine::general_purpose::STANDARD
             .decode(SELF_SIGNED_DER_BASE64)
             .expect("fixture is valid base64")
+    }
+
+    #[test]
+    fn test_names_of_self_signed_cert() {
+        let names =
+            certificate_names(&self_signed_der()).expect("the fixture is a valid certificate");
+        assert_eq!(names.subject, SELF_SIGNED_HOST);
+        assert_eq!(
+            names.issuer, names.subject,
+            "a self-signed certificate is its own issuer"
+        );
+        assert!(names.self_signed);
+    }
+
+    #[test]
+    fn test_names_of_ca_issued_cert_is_not_self_signed() {
+        let leaf = decode(FIXTURE_LEAF_DER_BASE64);
+        let names = certificate_names(&leaf).expect("the fixture is a valid certificate");
+        assert!(!names.self_signed, "issued by a CA: {names:?}");
+    }
+
+    #[test]
+    fn test_names_of_malformed_der_is_none() {
+        assert!(certificate_names(b"not a certificate").is_none());
+        assert!(certificate_names(&[]).is_none());
     }
 
     /// Enumerates the certificates of the machine's trusted root store as DER.

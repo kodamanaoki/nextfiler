@@ -23,7 +23,7 @@ use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
-use crate::infrastructure::cert_tofu::CertStatus;
+use crate::infrastructure::cert_tofu::{CapturedCert, CertStatus, TrustRecord};
 use crate::infrastructure::ftp_filesystem::FtpConnections;
 use crate::infrastructure::json_file::StoreLoadProblem;
 use crate::infrastructure::mega_filesystem::{LoginOutcome as MegaLoginOutcome, MegaConnections};
@@ -303,6 +303,7 @@ impl ConnectFlow {
                             fingerprint = captured.fingerprint.clone()
                         ),
                         connections.known_hosts().load_problem().as_ref(),
+                        false,
                     ),
                     HostKeyStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
                         parent,
@@ -337,6 +338,7 @@ impl ConnectFlow {
                         TrustTarget::HostKey,
                         &e,
                         connections.known_hosts().load_problem().as_ref(),
+                        true,
                     );
                 }
             }
@@ -421,52 +423,105 @@ impl ConnectFlow {
         if result.secure {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
-                    let accept = match &captured.status {
-                        CertStatus::Match => true,
-                        CertStatus::New => confirm_first_use(
-                            parent,
-                            &crate::fl!("ftp-tofu-title"),
-                            crate::fl!(
-                                "ftp-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
+                    // A certificate Windows verifies for this host name is accepted without a
+                    // prompt. It is still recorded here, so a later switch to one Windows cannot
+                    // verify is reported as a change (#3223).
+                    let (subject, issuer) = cert_names(&captured);
+                    let accept = captured.accepted_without_prompt()
+                        || match &captured.status {
+                            CertStatus::Match => true,
+                            // A record Windows accepted earlier but no longer verifies is asked
+                            // like a first use, with No as the default: the user never approved
+                            // it.
+                            CertStatus::New | CertStatus::AcceptedByWindows => confirm_first_use(
+                                parent,
+                                &crate::fl!("ftp-tofu-title"),
+                                crate::fl!(
+                                    "ftp-tofu-unknown-cert",
+                                    host = result.host.clone(),
+                                    subject = subject.clone(),
+                                    issuer = issuer.clone(),
+                                    fingerprint = captured.fingerprint.clone()
+                                ),
+                                connections.trusted_certs().load_problem().as_ref(),
+                                matches!(captured.status, CertStatus::AcceptedByWindows),
                             ),
-                            connections.trusted_certs().load_problem().as_ref(),
-                        ),
-                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
-                            parent,
-                            &crate::fl!("ftp-tofu-title"),
-                            &crate::fl!(
-                                "ftp-tofu-mismatch",
-                                host = result.host.clone(),
-                                stored = stored.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                    };
+                            CertStatus::Mismatch { stored } => {
+                                DialogHelper::confirm_yes_no_default_no(
+                                    parent,
+                                    &crate::fl!("ftp-tofu-title"),
+                                    &crate::fl!(
+                                        "ftp-tofu-mismatch",
+                                        host = result.host.clone(),
+                                        subject = subject.clone(),
+                                        issuer = issuer.clone(),
+                                        stored = stored.clone(),
+                                        fingerprint = captured.fingerprint.clone()
+                                    ),
+                                )
+                            }
+                        };
                     if !accept {
                         return None;
                     }
-                    if !matches!(captured.status, CertStatus::Match)
-                        && let Err(e) =
-                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
-                    {
-                        log::error!("Failed to record FTPS certificate: {}", e);
-                        // Even if it cannot be saved, trust it for this session only and continue
-                        // connecting (#2876). Trust it before the notification's modal loop (so
-                        // that a reconnect in the meantime is not dropped by Strict).
-                        connections.trusted_certs().trust_for_session(
-                            &result.host,
-                            result.port,
-                            &captured.fingerprint,
-                        );
-                        notify_trust_not_saved(
-                            parent,
-                            &crate::fl!("ftp-tofu-title"),
-                            TrustTarget::Certificate,
-                            &e,
-                            connections.trusted_certs().load_problem().as_ref(),
-                        );
+                    match captured.record_after_accept(
+                        !connections
+                            .trusted_certs()
+                            .is_session_only(&result.host, result.port),
+                    ) {
+                        TrustRecord::Keep => {}
+                        TrustRecord::ApprovedByUser => {
+                            if let Err(e) = connections.trust_cert(
+                                &result.host,
+                                result.port,
+                                &captured.fingerprint,
+                            ) {
+                                log::error!("Failed to record FTPS certificate: {}", e);
+                                // Even if it cannot be saved, trust it for this session only and
+                                // continue connecting (#2876). Trust it before the notification's
+                                // modal loop (so that a reconnect in the meantime is not dropped
+                                // by Strict).
+                                connections.trusted_certs().trust_for_session(
+                                    &result.host,
+                                    result.port,
+                                    &captured.fingerprint,
+                                );
+                                notify_trust_not_saved(
+                                    parent,
+                                    &crate::fl!("ftp-tofu-title"),
+                                    TrustTarget::Certificate,
+                                    &e,
+                                    connections.trusted_certs().load_problem().as_ref(),
+                                    true,
+                                );
+                            }
+                        }
+                        TrustRecord::AcceptedByWindows => {
+                            if let Err(e) = connections.trust_cert_accepted_by_windows(
+                                &result.host,
+                                result.port,
+                                &captured.fingerprint,
+                            ) {
+                                log::error!("Failed to record FTPS certificate: {}", e);
+                                // Same as above: trust it for this session only. No prompt was
+                                // shown, so the notification is shown even for `NotWritable`.
+                                connections
+                                    .trusted_certs()
+                                    .trust_for_session_accepted_by_windows(
+                                        &result.host,
+                                        result.port,
+                                        &captured.fingerprint,
+                                    );
+                                notify_trust_not_saved(
+                                    parent,
+                                    &crate::fl!("ftp-tofu-title"),
+                                    TrustTarget::CertificateAcceptedByWindows,
+                                    &e,
+                                    connections.trusted_certs().load_problem().as_ref(),
+                                    false,
+                                );
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -557,52 +612,105 @@ impl ConnectFlow {
         if result.secure {
             match connections.probe_cert(&result.host, result.port) {
                 Ok(captured) => {
-                    let accept = match &captured.status {
-                        CertStatus::Match => true,
-                        CertStatus::New => confirm_first_use(
-                            parent,
-                            &crate::fl!("webdav-tofu-title"),
-                            crate::fl!(
-                                "webdav-tofu-unknown-cert",
-                                host = result.host.clone(),
-                                fingerprint = captured.fingerprint.clone()
+                    // A certificate Windows verifies for this host name is accepted without a
+                    // prompt. It is still recorded here, so a later switch to one Windows cannot
+                    // verify is reported as a change (#3223).
+                    let (subject, issuer) = cert_names(&captured);
+                    let accept = captured.accepted_without_prompt()
+                        || match &captured.status {
+                            CertStatus::Match => true,
+                            // A record Windows accepted earlier but no longer verifies is asked
+                            // like a first use, with No as the default: the user never approved
+                            // it.
+                            CertStatus::New | CertStatus::AcceptedByWindows => confirm_first_use(
+                                parent,
+                                &crate::fl!("webdav-tofu-title"),
+                                crate::fl!(
+                                    "webdav-tofu-unknown-cert",
+                                    host = result.host.clone(),
+                                    subject = subject.clone(),
+                                    issuer = issuer.clone(),
+                                    fingerprint = captured.fingerprint.clone()
+                                ),
+                                connections.trusted_certs().load_problem().as_ref(),
+                                matches!(captured.status, CertStatus::AcceptedByWindows),
                             ),
-                            connections.trusted_certs().load_problem().as_ref(),
-                        ),
-                        CertStatus::Mismatch { stored } => DialogHelper::confirm_yes_no_default_no(
-                            parent,
-                            &crate::fl!("webdav-tofu-title"),
-                            &crate::fl!(
-                                "webdav-tofu-mismatch",
-                                host = result.host.clone(),
-                                stored = stored.clone(),
-                                fingerprint = captured.fingerprint.clone()
-                            ),
-                        ),
-                    };
+                            CertStatus::Mismatch { stored } => {
+                                DialogHelper::confirm_yes_no_default_no(
+                                    parent,
+                                    &crate::fl!("webdav-tofu-title"),
+                                    &crate::fl!(
+                                        "webdav-tofu-mismatch",
+                                        host = result.host.clone(),
+                                        subject = subject.clone(),
+                                        issuer = issuer.clone(),
+                                        stored = stored.clone(),
+                                        fingerprint = captured.fingerprint.clone()
+                                    ),
+                                )
+                            }
+                        };
                     if !accept {
                         return None;
                     }
-                    if !matches!(captured.status, CertStatus::Match)
-                        && let Err(e) =
-                            connections.trust_cert(&result.host, result.port, &captured.fingerprint)
-                    {
-                        log::error!("Failed to record WebDAV certificate: {}", e);
-                        // Even if it cannot be saved, trust it for this session only and continue
-                        // connecting (#2876). Trust it before the notification's modal loop (so
-                        // that a reconnect in the meantime is not dropped by Strict).
-                        connections.trusted_certs().trust_for_session(
-                            &result.host,
-                            result.port,
-                            &captured.fingerprint,
-                        );
-                        notify_trust_not_saved(
-                            parent,
-                            &crate::fl!("webdav-tofu-title"),
-                            TrustTarget::Certificate,
-                            &e,
-                            connections.trusted_certs().load_problem().as_ref(),
-                        );
+                    match captured.record_after_accept(
+                        !connections
+                            .trusted_certs()
+                            .is_session_only(&result.host, result.port),
+                    ) {
+                        TrustRecord::Keep => {}
+                        TrustRecord::ApprovedByUser => {
+                            if let Err(e) = connections.trust_cert(
+                                &result.host,
+                                result.port,
+                                &captured.fingerprint,
+                            ) {
+                                log::error!("Failed to record WebDAV certificate: {}", e);
+                                // Even if it cannot be saved, trust it for this session only and
+                                // continue connecting (#2876). Trust it before the notification's
+                                // modal loop (so that a reconnect in the meantime is not dropped
+                                // by Strict).
+                                connections.trusted_certs().trust_for_session(
+                                    &result.host,
+                                    result.port,
+                                    &captured.fingerprint,
+                                );
+                                notify_trust_not_saved(
+                                    parent,
+                                    &crate::fl!("webdav-tofu-title"),
+                                    TrustTarget::Certificate,
+                                    &e,
+                                    connections.trusted_certs().load_problem().as_ref(),
+                                    true,
+                                );
+                            }
+                        }
+                        TrustRecord::AcceptedByWindows => {
+                            if let Err(e) = connections.trust_cert_accepted_by_windows(
+                                &result.host,
+                                result.port,
+                                &captured.fingerprint,
+                            ) {
+                                log::error!("Failed to record WebDAV certificate: {}", e);
+                                // Same as above: trust it for this session only. No prompt was
+                                // shown, so the notification is shown even for `NotWritable`.
+                                connections
+                                    .trusted_certs()
+                                    .trust_for_session_accepted_by_windows(
+                                        &result.host,
+                                        result.port,
+                                        &captured.fingerprint,
+                                    );
+                                notify_trust_not_saved(
+                                    parent,
+                                    &crate::fl!("webdav-tofu-title"),
+                                    TrustTarget::CertificateAcceptedByWindows,
+                                    &e,
+                                    connections.trusted_certs().load_problem().as_ref(),
+                                    false,
+                                );
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -1025,6 +1133,26 @@ fn with_trust_store_notice(message: String, problem: Option<&StoreLoadProblem>) 
     format!("{message}\n\n{notice}")
 }
 
+/// The subject and issuer of a captured certificate as shown in the confirmation (#3223): an
+/// unreadable name becomes "(unknown)", and a certificate that is truly self-signed (not merely sharing the subject's display
+/// name) shows "self-signed" as its issuer.
+fn cert_names(captured: &CapturedCert) -> (String, String) {
+    let unknown = || crate::fl!("tofu-cert-name-unknown");
+    let subject = if captured.subject.is_empty() {
+        unknown()
+    } else {
+        captured.subject.clone()
+    };
+    let issuer = if captured.issuer.is_empty() {
+        unknown()
+    } else if captured.self_signed {
+        crate::fl!("tofu-cert-self-signed")
+    } else {
+        captured.issuer.clone()
+    };
+    (subject, issuer)
+}
+
 /// Asks whether to trust an unregistered host key or certificate (the first-use prompt).
 ///
 /// While the trust records could not be read, a key that changed is indistinguishable from a new
@@ -1037,8 +1165,9 @@ fn confirm_first_use(
     title: &str,
     message: String,
     problem: Option<&StoreLoadProblem>,
+    force_default_no: bool,
 ) -> bool {
-    let defaults_to_no = first_use_defaults_to_no(problem);
+    let defaults_to_no = first_use_defaults_to_no(problem, force_default_no);
     let message = with_trust_store_notice(message, problem);
     if defaults_to_no {
         DialogHelper::confirm_yes_no_default_no(parent, title, &message)
@@ -1048,15 +1177,18 @@ fn confirm_first_use(
 }
 
 /// Whether the first-use prompt defaults to No: whenever the trust records had a load problem,
-/// the same condition under which [`with_trust_store_notice`] adds its notice.
-fn first_use_defaults_to_no(problem: Option<&StoreLoadProblem>) -> bool {
-    problem.is_some()
+/// the same condition under which [`with_trust_store_notice`] adds its notice, or when the caller
+/// forces it (`force_default_no`: the record exists but Windows accepted it, not the user).
+fn first_use_defaults_to_no(problem: Option<&StoreLoadProblem>, force_default_no: bool) -> bool {
+    problem.is_some() || force_default_no
 }
 
 /// The kind of trust record that could not be saved (selects the wording of the notification).
 enum TrustTarget {
     HostKey,
     Certificate,
+    /// A certificate accepted without a prompt (Windows verifies it, #3223).
+    CertificateAcceptedByWindows,
 }
 
 /// The text saying that the record after accepting TOFU could not be written and that the trust
@@ -1066,6 +1198,9 @@ fn trust_not_saved_message(target: TrustTarget, e: &AppError) -> String {
     match target {
         TrustTarget::HostKey => crate::fl!("tofu-host-key-not-saved", message = message),
         TrustTarget::Certificate => crate::fl!("tofu-cert-not-saved", message = message),
+        TrustTarget::CertificateAcceptedByWindows => {
+            crate::fl!("tofu-cert-accepted-by-windows-not-saved", message = message)
+        }
     }
 }
 
@@ -1073,29 +1208,60 @@ fn trust_not_saved_message(target: TrustTarget, e: &AppError) -> String {
 ///
 /// When the trust records could not be read and writing is refused (`NotWritable`), the notice of
 /// the confirmation dialog ([`with_trust_store_notice`]) has already warned that "it will not be
-/// saved", so this is not shown on top of it.
+/// saved", so this is not shown on top of it. `prompted` is false when the certificate was accepted
+/// without a prompt (Windows verifies it, #3223): no notice was shown then, so this is the only
+/// place the user learns of it.
 fn notify_trust_not_saved(
     parent: HWND,
     title: &str,
     target: TrustTarget,
     e: &AppError,
     problem: Option<&StoreLoadProblem>,
+    prompted: bool,
 ) {
-    if !should_notify_trust_not_saved(problem) {
+    if !should_notify_trust_not_saved(problem, prompted) {
         return;
     }
     DialogHelper::show_error_message(parent, title, &trust_not_saved_message(target, e));
 }
 
 /// Whether to notify of the save failure. `NotWritable` was already announced in the
-/// confirmation dialog, so it is not notified.
-fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>) -> bool {
-    !matches!(problem, Some(StoreLoadProblem::NotWritable))
+/// confirmation dialog, so it is not notified when that dialog was shown (`prompted`).
+fn should_notify_trust_not_saved(problem: Option<&StoreLoadProblem>, prompted: bool) -> bool {
+    !(prompted && matches!(problem, Some(StoreLoadProblem::NotWritable)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cert_names_marks_self_signed_and_unknown() {
+        crate::tests::i18n::init_i18n();
+        let cert = |subject: &str, issuer: &str, self_signed: bool| CapturedCert {
+            fingerprint: String::new(),
+            status: CertStatus::New,
+            platform_trusted: false,
+            subject: subject.to_string(),
+            issuer: issuer.to_string(),
+            self_signed,
+        };
+        let unknown = crate::fl!("tofu-cert-name-unknown");
+        assert_eq!(
+            cert_names(&cert("nas", "nas", true)),
+            ("nas".to_string(), crate::fl!("tofu-cert-self-signed"))
+        );
+        assert_eq!(
+            cert_names(&cert("nas", "nas", false)),
+            ("nas".to_string(), "nas".to_string()),
+            "an internal CA sharing the subject's name is not self-signed"
+        );
+        assert_eq!(
+            cert_names(&cert("a", "CA", false)),
+            ("a".to_string(), "CA".to_string())
+        );
+        assert_eq!(cert_names(&cert("", "", false)), (unknown.clone(), unknown));
+    }
 
     /// A changed host key or certificate must not be accepted with a bare Enter (#3222), nor may a
     /// first-use prompt shown while the trust records could not be read (#3277). The prompts are
@@ -1116,14 +1282,39 @@ mod tests {
         assert_eq!(count("Status::Mismatch"), 3, "arms of a changed key");
         assert_eq!(count("Status::New"), 3, "arms of an unknown key");
         assert_eq!(
-            count("Status::Mismatch{stored}=>DialogHelper::confirm_yes_no_default_no("),
+            count("Status::AcceptedByWindows=>confirm_first_use("),
+            2,
+            "a record Windows accepted earlier is asked like a first use"
+        );
+        assert_eq!(
+            count("captured.accepted_without_prompt()||match&captured.status"),
+            2,
+            "a certificate Windows verifies is accepted without a prompt (#3223)"
+        );
+        assert_eq!(
+            // Two of the three arms sit inside the `||match` and so rustfmt wraps them in a block.
+            count("Status::Mismatch{stored}=>DialogHelper::confirm_yes_no_default_no(")
+                + count("Status::Mismatch{stored}=>{DialogHelper::confirm_yes_no_default_no("),
             3,
             "a changed key or certificate must default to No"
         );
         assert_eq!(
-            count("Status::New=>confirm_first_use("),
+            count("Status::New=>confirm_first_use(")
+                + count("Status::New|CertStatus::AcceptedByWindows=>confirm_first_use("),
             3,
             "the first-use prompt must choose its default from the load problem"
+        );
+        assert_eq!(
+            count(
+                "load_problem().as_ref(),matches!(captured.status,CertStatus::AcceptedByWindows),"
+            ),
+            2,
+            "a record Windows accepted is never defaulted to Yes"
+        );
+        assert_eq!(
+            count("load_problem().as_ref(),false,),"),
+            1,
+            "an SFTP unknown key keeps Yes unless the load problem says No"
         );
 
         // `confirm_first_use` picks the No default exactly when `first_use_defaults_to_no` says
@@ -1139,7 +1330,7 @@ mod tests {
             .collect();
         assert!(
             first_use.contains(
-                "letdefaults_to_no=first_use_defaults_to_no(problem);\
+                "letdefaults_to_no=first_use_defaults_to_no(problem,force_default_no);\
                  letmessage=with_trust_store_notice(message,problem);\
                  ifdefaults_to_no{DialogHelper::confirm_yes_no_default_no(parent,title,&message)\
                  }else{DialogHelper::confirm_yes_no(parent,title,&message)}"
@@ -1168,28 +1359,72 @@ mod tests {
     /// accepted key is saved, so it is not exempted.
     #[test]
     fn first_use_prompt_defaults_to_no_while_records_are_unreadable() {
-        assert!(!first_use_defaults_to_no(None));
+        assert!(!first_use_defaults_to_no(None, false));
         let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
-        assert!(first_use_defaults_to_no(Some(
-            &StoreLoadProblem::Preserved(backup)
-        )));
-        assert!(first_use_defaults_to_no(Some(
-            &StoreLoadProblem::NotWritable
-        )));
+        assert!(first_use_defaults_to_no(
+            Some(&StoreLoadProblem::Preserved(backup)),
+            false
+        ));
+        assert!(first_use_defaults_to_no(
+            Some(&StoreLoadProblem::NotWritable),
+            false
+        ));
+        // A record Windows accepted (the user never approved it) defaults to No on its own.
+        assert!(first_use_defaults_to_no(None, true));
     }
 
     /// A write refusal (NotWritable) was already announced in the confirmation dialog, so the
     /// save-failure notification is not shown on top of it (#2876).
     #[test]
     fn trust_not_saved_is_not_notified_again_when_store_is_not_writable() {
-        assert!(should_notify_trust_not_saved(None));
+        assert!(should_notify_trust_not_saved(None, true));
         let backup = std::path::PathBuf::from(r"C:\data\known_hosts.json.invalid");
-        assert!(should_notify_trust_not_saved(Some(
-            &StoreLoadProblem::Preserved(backup)
-        )));
-        assert!(!should_notify_trust_not_saved(Some(
-            &StoreLoadProblem::NotWritable
-        )));
+        assert!(should_notify_trust_not_saved(
+            Some(&StoreLoadProblem::Preserved(backup)),
+            true
+        ));
+        assert!(!should_notify_trust_not_saved(
+            Some(&StoreLoadProblem::NotWritable),
+            true
+        ));
+    }
+
+    /// A certificate accepted without a prompt (#3223) never showed the notice, so a refused save
+    /// is notified even when the store is not writable.
+    #[test]
+    fn trust_not_saved_is_notified_when_no_prompt_was_shown() {
+        assert!(should_notify_trust_not_saved(
+            Some(&StoreLoadProblem::NotWritable),
+            false
+        ));
+        assert!(should_notify_trust_not_saved(None, false));
+    }
+
+    /// The two certificate flows tell the notification whether a prompt was shown.
+    #[test]
+    fn certificate_flows_pass_whether_a_prompt_was_shown() {
+        let source = crate::source_of!("connect_flow.rs");
+        let production = source
+            .split_once("#[cfg(test)]")
+            .expect("the tests module follows the production code")
+            .0;
+        let code: String = production.split_whitespace().collect();
+        assert_eq!(
+            code.matches(
+                "TrustTarget::Certificate,&e,connections.trusted_certs().load_problem().as_ref(),true,);"
+            )
+            .count(),
+            2,
+            "a prompt was shown for the user's approval"
+        );
+        assert_eq!(
+            code.matches(
+                "TrustTarget::CertificateAcceptedByWindows,&e,connections.trusted_certs().load_problem().as_ref(),false,);"
+            )
+            .count(),
+            2,
+            "no prompt was shown for a certificate Windows accepted"
+        );
     }
 
     /// The cause is inserted into the save-failure notification, and the host key and the
@@ -1200,9 +1435,12 @@ mod tests {
         let e = AppError::Io(std::io::Error::other("disk full"));
         let host = trust_not_saved_message(TrustTarget::HostKey, &e);
         let cert = trust_not_saved_message(TrustTarget::Certificate, &e);
+        let windows = trust_not_saved_message(TrustTarget::CertificateAcceptedByWindows, &e);
         assert!(host.contains("disk full"), "{host}");
         assert!(cert.contains("disk full"), "{cert}");
+        assert!(windows.contains("disk full\n\n"), "{windows:?}");
         assert_ne!(host, cert);
+        assert_ne!(cert, windows);
         // It reaches the second paragraph after the blank line (the note that it is trusted for
         // this session only).
         assert!(host.contains("disk full\n\n"), "{host:?}");
