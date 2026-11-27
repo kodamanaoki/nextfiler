@@ -24,10 +24,12 @@
 //! - [`ChainVerifier`] — an abstraction that receives only the DER chain and the host name. The
 //!   caller (rustls's verifier) can stay ignorant of Win32, and tests can plug in a fake
 //!   implementation.
-//! - [`certificate_names`] — the leaf's subject and issuer display names, for the confirmation text.
+//! - [`certificate_names`] — the leaf's subject and issuer display names and whether it is
+//!   self-signed, for the confirmation text.
 //! - [`WindowsChainVerifier`] — the implementation with crypt32 (`CertGetCertificateChain` +
 //!   `CertVerifyCertificateChainPolicy`). The Win32 dependency is confined within this type.
 
+use std::ffi::c_void;
 use std::fmt::Debug;
 use std::ptr::null_mut;
 use windows::Win32::Security::Cryptography::{
@@ -38,12 +40,13 @@ use windows::Win32::Security::Cryptography::{
     CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
     CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
     CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_OPEN_STORE_FLAGS,
-    CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CERT_USAGE_MATCH, CTL_USAGE,
-    CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext,
-    CertFreeCertificateChain, CertFreeCertificateContext, CertGetCertificateChain,
-    CertGetNameStringW, CertOpenStore, CertVerifyCertificateChainPolicy, HCERTCHAINENGINE,
-    HCERTSTORE, HTTPSPolicyCallbackData, HTTPSPolicyCallbackData_0, USAGE_MATCH_TYPE_AND,
-    X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
+    CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CERT_USAGE_MATCH, CRYPT_VERIFY_CERT_FLAGS,
+    CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CTL_USAGE,
+    CertAddEncodedCertificateToStore, CertCloseStore, CertCompareCertificateName,
+    CertCreateCertificateContext, CertFreeCertificateChain, CertFreeCertificateContext,
+    CertGetCertificateChain, CertGetNameStringW, CertOpenStore, CertVerifyCertificateChainPolicy,
+    CryptVerifyCertificateSignatureEx, HCERTCHAINENGINE, HCERTSTORE, HTTPSPolicyCallbackData,
+    HTTPSPolicyCallbackData_0, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING, szOID_PKIX_KP_SERVER_AUTH,
 };
 use windows_core::{PCSTR, PSTR, PWSTR};
 
@@ -110,23 +113,69 @@ impl Drop for CertChainGuard {
     }
 }
 
-/// Returns the `(subject, issuer)` display names of a leaf certificate (DER), for the TOFU
-/// confirmation text (#3223).
+/// The names of a leaf certificate, for the TOFU confirmation text (#3223).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertificateNames {
+    /// The subject display name (empty if the certificate carries none).
+    pub subject: String,
+    /// The issuer display name (empty if the certificate carries none).
+    pub issuer: String,
+    /// Whether the certificate is self-signed (see [`certificate_names`]).
+    pub self_signed: bool,
+}
+
+/// Returns the subject and issuer display names of a leaf certificate (DER) and whether it is
+/// self-signed, for the TOFU confirmation text (#3223).
 ///
-/// Uses `CertGetNameStringW` with `CERT_NAME_SIMPLE_DISPLAY_TYPE`, which picks the most readable
-/// name (CN, then SAN, ...). Returns `None` if the DER cannot be parsed. A name the certificate
-/// does not carry comes back as an empty string.
-pub fn certificate_names(der: &[u8]) -> Option<(String, String)> {
+/// The names use `CertGetNameStringW` with `CERT_NAME_SIMPLE_DISPLAY_TYPE`, which picks the most
+/// readable name (CN, then SAN, ...). Returns `None` if the DER cannot be parsed. A name the
+/// certificate does not carry comes back as an empty string.
+///
+/// `self_signed` is true only when the encoded issuer name equals the encoded subject name
+/// (`CertCompareCertificateName`) **and** the signature verifies with the certificate's own public
+/// key (`CryptVerifyCertificateSignatureEx`). The display names alone cannot tell: an internal CA
+/// may share the leaf's CN.
+pub fn certificate_names(der: &[u8]) -> Option<CertificateNames> {
     unsafe {
         let context = CertCreateCertificateContext(X509_ASN_ENCODING, der);
         if context.is_null() {
             return None;
         }
         let context = CertContextGuard(context);
-        Some((
-            display_name(context.0, 0),
-            display_name(context.0, CERT_NAME_ISSUER_FLAG),
-        ))
+        Some(CertificateNames {
+            subject: display_name(context.0, 0),
+            issuer: display_name(context.0, CERT_NAME_ISSUER_FLAG),
+            self_signed: is_self_signed(context.0),
+        })
+    }
+}
+
+/// Whether the certificate names itself as issuer and its signature verifies with its own key.
+///
+/// # Safety
+///
+/// `context` must be a valid certificate context.
+unsafe fn is_self_signed(context: *const CERT_CONTEXT) -> bool {
+    unsafe {
+        let info = (*context).pCertInfo;
+        if info.is_null() {
+            return false;
+        }
+        let same_name =
+            CertCompareCertificateName(X509_ASN_ENCODING, &(*info).Subject, &(*info).Issuer)
+                .as_bool();
+        same_name
+            && CryptVerifyCertificateSignatureEx(
+                None,
+                X509_ASN_ENCODING,
+                CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+                context as *const c_void,
+                CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
+                Some(context as *const c_void),
+                CRYPT_VERIFY_CERT_FLAGS(0),
+                None,
+            )
+            .is_ok()
     }
 }
 
@@ -383,13 +432,21 @@ mod tests {
 
     #[test]
     fn test_names_of_self_signed_cert() {
-        let (subject, issuer) =
+        let names =
             certificate_names(&self_signed_der()).expect("the fixture is a valid certificate");
-        assert_eq!(subject, SELF_SIGNED_HOST);
+        assert_eq!(names.subject, SELF_SIGNED_HOST);
         assert_eq!(
-            issuer, subject,
+            names.issuer, names.subject,
             "a self-signed certificate is its own issuer"
         );
+        assert!(names.self_signed);
+    }
+
+    #[test]
+    fn test_names_of_ca_issued_cert_is_not_self_signed() {
+        let leaf = decode(FIXTURE_LEAF_DER_BASE64);
+        let names = certificate_names(&leaf).expect("the fixture is a valid certificate");
+        assert!(!names.self_signed, "issued by a CA: {names:?}");
     }
 
     #[test]

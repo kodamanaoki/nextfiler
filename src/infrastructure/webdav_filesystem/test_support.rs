@@ -48,6 +48,7 @@ pub(crate) fn secure_client_with_platform_trust(
         platform_trusted,
         subject: String::new(),
         issuer: String::new(),
+        self_signed: false,
     });
     client
 }

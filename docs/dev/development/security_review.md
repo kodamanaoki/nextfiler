@@ -144,7 +144,10 @@ Filed:
   for the host name without a prompt, whatever the record says, and recording its fingerprint from
   the connect dialog unless it already matched; FTPS now passes the same chain verifier as WebDAV;
   the prompt that remains (a certificate Windows cannot verify) shows the subject and the issuer
-  (`self-signed` when equal). The public key is not pinned: `certbot` creates a new key at each
+  (`self-signed` only when the names are equal and the signature verifies with the certificate's
+  own key). A fingerprint recorded without a prompt carries a `WIN:` mark, so once Windows stops
+  verifying the certificate (expiry, revocation) the record alone does not let `Strict` through and
+  the user is asked, defaulting to No. The public key is not pinned: `certbot` creates a new key at each
   renewal by default, so a key pin would silence almost no public-certificate renewal and would
   need a migration of the stored format. A self-signed device that renews with the same key still
   gets the changed-certificate warning.

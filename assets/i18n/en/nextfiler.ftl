@@ -2078,6 +2078,9 @@ tofu-host-key-not-saved = The host key could not be saved: { $message }
 tofu-cert-not-saved = The certificate could not be saved: { $message }
 
     It is trusted for this session only. After NextFiler restarts, you will be asked to verify it again.
+tofu-cert-accepted-by-windows-not-saved = The certificate could not be recorded: { $message }
+
+    Windows verifies this certificate, so you can still connect without a record. Until it is recorded, a later switch to a certificate Windows cannot verify cannot be reported as a change.
 tofu-cert-self-signed = self-signed
 tofu-cert-name-unknown = (unknown)
 sftp-connect-error-title = SFTP Connection Error

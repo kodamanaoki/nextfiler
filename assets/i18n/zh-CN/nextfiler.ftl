@@ -1842,6 +1842,9 @@ tofu-host-key-not-saved = 无法保存主机密钥：{ $message }
 tofu-cert-not-saved = 无法保存证书：{ $message }
 
     仅在本次会话中信任。NextFiler 重启后，将再次要求您验证。
+tofu-cert-accepted-by-windows-not-saved = 无法记录证书：{ $message }
+
+    Windows 可以验证此证书，因此没有记录也可以连接。在记录完成之前，如果之后换成 Windows 无法验证的证书，将无法作为变更发出警告。
 tofu-cert-self-signed = 自签名
 tofu-cert-name-unknown = （未知）
 sftp-connect-error-title = SFTP 连接错误

@@ -198,13 +198,17 @@ its safe default protocol versions, and a custom `ServerCertVerifier` (`TofuCert
   does not trust it for the other.
 
 A certificate Windows verifies for the host is accepted in every row, with no dialog; the dialog
-records its fingerprint unless the status is `Match`. The table is for a certificate Windows cannot
+records its fingerprint unless the status is `Match`. A fingerprint recorded this way carries the
+`WIN:` prefix (`WIN:SHA256:HEX`, `ACCEPTED_BY_WINDOWS_PREFIX`) because the user never approved it;
+it is never a reason for `Strict` to accept the certificate. A user's approval stays a plain
+`SHA256:HEX`. Existing records are not rewritten. The table is for a certificate Windows cannot
 verify.
 
 | Status | Meaning | Normal connection (`Strict`) | Dialog |
 | --- | --- | --- | --- |
-| `New` | no record for `host:port` | rejected: `unknown server certificate (not yet trusted)`; accepted if Windows verifies it | *Verify FTPS Server Certificate*: the host, the subject, the issuer (`self-signed` when equal to the subject) and the fingerprint; none if Windows verifies it |
+| `New` | no record for `host:port` | rejected: `unknown server certificate (not yet trusted)`; accepted if Windows verifies it | *Verify FTPS Server Certificate*: the host, the subject, the issuer (`self-signed` when the certificate is truly self-signed: same issuer and subject name and a signature that verifies with its own key) and the fingerprint; none if Windows verifies it |
 | `Match` | same as the record | accepted | none |
+| `AcceptedByWindows` | the record is marked `WIN:` (Windows accepted it without a prompt, the user did not approve it) and the certificate is the same | accepted if Windows verifies it, otherwise rejected: `server certificate is no longer verified by Windows (accepted without a prompt before)` | the first-use prompt, whose default button is always **No**; none if Windows verifies it |
 | `Mismatch { stored }` | differs from the record | rejected: `server certificate mismatch (possible man-in-the-middle)`; accepted if Windows verifies it | the warning with both fingerprints, the subject and the issuer; the default button is **No** (#3222; for `New` it is Yes, or No while the records could not be read, #3277); none if Windows verifies it |
 
 The verifier's rejection travels through the socket, so it reaches the caller as

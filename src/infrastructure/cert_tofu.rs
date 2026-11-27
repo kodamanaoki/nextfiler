@@ -60,6 +60,10 @@ pub enum CertStatus {
     New,
     /// Matches the recorded one.
     Match,
+    /// The record exists but was made when Windows accepted the certificate without a prompt
+    /// (`WIN:` prefix, see [`ACCEPTED_BY_WINDOWS_PREFIX`]); the user never approved it. The
+    /// presented certificate is the same as that record.
+    AcceptedByWindows,
     /// **Does not match** the recorded one (suspected man-in-the-middle attack or certificate
     /// renewal). `stored` is the recorded fingerprint.
     Mismatch { stored: String },
@@ -89,7 +93,28 @@ pub struct CapturedCert {
     /// The issuer display name of the leaf certificate, for the confirmation text (empty if it
     /// could not be extracted).
     pub issuer: String,
+    /// Whether the leaf certificate is self-signed: its issuer name equals its subject name and its
+    /// signature verifies with its own public key. Comparing the display names is not enough (an
+    /// internal CA may share the leaf's CN).
+    pub self_signed: bool,
 }
+
+/// What to record in the trust store after the connection was accepted (see
+/// [`CapturedCert::record_after_accept`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustRecord {
+    /// The store already holds the right record; write nothing.
+    Keep,
+    /// The user approved the certificate in a prompt: record `SHA256:HEX`.
+    ApprovedByUser,
+    /// Windows accepted the certificate without a prompt: record `WIN:SHA256:HEX`.
+    AcceptedByWindows,
+}
+
+/// The prefix of a trust record made when Windows accepted the certificate without a prompt. A
+/// record the user approved has no prefix. [`TrustedCertsStore::evaluate`] tells the two apart, and
+/// the Strict verifier does not accept a prefixed record on its own.
+pub const ACCEPTED_BY_WINDOWS_PREFIX: &str = "WIN:";
 
 impl CapturedCert {
     /// Whether the certificate is accepted without asking the user.
@@ -100,6 +125,27 @@ impl CapturedCert {
     /// the caller's `match` on [`CapturedCert::status`] (a `Match` needs no prompt either way).
     pub fn accepted_without_prompt(&self) -> bool {
         self.platform_trusted
+    }
+
+    /// What the connection flow should record once the connection was accepted (with or without a
+    /// prompt).
+    ///
+    /// A certificate accepted without a prompt is recorded with the `WIN:` mark so that it never
+    /// counts as one the user approved: once Windows stops verifying it (expiry, revocation), the
+    /// record alone must not let Strict through.
+    pub fn record_after_accept(&self) -> TrustRecord {
+        if self.status == CertStatus::Match {
+            return TrustRecord::Keep;
+        }
+        if self.accepted_without_prompt() {
+            if self.status == CertStatus::AcceptedByWindows {
+                TrustRecord::Keep
+            } else {
+                TrustRecord::AcceptedByWindows
+            }
+        } else {
+            TrustRecord::ApprovedByUser
+        }
     }
 }
 
@@ -124,6 +170,11 @@ pub fn fingerprint_of_der(der: &[u8]) -> String {
 #[derive(Debug)]
 pub struct TrustedCertsStore {
     inner: FingerprintStore,
+}
+
+/// The record value for a certificate Windows accepted without a prompt.
+fn marked(fingerprint: &str) -> String {
+    format!("{ACCEPTED_BY_WINDOWS_PREFIX}{fingerprint}")
 }
 
 /// Whether another profile remains that uses **the same (host, port)** as the connection about to
@@ -188,7 +239,13 @@ impl TrustedCertsStore {
         match self.get(host, port) {
             None => CertStatus::New,
             Some(stored) if stored == presented => CertStatus::Match,
-            Some(stored) => CertStatus::Mismatch { stored },
+            Some(stored) => match stored.strip_prefix(ACCEPTED_BY_WINDOWS_PREFIX) {
+                Some(marked) if marked == presented => CertStatus::AcceptedByWindows,
+                Some(marked) => CertStatus::Mismatch {
+                    stored: marked.to_string(),
+                },
+                None => CertStatus::Mismatch { stored },
+            },
         }
     }
 
@@ -202,9 +259,25 @@ impl TrustedCertsStore {
         self.inner.insert(host, port, fingerprint)
     }
 
+    /// Like [`Self::insert`], for a certificate Windows accepted without a prompt: the record gets
+    /// the `WIN:` mark ([`ACCEPTED_BY_WINDOWS_PREFIX`]).
+    pub fn insert_accepted_by_windows(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Result<(), AppError> {
+        self.insert(host, port, &marked(fingerprint))
+    }
+
     /// Trusts for this session only (not written to the file; gone after a restart).
     pub fn trust_for_session(&self, host: &str, port: u16, fingerprint: &str) {
         self.inner.trust_for_session(host, port, fingerprint);
+    }
+
+    /// Like [`Self::trust_for_session`], with the `WIN:` mark.
+    pub fn trust_for_session_accepted_by_windows(&self, host: &str, port: u16, fingerprint: &str) {
+        self.trust_for_session(host, port, &marked(fingerprint));
     }
 
     /// Deletes the server's record and persists that (called when a connection profile is deleted).
@@ -275,17 +348,18 @@ struct NameMemo {
     fingerprint: String,
     subject: String,
     issuer: String,
+    self_signed: bool,
 }
 
 impl TofuCertVerifier {
-    /// Returns `(platform_trusted, subject, issuer)` of the presented leaf. The chain is judged
-    /// on every handshake; only the names are reused when the leaf is the same.
+    /// Returns `(platform_trusted, names)` of the presented leaf. The chain is judged on every
+    /// handshake; only the names are reused when the leaf is the same.
     fn judge_chain(
         &self,
         fingerprint: &str,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-    ) -> (bool, String, String) {
+    ) -> (bool, NameMemo) {
         // The OS-side verification is done here (during the handshake). The presented chain is at
         // hand only at this moment, and trying to decide later would mean redoing the connection
         // (#1035).
@@ -299,20 +373,17 @@ impl TofuCertVerifier {
         if let Some(names) = memo.as_ref()
             && names.fingerprint == fingerprint
         {
-            return (
-                platform_trusted,
-                names.subject.clone(),
-                names.issuer.clone(),
-            );
+            return (platform_trusted, names.clone());
         }
-        let (subject, issuer) =
-            platform_trust::certificate_names(end_entity.as_ref()).unwrap_or_default();
-        *memo = Some(NameMemo {
+        let names = platform_trust::certificate_names(end_entity.as_ref()).unwrap_or_default();
+        let names = NameMemo {
             fingerprint: fingerprint.to_string(),
-            subject: subject.clone(),
-            issuer: issuer.clone(),
-        });
-        (platform_trusted, subject, issuer)
+            subject: names.subject,
+            issuer: names.issuer,
+            self_signed: names.self_signed,
+        };
+        *memo = Some(names.clone());
+        (platform_trusted, names)
     }
 }
 
@@ -327,23 +398,29 @@ impl ServerCertVerifier for TofuCertVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let fingerprint = fingerprint_of_der(end_entity.as_ref());
         let status = self.store.evaluate(&self.host, self.port, &fingerprint);
-        let (platform_trusted, subject, issuer) =
-            self.judge_chain(&fingerprint, end_entity, intermediates);
+        let (platform_trusted, names) = self.judge_chain(&fingerprint, end_entity, intermediates);
         *self.captured.lock().unwrap() = Some(CapturedCert {
             fingerprint,
             status: status.clone(),
             platform_trusted,
-            subject,
-            issuer,
+            subject: names.subject,
+            issuer: names.issuer,
+            self_signed: names.self_signed,
         });
         match self.mode {
             // A TOFU probe accepts any certificate and only captures the fingerprint.
             CertMode::CaptureOnly => Ok(ServerCertVerified::assertion()),
             // Windows can verify the certificate for this host: accepted whatever the record says
-            // (#3223). Otherwise only a recorded match gets through.
+            // (#3223). Otherwise only a recorded match gets through, and a record made by that
+            // acceptance (`WIN:`) is no reason to pass once Windows stops verifying.
             CertMode::Strict if platform_trusted => Ok(ServerCertVerified::assertion()),
             CertMode::Strict => match status {
                 CertStatus::Match => Ok(ServerCertVerified::assertion()),
+                CertStatus::AcceptedByWindows => Err(rustls::Error::General(
+                    "server certificate is no longer verified by Windows (accepted without a \
+                     prompt before)"
+                        .to_string(),
+                )),
                 CertStatus::New => Err(rustls::Error::General(
                     "unknown server certificate (not yet trusted)".to_string(),
                 )),
@@ -790,6 +867,112 @@ mod tests {
     }
 
     #[test]
+    fn test_evaluate_tells_accepted_by_windows_from_approved() {
+        let (_d, store) = temp_store();
+        store
+            .insert_accepted_by_windows("example.com", 21, "SHA256:ABC")
+            .unwrap();
+        assert_eq!(
+            store.get("example.com", 21).as_deref(),
+            Some("WIN:SHA256:ABC")
+        );
+        assert_eq!(
+            store.evaluate("example.com", 21, "SHA256:ABC"),
+            CertStatus::AcceptedByWindows
+        );
+        assert_eq!(
+            store.evaluate("example.com", 21, "SHA256:XYZ"),
+            CertStatus::Mismatch {
+                stored: "SHA256:ABC".to_string()
+            },
+            "the mark is stripped from the displayed fingerprint"
+        );
+        store.insert("example.com", 21, "SHA256:ABC").unwrap();
+        assert_eq!(
+            store.evaluate("example.com", 21, "SHA256:ABC"),
+            CertStatus::Match,
+            "a user approval is a plain Match"
+        );
+        store.remove("example.com", 21).unwrap();
+        store.trust_for_session_accepted_by_windows("example.com", 21, "SHA256:ABC");
+        assert_eq!(
+            store.evaluate("example.com", 21, "SHA256:ABC"),
+            CertStatus::AcceptedByWindows
+        );
+    }
+
+    #[test]
+    fn test_strict_rejects_accepted_by_windows_record_when_windows_no_longer_verifies() {
+        let fingerprint = fingerprint_of_der(b"leaf-der");
+        let strict = |verdict: bool| {
+            let verifier = verifier_with_chain_verifier(
+                CertMode::Strict,
+                Some(Arc::new(FixedChainVerifier(verdict))),
+            );
+            verifier
+                .store
+                .insert_accepted_by_windows("nas.local", 443, &fingerprint)
+                .unwrap();
+            verifier
+        };
+        assert!(
+            handshake(&strict(false), b"leaf-der").is_err(),
+            "a record made without a prompt is no reason to pass"
+        );
+        assert!(handshake(&strict(true), b"leaf-der").is_ok());
+    }
+
+    #[test]
+    fn test_record_after_accept() {
+        let cert = |status: CertStatus, platform_trusted: bool| CapturedCert {
+            fingerprint: "SHA256:AA".to_string(),
+            status,
+            platform_trusted,
+            subject: String::new(),
+            issuer: String::new(),
+            self_signed: false,
+        };
+        let mismatch = || CertStatus::Mismatch {
+            stored: "SHA256:OLD".to_string(),
+        };
+        // Match: the record is already right, with or without Windows' verdict.
+        assert_eq!(
+            cert(CertStatus::Match, false).record_after_accept(),
+            TrustRecord::Keep
+        );
+        assert_eq!(
+            cert(CertStatus::Match, true).record_after_accept(),
+            TrustRecord::Keep
+        );
+        // Accepted without a prompt: marked record, unless the marked record exists already.
+        assert_eq!(
+            cert(CertStatus::New, true).record_after_accept(),
+            TrustRecord::AcceptedByWindows
+        );
+        assert_eq!(
+            cert(mismatch(), true).record_after_accept(),
+            TrustRecord::AcceptedByWindows
+        );
+        assert_eq!(
+            cert(CertStatus::AcceptedByWindows, true).record_after_accept(),
+            TrustRecord::Keep
+        );
+        // A prompt was shown and the user said yes.
+        assert_eq!(
+            cert(CertStatus::New, false).record_after_accept(),
+            TrustRecord::ApprovedByUser
+        );
+        assert_eq!(
+            cert(mismatch(), false).record_after_accept(),
+            TrustRecord::ApprovedByUser
+        );
+        assert_eq!(
+            cert(CertStatus::AcceptedByWindows, false).record_after_accept(),
+            TrustRecord::ApprovedByUser
+        );
+    }
+
+    #[test]
     fn test_accepted_without_prompt_follows_platform_trust() {
         let cert = |status: CertStatus, platform_trusted: bool| CapturedCert {
             fingerprint: "SHA256:AA".to_string(),
@@ -797,6 +980,7 @@ mod tests {
             platform_trusted,
             subject: String::new(),
             issuer: String::new(),
+            self_signed: false,
         };
         let mismatch = || CertStatus::Mismatch {
             stored: "SHA256:OLD".to_string(),

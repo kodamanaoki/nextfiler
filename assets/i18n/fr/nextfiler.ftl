@@ -2005,6 +2005,9 @@ tofu-host-key-not-saved = La clé d'hôte n'a pas pu être enregistrée : { $me
 tofu-cert-not-saved = Le certificat n'a pas pu être enregistré : { $message }
 
     Il n'est approuvé que pour cette session. Après le redémarrage de NextFiler, il vous sera demandé de le vérifier de nouveau.
+tofu-cert-accepted-by-windows-not-saved = Le certificat n'a pas pu être consigné : { $message }
+
+    Windows vérifie ce certificat ; vous pouvez donc vous connecter même sans enregistrement. Tant qu'il n'est pas consigné, le passage ultérieur à un certificat que Windows ne peut pas vérifier ne peut pas être signalé comme un changement.
 tofu-cert-self-signed = auto-signé
 tofu-cert-name-unknown = (inconnu)
 sftp-connect-error-title = Erreur de connexion SFTP

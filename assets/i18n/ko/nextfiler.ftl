@@ -1877,6 +1877,9 @@ tofu-host-key-not-saved = 호스트 키를 저장하지 못했습니다: { $mess
 tofu-cert-not-saved = 인증서를 저장하지 못했습니다: { $message }
 
     이번 세션에서만 신뢰합니다. NextFiler를 다시 시작하면 다시 확인하라는 메시지가 표시됩니다.
+tofu-cert-accepted-by-windows-not-saved = 인증서를 기록하지 못했습니다: { $message }
+
+    이 인증서는 Windows에서 검증할 수 있으므로 기록이 없어도 연결할 수 있습니다. 기록되기 전까지는 나중에 Windows에서 검증할 수 없는 인증서로 바뀌어도 변경으로 경고할 수 없습니다.
 tofu-cert-self-signed = 자체 서명
 tofu-cert-name-unknown = (알 수 없음)
 sftp-connect-error-title = SFTP 연결 오류

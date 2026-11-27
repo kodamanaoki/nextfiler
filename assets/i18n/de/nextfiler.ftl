@@ -2008,6 +2008,9 @@ tofu-host-key-not-saved = Der Hostschlüssel konnte nicht gespeichert werden: { 
 tofu-cert-not-saved = Das Zertifikat konnte nicht gespeichert werden: { $message }
 
     Ihm wird nur für diese Sitzung vertraut. Nach einem Neustart von NextFiler werden Sie erneut aufgefordert, es zu überprüfen.
+tofu-cert-accepted-by-windows-not-saved = Das Zertifikat konnte nicht aufgezeichnet werden: { $message }
+
+    Windows überprüft dieses Zertifikat, daher können Sie auch ohne Eintrag eine Verbindung herstellen. Solange es nicht aufgezeichnet ist, kann ein späterer Wechsel zu einem Zertifikat, das Windows nicht überprüfen kann, nicht als Änderung gemeldet werden.
 tofu-cert-self-signed = selbstsigniert
 tofu-cert-name-unknown = (unbekannt)
 sftp-connect-error-title = SFTP-Verbindungsfehler
