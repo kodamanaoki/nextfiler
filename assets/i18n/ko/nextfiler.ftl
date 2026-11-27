@@ -1898,7 +1898,7 @@ webdav-connect-dialog-error-empty-user = 사용자 이름을 입력하십시오(
 webdav-connect-dialog-error-empty-password = 암호를 입력하십시오
 menu-webdav-connect = WebDAV 서버에 연결(&W)...
 webdav-tofu-title = WebDAV 서버 인증서 확인
-webdav-tofu-unknown-cert = Windows에서 서버 '{ $host }'의 인증서를 확인할 수 없으며(이 호스트 이름용으로 Windows가 신뢰하는 기관에서 발급한 인증서가 아닙니다) 아직 신뢰하지 않습니다.
+webdav-tofu-unknown-cert = Windows에서 서버 '{ $host }'의 인증서를 이 호스트 이름용으로 확인할 수 없으며 아직 신뢰하지 않습니다.
     주체: { $subject }
     발급자: { $issuer }
     인증서 지문: { $fingerprint }
@@ -1928,7 +1928,7 @@ ftp-connect-dialog-error-empty-user = 사용자 이름을 입력하십시오(또
 ftp-connect-dialog-error-empty-password = 암호를 입력하십시오
 menu-ftp-connect = FTP 서버에 연결(&T)...
 ftp-tofu-title = FTPS 서버 인증서 확인
-ftp-tofu-unknown-cert = Windows에서 서버 '{ $host }'의 인증서를 확인할 수 없으며(이 호스트 이름용으로 Windows가 신뢰하는 기관에서 발급한 인증서가 아닙니다) 아직 신뢰하지 않습니다.
+ftp-tofu-unknown-cert = Windows에서 서버 '{ $host }'의 인증서를 이 호스트 이름용으로 확인할 수 없으며 아직 신뢰하지 않습니다.
     주체: { $subject }
     발급자: { $issuer }
     인증서 지문: { $fingerprint }

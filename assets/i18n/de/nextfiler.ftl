@@ -2029,7 +2029,7 @@ webdav-connect-dialog-error-empty-user = Bitte geben Sie einen Benutzernamen ein
 webdav-connect-dialog-error-empty-password = Bitte geben Sie ein Kennwort ein
 menu-webdav-connect = Mit WebDAV-Server verbinden(&W)...
 webdav-tofu-title = WebDAV-Serverzertifikat überprüfen
-webdav-tofu-unknown-cert = Windows kann das Zertifikat des Servers „{ $host }“ nicht überprüfen (es wurde für diesen Hostnamen nicht von einer Stelle ausgestellt, der Windows vertraut), und es ist noch nicht als vertrauenswürdig eingestuft.
+webdav-tofu-unknown-cert = Windows kann das Zertifikat des Servers „{ $host }“ für diesen Hostnamen nicht überprüfen, und es ist noch nicht als vertrauenswürdig eingestuft.
     Antragsteller: { $subject }
     Aussteller: { $issuer }
     Zertifikatfingerabdruck: { $fingerprint }
@@ -2059,7 +2059,7 @@ ftp-connect-dialog-error-empty-user = Bitte geben Sie einen Benutzernamen ein (o
 ftp-connect-dialog-error-empty-password = Bitte geben Sie ein Kennwort ein
 menu-ftp-connect = Mit FTP-Server verbinden(&T)...
 ftp-tofu-title = FTPS-Serverzertifikat überprüfen
-ftp-tofu-unknown-cert = Windows kann das Zertifikat des Servers „{ $host }“ nicht überprüfen (es wurde für diesen Hostnamen nicht von einer Stelle ausgestellt, der Windows vertraut), und es ist noch nicht als vertrauenswürdig eingestuft.
+ftp-tofu-unknown-cert = Windows kann das Zertifikat des Servers „{ $host }“ für diesen Hostnamen nicht überprüfen, und es ist noch nicht als vertrauenswürdig eingestuft.
     Antragsteller: { $subject }
     Aussteller: { $issuer }
     Zertifikatfingerabdruck: { $fingerprint }

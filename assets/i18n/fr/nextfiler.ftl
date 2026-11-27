@@ -2026,7 +2026,7 @@ webdav-connect-dialog-error-empty-user = Veuillez saisir un nom d'utilisateur (o
 webdav-connect-dialog-error-empty-password = Veuillez saisir un mot de passe
 menu-webdav-connect = Se connecter à un serveur WebDAV(&W)...
 webdav-tofu-title = Vérifier le certificat du serveur WebDAV
-webdav-tofu-unknown-cert = Windows ne peut pas vérifier le certificat du serveur « { $host } » (il n'a pas été émis pour ce nom d'hôte par une autorité approuvée par Windows) et il n'est pas encore approuvé.
+webdav-tofu-unknown-cert = Windows ne peut pas vérifier le certificat du serveur « { $host } » pour ce nom d'hôte et il n'est pas encore approuvé.
     Objet : { $subject }
     Émetteur : { $issuer }
     Empreinte du certificat : { $fingerprint }
@@ -2056,7 +2056,7 @@ ftp-connect-dialog-error-empty-user = Veuillez saisir un nom d'utilisateur (ou c
 ftp-connect-dialog-error-empty-password = Veuillez saisir un mot de passe
 menu-ftp-connect = Se connecter à un serveur FTP(&T)...
 ftp-tofu-title = Vérifier le certificat du serveur FTPS
-ftp-tofu-unknown-cert = Windows ne peut pas vérifier le certificat du serveur « { $host } » (il n'a pas été émis pour ce nom d'hôte par une autorité approuvée par Windows) et il n'est pas encore approuvé.
+ftp-tofu-unknown-cert = Windows ne peut pas vérifier le certificat du serveur « { $host } » pour ce nom d'hôte et il n'est pas encore approuvé.
     Objet : { $subject }
     Émetteur : { $issuer }
     Empreinte du certificat : { $fingerprint }

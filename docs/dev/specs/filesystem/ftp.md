@@ -182,19 +182,30 @@ its safe default protocol versions, and a custom `ServerCertVerifier` (`TofuCert
 
 - The leaf certificate is identified by its **SHA256 fingerprint over the DER**, written
   `SHA256:` followed by upper-case hex (not the base64 form SSH uses).
-- **No CA chain and no host name are checked**; the fingerprint replaces both. The handshake
-  signature is still verified, so a server must hold the private key of the certificate it shows.
-- FTPS passes no platform chain verifier, so `CapturedCert::platform_trusted` is always `false`
-  (it matters only for WebDAV, which can hand URLs to other applications, #1035).
+- **The verifier itself checks no CA chain and no host name**; the fingerprint replaces both. The
+  handshake signature is still verified, so a server must hold the private key of the certificate
+  it shows. Windows' verification is the other way in (next item).
+- FTPS passes `WindowsChainVerifier` (`ftp_filesystem/session.rs:establish`), as WebDAV does. During
+  the handshake Windows says whether the chain is valid **for this host name**, and the answer is
+  stored in `CapturedCert::platform_trusted` (#1035, #3223). A certificate Windows verifies is
+  accepted whatever the record says (`New`, `Match` or `Mismatch`), `Strict` included, so a
+  renewed public certificate raises no warning. The verifier remembers the answer for one leaf
+  fingerprint at a time, for the life of the data connections of the session. The check does not
+  go to the network: AIA is not fetched, revocation is read from the cache only and an unknown
+  status passes. No public key is pinned: `certbot` creates a new key at each renewal by default.
 - Fingerprints are stored per `host:port` in `%APPDATA%\nextfiler\ftp_trusted_certs.json` (plain
   JSON; a fingerprint is not secret). WebDAV uses its own file, so trusting a host for one protocol
   does not trust it for the other.
 
+A certificate Windows verifies for the host is accepted in every row, with no dialog; the dialog
+records its fingerprint unless the status is `Match`. The table is for a certificate Windows cannot
+verify.
+
 | Status | Meaning | Normal connection (`Strict`) | Dialog |
 | --- | --- | --- | --- |
-| `New` | no record for `host:port` | rejected: `unknown server certificate (not yet trusted)` | *Verify FTPS Server Certificate*: the host and the fingerprint |
+| `New` | no record for `host:port` | rejected: `unknown server certificate (not yet trusted)`; accepted if Windows verifies it | *Verify FTPS Server Certificate*: the host, the subject, the issuer (`self-signed` when equal to the subject) and the fingerprint; none if Windows verifies it |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected: `server certificate mismatch (possible man-in-the-middle)` | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes, or No while the records could not be read, #3277) |
+| `Mismatch { stored }` | differs from the record | rejected: `server certificate mismatch (possible man-in-the-middle)`; accepted if Windows verifies it | the warning with both fingerprints, the subject and the issuer; the default button is **No** (#3222; for `New` it is Yes, or No while the records could not be read, #3277); none if Windows verifies it |
 
 The verifier's rejection travels through the socket, so it reaches the caller as
 `AppError::Io` of kind `InvalidData` carrying the message above (measured against pyftpdlib), not

@@ -140,9 +140,24 @@ Filed:
   aside, or writing refused): a changed key is indistinguishable from a new one there.
 - **#3223** — for `davs://` and `ftps://` the TOFU pin replaces CA and host-name validation, and
   the prompt looks the same for a certificate Windows validates and for an unknown self-signed one;
-  pinning the leaf makes every renewal warn.
+  pinning the leaf makes every renewal warn. Fixed by accepting a certificate that Windows verifies
+  for the host name without a prompt, whatever the record says, and recording its fingerprint from
+  the connect dialog unless it already matched; FTPS now passes the same chain verifier as WebDAV;
+  the prompt that remains (a certificate Windows cannot verify) shows the subject and the issuer
+  (`self-signed` when equal). The public key is not pinned: `certbot` creates a new key at each
+  renewal by default, so a key pin would silence almost no public-certificate renewal and would
+  need a migration of the stored format. A self-signed device that renews with the same key still
+  gets the changed-certificate warning.
 
-Accepted: russh still offers `ssh-rsa` (SHA-1) last; with a pinned key an attacker would have to
+Accepted: the revocation check reads the cache only and treats an unknown status as valid, and AIA
+is not fetched, so a revoked public certificate absent from the cache is accepted without a prompt
+(the level of a browser that does not go online for revocation); a server that omits its
+intermediate certificates cannot be verified and still prompts. A certificate issued by a root
+Windows trusts (a mis-issued one, or the root of a TLS-inspecting proxy) impersonates the host
+without a prompt even when a self-signed fingerprint was recorded for it, and the connect dialog
+then overwrites that record.
+
+Also accepted: russh still offers `ssh-rsa` (SHA-1) last; with a pinned key an attacker would have to
 forge a signature in real time. `endpoint_key` does not normalise host spelling, which can only
 cause a spurious "new host" prompt.
 

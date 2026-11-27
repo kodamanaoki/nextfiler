@@ -2066,7 +2066,7 @@ webdav-connect-dialog-error-empty-user = Informe um nome de usuário (ou conecte
 webdav-connect-dialog-error-empty-password = Informe uma senha
 menu-webdav-connect = Conectar a servidor WebDAV(&W)...
 webdav-tofu-title = Verificar certificado do servidor WebDAV
-webdav-tofu-unknown-cert = O Windows não consegue verificar o certificado do servidor '{ $host }' (ele não foi emitido para este nome de host por uma autoridade em que o Windows confia) e ainda não é confiável.
+webdav-tofu-unknown-cert = O Windows não consegue verificar o certificado do servidor '{ $host }' para este nome de host e ainda não é confiável.
     Assunto: { $subject }
     Emissor: { $issuer }
     Impressão digital do certificado: { $fingerprint }
@@ -2096,7 +2096,7 @@ ftp-connect-dialog-error-empty-user = Informe um nome de usuário (ou selecione 
 ftp-connect-dialog-error-empty-password = Informe uma senha
 menu-ftp-connect = Conectar a servidor FTP(&T)...
 ftp-tofu-title = Verificar certificado do servidor FTPS
-ftp-tofu-unknown-cert = O Windows não consegue verificar o certificado do servidor '{ $host }' (ele não foi emitido para este nome de host por uma autoridade em que o Windows confia) e ainda não é confiável.
+ftp-tofu-unknown-cert = O Windows não consegue verificar o certificado do servidor '{ $host }' para este nome de host e ainda não é confiável.
     Assunto: { $subject }
     Emissor: { $issuer }
     Impressão digital do certificado: { $fingerprint }

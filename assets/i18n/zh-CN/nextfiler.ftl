@@ -1863,7 +1863,7 @@ webdav-connect-dialog-error-empty-user = 请输入用户名（或不使用凭据
 webdav-connect-dialog-error-empty-password = 请输入密码
 menu-webdav-connect = 连接到 WebDAV 服务器(&W)...
 webdav-tofu-title = 验证 WebDAV 服务器证书
-webdav-tofu-unknown-cert = Windows 无法验证服务器“{ $host }”的证书（它不是由 Windows 信任的机构为此主机名颁发的），且尚未信任。
+webdav-tofu-unknown-cert = Windows 无法针对此主机名验证服务器“{ $host }”的证书，且尚未信任。
     使用者：{ $subject }
     颁发者：{ $issuer }
     证书指纹：{ $fingerprint }
@@ -1893,7 +1893,7 @@ ftp-connect-dialog-error-empty-user = 请输入用户名（或选择匿名连接
 ftp-connect-dialog-error-empty-password = 请输入密码
 menu-ftp-connect = 连接到 FTP 服务器(&T)...
 ftp-tofu-title = 验证 FTPS 服务器证书
-ftp-tofu-unknown-cert = Windows 无法验证服务器“{ $host }”的证书（它不是由 Windows 信任的机构为此主机名颁发的），且尚未信任。
+ftp-tofu-unknown-cert = Windows 无法针对此主机名验证服务器“{ $host }”的证书，且尚未信任。
     使用者：{ $subject }
     颁发者：{ $issuer }
     证书指纹：{ $fingerprint }

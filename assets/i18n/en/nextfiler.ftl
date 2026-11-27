@@ -2101,7 +2101,7 @@ webdav-connect-dialog-error-empty-user = Please enter a username (or connect wit
 webdav-connect-dialog-error-empty-password = Please enter a password
 menu-webdav-connect = Connect to WebDAV Server(&W)...
 webdav-tofu-title = Verify WebDAV Server Certificate
-webdav-tofu-unknown-cert = Windows cannot verify the certificate for server '{ $host }' (it is not issued for this host name by an authority Windows trusts), and it is not yet trusted.
+webdav-tofu-unknown-cert = Windows cannot verify the certificate for server '{ $host }' for this host name, and it is not yet trusted.
     Subject: { $subject }
     Issuer: { $issuer }
     Certificate fingerprint: { $fingerprint }
@@ -2133,7 +2133,7 @@ ftp-connect-dialog-error-empty-user = Please enter a username (or select anonymo
 ftp-connect-dialog-error-empty-password = Please enter a password
 menu-ftp-connect = Connect to FTP Server(&T)...
 ftp-tofu-title = Verify FTPS Server Certificate
-ftp-tofu-unknown-cert = Windows cannot verify the certificate for server '{ $host }' (it is not issued for this host name by an authority Windows trusts), and it is not yet trusted.
+ftp-tofu-unknown-cert = Windows cannot verify the certificate for server '{ $host }' for this host name, and it is not yet trusted.
     Subject: { $subject }
     Issuer: { $issuer }
     Certificate fingerprint: { $fingerprint }

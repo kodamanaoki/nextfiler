@@ -2045,7 +2045,7 @@ webdav-connect-dialog-error-empty-user = ユーザー名を入力してくださ
 webdav-connect-dialog-error-empty-password = パスワードを入力してください
 menu-webdav-connect = WebDAV サーバーへ接続(&W)...
 webdav-tofu-title = WebDAV サーバー証明書の確認
-webdav-tofu-unknown-cert = サーバー '{ $host }' の証明書を Windows で検証できません (このホスト名用として、Windows が信頼する発行元から発行されたものではありません)。まだ信頼されていません。
+webdav-tofu-unknown-cert = サーバー '{ $host }' の証明書を、このホスト名用として Windows で検証できません。まだ信頼されていません。
     対象: { $subject }
     発行者: { $issuer }
     証明書のフィンガープリント: { $fingerprint }
@@ -2077,7 +2077,7 @@ ftp-connect-dialog-error-empty-user = ユーザー名を入力してください
 ftp-connect-dialog-error-empty-password = パスワードを入力してください
 menu-ftp-connect = FTP サーバーへ接続(&T)...
 ftp-tofu-title = FTPS サーバー証明書の確認
-ftp-tofu-unknown-cert = サーバー '{ $host }' の証明書を Windows で検証できません（このホスト名用として、Windows が信頼する発行元から発行されたものではありません）。まだ信頼されていません。
+ftp-tofu-unknown-cert = サーバー '{ $host }' の証明書を、このホスト名用として Windows で検証できません。まだ信頼されていません。
     対象: { $subject }
     発行者: { $issuer }
     証明書のフィンガープリント: { $fingerprint }

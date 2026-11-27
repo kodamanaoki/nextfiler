@@ -265,19 +265,24 @@ provider and its safe default protocol versions (TLS 1.2 and 1.3), and a custom 
 
 - The leaf certificate is identified by its **SHA256 fingerprint over the DER**, written `SHA256:`
   followed by upper-case hex.
-- **No CA chain and no host name are checked** for the connection; the fingerprint replaces both.
-  The handshake signature is still verified, so a server must hold the private key of the
-  certificate it shows.
+- **The verifier itself checks no CA chain and no host name**; the fingerprint replaces both. The
+  handshake signature is still verified, so a server must hold the private key of the certificate
+  it shows. A certificate that Windows verifies for the host is accepted instead, whatever the
+  record says (see "The platform chain check" below).
 - Fingerprints are stored per `host:port` in `%APPDATA%\nextfiler\webdav_trusted_certs.json`
   (`TrustedCertsStore::for_scheme("webdav")`, plain JSON; a fingerprint is not secret). FTPS uses
   `ftp_trusted_certs.json`, so trusting a host for one protocol does not trust it for the other
   ([FTP §5](ftp.md#5-ftps-and-certificate-verification-tofu)).
 
+A certificate Windows verifies for the host is accepted in every row, with no dialog; the dialog
+records its fingerprint unless the status is `Match`. The table is for a certificate Windows cannot
+verify.
+
 | Status | Meaning | Normal connection (`Strict`) | Dialog |
 | --- | --- | --- | --- |
-| `New` | no record for `host:port` | rejected (the verifier says `unknown server certificate (not yet trusted)`; the caller sees `Io(ConnectionRefused)`, [§8.3](#83-errors)) | *Verify WebDAV Server Certificate*: the host and the fingerprint |
+| `New` | no record for `host:port` | rejected (the verifier says `unknown server certificate (not yet trusted)`; the caller sees `Io(ConnectionRefused)`, [§8.3](#83-errors)); accepted if Windows verifies it | *Verify WebDAV Server Certificate*: the host, the subject, the issuer (`self-signed` when equal to the subject) and the fingerprint; none if Windows verifies it |
 | `Match` | same as the record | accepted | none |
-| `Mismatch { stored }` | differs from the record | rejected (`server certificate mismatch (possible man-in-the-middle)`; likewise `Io(ConnectionRefused)`) | the warning with both fingerprints; the default button is **No** (#3222; for `New` it is Yes, or No while the records could not be read, #3277) |
+| `Mismatch { stored }` | differs from the record | rejected (`server certificate mismatch (possible man-in-the-middle)`; likewise `Io(ConnectionRefused)`); accepted if Windows verifies it | the warning with both fingerprints, the subject and the issuer; the default button is **No** (#3222; for `New` it is Yes, or No while the records could not be read, #3277); none if Windows verifies it |
 
 The probe (`probe_cert`, `CaptureOnly`) accepts any certificate so that the handshake completes
 without a credential, then keeps what it saw. Unlike FTP it does send a request after the handshake
@@ -288,8 +293,9 @@ certificate is then trusted for this session only, `trust_for_session`, #2876), 
 store; see [SFTP §5](sftp.md#5-host-key-verification-tofu).
 
 Every other connection — the credential check, the file system, a restart — uses `Strict`. A
-certificate that changes after the dialog (a renewal included) therefore makes every request fail
-until the user connects through the dialog again and accepts the new one. Typing the address again
+certificate Windows cannot verify that changes after the dialog (a renewal included) therefore
+makes every request fail until the user connects through the dialog again and accepts the new one;
+a renewed certificate Windows verifies raises nothing. Typing the address again
 does not open the dialog, because `resolve` still succeeds for the saved endpoint; the user has to
 use *Network > Connect to WebDAV Server...* or *Edit* in Manage Connections. How a rejected
 certificate surfaces is part of [§8.3](#83-errors).
@@ -302,9 +308,14 @@ another saved profile uses the same host and port (`trust_record_is_shared_with_
 During the same handshake it asks Windows (`CertGetCertificateChain` +
 `CertVerifyCertificateChainPolicy` with `CERT_CHAIN_POLICY_SSL`) whether the presented chain is
 valid **for this host name** as a server-authentication certificate, and stores the answer in
-`CapturedCert::platform_trusted`. It never changes whether the connection is accepted. It exists
+`CapturedCert::platform_trusted`. The answer also decides whether the connection is accepted
+(#3223): a certificate Windows verifies is accepted whatever the record says, `Strict` included,
+and the connect dialog skips its prompt for it. The verifier keeps the answer for one leaf
+fingerprint at a time, so the decision is fixed for the life of the client. It was first added
 because Office, unlike NextFiler, verifies the certificate itself and fails silently on one that
-only TOFU accepted ([§10](#10-opening-an-item-and-external-open)). The check does not go to the
+only TOFU accepted ([§10](#10-opening-an-item-and-external-open)). No public key is pinned:
+`certbot` creates a new key at each renewal by default, so pinning would not silence renewals. The
+check does not go to the
 network: fetching missing intermediate certificates (AIA) is disabled and revocation is read from
 the cache only; a revocation status that is merely unknown passes, a known revocation does not. A
 server that does not send its intermediate certificates is therefore reported as not trusted, which
