@@ -970,3 +970,48 @@ fn live_exclusive_create_keeps_existing_content() {
         .expect("a new name must be created");
     assert!(fs.exists(&created));
 }
+
+/// A publicly trusted HTTPS certificate is recognized as such, and a Strict client completes the
+/// TLS handshake without any trust record (#3223). Any public HTTPS host serves: only the
+/// certificate matters, so the HTTP answer to `OPTIONS /` is not looked at. The store is a
+/// temporary one, so nothing is recorded.
+#[test]
+#[ignore = "requires network access to a public HTTPS host"]
+fn live_public_https_certificate_needs_no_trust_record() {
+    const PUBLIC_HOST: &str = "www.microsoft.com";
+    let (dir, holder) = temp_holder();
+    let captured = holder.probe_cert(PUBLIC_HOST, 443).expect("probe cert");
+    eprintln!(
+        "HTTPS cert: subject {:?}, issuer {:?}, platform_trusted {}",
+        captured.subject, captured.issuer, captured.platform_trusted
+    );
+    assert!(captured.platform_trusted);
+    assert!(captured.accepted_without_prompt());
+    assert_ne!(captured.subject, captured.issuer, "not self-signed");
+
+    let store = Arc::new(TrustedCertsStore::with_path(
+        dir.path().join("strict_trusted_certs.json"),
+    ));
+    let client = WebDavClient::new(
+        PUBLIC_HOST,
+        443,
+        true,
+        "",
+        None,
+        store.clone(),
+        Duration::from_secs(20),
+        Duration::from_secs(30),
+        CertMode::Strict,
+    )
+    .expect("client builds");
+    let result = block_on_async(client.probe_handshake()).expect("runtime");
+    eprintln!("OPTIONS / over a Strict client: {result:?}");
+    if let Err(e) = &result {
+        let text = format!("{e:?}");
+        assert!(
+            !text.contains("certificate"),
+            "the Strict handshake must not be refused over the certificate: {text}"
+        );
+    }
+    assert!(store.get(PUBLIC_HOST, 443).is_none());
+}
