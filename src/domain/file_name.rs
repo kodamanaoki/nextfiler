@@ -72,6 +72,18 @@ pub fn is_reserved_device_name(name: &str) -> bool {
         Some(dot) => name[..dot].trim_end(),
         None => name.trim_end(),
     };
+    is_reserved_device_stem(stem)
+}
+
+/// Whether `stem`, **taken whole**, is one of the reserved device names of
+/// [`is_reserved_device_name`] — no extension is cut off and no whitespace is trimmed.
+///
+/// This is the matching that [`is_reserved_device_name`] applies after it has cut the stem. It is
+/// separate for the check of names that **already exist** (`win32_path`, #3252 review P2): there,
+/// `CON\u{3000}` (an ideographic space, which `str::trim_end` drops but Windows keeps as part of
+/// the name) is an ordinary item and must not be classified like `CON`. The trimming belongs to
+/// the strict side that decides names about to be made.
+pub fn is_reserved_device_stem(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
@@ -174,6 +186,22 @@ mod tests {
                 assert!(is_reserved_device_name(&form), "{form:?} must be reserved");
             }
         }
+    }
+
+    /// The whole-name matching used for existing items does not trim, while the creation-side
+    /// check does (#3252 review P2): `CON\u{3000}` is an ordinary existing item, but making it is
+    /// still refused on the strict side.
+    #[test]
+    fn stem_matching_takes_the_name_whole() {
+        assert!(is_reserved_device_stem("con"));
+        assert!(is_reserved_device_stem("COM¹"));
+        for name in ["CON\u{3000}", "CON ", "CON.txt", "COM1\u{3000}"] {
+            assert!(
+                !is_reserved_device_stem(name),
+                "{name:?} is not taken whole"
+            );
+        }
+        assert!(is_reserved_device_name("CON\u{3000}"));
     }
 
     #[test]

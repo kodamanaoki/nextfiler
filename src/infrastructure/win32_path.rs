@@ -132,7 +132,10 @@ fn relies_on_win32_normalization(units: &[u16]) -> bool {
 ///
 /// Once an extension is attached, as in `CON.txt`, the name is treated as an ordinary file —
 /// kernel32, the shell and `IFileOperation` all accept it (measured). Only the bare form counts
-/// here, so a segment containing `.` is never one. The set itself is the single rule in
+/// here, so a segment containing `.` is never one, and the segment is matched **whole**
+/// ([`crate::domain::file_name::is_reserved_device_stem`], no trimming): `CON\u{3000}` keeps its
+/// ideographic space on disk and is an ordinary item (#3252 review P2), while a trailing ASCII
+/// space is already decided above. The set itself is the single rule in
 /// [`crate::domain::file_name::is_reserved_device_name`]; this list used to be a copy that lacked
 /// `CONIN$`, `CONOUT$` and the superscript `COM` / `LPT` digits, although the shell refuses those
 /// bare names exactly like `CON` (`SHParseDisplayName` → `0x800704B0`, measured on Windows 11 26H2
@@ -145,7 +148,7 @@ fn relies_on_win32_normalization(units: &[u16]) -> bool {
 fn is_bare_reserved_device_name(seg: &[u16]) -> bool {
     !seg.contains(&(b'.' as u16))
         && String::from_utf16(seg)
-            .is_ok_and(|name| crate::domain::file_name::is_reserved_device_name(&name))
+            .is_ok_and(|name| crate::domain::file_name::is_reserved_device_stem(&name))
 }
 
 /// Whether this name can be addressed by the shell API (#1706).
@@ -761,6 +764,9 @@ mod tests {
             "COM1.log",
             "CONIN$.txt",
             "COM¹.txt",
+            // A trailing non-ASCII space is part of the name, not trimmed (#3252 review P2)
+            "CON\u{3000}",
+            "COM1\u{3000}",
             // Merely **contains** a reserved name
             "CONTACT",
             "COM10",
