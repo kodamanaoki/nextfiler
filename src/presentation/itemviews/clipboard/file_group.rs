@@ -130,9 +130,14 @@ fn materialize_file_group(data: &IDataObject) -> Option<MaterializedGroup> {
         return None;
     }
 
-    // One zone covers the whole group, so it marks every file, not only the first as the shell
-    // does (#3236): a missing mark loses the protection, while an extra one costs only a prompt
-    // and an Unblock checkbox. Folders are not marked, as in extraction (#3213).
+    // The format carries one zone for the transfer, so it marks every file, not only the first as
+    // the shell does (#3236): a missing mark loses the protection, while an extra one costs only a
+    // prompt and an Unblock checkbox. Folders are not marked, as in extraction (#3213).
+    //
+    // A limit: NextFiler's own sender answers the zone of its **first entry** (#3259), so a group
+    // of mixed origins pasted from another NextFiler window (a tag view) gets the first entry's
+    // zone on every file, or no mark when the first is unmarked. The per-file marks of #3260 go
+    // to Explorer only.
     if let Some(zone) = read_offered_zone(data) {
         for (index, entry) in entries.iter().enumerate() {
             if entry.is_dir {
