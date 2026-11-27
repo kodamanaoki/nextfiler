@@ -2080,7 +2080,7 @@ tofu-cert-not-saved = The certificate could not be saved: { $message }
     It is trusted for this session only. After NextFiler restarts, you will be asked to verify it again.
 tofu-cert-accepted-by-windows-not-saved = The certificate could not be recorded: { $message }
 
-    Windows verifies this certificate, so you can still connect without a record. It is kept for this session only: after NextFiler restarts, a switch to a certificate Windows cannot verify cannot be reported as a change until it is recorded.
+    Windows verifies this certificate, so you can still connect without a record. This fingerprint is kept for this session only and is not used for comparison after NextFiler restarts.
 tofu-cert-self-signed = self-signed
 tofu-cert-name-unknown = (unknown)
 sftp-connect-error-title = SFTP Connection Error

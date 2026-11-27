@@ -2007,7 +2007,7 @@ tofu-cert-not-saved = Le certificat n'a pas pu être enregistré : { $message }
     Il n'est approuvé que pour cette session. Après le redémarrage de NextFiler, il vous sera demandé de le vérifier de nouveau.
 tofu-cert-accepted-by-windows-not-saved = Le certificat n'a pas pu être consigné : { $message }
 
-    Windows vérifie ce certificat ; vous pouvez donc vous connecter même sans enregistrement. Il n'est conservé que pour cette session : après un redémarrage de NextFiler, le passage à un certificat que Windows ne peut pas vérifier ne peut pas être signalé comme un changement tant qu'il n'est pas consigné.
+    Windows vérifie ce certificat, vous pouvez donc vous connecter même sans enregistrement. Cette empreinte n'est conservée que pour cette session et n'est pas utilisée pour la comparaison après un redémarrage de NextFiler.
 tofu-cert-self-signed = auto-signé
 tofu-cert-name-unknown = (inconnu)
 sftp-connect-error-title = Erreur de connexion SFTP

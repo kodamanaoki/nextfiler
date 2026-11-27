@@ -2024,7 +2024,7 @@ tofu-cert-not-saved = 証明書を保存できませんでした: { $message }
     このセッションの間だけ信頼して接続を続けます。NextFiler を再起動した後は、もう一度確認を求めます。
 tofu-cert-accepted-by-windows-not-saved = 証明書を記録できませんでした: { $message }
 
-    この証明書は Windows で検証できるため、記録が無くても接続できます。記録はこのセッションの間だけ保持されます。NextFiler を再起動した後は、記録されるまで、Windows で検証できない証明書に替わっても変更として警告できません。
+    この証明書は Windows で検証できるため、記録が無くても接続できます。今回の指紋はこのセッションの間だけ保持され、NextFiler を再起動した後の比較には使われません。
 tofu-cert-self-signed = 自己署名
 tofu-cert-name-unknown = （不明）
 sftp-connect-error-title = SFTP 接続エラー
