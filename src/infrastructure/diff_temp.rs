@@ -152,31 +152,10 @@ pub fn sanitize_file_name(display_name: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    if is_reserved_device_name(&name) {
+    if crate::domain::file_name::is_reserved_device_name(&name) {
         name.insert(0, '_');
     }
     shorten(&name)
-}
-
-/// Whether it is a reserved device name. For `COM` / `LPT`, in addition to the numbers 1 to 9, the
-/// superscript `¹²³` are also reserved.
-fn is_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end();
-    let upper = stem.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    let (Some(prefix), Some(digit)) = (upper.get(..3), upper.get(3..)) else {
-        return false;
-    };
-    matches!(prefix, "COM" | "LPT")
-        && matches!(
-            digit,
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-        )
 }
 
 fn utf16_len(s: &str) -> usize {

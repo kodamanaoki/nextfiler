@@ -72,7 +72,8 @@ pub fn validate_new_file_name(name: &str) -> Result<(), AppError> {
         )));
     }
 
-    // 5. System reserved name check (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    // 5. System reserved name check (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-9 / LPT1-9 including
+    //    the superscript digits)
     //
     // **The decision lives in one place, `domain::file_name`** (#1479 review P2). While the list
     // was kept here, the names that NextFiler builds (the folded name of a flatten copy) went
@@ -193,6 +194,10 @@ mod tests {
         assert!(validate_new_file_name("AUX.txt").is_err());
         assert!(validate_new_file_name("COM1").is_err());
         assert!(validate_new_file_name("LPT9.bak").is_err());
+        // Console and superscript-digit device names go through the same rule (#3252)
+        assert!(validate_new_file_name("CONIN$.txt").is_err());
+        assert!(validate_new_file_name("COM¹.txt").is_err());
+        assert!(validate_new_file_name("COM0.txt").is_ok());
 
         // A name that contains a reserved name but is not one itself is OK
         assert!(validate_new_file_name("CONTACT").is_ok());

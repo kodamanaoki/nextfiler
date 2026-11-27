@@ -35,33 +35,71 @@ pub fn is_usable_in_name(c: char) -> bool {
     !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
-/// Windows system-reserved device names. These spellings cannot be made into a file name even with
-/// an extension attached.
-const RESERVED_DEVICE_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// Whether `name` is a reserved device name (`CON` itself, or a form with an extension attached
 /// such as `CON.txt`).
 ///
-/// **There is one rule, here.** If the input check of the local FS (`validate_new_file_name`) and
-/// the check of names assembled by NextFiler ([`is_generatable_name`]) judged separately, **a
-/// spelling that only one of them lets through would arise** — in fact the flatten copy of
-/// #1479, with the separator set to `.`, made `CON.txt` from the location `CON`, and that passed the
-/// generation-side check and failed the local check (the re-raised review P2).
+/// **There is one rule, here.** If the input check of the local FS (`validate_new_file_name`), the
+/// check of names assembled by NextFiler ([`is_generatable_name`]) and the temporary-copy naming of
+/// `diff_temp` (#3252) judged separately, **a spelling that only one of them lets through would
+/// arise** — in fact the flatten copy of #1479, with the separator set to `.`, made `CON.txt` from
+/// the location `CON`, and that passed the generation-side check and failed the local check (the
+/// re-raised review P2).
 ///
-/// What it looks at is the part before the first dot (trailing whitespace is dropped). It is
-/// aligned with the Windows behavior of treating `CON`, `CON.txt` and `CON .txt` all as reserved
-/// names.
+/// # The set
+///
+/// `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, and `COM` / `LPT` followed by one of `1`-`9` or
+/// the superscripts `¹ ² ³` (U+00B9, U+00B2, U+00B3), compared ASCII case-insensitively. What it
+/// looks at is the part before the first dot (trailing whitespace is dropped), so `CON`, `CON.txt`
+/// and `CON .txt` are all reserved.
+///
+/// # What was measured, and what is not guaranteed
+///
+/// Measured on Windows 11 26H2 (build 26300), NTFS. Through a full path (`C:\dir\NAME`,
+/// `CreateFileW` with `CREATE_NEW`) only bare `NUL` opened as a device (`\\.\NUL`); bare `CON`,
+/// `PRN`, `AUX`, `COM1`-`COM9`, `LPT1`-`LPT9`, `CONIN$`, `CONOUT$`, `COM¹` and `LPT¹`, and every
+/// form with an extension (`CON.txt`, `CON .txt`, `NUL.txt`, `COM¹.txt`) created ordinary files.
+/// Through a relative bare name (`RtlIsDosDeviceName_U` / `GetFullPathNameW`) `CON`, `AUX`, `NUL`,
+/// `COM1`, `LPT9`, `CONIN$` and `COM¹` are devices, and none of them is with an extension.
+///
+/// Windows 10 (a supported OS) was **not measured**; it is known to treat `CON.txt` and the like as
+/// devices. These observations are not a guaranteed contract, so the rule **stays on the strict
+/// side**: the union of the spellings that the two earlier implementations rejected, not the
+/// narrowest set that the Windows 11 measurement would allow.
+///
+/// `COM0` / `LPT0` are **not** included: they were measured not to be devices even when bare.
 pub fn is_reserved_device_name(name: &str) -> bool {
     let stem = match name.find('.') {
         Some(dot) => name[..dot].trim_end(),
         None => name.trim_end(),
     };
-    RESERVED_DEVICE_NAMES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    is_reserved_device_stem(stem)
+}
+
+/// Whether `stem`, **taken whole**, is one of the reserved device names of
+/// [`is_reserved_device_name`] — no extension is cut off and no whitespace is trimmed.
+///
+/// This is the matching that [`is_reserved_device_name`] applies after it has cut the stem. It is
+/// separate for the check of names that **already exist** (`win32_path`, #3252 review P2): there,
+/// `CON\u{3000}` (an ideographic space, which `str::trim_end` drops but Windows keeps as part of
+/// the name) is an ordinary item and must not be classified like `CON`. The trimming belongs to
+/// the strict side that decides names about to be made.
+pub fn is_reserved_device_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    // `get` returns `None` when byte 3 is not a character boundary, so a non-ASCII start is safe.
+    let (Some(prefix), Some(digit)) = (upper.get(..3), upper.get(3..)) else {
+        return false;
+    };
+    matches!(prefix, "COM" | "LPT")
+        && matches!(
+            digit,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
 }
 
 /// Whether **a name assembled by NextFiler** may be handed to the destination (#1479 review P2).
@@ -126,5 +164,56 @@ mod tests {
         assert_eq!(split_stem_ext("noext"), ("noext", ""));
         assert_eq!(split_stem_ext(".gitignore"), (".gitignore", ""));
         assert_eq!(split_stem_ext("trailing."), ("trailing.", ""));
+    }
+
+    const RESERVED: [&str; 30] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+        "LPT8", "LPT9", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    ];
+
+    #[test]
+    fn reserved_device_names_are_rejected_with_and_without_extension() {
+        for name in RESERVED {
+            let lower = name.to_lowercase();
+            for form in [
+                name.to_string(),
+                lower.clone(),
+                format!("{name}.txt"),
+                format!("{name} .txt"),
+                format!("{name}.tar.gz"),
+            ] {
+                assert!(is_reserved_device_name(&form), "{form:?} must be reserved");
+            }
+        }
+    }
+
+    /// The whole-name matching used for existing items does not trim, while the creation-side
+    /// check does (#3252 review P2): `CON\u{3000}` is an ordinary existing item, but making it is
+    /// still refused on the strict side.
+    #[test]
+    fn stem_matching_takes_the_name_whole() {
+        assert!(is_reserved_device_stem("con"));
+        assert!(is_reserved_device_stem("COM¹"));
+        for name in ["CON\u{3000}", "CON ", "CON.txt", "COM1\u{3000}"] {
+            assert!(
+                !is_reserved_device_stem(name),
+                "{name:?} is not taken whole"
+            );
+        }
+        assert!(is_reserved_device_name("CON\u{3000}"));
+    }
+
+    #[test]
+    fn device_name_look_alikes_stay_allowed() {
+        for name in [
+            "CONSOLE", "COM10", "LPT", "COM", "CONIN", "CONTACT", "COM0", "LPT0", "CLOCK$",
+            "CONERR$", "LPT¹0", // Byte 3 falls inside `¹`, which must not panic
+            "CO¹",
+        ] {
+            for form in [name.to_string(), format!("{name}.txt")] {
+                assert!(!is_reserved_device_name(&form), "{form:?} must be allowed");
+            }
+        }
     }
 }
