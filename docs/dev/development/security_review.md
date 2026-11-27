@@ -441,8 +441,8 @@ running app):
 So a real sender reaches the route and offers a zone. With #3263 the zone is asked for once
 (`lindex = -1`, as the shell asks) after the bodies, and written to every file of the group, not
 only to the first as the shell does: the format carries one zone for the transfer, and a missing
-mark loses the protection while an extra one costs a prompt. The block is read only up to its
-`GlobalSize`. NextFiler's own refusal over an unmarked zip reaches the other window, and another
+mark loses the protection while an extra one costs a prompt. Only the first four bytes of the block are read (bounded by its
+`GlobalSize`, whose spare bytes may be uninitialized). NextFiler's own refusal over an unmarked zip reaches the other window, and another
 process, as `CLIPBRD_E_BAD_DATA` rather than `DV_E_FORMATETC` (the OLE clipboard renders the format
 through `WM_RENDERFORMAT`), so both count as "no zone"; the first build read it as unreadable and
 marked the file Internet. Measured in the running app after the fix: zone `3` from the probe, from

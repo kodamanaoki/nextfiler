@@ -216,7 +216,8 @@ enum ZoneAnswer<'a> {
     Refused,
     /// Offered, but it could not be fetched otherwise (another error, another medium).
     Failed,
-    /// The bytes of the `HGLOBAL` (a `DWORD` `URLZONE_*`; `GlobalSize` may round the block up).
+    /// The first bytes of the `HGLOBAL`, at most the four of the `DWORD` `URLZONE_*` (fewer when the
+    /// block is shorter).
     Block(&'a [u8]),
 }
 
@@ -291,7 +292,11 @@ fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifie
             if p.is_null() {
                 zone_from_answer(ZoneAnswer::Failed)
             } else {
-                let zone = zone_from_answer(ZoneAnswer::Block(std::slice::from_raw_parts(p, size)));
+                // Only the `DWORD`: `GlobalSize` is the size of the allocation, whose spare bytes
+                // past what the sender wrote may be uninitialized, and a slice over them would be
+                // undefined behavior even if they were never read (PR#3295 review).
+                let len = size.min(std::mem::size_of::<u32>());
+                let zone = zone_from_answer(ZoneAnswer::Block(std::slice::from_raw_parts(p, len)));
                 let _ = GlobalUnlock(medium.u.hGlobal);
                 zone
             }
@@ -711,7 +716,8 @@ mod tests {
             Some(ZoneId::Internet)
         );
         assert_eq!(zone_from_answer(ZoneAnswer::Failed), Some(ZoneId::Internet));
-        // A block rounded up past the `DWORD` reads its first four bytes.
+        // A longer block (not built by `read_offered_zone`, which takes four bytes at most) still
+        // reads only its first four.
         assert_eq!(
             zone_from_answer(ZoneAnswer::Block(&[2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])),
             Some(ZoneId::Trusted)
