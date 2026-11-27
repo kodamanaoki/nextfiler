@@ -128,17 +128,25 @@ fn relies_on_win32_normalization(units: &[u16]) -> bool {
     })
 }
 
-/// **Bare** reserved device names that have no extension (#1706).
+/// Whether `seg` is a **bare** reserved device name, one with no extension (#1706, #3252).
 ///
 /// Once an extension is attached, as in `CON.txt`, the name is treated as an ordinary file —
-/// kernel32, the shell and `IFileOperation` all accept it (measured). Only the bare form needs to
-/// be rejected. That the input validation at creation time
-/// (`local_filesystem::validation::validate_new_file_name`) looks as far as the stem and rejects
-/// broadly is a separate matter; that one exists to stop "the user mistyped".
-const RESERVED_DEVICE_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
+/// kernel32, the shell and `IFileOperation` all accept it (measured). Only the bare form counts
+/// here, so a segment containing `.` is never one. The set itself is the single rule in
+/// [`crate::domain::file_name::is_reserved_device_name`]; this list used to be a copy that lacked
+/// `CONIN$`, `CONOUT$` and the superscript `COM` / `LPT` digits, although the shell refuses those
+/// bare names exactly like `CON` (`SHParseDisplayName` → `0x800704B0`, measured on Windows 11 26H2
+/// build 26300 for `CONIN$`, `CONOUT$`, `COM¹`-`COM³`, `LPT¹`, `LPT³`; `CONIN$.txt` and `COM¹.txt`
+/// parse). The input validation at creation time looks as far as the stem and rejects broadly;
+/// that one exists to stop "the user mistyped", which is why the extension test stays here.
+///
+/// A segment that is not valid UTF-16 (a lone surrogate, #1563) cannot be a reserved name — they
+/// are all BMP characters — so it is decided without a lossy conversion.
+fn is_bare_reserved_device_name(seg: &[u16]) -> bool {
+    !seg.contains(&(b'.' as u16))
+        && String::from_utf16(seg)
+            .is_ok_and(|name| crate::domain::file_name::is_reserved_device_name(&name))
+}
 
 /// Whether this name can be addressed by the shell API (#1706).
 ///
@@ -225,23 +233,7 @@ fn is_shell_unaddressable_units(seg: &[u16]) -> bool {
     if matches!(seg.last(), Some(&DOT) | Some(&SPACE)) {
         return true;
     }
-    // Reserved device names are ASCII, so the code units can be compared directly as ASCII.
-    RESERVED_DEVICE_NAMES.iter().any(|reserved| {
-        reserved.len() == seg.len()
-            && reserved
-                .as_bytes()
-                .iter()
-                .zip(seg)
-                .all(|(&r, &u)| u16::from(r.to_ascii_lowercase()) == to_ascii_lower(u))
-    })
-}
-
-fn to_ascii_lower(u: u16) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&u) {
-        u + 32
-    } else {
-        u
-    }
+    is_bare_reserved_device_name(seg)
 }
 
 /// Converts a path to the UTF-16 (NUL-terminated) to hand to a Win32 **file API**. When possible
@@ -750,6 +742,9 @@ mod tests {
             "dot.", "space ", "a..", "a  ", "CON.", "CON ",
             // Bare reserved device names (case does not matter)
             "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9",
+            // Bare console and superscript-digit device names (#3252; the shell refuses them
+            // like `CON`)
+            "CONIN$", "conout$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
         ] {
             assert!(
                 !is_shell_addressable(&OsString::from(name)),
@@ -764,10 +759,14 @@ mod tests {
             "con.TXT",
             "PRN.txt",
             "COM1.log",
+            "CONIN$.txt",
+            "COM¹.txt",
             // Merely **contains** a reserved name
             "CONTACT",
             "COM10",
             "COM0",
+            "LPT0",
+            "CONSOLE",
             "LPT",
             // A period / space in the middle of a name
             "a.b",

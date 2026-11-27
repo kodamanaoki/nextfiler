@@ -194,6 +194,10 @@ mod tests {
         assert!(validate_new_file_name("AUX.txt").is_err());
         assert!(validate_new_file_name("COM1").is_err());
         assert!(validate_new_file_name("LPT9.bak").is_err());
+        // Console and superscript-digit device names go through the same rule (#3252)
+        assert!(validate_new_file_name("CONIN$.txt").is_err());
+        assert!(validate_new_file_name("COM¹.txt").is_err());
+        assert!(validate_new_file_name("COM0.txt").is_ok());
 
         // A name that contains a reserved name but is not one itself is OK
         assert!(validate_new_file_name("CONTACT").is_ok());

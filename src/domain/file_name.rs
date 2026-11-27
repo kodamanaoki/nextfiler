@@ -181,6 +181,8 @@ mod tests {
         for name in [
             "CONSOLE", "COM10", "LPT", "COM", "CONIN", "CONTACT", "COM0", "LPT0", "CLOCK$",
             "CONERR$", "LPT¹0",
+            // Byte 3 falls inside `¹`, which must not panic
+            "CO¹",
         ] {
             for form in [name.to_string(), format!("{name}.txt")] {
                 assert!(!is_reserved_device_name(&form), "{form:?} must be allowed");
