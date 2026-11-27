@@ -177,15 +177,20 @@ Back up the results of the manual scan (`git log -S` / `git grep`) mechanically.
 **Scan a fresh mirror of GitHub, not your checkout**, and run it from outside the repository:
 
 ```bash
+IGNORE="/path/to/your/checkout/.gitleaksignore"   # absolute path of the file in your checkout
 git clone --mirror https://github.com/kodamanaoki/nextfiler.git nextfiler-scan.git
 cd nextfiler-scan.git
 # The pass criterion: every branch and tag on GitHub
-gitleaks git --log-opts="--branches --tags" --redact \
-  --gitleaks-ignore-path <checkout>/.gitleaksignore --report-path ../gitleaks-heads-tags.json .
+gitleaks git --log-opts="--branches --tags --diff-merges=first-parent" --redact \
+  --gitleaks-ignore-path "$IGNORE" --report-path ../gitleaks-heads-tags.json .
 # Once before the switch, for comparison only: the commits that only pull request refs reach
-gitleaks git --log-opts="--glob=refs/pull/* --not --branches --tags" --redact \
-  --gitleaks-ignore-path <checkout>/.gitleaksignore --report-path ../gitleaks-pull.json .
+gitleaks git --log-opts="--glob=refs/pull/* --not --branches --tags --diff-merges=first-parent" --redact \
+  --gitleaks-ignore-path "$IGNORE" --report-path ../gitleaks-pull.json .
 ```
+
+`--diff-merges=first-parent` is needed because gitleaks reads `git log -p`, which shows no diff for a
+merge commit: a line that only a merge brought in (a conflict resolution, for example) would not be
+scanned. `main` is squash-merged and has no merge commits, but pull request refs do.
 
 **Why this scope** (decided by the owner, 2026-11-25). A local checkout has branches that were never
 pushed and lacks those that were, so `--all` there does not scan what becomes public. A mirror holds
@@ -196,6 +201,12 @@ file with entries for content that is already judged. Instead, they are scanned 
 content: each detection is either the same matched line as a registered one, or something else — and
 **something else stops the switch** until it is judged like any other detection. Commits that no ref
 reaches are not published and are out of scope.
+
+**Compare against the commit, not the report.** `--redact` masks the matched text in the report as
+well, so two different values look the same there. Use the report only for the location
+(`Commit`, `File`, `StartLine`): in the mirror, read that line of that file at that commit
+(`git show <commit>:<path>`) and compare it with the line of each registered fingerprint read the
+same way, on your own machine and without printing it (comparing hashes of the lines is enough).
 
 The `detect` subcommand was split into `git` / `dir` in 8.19, so the old way of writing it (`gitleaks detect
 --source .`) does not work. Put the reports outside the repository (even with `--redact`, the
@@ -208,7 +219,8 @@ an exclusion is an operation that *throws away*, so leave it in a form that lets
 **Do not quote the matched text in the reason, here or in this document**: the explanation is
 scanned too, and a quote is detected again in every later commit that holds it (four of the
 detections of 2026-11-24 were such quotes). After writing a reason, scan the new commits
-(`--log-opts="origin/main..HEAD"` in the checkout) and check that the count did not grow.
+(`gitleaks git --log-opts="origin/main..HEAD" --redact --report-path ../gitleaks-branch.json .` in
+the checkout) and check that the count did not grow.
 
 ### Result of 2026-08-23 (gitleaks 8.30.1, 1,348 commits, 25.16 MB)
 
