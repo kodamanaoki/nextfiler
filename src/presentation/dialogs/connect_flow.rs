@@ -1140,6 +1140,7 @@ mod tests {
 
     #[test]
     fn cert_names_marks_self_signed_and_unknown() {
+        crate::tests::i18n::init_i18n();
         let cert = |subject: &str, issuer: &str| CapturedCert {
             fingerprint: String::new(),
             status: CertStatus::New,
