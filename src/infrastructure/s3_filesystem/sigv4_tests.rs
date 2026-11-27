@@ -359,3 +359,47 @@ fn test_region_changes_signature() {
         sign(&req, &other, SUITE_SERVICE, SUITE_DATE).authorization
     );
 }
+
+/// `Debug` of the credentials does not print the secret (#3225).
+#[test]
+fn test_signing_credentials_debug_redacts_secret() {
+    let creds = suite_credentials();
+    for out in [format!("{creds:?}"), format!("{creds:#?}")] {
+        assert!(!out.contains(SUITE_SECRET_KEY), "{out}");
+        assert!(out.contains(crate::domain::auth::REDACTED), "{out}");
+        assert!(out.contains(SUITE_ACCESS_KEY), "{out}");
+        assert!(out.contains(SUITE_REGION), "{out}");
+    }
+}
+
+/// `Debug` of the signing result prints neither the signature nor the `Authorization` value
+/// (#3225).
+#[test]
+fn test_signed_request_debug_redacts_signature() {
+    let query: Vec<(String, String)> = Vec::new();
+    let headers = pairs(&[
+        ("Host", "example.amazonaws.com"),
+        ("X-Amz-Date", SUITE_DATE),
+    ]);
+    let req = SignableRequest {
+        method: "GET",
+        path: "/",
+        query: &query,
+        headers: &headers,
+        payload_hash: EMPTY_PAYLOAD_SHA256,
+    };
+    let signed = sign(&req, &suite_credentials(), SUITE_SERVICE, SUITE_DATE);
+    let signature = signed
+        .authorization
+        .rsplit_once("Signature=")
+        .map(|(_, sig)| sig.to_string())
+        .expect("the Authorization value carries a signature");
+    assert_eq!(signature.len(), 64, "{}", signed.authorization);
+
+    for out in [format!("{signed:?}"), format!("{signed:#?}")] {
+        assert!(!out.contains(&signature), "{out}");
+        assert!(!out.contains(&signed.authorization), "{out}");
+        assert!(out.contains(crate::domain::auth::REDACTED), "{out}");
+        assert!(out.contains(SUITE_DATE), "{out}");
+    }
+}
