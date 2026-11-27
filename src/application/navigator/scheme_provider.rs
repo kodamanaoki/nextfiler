@@ -1401,12 +1401,11 @@ fn spill_to_temp(
 
 /// Refuses an archive-internal path that names an entry Windows cannot spell (#3212).
 ///
-/// An archive may hold `d/C:x`, but an internal path is a Windows `Path`: joining the row `C:x`
-/// onto `d` replaces the whole path (`Path::join` reads a leading letter and `:` as a drive
-/// prefix and a new root), and `normalize()` rebuilds paths by pushing components, with the same
-/// effect. What arrives here is then `C:x` — a different entry, reported as "not found". Such an
-/// entry cannot be extracted or copied either, so instead of reaching it through a path that has
-/// lost its parent, the location is refused with the reason.
+/// An archive may hold `d/C:x`, but an internal path is a Windows `Path`: any later `Path::join`
+/// or `push` reads a leading letter and `:` as a drive prefix and a new root, and replaces the
+/// whole path with `C:x` — a different entry. `VirtualPath::join` / `normalize` keep the parent
+/// for such a name (#3250), but a location is handed on to code that joins and pushes freely, and
+/// the entry cannot be extracted or copied either, so the location is refused with the reason.
 ///
 /// **Only a component that parses as a drive prefix is refused.** Any other `:` (`File::Spec.3pm`,
 /// `2024-01-01T10:00:00` in a tar made on Linux) survives `join` and `normalize()` and is looked
@@ -2619,7 +2618,7 @@ mod tests {
         use super::*;
         use crate::application::archive_password::ArchivePassword;
         use crate::domain::file_system::collect_directory;
-        use std::io::Write;
+        use std::io::{Read, Write};
         use zip::write::SimpleFileOptions;
 
         fn provider() -> ArchiveSchemeProvider {
@@ -2678,9 +2677,9 @@ mod tests {
             writer.finish().unwrap().into_inner()
         }
 
-        /// The route the app takes: a row named `C:…` is joined onto the current
-        /// folder `d`, and `Path::join` drops `d`. The result must be the refusal naming what
-        /// arrived — not "entry not found" — and nothing may be written on the way.
+        /// The route the app takes: a row named `C:…` is joined onto the current folder `d`. The
+        /// join keeps `d` (#3250; `Path::join` alone would drop it), and the result must be the
+        /// refusal naming the entry — not "entry not found" — with nothing written on the way.
         #[test]
         fn a_nested_archive_entered_from_its_row_is_refused_with_its_name() {
             let (leaf, escape_target) = owned_drive_relative_name("row");
@@ -2689,6 +2688,11 @@ mod tests {
             let row = VirtualPath::from_archive(outer, PathBuf::from("d"))
                 .join(&leaf)
                 .unwrap();
+            let VirtualPath::Archive { internal_path, .. } = &row else {
+                unreachable!()
+            };
+            let spelled = internal_path.clone();
+            assert_eq!(spelled, PathBuf::from(format!(r"d\{leaf}")));
 
             let listed = list_root(&provider(), &root_of(row));
             let escaped = took_stray_file(&escape_target);
@@ -2699,11 +2703,56 @@ mod tests {
             );
             assert_eq!(
                 format!("{:?}", listed.map(|_| ())),
-                format!(
-                    "{:?}",
-                    Err::<(), _>(unusable_internal_name_error(&Path::new("d").join(&leaf)))
-                ),
+                format!("{:?}", Err::<(), _>(unusable_internal_name_error(&spelled))),
             );
+        }
+
+        /// **A file named like `C:x.txt` in an archive folder is never read as the root entry of
+        /// the same name** (#3250, the completion test of the Issue).
+        ///
+        /// The row is joined onto its folder — the merge point every key and location built from a
+        /// row goes through — and the result is used both ways the app uses an archive path: as a
+        /// location (resolved, which refuses the name as #3212 does) and as an entry of the
+        /// archive's file system (read by its spelling, which finds the entry in `d`). Neither may
+        /// return the root entry's contents.
+        #[test]
+        fn a_drive_like_file_joined_under_a_folder_never_reads_the_root_entry() {
+            let dir = tempfile::tempdir().unwrap();
+            let outer = dir.path().join("drive.zip");
+            std::fs::write(
+                &outer,
+                zip_bytes(&[
+                    ("C:x.txt", b"ROOT-ENTRY"),
+                    ("d/a.txt", b"plain"),
+                    ("d/C:x.txt", b"INNER-ENTRY"),
+                ]),
+            )
+            .unwrap();
+            let archive = VirtualPath::Physical(outer.clone());
+            let folder = VirtualPath::from_archive(outer, PathBuf::from("d"));
+            let row = folder.join("C:x.txt").unwrap();
+
+            // As a location: refused with the forbidden-characters reason, naming the entry.
+            match provider().resolve(&row, &ResolveContext { current: None }) {
+                Err(error) => assert_eq!(
+                    format!("{error:?}"),
+                    format!(
+                        "{:?}",
+                        unusable_internal_name_error(Path::new(r"d\C:x.txt"))
+                    )
+                ),
+                Ok(_) => panic!("the drive-like name was accepted as a location"),
+            }
+
+            // As an entry of the archive's file system: the one in `d`.
+            let fs = provider().open_archive_fs(&archive).unwrap();
+            let mut body = String::new();
+            fs.open_read(&row.to_fs_path())
+                .expect("the entry in `d` should be readable by its spelling")
+                .read_to_string(&mut body)
+                .unwrap();
+            assert_ne!(body, "ROOT-ENTRY", "the root entry was read instead");
+            assert_eq!(body, "INNER-ENTRY");
         }
 
         /// Spelled with its whole path (`d/C:…`, as a URL would give it) the entry is refused the

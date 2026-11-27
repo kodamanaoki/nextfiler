@@ -7659,3 +7659,64 @@ fn deeply_nested_archive_is_left_unparsed() {
         );
     }
 }
+
+// ===== A drive-like name inside an archive folder (#3250) =====
+
+fn archive_at(internal: &str) -> VirtualPath {
+    VirtualPath::Archive {
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from(r"C:\work\drive.zip"))),
+        internal_path: PathBuf::from(internal),
+    }
+}
+
+fn internal_of(path: &VirtualPath) -> PathBuf {
+    match path {
+        VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
+        other => panic!("not an archive path: {other:?}"),
+    }
+}
+
+/// `Path::join` reads `C:x.txt` as a drive-relative path and replaces the parent with it, so the
+/// row `d/C:x.txt` turned into the root entry `C:x.txt` — a tag attached to the row in `d` went to
+/// that other entry (measured on the real machine). The parent must survive the join.
+#[test]
+fn joining_a_drive_like_name_inside_an_archive_keeps_the_parent() {
+    let child = archive_at("d").expect_join("C:x.txt");
+    let internal = internal_of(&child);
+    assert_eq!(internal, PathBuf::from(r"d\C:x.txt"));
+    assert_eq!(
+        internal.components().count(),
+        2,
+        "the parent `d` must stay in front of the name: {internal:?}"
+    );
+    assert_ne!(child, archive_at("").expect_join("C:x.txt"));
+    // An ordinary name is joined exactly as before.
+    assert_eq!(
+        internal_of(&archive_at("d").expect_join("a.txt")),
+        PathBuf::from(r"d\a.txt")
+    );
+    // At the archive root the name is the root entry itself.
+    assert_eq!(
+        internal_of(&archive_at("").expect_join("C:x.txt")),
+        PathBuf::from("C:x.txt")
+    );
+}
+
+/// `normalize` rebuilds the path by pushing its components, which drops the parent in the same way
+/// (`d\C:x.txt` → `C:x.txt`). The usual `.` / `..` rules still apply to such a path.
+#[test]
+fn normalizing_an_archive_path_keeps_a_drive_like_component() {
+    assert_eq!(
+        internal_of(&archive_at(r"d\C:x.txt").normalize()),
+        PathBuf::from(r"d\C:x.txt")
+    );
+    assert_eq!(
+        internal_of(&archive_at(r"d\.\e\..\C:x.txt").normalize()),
+        PathBuf::from(r"d\C:x.txt")
+    );
+    // A path without such a name is normalized exactly as before.
+    assert_eq!(
+        internal_of(&archive_at(r"d\.\e\..\a.txt").normalize()),
+        normalize_path_buf(Path::new(r"d\.\e\..\a.txt"))
+    );
+}

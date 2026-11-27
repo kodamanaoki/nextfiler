@@ -1,8 +1,82 @@
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+
 use super::DROPBOX_HOME_URL;
 use super::VirtualPath;
 use super::url_normalizer::{
     normalize_path_buf, normalize_url_path, normalize_url_segments, split_https_url_query,
 };
+
+/// Whether `name` would be read by Windows `Path` as starting with a drive prefix (`C:x.txt`,
+/// #3250).
+///
+/// An archive may hold such a name (`d/C:x.txt`), but `Path::join` / `PathBuf::push` treat a
+/// component with a prefix as a new root and **replace the whole path** — `d` joined with
+/// `C:x.txt` becomes `C:x.txt`, the name of a different entry at the archive root.
+fn reads_as_drive_prefix(name: &OsStr) -> bool {
+    matches!(
+        Path::new(name).components().next(),
+        Some(Component::Prefix(_))
+    )
+}
+
+/// Joins `child` under an archive-internal path, keeping the parent (#3250).
+///
+/// The ordinary `Path::join` is kept for every other name, so only a name that would replace the
+/// path is spelled by hand. The result keeps both components (`d\C:x.txt`): the archive file
+/// system looks it up by that spelling and finds the right entry, and the location check of
+/// #3212 (`check_usable_internal_path`) still refuses to navigate into it. What must not happen is
+/// a path that silently names the root entry `C:x.txt` instead — a tag attached to the row in `d`
+/// went to that other entry (measured).
+fn archive_internal_join(internal_path: &Path, child: &str) -> PathBuf {
+    if internal_path.as_os_str().is_empty() || !reads_as_drive_prefix(OsStr::new(child)) {
+        return internal_path.join(child);
+    }
+    let mut joined = internal_path.as_os_str().to_os_string();
+    if !internal_path
+        .as_os_str()
+        .to_string_lossy()
+        .ends_with(['\\', '/'])
+    {
+        joined.push("\\");
+    }
+    joined.push(child);
+    PathBuf::from(joined)
+}
+
+/// Normalizes an archive-internal path without dropping the parent of a drive-like name (#3250).
+///
+/// [`normalize_path_buf`] rebuilds a path by pushing its components, so a later component that
+/// reads as a drive prefix (`d\C:x.txt` → `C:x.txt`) replaces everything before it. A path with
+/// such a component is rebuilt by its spelling instead (`.` dropped, `..` going up one level, the
+/// same rules); every other path goes through `normalize_path_buf` as before.
+fn normalize_archive_internal(path: &Path) -> PathBuf {
+    let drive_like_inside = path
+        .components()
+        .any(|c| matches!(c, Component::Normal(part) if reads_as_drive_prefix(part)));
+    if !drive_like_inside {
+        return normalize_path_buf(path);
+    }
+    let mut parts: Vec<OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_os_string()),
+            Component::Normal(part) => parts.push(part.to_os_string()),
+        }
+    }
+    let mut rebuilt = OsString::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            rebuilt.push("\\");
+        }
+        rebuilt.push(part);
+    }
+    PathBuf::from(rebuilt)
+}
 
 /// The root folder ID of Google Drive (an alias in the API).
 const GOOGLE_DRIVE_ROOT_ID: &str = "root";
@@ -640,7 +714,7 @@ impl VirtualPathOps for VirtualPath {
                 internal_path,
             } => Self::Archive {
                 archive_path: archive_path.clone(),
-                internal_path: internal_path.join(child),
+                internal_path: archive_internal_join(internal_path, child),
             },
             Self::Shell(s) => {
                 // Combining strings directly is generally unsafe for Shell parsing names, unless appropriately constructed.
@@ -959,7 +1033,7 @@ impl VirtualPathOps for VirtualPath {
                 internal_path,
             } => Self::Archive {
                 archive_path: Box::new(archive_path.normalize()),
-                internal_path: normalize_path_buf(internal_path),
+                internal_path: normalize_archive_internal(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
             Self::GoogleDrive { .. }

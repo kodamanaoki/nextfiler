@@ -1192,6 +1192,38 @@ mod tests {
         assert!(search.starts_with("archive://"), "{search}");
     }
 
+    /// **A row named like `C:x.txt` in an archive folder gets its own key, not the root entry's**
+    /// (#3250).
+    ///
+    /// The key is built by joining the name onto the current folder, and Windows `Path::join`
+    /// reads `C:x.txt` as a drive prefix that replaces the parent. Measured on the real machine: a
+    /// tag attached only to the root `C:x.txt` was shown on the row `d/C:x.txt`.
+    #[test]
+    fn a_drive_like_row_inside_an_archive_folder_gets_its_own_key() {
+        let archive = physical(r"C:\docs.zip");
+        let folder = VirtualPath::Archive {
+            archive_path: Box::new(archive.clone()),
+            internal_path: PathBuf::from("d"),
+        };
+        let root = VirtualPath::Archive {
+            archive_path: Box::new(archive),
+            internal_path: PathBuf::new(),
+        };
+
+        let in_folder = item_identity_key(&folder, &item("C:x.txt", "d/C:x.txt"))
+            .expect("a row in an archive folder");
+        let at_root =
+            item_identity_key(&root, &item("C:x.txt", "C:x.txt")).expect("a row at the root");
+        assert_ne!(
+            in_folder, at_root,
+            "the row in `d` took the root entry's key"
+        );
+        assert!(
+            in_folder.contains("/d/"),
+            "the key must keep the parent folder: {in_folder}"
+        );
+    }
+
     /// For a base point where the boundary form and the canonical URL match (local, URL-based
     /// clouds, flat ID, the Recycle Bin), **the value does not change**. The restoration was made a
     /// total function, so if this breaks, every base point is dragged along.
