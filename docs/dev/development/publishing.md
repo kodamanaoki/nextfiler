@@ -204,9 +204,13 @@ reaches are not published and are out of scope.
 
 **Compare against the commit, not the report.** `--redact` masks the matched text in the report as
 well, so two different values look the same there. Use the report only for the location
-(`Commit`, `File`, `StartLine`): in the mirror, read that line of that file at that commit
-(`git show <commit>:<path>`) and compare it with the line of each registered fingerprint read the
-same way, on your own machine and without printing it (comparing hashes of the lines is enough).
+(`Commit`, `File`, `StartLine`, `EndLine`): in the mirror, read **the whole range from `StartLine`
+to `EndLine`** of that file at that commit (`git show <commit>:<path>`) and compare it with the range
+of each registered detection read the same way, on your own machine and without printing it
+(comparing hashes of the ranges is enough). A rule such as `private-key` matches several lines, and
+such detections can share their first line, so comparing only `StartLine` is not enough. The ranges
+of the registered detections come from a scan of heads and tags without `.gitleaksignore` (gitleaks
+reads a `.gitleaksignore` in the scanned directory on its own, so keep none there).
 
 The `detect` subcommand was split into `git` / `dir` in 8.19, so the old way of writing it (`gitleaks detect
 --source .`) does not work. Put the reports outside the repository (even with `--redact`, the
@@ -256,6 +260,7 @@ commit counts below are what gitleaks reports as scanned, which is a little lowe
 
 - **Heads and tags** (2,076 commits scanned): **0 detections** with `.gitleaksignore`.
 - **Pull request refs** (5,275 commits scanned that only those refs reach): 16 detections, **all the same
-  content as the registered entries**; none different. They are not registered.
+  content as the registered entries** over the whole range of each detection (also with merge
+  diffs); none different. They are not registered.
 
 The final scan right before the switch, and its record here, belong to #3202.
