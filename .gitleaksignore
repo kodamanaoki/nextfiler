@@ -1,9 +1,11 @@
-# False positives of gitleaks (#1511).
+# False positives of gitleaks (#1511, #3270).
 #
-# A fingerprint is `<commit>:<path>:<rule>:<line>`, and it has the same value in a scan that
-# walks back through history (`--log-opts=--all`). **An exclusion is an operation that throws
-# something away**, so write the reason one entry at a time. For how to run it, see
-# docs/dev/development/publishing.md.
+# A fingerprint is `<commit>:<path>:<rule>:<line>`. It has the same value in every scan that reaches
+# that commit, whichever refs the scan starts from. **An exclusion is an operation that throws
+# something away**, so write the reason one entry at a time, and re-check each detection yourself
+# instead of copying an earlier verdict. Do not quote the matched text in a reason: the comment is
+# scanned too, and a quote is detected again in every later commit. For how to run the scan and
+# which refs it covers, see docs/dev/development/publishing.md.
 
 # Throwaway ed25519 keys of the test SFTP server
 # (src/infrastructure/sftp_filesystem/server_test.rs). There are three: the host key of the
@@ -14,8 +16,43 @@ ab5636395ff5b86fbcfe430b83c598454ad1dde9:src/infrastructure/sftp_filesystem/serv
 ab5636395ff5b86fbcfe430b83c598454ad1dde9:src/infrastructure/sftp_filesystem/server_test.rs:private-key:858
 94b4d6894e1d65f365ede463bc3d229864d8d095:src/infrastructure/sftp_filesystem/server_test.rs:private-key:33
 
-# `name_key: "cmd-m365-logout"` — an i18n message key. The generic-api-key rule merely reacted
-# to "a name containing `key` + a hyphen-separated value". The command_catalog.rs entry is gone
-# along with the whole catalog since #1530.
+# The `name_key` field of a command entry, whose value is the id of an i18n message (the sign-out
+# command of Microsoft 365). The generic-api-key rule reacted to a field name that contains `key`
+# followed by a hyphen-separated value. The command_catalog.rs entry is gone along with the whole
+# catalog since #1530.
 1cb9dd242c6c5bda4000ea7f8ea833d5cb5b9f47:src/presentation/command_registry.rs:generic-api-key:386
 cc8c36e336329ac4dc3cbae7cd06afe88960a446:src/presentation/components/command_catalog.rs:generic-api-key:131
+
+# --- Registered on 2026-11-27 (#3270): the scan of heads and tags of 2026-11-24 ---
+
+# The explanation of the entry above, in this file and in the gitleaks section of publishing.md:
+# both quoted the matched text of the command entry, so the same rule matched the quote. The
+# quotes were reworded in #3270; these are the commits that still hold them (Japanese text of
+# #1511, and the English translations of #2854 and #2872).
+3063bc19c541c0697862e3c0fbef3283daf0ae2e:.gitleaksignore:generic-api-key:15
+3063bc19c541c0697862e3c0fbef3283daf0ae2e:docs/dev/development/publishing.md:generic-api-key:120
+d8983e52950cd8f645cd61e5c9fad4b723f8d814:docs/dev/development/publishing.md:generic-api-key:125
+facef866d56cf9383a2eef16bd78ed6f0e850980:.gitleaksignore:generic-api-key:17
+
+# The value of an API-token credential in unit tests of the Seafile file system and of the
+# credential type: the hexadecimal digits written in order (and the same run reversed for the
+# "rotated" credential), a made-up user at example.com, sent only to a local mock server or
+# round-tripped in memory. No Seafile server issued it.
+d49d59eea76f4e2888d95f8d401e84fcfef3dae8:src/domain/credential.rs:generic-api-key:298
+d49d59eea76f4e2888d95f8d401e84fcfef3dae8:src/infrastructure/seafile_filesystem/client_tests.rs:generic-api-key:60
+d49d59eea76f4e2888d95f8d401e84fcfef3dae8:src/infrastructure/seafile_filesystem/connections_tests.rs:generic-api-key:21
+3e59d8c48afaac38dcb3fc44bcec6450fcc6139c:src/infrastructure/seafile_filesystem/connections_tests.rs:generic-api-key:198
+
+# The challenge of a MEGA hashcash header in the parser test. It is copied from a comment in the
+# public MEGA SDK (src/posix/net.cpp, where it was compared on 2026-11-27); a challenge is what
+# the server sends for proof of work, not a credential, and it grants nothing.
+d1c704e6cc0f155a68496ddf019e5de96fe61306:src/infrastructure/mega_filesystem/hashcash_tests.rs:generic-api-key:48
+
+# The private key of the self-signed certificate of the FTPS mock server, inside `#[cfg(test)]` in
+# the FTP transfer module (P-256, issued for 127.0.0.1 only). It is used only to start the mock
+# server inside the test process; no other certificate or host trusts it.
+a3fcc0a0bbe60e4d0a39577a1f74704b9067a1fd:src/infrastructure/ftp_filesystem/transfer.rs:private-key:424
+
+# A row of the table that maps each storage name to its provider type. The Dropbox rule took the
+# provider type name, which follows the word Dropbox and a comma, for a token.
+5a870c59505ea777c419748d789b5277e82a1a7f:tests/timestamp_support_doc_test.rs:dropbox-api-token:73
