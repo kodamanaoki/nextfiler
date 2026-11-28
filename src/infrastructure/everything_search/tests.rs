@@ -408,22 +408,22 @@ fn reply_window_accepts_null_copydata() {
 // ─── Reply matching (#3283) ──────────────────────────────────────────────
 
 /// A reply whose `dwData` is not this request's id is dropped as if it never came (any process on
-/// the desktop can send one, and a fixed id let it answer with rows of its own choosing). It names
-/// Everything's window, so it is a guess: the request stops waiting, and a later guess — even the
-/// right one — is not taken (one try per request against a 32-bit id).
+/// the desktop can send one, and a fixed id let it answer with rows of its own choosing). The wait
+/// goes on, so the genuine reply that follows is still taken.
 #[test]
 fn reply_window_ignores_a_wrong_reply_id() {
     let window = ipc::ReplyWindow::new().unwrap();
     window.expect_reply(expected());
-    let bytes = [1u8, 2, 3];
-    let cds = copydata_with_id(TEST_REPLY_ID as usize ^ 1, 3, bytes.as_ptr());
+    let fake = [9u8, 9];
+    let cds = copydata_with_id(TEST_REPLY_ID as usize ^ 1, 2, fake.as_ptr());
     assert_eq!(send_copydata(&window, TEST_SENDER, &cds), 0);
     assert_eq!(window.take_reply(), None);
+    let bytes = [1u8, 2, 3];
     assert_eq!(
         send_copydata(&window, TEST_SENDER, &copydata(3, bytes.as_ptr())),
-        0
+        1
     );
-    assert_eq!(window.take_reply(), None);
+    assert_eq!(window.take_reply(), Some(bytes.to_vec()));
 }
 
 /// A stray `WM_COPYDATA` from another window does not cost the request its reply.

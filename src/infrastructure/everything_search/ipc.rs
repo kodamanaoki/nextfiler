@@ -72,8 +72,9 @@ const COPYDATA_QUERY2W: usize = 18;
 /// desktop can send our reply window a `WM_COPYDATA`, and a fixed value would let it answer with a
 /// failure or rows of its own choosing; a per-request random value is not visible from outside (the
 /// request goes only to Everything's window). It is only 32 bits (the header holds a DWORD), so a
-/// sender could try many values within one deadline; [`judge_reply`] therefore gives each request
-/// one try. 0 is avoided so that a zeroed `dwData` never matches.
+/// sender that keeps trying values within one deadline still has a small chance per request; a
+/// wrong guess is not punished by dropping the wait, because that would let one message turn every
+/// result page into a search error. 0 is avoided so that a zeroed `dwData` never matches.
 pub(super) fn new_reply_id() -> u32 {
     rand::random::<u32>().max(1)
 }
@@ -90,37 +91,15 @@ pub(super) struct ExpectedReply {
     pub sender: HWND,
 }
 
-/// What the reply window does with one `WM_COPYDATA`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReplyVerdict {
-    /// The reply being waited for.
-    Take,
-    /// Not addressed to this request (no request outstanding, or another window): dropped.
-    Ignore,
-    /// Names Everything's window but carries the wrong id: someone is guessing. Dropped, and the
-    /// request stops waiting for any reply, so a guess gets one try per request (it then times out
-    /// and the search falls back to a walk, which a fake reply could cause anyway).
-    Abandon,
-}
-
-/// Judges a `WM_COPYDATA` with this `dwData` / `wParam` against the reply being waited for. With no
-/// request outstanding nothing is taken. Everything itself always echoes the id it was given, so
-/// it never causes [`ReplyVerdict::Abandon`].
-pub(super) fn judge_reply(
+/// Whether a `WM_COPYDATA` with this `dwData` / `wParam` is the reply being waited for. With no
+/// request outstanding nothing is. Anything else is dropped as if it never came, and the wait goes
+/// on for the real reply.
+pub(super) fn accepts_reply(
     expected: Option<ExpectedReply>,
     dw_data: usize,
     wparam: usize,
-) -> ReplyVerdict {
-    match expected {
-        Some(e) if wparam == e.sender.0 as usize => {
-            if dw_data == e.id as usize {
-                ReplyVerdict::Take
-            } else {
-                ReplyVerdict::Abandon
-            }
-        }
-        _ => ReplyVerdict::Ignore,
-    }
+) -> bool {
+    expected.is_some_and(|e| dw_data == e.id as usize && wparam == e.sender.0 as usize)
 }
 
 /// The `wParam` values for the version numbers that `EVERYTHING_WM_IPC` (`WM_USER`) can look up.
@@ -514,7 +493,7 @@ pub(super) unsafe fn copydata_payload(cds: &COPYDATASTRUCT) -> Vec<u8> {
 }
 
 /// Copies the reply that arrived by `WM_COPYDATA` into the slot. A `WM_COPYDATA` that is not the
-/// reply the outstanding request waits for ([`judge_reply`]) is dropped as if it never came
+/// reply the outstanding request waits for ([`accepts_reply`]) is dropped as if it never came
 /// (#3283), and anything else gets the default handling.
 unsafe extern "system" fn reply_wnd_proc(
     hwnd: HWND,
@@ -531,18 +510,14 @@ unsafe extern "system" fn reply_wnd_proc(
             // SAFETY: `lparam` is a `COPYDATASTRUCT` prepared by the sender, valid while this
             // message is being handled.
             let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-            match judge_reply(slot.expected.get(), cds.dwData, wparam.0) {
-                ReplyVerdict::Take => {
-                    // SAFETY: `cds` is the sender's `COPYDATASTRUCT`; the system marshals `lpData`
-                    // into this process as `cbData` readable bytes whenever it is non-null.
-                    let bytes = unsafe { copydata_payload(cds) };
-                    // One reply per request: a later copy cannot overwrite the one taken.
-                    slot.expected.set(None);
-                    slot.reply.set(Some(bytes));
-                    return LRESULT(1);
-                }
-                ReplyVerdict::Abandon => slot.expected.set(None),
-                ReplyVerdict::Ignore => {}
+            if accepts_reply(slot.expected.get(), cds.dwData, wparam.0) {
+                // SAFETY: `cds` is the sender's `COPYDATASTRUCT`; the system marshals `lpData` into
+                // this process as `cbData` readable bytes whenever it is non-null.
+                let bytes = unsafe { copydata_payload(cds) };
+                // One reply per request: a later copy cannot overwrite the one taken.
+                slot.expected.set(None);
+                slot.reply.set(Some(bytes));
+                return LRESULT(1);
             }
         }
     }
@@ -604,7 +579,7 @@ impl ReplyWindow {
     /// messages with `PeekMessageW`.
     ///
     /// Only the reply that carries this request's fresh id and comes from `everything` is taken
-    /// (#3283); anything else is dropped, so a fake reply at most makes this wait until `deadline`.
+    /// (#3283); anything else is dropped and the wait goes on.
     pub fn query(
         &self,
         everything: HWND,

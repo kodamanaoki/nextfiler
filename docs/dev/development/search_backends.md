@@ -609,9 +609,10 @@ Any process on the desktop can send the reply window a `WM_COPYDATA`, so the win
 waits for (#3283): its `dwData` must be the random id drawn for that request (put in `reply_copydata_message`; Everything returns
 it zero-extended), and its `wParam` must be Everything's IPC window (Everything passes the same `HWND` that `FindWindowW` returns;
 both measured on 1.4.1.1032, 2026-11-28). Anything else, and anything with no request outstanding, is dropped as if it never came,
-so a fake reply at most makes the request time out. The `wParam` is chosen by the sender and only drops stray messages; the id,
-which is not visible from outside, is what keeps a fake reply out. It is only 32 bits (the header holds a DWORD), so a message that
-names Everything's window with the wrong id is taken as a guess and the request stops waiting for any reply: one try per request.
+and the wait goes on for the genuine reply. The `wParam` is chosen by the sender and only drops stray messages; the id, which is
+not visible from outside, is what keeps a fake reply out. It is only 32 bits (the header holds a DWORD), so a sender that keeps
+trying values within one deadline still has a small chance per request. A wrong guess deliberately does not end the wait: that
+would let a single message turn every result page into a search error (`PAGE_DEADLINE`, then `search-everything-no-reply`).
 
 ### Division of `supports` and `covers`
 
