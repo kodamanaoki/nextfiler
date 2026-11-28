@@ -794,13 +794,53 @@ async fn session_blob_roundtrip_and_resume() {
     assert_eq!(client.session().unwrap().sid, session.sid);
     // The resume request has no user / uh, and sends only a sek that is a new random number.
     let body = &seen.lock().unwrap()[0].1;
-    assert!(
-        body.contains(r#""a":"us""#) && body.contains(r#""sek":""#),
-        "{body}"
-    );
-    assert!(!body.contains("user") && !body.contains("uh"), "{body}");
+    assert_resume_request(body);
     // Saving the resumed session again gives the same form.
     assert_eq!(resumed.to_blob(), blob);
+}
+
+/// Checks the body of a session-resume request by its fields: one `us` command with a non-empty
+/// `sek` and no `user` / `uh` key. The fields are read from the parsed JSON, not searched in the
+/// text, because the random `sek` can itself contain `uh` or `user` (#3273).
+fn assert_resume_request(body: &str) {
+    let commands: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    let commands = commands.as_array().unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(commands.len(), 1, "{body}");
+    let command = commands[0].as_object().unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(command.get("a").and_then(Value::as_str), Some("us"), "{body}");
+    assert!(
+        command
+            .get("sek")
+            .and_then(Value::as_str)
+            .is_some_and(|sek| !sek.is_empty()),
+        "{body}"
+    );
+    assert!(
+        !command.contains_key("user") && !command.contains_key("uh"),
+        "{body}"
+    );
+}
+
+/// The resume-request check passes when the random `sek` happens to contain `uh` or `user`.
+///
+/// Fails when: the check searches the body text instead of reading its keys (#3273).
+#[test]
+fn resume_request_check_ignores_user_and_uh_inside_values() {
+    assert_resume_request(r#"[{"a":"us","sek":"xxuhxxuserxxxxxxxxxxxx"}]"#);
+}
+
+/// The resume-request check rejects a request that sends `user` or `uh`.
+///
+/// Fails when: the check stops looking at the `user` / `uh` keys.
+#[test]
+fn resume_request_check_rejects_user_or_uh_fields() {
+    for body in [
+        r#"[{"a":"us","sek":"AAAAAAAAAAAAAAAAAAAAAA","uh":"x"}]"#,
+        r#"[{"a":"us","sek":"AAAAAAAAAAAAAAAAAAAAAA","user":"a@example.com"}]"#,
+    ] {
+        let result = std::panic::catch_unwind(|| assert_resume_request(body));
+        assert!(result.is_err(), "accepted {body}");
+    }
 }
 
 #[tokio::test]
