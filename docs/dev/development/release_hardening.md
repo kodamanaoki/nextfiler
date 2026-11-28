@@ -120,9 +120,11 @@ The exe is unsigned (`Get-AuthenticodeSignature` reports `NotSigned`). Decision:
 now. A paid certificate or Azure Trusted Signing costs money and needs identity verification, and
 releases are built by hand. After the repository is public we apply to the SignPath Foundation
 (free signing for open source) in #3241. The SmartScreen and Smart App Control explanations in
-[Installation and launch](../../user/installation.md) ("Launching") and the note on the unsigned
-executable in the [README](../../../README.md) ("Getting NextFiler", #3231) stay as they are; when
-the exe is signed, both are updated.
+[Installation and launch](../../user/installation.md) ("Launching"), the note on the unsigned
+executable in the [README](../../../README.md) ("Getting NextFiler", #3231; since #3311 it covers
+Smart App Control too and links to the contents table of the installation guide), and the same note
+in the zip's README (`packaging/README.dist.md`, "Quick start" step 2, #3316) stay as they are; when
+the exe is signed, all three are updated.
 
 ## 4. Checksums
 
