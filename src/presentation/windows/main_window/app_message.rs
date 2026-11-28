@@ -100,6 +100,14 @@ pub enum AppMessage {
     /// It is not sent on a cancel (such as a drag that ended without a drop).
     VirtualEntriesFailed,
 
+    /// The collection of virtual entries (external D&D / clipboard copy) left out items because
+    /// their name cannot be one segment of a dropped path (#3211 / #3235). Posted once per
+    /// collection; `count` is how many, `example` the first one by its location within the drag.
+    VirtualEntriesOmitted {
+        count: usize,
+        example: String,
+    },
+
     /// The scan for the item-state overlay (#479) has finished. `dir_key` is the scanned folder
     /// ([`dir_key`](crate::presentation::itemviews::overlay_badges::dir_key)), and if the user
     /// has navigated away during the scan the result is dropped (nobody looks at the state of a
@@ -849,6 +857,7 @@ impl AppMessage {
             | AppMessage::TreeExpandComplete { .. }
             | AppMessage::VirtualMoveDelete { .. }
             | AppMessage::VirtualEntriesFailed
+            | AppMessage::VirtualEntriesOmitted { .. }
             | AppMessage::OverlayStatesScanned { .. }
             | AppMessage::DiskSpaceProbed { .. }
             | AppMessage::HomeContentLoaded { .. }

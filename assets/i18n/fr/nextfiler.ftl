@@ -280,6 +280,11 @@ toast-clipboard-cut-local-only = Seuls les fichiers locaux peuvent être coupés
 toast-clipboard-copy-unsupported = Ces éléments ne peuvent pas être copiés dans le Presse-papiers
 toast-clipboard-failed = Impossible de définir le contenu du Presse-papiers
 toast-virtual-entries-failed = Impossible de lister les éléments à transférer
+# Éléments qu'un glisser ou une copie dans le Presse-papiers vers une autre application laisse de côté parce que leur nom ne peut pas être utilisé dans le dossier où cette application écrit (#3235). $name est le premier d'entre eux, avec sa place parmi les éléments glissés (par exemple "folder\..\x.bat").
+toast-virtual-entries-omitted = { $count ->
+    [one] « {$name} » n'a pas été transmis : son nom ne peut pas être utilisé dans le dossier de destination
+   *[other] {$count} éléments, comme « {$name} », n'ont pas été transmis : leurs noms ne peuvent pas être utilisés dans le dossier de destination
+}
 toast-create-dirs-done = Dossiers créés : {$created}
 toast-create-dirs-done-skipped = Dossiers créés : {$created} (ignorés : {$skipped})
 toast-create-dirs-partial = Créés : {$created} ; ignorés : {$skipped} ; en échec : {$failed}. {$first} ({$reason})

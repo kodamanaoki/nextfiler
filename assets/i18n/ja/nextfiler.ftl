@@ -74,6 +74,11 @@ toast-clipboard-cut-local-only = 切り取りはローカルファイルのみ�
 toast-clipboard-copy-unsupported = この項目はクリップボードにコピーできません
 toast-clipboard-failed = クリップボードへの設定に失敗しました
 toast-virtual-entries-failed = 対象の一覧を取得できませんでした
+# 他のアプリへのドラッグやクリップボードコピーで、相手が書き込むフォルダーで名前を使えないために渡さなかった項目（#3235）。$name は渡した項目内での位置つきの先頭の項目（"folder\..\x.bat" など）。
+toast-virtual-entries-omitted = { $count ->
+    [1] 「{$name}」は名前を宛先のフォルダーで使えないため渡しませんでした
+   *[other] 「{$name}」など {$count} 項目は名前を宛先のフォルダーで使えないため渡しませんでした
+}
 # 一括フォルダー作成（#1365）
 toast-create-dirs-done = {$created} 個のフォルダーを作成しました
 toast-create-dirs-done-skipped = {$created} 個のフォルダーを作成しました（{$skipped} 件はスキップ）

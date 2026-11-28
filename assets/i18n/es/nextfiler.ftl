@@ -263,6 +263,11 @@ toast-clipboard-cut-local-only = Solo se pueden cortar al portapapeles los archi
 toast-clipboard-copy-unsupported = Estos elementos no se pueden copiar al portapapeles
 toast-clipboard-failed = No se pudo establecer el contenido del portapapeles
 toast-virtual-entries-failed = No se pudo enumerar los elementos que se van a transferir
+# Elementos que un arrastre o una copia al portapapeles hacia otra aplicación deja fuera porque su nombre no se puede usar en la carpeta donde escribe esa aplicación (#3235). $name es el primero de ellos, con su lugar dentro de los elementos arrastrados (como "folder\..\x.bat").
+toast-virtual-entries-omitted = { $count ->
+    [one] «{$name}» no se entregó: su nombre no se puede usar en la carpeta de destino
+   *[other] {$count} elementos, como «{$name}», no se entregaron: sus nombres no se pueden usar en la carpeta de destino
+}
 toast-create-dirs-done = { $created ->
     [one] Se creó {$created} carpeta
    *[other] Se crearon {$created} carpetas

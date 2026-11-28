@@ -217,7 +217,7 @@ fixed scheme and host.
 | Open / edit / diff temporary copies, `diff_temp::sanitize_file_name` | leaf only, reserved characters and device names neutralised | Safe |
 | Preview and shortcut spill, `temp_spill` | fixed names | Safe |
 | Incoming virtual drag-and-drop, `clipboard/file_group.rs:sanitize_rel_path` | rejects empty, `.`, `..`, `:` | Safe |
-| Outgoing virtual drag-and-drop / clipboard copy, `virtual_data_object/collect.rs:collect_entries` | `is_plain_child_name` on every name (#3211) | Safe; a rejected item is left out and its top-level item keeps its source on a move |
+| Outgoing virtual drag-and-drop / clipboard copy, `virtual_data_object/collect.rs:collect_entries` | `is_plain_child_name` on every name on both routes; the files-only selection now goes through `collect_entries` too (`EntrySet::collect_now`, #3235; it had skipped the check before) (#3211) | Safe; a rejected item is left out, its top-level item keeps its source on a move, and the user is told once with the count and the first name (#3235) |
 
 Providers read: tar, 7z, rar (`normalize_entry_path`), zip (`zip_utils::normalize_path`), cab,
 lzh (`decode_path_bytes` drops `.` and `..`), iso / udf, SFTP and FTP listings, Google Drive

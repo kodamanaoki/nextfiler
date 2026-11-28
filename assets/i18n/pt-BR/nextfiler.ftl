@@ -271,6 +271,11 @@ toast-clipboard-cut-local-only = Somente arquivos locais podem ser recortados pa
 toast-clipboard-copy-unsupported = Estes itens não podem ser copiados para a área de transferência
 toast-clipboard-failed = Falha ao definir a área de transferência
 toast-virtual-entries-failed = Falha ao listar os itens a transferir
+# Itens que um arrastar ou uma cópia para a área de transferência para outro aplicativo deixa de fora porque o nome não pode ser usado na pasta em que esse aplicativo grava (#3235). $name é o primeiro deles, com sua posição entre os itens arrastados (como "folder\..\x.bat").
+toast-virtual-entries-omitted = { $count ->
+    [one] “{$name}” não foi repassado: o nome não pode ser usado na pasta de destino
+   *[other] {$count} itens, como “{$name}”, não foram repassados: os nomes não podem ser usados na pasta de destino
+}
 toast-create-dirs-done = {$created ->
     [one] {$created} pasta criada
    *[other] {$created} pastas criadas

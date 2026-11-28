@@ -8344,7 +8344,7 @@ impl FileOperationController {
     /// folder needs the recursive enumeration underneath, and [`EntrySet::spawn`] does that on a
     /// background thread — the thread of the side that called `GetData` ends up waiting, and the
     /// UI thread does not stall. If no folder is contained there is not a single round trip
-    /// ([`EntrySet::ready`]).
+    /// ([`EntrySet::collect_now`]).
     ///
     /// The flattened form (directory descriptors + file descriptors with relative paths) is in
     /// [`collect_entries`](crate::presentation::itemviews::virtual_data_object::collect::collect_entries).
@@ -8414,23 +8414,19 @@ impl FileOperationController {
         use crate::domain::FileType;
         use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
 
-        // If the selection is only files whose kind is settled, no collection is needed (it is
-        // settled on the spot with zero round trips). If even one folder / ambiguous kind is
-        // mixed in, send it to a background thread.
+        // If the selection is only files whose kind is settled, it is collected on the spot with
+        // zero round trips. If even one folder / ambiguous kind is mixed in, send it to a
+        // background thread.
         let files_only = top
             .iter()
             .all(|e| matches!(e.file_type, FileType::File | FileType::Archive));
         if files_only {
-            // Assemble the descriptors through **the same single path as the collection route**
-            // (`into_entry`). If the fields were filled directly here, the handling of the name
-            // and size of an item that is converted on export (#1874) would go into only one of
-            // the routes — the same Google Doc would land under different names for a files-only
-            // selection (this arm) and a selection mixed with folders.
-            EntrySet::ready(
-                top.into_iter()
-                    .map(|e| e.into_entry(src_fs.as_ref(), false))
-                    .collect(),
-            )
+            // Go through **the same collection as the background route** (`collect_entries`). If
+            // the descriptors were assembled here, the name check (#3211) and its notice (#3235),
+            // and the name and size of an item converted on export (#1874), would go into only
+            // one of the routes — this arm once skipped the name check, so a Drive file
+            // `2024/Q1.pdf` dragged on its own went into the descriptor as is.
+            EntrySet::collect_now(src_fs.as_ref(), top, Some(main_hwnd.0 as isize))
         } else {
             EntrySet::spawn(src_fs.clone(), top, Some(main_hwnd.0 as isize))
         }
@@ -8517,6 +8513,35 @@ impl FileOperationController {
                 "toast-virtual-entries-failed"
             )));
         }
+    }
+
+    /// The handler for `AppMessage::VirtualEntriesOmitted` (#3235): the collection of virtual
+    /// entries left out `count` items because their name cannot be used in the folder the drop
+    /// target writes to (#3211). `example` is the first of them, by its location within the drag.
+    ///
+    /// Nothing arrives at the drop target for them and, on a move, their source is kept; this is
+    /// the only place the user learns why they are missing.
+    pub fn handle_virtual_entries_omitted(state: &mut WindowState, count: usize, example: &str) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(Self::virtual_entries_omitted_text(
+                count, example,
+            )));
+        }
+    }
+
+    /// The text of the notice of [`handle_virtual_entries_omitted`](Self::handle_virtual_entries_omitted).
+    ///
+    /// The name goes in after its bidirectional control characters are opened up (#1987). It is a
+    /// name from someone else's share or server, the very kind the check left out, and `fl!` does
+    /// not isolate inserted values: a `U+202E` in it would reverse the rest of the sentence.
+    fn virtual_entries_omitted_text(count: usize, example: &str) -> String {
+        crate::fl!(
+            "toast-virtual-entries-omitted",
+            count = count,
+            name = crate::domain::suspicious_name::display_safe(example).into_owned()
+        )
     }
 
     /// The handler for `AppMessage::VirtualMoveDelete` (the request to delete the original, from
@@ -18795,6 +18820,53 @@ mod tests {
         assert!(
             FileOperationController::drag_source_virtual_entries(&alias, HWND::default()).is_none()
         );
+    }
+
+    /// A selection of files only goes through the #3211 name check like a selection with folders
+    /// (#3235). This arm used to build the descriptors itself, so a Drive file `2024/Q1.pdf` or an
+    /// SFTP file `..\x.bat` dragged on its own went into `cFileName` as is; now it is left out,
+    /// recorded for the notice, and its source kept on a move.
+    #[test]
+    fn a_files_only_selection_is_name_checked_for_the_descriptors() {
+        use crate::presentation::itemviews::virtual_data_object::collect::SourceItem;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let file = |name: &str| SourceItem {
+            path: PathBuf::from(format!("gdrive://{name}")),
+            rel_dir: String::new(),
+            name: name.to_string(),
+            size: 1,
+            file_type: crate::domain::FileType::File,
+            subkind: None,
+        };
+        let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let set = FileOperationController::entry_set_for(
+            &fs,
+            vec![file("ok.txt"), file("..\\x.bat"), file("2024/Q1.pdf")],
+            HWND::default(),
+        );
+        let collected = set.wait().expect("collected");
+        let names: Vec<&str> = collected
+            .entries
+            .iter()
+            .map(|e| e.rel_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ok.txt"]);
+        assert_eq!(collected.omitted, vec!["..\\x.bat", "2024/Q1.pdf"]);
+        assert_eq!(collected.retained_tops, vec![1, 2]);
+    }
+
+    /// The name in the notice of what a drag-out left out has its bidirectional control characters
+    /// opened up (#1987 / #3235): such a name comes from someone else's share, and a `U+202E` left
+    /// in it would reverse the rest of the sentence.
+    #[test]
+    fn the_left_out_notice_opens_up_bidi_controls_in_the_name() {
+        // Uninitialized, `fl!` returns the message ID and the name is not put in at all.
+        crate::tests::i18n::init_i18n();
+        let text = FileOperationController::virtual_entries_omitted_text(1, "d\\a/\u{202E}txt.exe");
+        assert!(!text.contains('\u{202E}'), "{text}");
+        assert!(text.contains("<U+202E>"), "{text}");
     }
 
     /// Deletion from a Shell listing is carried out on the real entity (the local FS), and the

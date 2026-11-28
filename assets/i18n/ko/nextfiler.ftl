@@ -212,6 +212,11 @@ toast-clipboard-cut-local-only = 로컬 파일만 클립보드로 잘라낼 수 
 toast-clipboard-copy-unsupported = 이 항목은 클립보드에 복사할 수 없습니다
 toast-clipboard-failed = 클립보드를 설정하지 못했습니다
 toast-virtual-entries-failed = 전송할 항목 목록을 가져오지 못했습니다
+# 다른 앱으로의 끌어서 놓기나 클립보드 복사에서, 상대 앱이 쓰는 폴더에서 이름을 사용할 수 없어 전달하지 않은 항목(#3235). $name은 끌어온 항목 안에서의 위치를 포함한 첫 번째 항목입니다("folder\..\x.bat" 등).
+toast-virtual-entries-omitted = { $count ->
+    [1] "{$name}" 항목은 이름을 대상 폴더에서 사용할 수 없어 전달하지 않았습니다
+   *[other] "{$name}" 등 {$count}개 항목은 이름을 대상 폴더에서 사용할 수 없어 전달하지 않았습니다
+}
 toast-create-dirs-done = 폴더 {$created}개를 만들었습니다
 toast-create-dirs-done-skipped = 폴더 {$created}개를 만들었습니다({$skipped}개 건너뜀)
 toast-create-dirs-partial = {$created}개 만듦, {$skipped}개 건너뜀, {$failed}개 실패: {$first}({$reason})

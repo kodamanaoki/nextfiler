@@ -177,6 +177,11 @@ toast-clipboard-cut-local-only = 只能将本地文件剪切到剪贴板
 toast-clipboard-copy-unsupported = 无法将这些项目复制到剪贴板
 toast-clipboard-failed = 设置剪贴板失败
 toast-virtual-entries-failed = 无法列出要传输的项目
+# 拖放或复制到剪贴板给其他应用时，因名称无法在对方写入的文件夹中使用而未传递的项目（#3235）。$name 是其中第一个，带有它在所拖项目中的位置（如 "folder\..\x.bat"）。
+toast-virtual-entries-omitted = { $count ->
+    [1] “{$name}”未传递：其名称无法在目标文件夹中使用
+   *[other] 包括“{$name}”在内的 {$count} 个项目未传递：它们的名称无法在目标文件夹中使用
+}
 toast-create-dirs-done = 已创建 {$created} 个文件夹
 toast-create-dirs-done-skipped = 已创建 {$created} 个文件夹（跳过 {$skipped} 个）
 toast-create-dirs-partial = 已创建 {$created} 个，跳过 {$skipped} 个，失败 {$failed} 个：{$first}（{$reason}）

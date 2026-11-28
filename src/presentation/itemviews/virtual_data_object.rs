@@ -800,6 +800,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 .entries
                 .wait()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
+            // A receiver asking for the descriptors is where what was left out for its name goes
+            // missing, so the user is told here, once (#3235).
+            self.entries.report_omitted(&collected);
             let bytes = serialize_group_descriptor(&self.descriptor_entries(&collected.entries));
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
@@ -2470,6 +2473,139 @@ mod tests {
             }
             count
         }
+
+        /// Collects the accumulated `WM_APP_DISPATCH` and returns each `VirtualEntriesOmitted` as
+        /// `(count, example)` (#3235).
+        fn drain_entries_omitted(&self) -> Vec<(usize, String)> {
+            let mut out = Vec::new();
+            let mut msg = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut msg, Some(self.0), 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_APP_DISPATCH
+                        && let AppMessage::VirtualEntriesOmitted { count, example } =
+                            from_lparam(msg.lParam)
+                    {
+                        out.push((count, example));
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// An FS with a folder `gdrive://d` holding `ok.txt` and two names that cannot be one segment
+    /// of a dropped path (#3211).
+    fn fs_with_unplaceable_children() -> Arc<MockFileSystem> {
+        let fs = MockFileSystem::new(vec!["gdrive://d"]);
+        let child = |name: &str| {
+            crate::domain::FileItem::new(
+                name.to_string(),
+                PathBuf::from(format!("gdrive://d/{name}")),
+                crate::domain::FileType::File,
+                1,
+                None,
+                0,
+            )
+        };
+        fs.set_directory_listing(
+            PathBuf::from("gdrive://d"),
+            vec![child("2024/Q1.pdf"), child("ok.txt"), child("..\\x.bat")],
+        );
+        Arc::new(fs)
+    }
+
+    /// The data object a drop target / paste target would be handed over `set`.
+    fn data_object_over(fs: Arc<MockFileSystem>, set: Arc<EntrySet>) -> IDataObject {
+        VirtualFileDataObject::new(
+            fs,
+            set,
+            Vec::new(),
+            HWND::default(),
+            false,
+            Some(DROPEFFECT_COPY),
+        )
+        .into()
+    }
+
+    /// Items left out for their name are told to the UI thread when a receiver asks for the
+    /// descriptors, **once** however often it asks, with the count and the first one (#3235). A
+    /// missing post would leave only a log line; one post per request would stack the toasts.
+    #[test]
+    fn left_out_names_post_one_notice_when_the_descriptors_are_asked_for() {
+        let window = MessageWindow::new();
+        let fs = fs_with_unplaceable_children();
+        let set = EntrySet::spawn(
+            fs.clone(),
+            vec![dir_source("gdrive://d", "d")],
+            Some(window.0.0 as isize),
+        );
+        let data = data_object_over(fs, set);
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 2);
+        assert_eq!(descriptor_count(&data).expect("descriptor again"), 2);
+        assert_eq!(
+            window.drain_entries_omitted(),
+            vec![(2, "d\\2024/Q1.pdf".to_string())]
+        );
+    }
+
+    /// **Nothing is posted until a receiver asks for the descriptors** (#3235). A drop or paste into
+    /// NextFiler itself goes through the internal transfer and never asks — there the items are
+    /// carried by the transfer, which reports its own failures — and neither does a cancelled drag
+    /// nor a copy never pasted. A notice from the collection alone would say "not passed on" for
+    /// something that did not happen.
+    #[test]
+    fn a_finished_collection_alone_posts_no_notice() {
+        let window = MessageWindow::new();
+        let set = EntrySet::spawn(
+            fs_with_unplaceable_children(),
+            vec![dir_source("gdrive://d", "d")],
+            Some(window.0.0 as isize),
+        );
+        assert_eq!(set.wait().expect("collected").omitted.len(), 2);
+        assert_eq!(window.drain_entries_omitted(), Vec::new());
+    }
+
+    /// A collection that leaves nothing out posts no notice even when the descriptors are asked for
+    /// (a notice on every drag would teach the user to ignore it).
+    #[test]
+    fn a_collection_that_leaves_nothing_out_posts_no_notice() {
+        let window = MessageWindow::new();
+        let fs = fs_with_one_child();
+        let set = EntrySet::spawn(
+            fs.clone(),
+            vec![dir_source("gdrive://d", "d")],
+            Some(window.0.0 as isize),
+        );
+        let data = data_object_over(fs, set);
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 2);
+        assert_eq!(window.drain_entries_omitted(), Vec::new());
+    }
+
+    /// The files-only route, collected on the spot, posts the same notice (#3235) — the route that
+    /// once skipped the name check altogether.
+    #[test]
+    fn a_files_only_omission_posts_the_notice_too() {
+        let window = MessageWindow::new();
+        let file = |name: &str| collect::SourceItem {
+            path: PathBuf::from(format!("gdrive://{name}")),
+            rel_dir: String::new(),
+            name: name.to_string(),
+            size: 1,
+            file_type: crate::domain::FileType::File,
+            subkind: None,
+        };
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let set = EntrySet::collect_now(
+            fs.as_ref(),
+            vec![file("ok.txt"), file("C:x.txt")],
+            Some(window.0.0 as isize),
+        );
+        let data = data_object_over(fs, set);
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 1);
+        assert_eq!(
+            window.drain_entries_omitted(),
+            vec![(1, "C:x.txt".to_string())]
+        );
     }
 
     /// If the collection fails, a warning is posted to the UI thread (#1521). With asynchrony this
