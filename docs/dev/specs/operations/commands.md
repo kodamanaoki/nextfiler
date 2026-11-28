@@ -2806,7 +2806,7 @@ always overwrites).
     | TAR | `.tar` | `tar` |
     | TAR + gzip | `.tar.gz` | `tar` + `flate2` |
     | TAR + bzip2 | `.tar.bz2` | `tar` + `bzip2` |
-    | TAR + xz | `.tar.xz` | `tar` + `xz2` |
+    | TAR + xz | `.tar.xz` | `tar` + `liblzma` |
     | TAR + zstd | `.tar.zst` | `tar` + `zstd` |
 
   - **The compression level can be chosen** (#1454). There are 6 stages, common across formats, and from

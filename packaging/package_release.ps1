@@ -171,9 +171,11 @@ $remaps = @(
 # The values are TOML basic strings made by ConvertTo-Json (whose escapes are valid TOML), so a
 # path with a quote or a backslash cannot break the file.
 $remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }) -join ', ') + "]`n"
-# The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in lzma-sys puts
-# `__FILE__` into the image as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h` and
-# `...\index.h` (measured; the trial of #3204 looked at ASCII only). MSVC's `/d1trimfile:<prefix>`
+# The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in the former lzma-sys
+# put `__FILE__` into the image as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h`
+# and `...\index.h` (measured; the trial of #3204 looked at ASCII only). Its successor liblzma-sys
+# defines NDEBUG in release builds and left 0 such strings (#3208), but the trim stays so that any
+# C dependency with an `assert` is covered too. MSVC's `/d1trimfile:<prefix>`
 # strips the prefix from `__FILE__`, leaving `registry\src\...`. It is undocumented but long-lived
 # (Chromium uses it); if a toolset dropped it, the check of the executable below fails. `cc` adds a
 # plain CFLAGS / CXXFLAGS to the target-specific `/guard:cf` of .cargo/config.toml, so the

@@ -675,7 +675,7 @@ they have no classification that needs the distinction of origin, so the result 
 ### TarArchiveProvider
 
 - **Supported extensions**: `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tar.lz4`, `.tlz4`
-- **Dependency crates**: `tar`, `flate2`, `bzip2`, `xz2`, `zstd`, `lz4_flex`
+- **Dependency crates**: `tar`, `flate2`, `bzip2`, `liblzma`, `zstd`, `lz4_flex`
 - **Notes**: It overrides `supports()` to handle compound extensions (`.tar.gz`, etc.).
   Instead of the default implementation's `path.extension()` (only the simple trailing extension), it tries `ends_with` of each extension against the whole file name
   (`path.file_name()`).
@@ -702,7 +702,7 @@ they have no classification that needs the distinction of origin, so the result 
 ### XzArchiveProvider
 
 - **Supported extensions**: `.xz` (except `.tar.xz`)
-- **Dependency crate**: `xz2`
+- **Dependency crate**: `liblzma`
 - **Notes**: A single `.xz` file is treated as a single-entry archive. `.tar.xz` is handled by `TarArchiveProvider`.
 
 ### ZstArchiveProvider

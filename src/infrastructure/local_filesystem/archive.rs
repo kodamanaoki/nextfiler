@@ -591,7 +591,7 @@ fn compress_items_inner(
         }
         ArchiveFormat::TarXz => {
             let file = create_archive_file(dest)?;
-            let encoder = xz2::write::XzEncoder::new(file, xz_level(level));
+            let encoder = liblzma::write::XzEncoder::new(file, xz_level(level));
             write_tar_into(encoder, srcs, &ctx)?
                 .finish()
                 .map_err(AppError::Io)?;
@@ -2063,7 +2063,7 @@ fn open_tar_stream<'a>(
         ArchiveFormat::Tar => Box::new(file),
         ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
         ArchiveFormat::TarBz2 => Box::new(bzip2::read::BzDecoder::new(file)),
-        ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(file)),
+        ArchiveFormat::TarXz => Box::new(liblzma::read::XzDecoder::new(file)),
         ArchiveFormat::TarZst => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
         ArchiveFormat::Zip | ArchiveFormat::SevenZ => {
             return Err(AppError::ArchiveError(ErrorDetail::with_diagnostic(

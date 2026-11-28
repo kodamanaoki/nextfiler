@@ -4,7 +4,7 @@
 # not start on a machine without the Visual C++ Redistributable. NextFiler is distributed as
 # "just place one exe" (docs/user/installation.md), so the runtime goes into the exe.
 #
-# The dependencies that build C/C++ (ring / lzma-sys / zstd-sys / unrar_sys) go through `cc`, and
+# The dependencies that build C/C++ (ring / liblzma-sys / zstd-sys / unrar_sys) go through `cc`, and
 # `cc` looks at this target-feature and compiles with /MT, so the CRT is never mixed.
 #
 # The same value applies to debug builds and tests. **If it were set only for release, we would
