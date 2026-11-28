@@ -372,6 +372,71 @@ fn the_distributed_readme_names_files_that_ship() {
     );
 }
 
+/// The sentence right before the contents table in `docs/user/installation.md`. The guide has a
+/// second table with the same header (the files created next to the executable), so the header
+/// alone does not find it.
+const INSTALLATION_TABLE_LEAD: &str = "The zip contains the following.";
+
+/// The top-level entries of the zip as `contents.txt` names them: a directory line (`docs/`) is
+/// one entry, not the files inside it.
+fn manifest_destinations() -> BTreeSet<String> {
+    manifest().into_iter().map(|entry| entry.to).collect()
+}
+
+/// The file names in the first column of the contents table that follows
+/// [`INSTALLATION_TABLE_LEAD`], with `\` written as `/`. A cell may name several (`LICENSE / ...`).
+fn zip_table_names(guide: &str) -> Vec<String> {
+    let mut lines = guide.lines().map(str::trim);
+    lines
+        .by_ref()
+        .find(|line| *line == INSTALLATION_TABLE_LEAD)
+        .expect("installation.md no longer has the sentence that leads into the zip contents table");
+    let mut names = Vec::new();
+    // Skip the blank line, the header and the separator row, then read rows until the table ends.
+    for row in lines
+        .skip_while(|line| line.is_empty())
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+    {
+        let first = row.trim_start_matches('|').split('|').next().unwrap_or("");
+        names.extend(code_spans(first).iter().map(|span| span.replace('\\', "/")));
+    }
+    names
+}
+
+/// The contents table of `docs/user/installation.md` lists exactly what `contents.txt` packs
+/// (#3312).
+///
+/// The table is a second, hand-written list of the zip, and it went stale once: `CHANGELOG.md`
+/// and `SBOM.cdx.json` were in the zip but not in the table (#3307).
+#[test]
+fn the_installation_guide_lists_every_zip_entry() {
+    let guide = fs::read_to_string(common::repo_root().join("docs/user/installation.md"))
+        .expect("cannot read docs/user/installation.md");
+    let listed = zip_table_names(&guide);
+    assert!(
+        listed.len() >= 5,
+        "only {} names were read from the contents table of installation.md. \
+         The scan has become a no-op",
+        listed.len()
+    );
+    let table: BTreeSet<String> = listed.iter().cloned().collect();
+    assert_eq!(
+        table.len(),
+        listed.len(),
+        "the contents table of installation.md names an entry twice: {listed:?}"
+    );
+    let packed = manifest_destinations();
+    let not_in_table: Vec<_> = packed.difference(&table).collect();
+    let not_packed: Vec<_> = table.difference(&packed).collect();
+    assert!(
+        not_in_table.is_empty() && not_packed.is_empty(),
+        "the contents table of docs/user/installation.md disagrees with packaging/contents.txt\n\
+         in the zip but not in the table: {not_in_table:?}\n\
+         in the table but not in the zip: {not_packed:?}"
+    );
+}
+
 /// The parts enclosed in backticks.
 fn code_spans(text: &str) -> Vec<String> {
     let mut spans = Vec::new();
