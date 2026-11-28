@@ -54,9 +54,9 @@ same page.
 
 NextFiler runs on 64-bit (x64) Windows 10 / 11. The executable is not digitally signed, so Windows
 SmartScreen may warn about an unknown publisher on the first launch, and on Windows 11 with Smart
-App Control turned on, Windows may block it with no option to run it (see
-[Launching](docs/user/installation.md#launching)). The Releases page shows a SHA-256 value for each
-file to check the download against; see
+App Control turned on, Windows may block it with no option to run it;
+[Launching](docs/user/installation.md#launching) covers both. The Releases page shows a SHA-256
+value for each file to check the download against; see
 [Getting NextFiler](docs/user/installation.md#getting-nextfiler).
 
 Settings are saved in `config.toml` in the same directory as the executable. A sample showing how to
