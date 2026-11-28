@@ -244,6 +244,11 @@ toast-clipboard-cut-local-only = Nur lokale Dateien können in die Zwischenablag
 toast-clipboard-copy-unsupported = Diese Elemente können nicht in die Zwischenablage kopiert werden
 toast-clipboard-failed = Die Zwischenablage konnte nicht gesetzt werden
 toast-virtual-entries-failed = Die zu übertragenden Elemente konnten nicht aufgelistet werden
+# Elemente, die ein Ziehen oder Kopieren in die Zwischenablage an eine andere App auslässt, weil ihr Name im Zielordner dieser App nicht verwendet werden kann (#3235). $name ist das erste davon, mit seiner Stelle innerhalb der gezogenen Elemente (etwa "folder\..\x.bat").
+toast-virtual-entries-omitted = { $count ->
+    [one] „{$name}“ wurde nicht übergeben: Der Name kann im Zielordner nicht verwendet werden
+   *[other] {$count} Elemente, etwa „{$name}“, wurden nicht übergeben: Ihre Namen können im Zielordner nicht verwendet werden
+}
 toast-create-dirs-done = { $created } Ordner erstellt
 toast-create-dirs-done-skipped = { $created } Ordner erstellt ({$skipped} übersprungen)
 toast-create-dirs-partial = Erstellt: {$created}, übersprungen: {$skipped}, fehlgeschlagen: {$failed}: {$first} ({$reason})
