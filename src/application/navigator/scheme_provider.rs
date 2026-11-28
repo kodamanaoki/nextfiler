@@ -2755,6 +2755,36 @@ mod tests {
             assert_eq!(body, "INNER-ENTRY");
         }
 
+        /// At the archive root the drive-like name is the first component of the internal path.
+        /// Navigation normalizes every location before it is resolved, and that normalization
+        /// added a root separator after `C:` (`C:\nf….zip`), so the refusal named an entry the
+        /// archive does not hold (#3292). It must name the row as spelled.
+        #[test]
+        fn a_nested_archive_at_the_root_is_refused_with_its_spelling() {
+            let (leaf, escape_target) = owned_drive_relative_name("root");
+            let dir = tempfile::tempdir().unwrap();
+            let outer = outer_with(dir.path(), &[&leaf]);
+            let row = VirtualPath::from_archive(outer, PathBuf::new())
+                .join(&leaf)
+                .unwrap();
+            let entered = crate::application::navigator::PathResolver::normalize(&row, row.clone());
+
+            let listed = list_root(&provider(), &root_of(entered));
+            let escaped = took_stray_file(&escape_target);
+
+            assert!(
+                !escaped,
+                "the inner archive was written outside the temporary folder"
+            );
+            assert_eq!(
+                format!("{:?}", listed.map(|_| ())),
+                format!(
+                    "{:?}",
+                    Err::<(), _>(unusable_internal_name_error(Path::new(&leaf)))
+                ),
+            );
+        }
+
         /// Spelled with its whole path (`d/C:…`, as a URL would give it) the entry is refused the
         /// same way, before anything is read or spilled.
         #[test]
