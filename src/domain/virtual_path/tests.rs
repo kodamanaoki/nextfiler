@@ -7720,3 +7720,42 @@ fn normalizing_an_archive_path_keeps_a_drive_like_component() {
         normalize_path_buf(Path::new(r"d\.\e\..\a.txt"))
     );
 }
+
+/// A drive-like name at the archive root is the first component, which `Path` parses as a disk
+/// prefix; the push-based normalization added a root separator after it (`C:x.zip` →
+/// `C:\x.zip`), so the refusal named an entry the archive does not hold (#3292).
+#[test]
+fn normalizing_a_drive_like_name_at_the_archive_root_keeps_its_spelling() {
+    assert_eq!(
+        internal_of(&archive_at("C:x.zip").normalize()),
+        PathBuf::from("C:x.zip")
+    );
+    assert_eq!(
+        internal_of(&archive_at("C:sub").normalize()),
+        PathBuf::from("C:sub")
+    );
+    // The usual `.` / `..` rules still apply below it.
+    assert_eq!(
+        internal_of(&archive_at(r"C:sub\.\e\..\a.txt").normalize()),
+        PathBuf::from(r"C:sub\a.txt")
+    );
+    // Only the name right after the prefix belongs to it.
+    assert_eq!(
+        internal_of(&archive_at(r"C:a\b").normalize()),
+        PathBuf::from(r"C:a\b")
+    );
+    // `Path` parses `C:.` / `C:..` as the prefix and a `.` / `..` step, but they are names: going
+    // up from `C:` would turn `C:..` into the archive root and `C:..\x` into the root entry `x`.
+    assert_eq!(
+        internal_of(&archive_at("C:..").normalize()),
+        PathBuf::from("C:..")
+    );
+    assert_eq!(
+        internal_of(&archive_at(r"C:..\x").normalize()),
+        PathBuf::from(r"C:..\x")
+    );
+    assert_eq!(
+        internal_of(&archive_at("C:.").normalize()),
+        PathBuf::from("C:.")
+    );
+}

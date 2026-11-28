@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::DROPBOX_HOME_URL;
 use super::VirtualPath;
@@ -50,22 +50,46 @@ fn archive_internal_join(internal_path: &Path, child: &str) -> PathBuf {
 /// reads as a drive prefix (`d\C:x.txt` → `C:x.txt`) replaces everything before it. A path with
 /// such a component is rebuilt by its spelling instead (`.` dropped, `..` going up one level, the
 /// same rules); every other path goes through `normalize_path_buf` as before.
+///
+/// A drive-like name at the archive root (`C:x.zip`) is the first component, which `Path` parses
+/// as a disk prefix: `normalize_path_buf` would add a root separator after it (`C:\x.zip`), a name
+/// the archive does not hold (#3292). It is an entry name, not a drive, so it is rebuilt by its
+/// spelling too.
 fn normalize_archive_internal(path: &Path) -> PathBuf {
-    let drive_like_inside = path
-        .components()
-        .any(|c| matches!(c, Component::Normal(part) if reads_as_drive_prefix(part)));
+    let drive_like_inside = path.components().any(|c| match c {
+        Component::Normal(part) => reads_as_drive_prefix(part),
+        Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
+        _ => false,
+    });
     if !drive_like_inside {
         return normalize_path_buf(path);
     }
     let mut parts: Vec<OsString> = Vec::new();
+    // A disk prefix not followed by a root separator is the start of the first name (`C:` of
+    // `C:x.zip`), so the next name is appended to it rather than placed after a separator.
+    let mut open_prefix = false;
     for component in path.components() {
+        let continues_prefix = std::mem::take(&mut open_prefix);
         match component {
+            // `C:.` / `C:..` is one name too: the dots are part of it, not a step up from it
+            // (popping would turn `C:..` into the archive root).
+            Component::CurDir | Component::ParentDir if continues_prefix => {
+                if let Some(first) = parts.last_mut() {
+                    first.push(component.as_os_str());
+                }
+            }
             Component::CurDir | Component::RootDir => {}
             Component::ParentDir => {
                 parts.pop();
             }
-            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_os_string()),
-            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(prefix) => {
+                parts.push(prefix.as_os_str().to_os_string());
+                open_prefix = matches!(prefix.kind(), Prefix::Disk(_));
+            }
+            Component::Normal(part) => match parts.last_mut() {
+                Some(first) if continues_prefix => first.push(part),
+                _ => parts.push(part.to_os_string()),
+            },
         }
     }
     let mut rebuilt = OsString::new();
