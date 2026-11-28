@@ -77,7 +77,7 @@ pub struct Collected {
     pub retained_tops: Vec<usize>,
     /// The items left out **because of their name** (#3211), each by its location within the drag
     /// (`"parent\\name"`), in the order they were met. The user is told about them once
-    /// ([`notify_omitted`], #3235): nothing arrives at the drop target for them, and without the
+    /// ([`EntrySet::report_omitted`], #3235): nothing arrives at the drop target for them, and without the
     /// notice only a log line would say why.
     ///
     /// An omitted link is not listed here: it is left out by design (#1535), not because the user
@@ -99,18 +99,36 @@ pub struct EntrySet {
     /// The number of top-level items (the selection itself). So that "is there anything to put?"
     /// can be judged without waiting for the collection to complete.
     top_len: usize,
+    /// The main window to tell (an `HWND` turned into `isize`; `HWND` is not `Send`). `None` for
+    /// a set nobody is told about (tests, an entry wrapped for its zone).
+    notify: Option<isize>,
+    /// Whether the items left out for their name were already told ([`report_omitted`]), so a
+    /// drop target that asks for the descriptors more than once shows one notice.
+    ///
+    /// [`report_omitted`]: Self::report_omitted
+    omission_reported: AtomicBool,
 }
 
 impl EntrySet {
-    /// Builds from an already-collected entry list. For a selection without folders (= no round
-    /// trips needed), and for tests.
+    /// A set whose collection is about to run.
+    fn pending(top_len: usize, notify: Option<isize>) -> Self {
+        Self {
+            state: Mutex::new(EntryState::Pending),
+            ready: Condvar::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            top_len,
+            notify,
+            omission_reported: AtomicBool::new(false),
+        }
+    }
+
+    /// Builds from an already-collected entry list, for tests and for wrapping one entry that was
+    /// already collected. The drag and the clipboard build their sets through
+    /// [`collect_now`](Self::collect_now) or [`spawn`](Self::spawn), which run the name check
+    /// (#3211); this one does not.
     ///
-    /// **Do not build with `retained_tops` empty** (#1874 / PR#1884 review P1). This route is only
-    /// for selections without folders, and the order of the entries is the order of the top-level
-    /// items as is — so whether there is a conversion can be read here. If it were left empty, a
-    /// route-dependent hole would remain in which the source Google document disappears **only when
-    /// files alone are selected and dragged outside** (fixing only the [`collect_entries`] side
-    /// does not close it). Omitting a link cannot happen on this route.
+    /// The order of the entries is taken as the order of the top-level items, so an entry converted
+    /// on export (#1874) is put in `retained_tops` here. Omitting a link cannot happen here.
     pub fn ready(entries: Vec<VirtualEntry>) -> Arc<Self> {
         let top_len = entries.len();
         let retained_tops = entries
@@ -119,16 +137,13 @@ impl EntrySet {
             .filter(|(_, e)| e.export.is_some())
             .map(|(i, _)| i)
             .collect();
-        Arc::new(Self {
-            state: Mutex::new(EntryState::Ready(Arc::new(Collected {
-                entries,
-                retained_tops,
-                omitted: Vec::new(),
-            }))),
-            ready: Condvar::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            top_len,
-        })
+        let set = Self::pending(top_len, None);
+        set.finish(Some(Collected {
+            entries,
+            retained_tops,
+            omitted: Vec::new(),
+        }));
+        Arc::new(set)
     }
 
     /// Collects the top-level items `top` **on the calling thread**, for a selection of files only
@@ -137,13 +152,14 @@ impl EntrySet {
     /// Such a selection needs no round trip ([`collect_entries`] neither lists nor fires
     /// `get_item` for a file whose kind is settled), so it is settled on the spot — but it goes
     /// through [`collect_entries`] and not straight to [`ready`](Self::ready), so the name check
-    /// (#3211) and the notice of what it left out (#3235) are the same as for a selection with
+    /// (#3211) and what it reports as left out (#3235) are the same as for a selection with
     /// folders. The files-only route used to build the descriptors itself and skipped the name
     /// check: a Drive file `2024/Q1.pdf` or an SFTP file `..\..\x.bat` dragged on its own went
     /// into `cFileName` as is.
     ///
     /// The caller guarantees the selection holds files only; anything else would make this do its
     /// round trips on the calling thread (the UI thread, for the drag and the clipboard).
+    /// `notify` is as for [`spawn`](Self::spawn).
     pub fn collect_now(
         fs: &dyn FileSystem,
         top: Vec<SourceItem>,
@@ -154,17 +170,11 @@ impl EntrySet {
                 .all(|e| matches!(e.file_type, FileType::File | FileType::Archive)),
             "collect_now is for a selection of files only"
         );
-        let set = Arc::new(Self {
-            state: Mutex::new(EntryState::Pending),
-            ready: Condvar::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            top_len: top.len(),
-        });
+        let set = Arc::new(Self::pending(top.len(), notify));
         let result = collect_entries(fs, &top, &set.cancel);
-        match &result {
-            Ok(collected) => notify_omitted(notify, collected),
-            Err(e) => {
-                log::warn!("#1521: failed to collect virtual entries: {e:?}");
+        if let Err(e) = &result {
+            log::warn!("#1521: failed to collect virtual entries: {e:?}");
+            if !matches!(e, AppError::OperationCancelled) {
                 notify_failure(notify);
             }
         }
@@ -183,7 +193,9 @@ impl EntrySet {
     /// toast. In the synchronous implementation the caller could see the `Err` on the spot and
     /// warn, but with the asynchronous version this is the only place left to observe the failure
     /// (what #1214 taught: "when asynchrony makes a failure unobservable, recoverability goes
-    /// away too"). Cancellation is not a failure, so it is not notified.
+    /// away too"). Cancellation is not a failure, so it is not notified. The items left out for
+    /// their name are told here too, but only when a receiver asks for the descriptors
+    /// ([`report_omitted`](Self::report_omitted)).
     ///
     /// [`AppMessage::VirtualEntriesFailed`]: crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed
     pub fn spawn(
@@ -191,12 +203,7 @@ impl EntrySet {
         top: Vec<SourceItem>,
         notify: Option<isize>,
     ) -> Arc<Self> {
-        let set = Arc::new(Self {
-            state: Mutex::new(EntryState::Pending),
-            ready: Condvar::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            top_len: top.len(),
-        });
+        let set = Arc::new(Self::pending(top.len(), notify));
         let worker = set.clone();
         let cancel = set.cancel.clone();
         let spawned = std::thread::Builder::new()
@@ -206,15 +213,11 @@ impl EntrySet {
                 // forever).
                 let _guard = FinishGuard(worker.clone());
                 let result = collect_entries(fs.as_ref(), &top, &cancel);
-                match &result {
-                    Ok(collected) => notify_omitted(notify, collected),
-                    Err(e) => {
-                        log::warn!("#1521: failed to collect virtual entries: {e:?}");
-                        // Cancellation is not a failure (e.g. a drag that ended without being
-                        // dropped).
-                        if !matches!(e, AppError::OperationCancelled) {
-                            notify_failure(notify);
-                        }
+                if let Err(e) = &result {
+                    log::warn!("#1521: failed to collect virtual entries: {e:?}");
+                    // Cancellation is not a failure (e.g. a drag that ended without being dropped).
+                    if !matches!(e, AppError::OperationCancelled) {
+                        notify_failure(notify);
                     }
                 }
                 worker.finish(result.ok());
@@ -288,6 +291,31 @@ impl EntrySet {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    /// Tells the user, **once per set**, about the items `collected` left out for their name
+    /// (#3235). Called where a receiver asks for the descriptors (`GetData` of
+    /// `CFSTR_FILEDESCRIPTORW`), because only then are they really missing somewhere: a drop or a
+    /// paste into NextFiler itself goes through the internal transfer and never asks, and neither
+    /// does a drag that is cancelled or a copy that is never pasted. Nothing is posted when nothing
+    /// was left out or the set has no `notify`.
+    ///
+    /// The caller is the receiver's thread (an RPC worker for another process), so the notice is
+    /// posted to the UI thread rather than shown.
+    pub fn report_omitted(&self, collected: &Collected) {
+        let (Some(hwnd), Some(example)) = (self.notify, collected.omitted.first()) else {
+            return;
+        };
+        if self.omission_reported.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            windows::Win32::Foundation::HWND(hwnd as *mut _),
+            crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesOmitted {
+                count: collected.omitted.len(),
+                example: example.clone(),
+            },
+        );
+    }
+
     /// Settles the result and wakes all the waiters. The second and later calls are ignored (a race
     /// with `FinishGuard`).
     fn finish(&self, collected: Option<Collected>) {
@@ -317,26 +345,6 @@ fn notify_failure(notify: Option<isize>) {
     crate::presentation::windows::main_window::app_message::post_app_message(
         windows::Win32::Foundation::HWND(hwnd as *mut _),
         crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed,
-    );
-}
-
-/// Tells the UI thread, **once per collection**, that items were left out because of their name
-/// (#3235). Nothing is posted when nothing was left out, or when there is no `notify`.
-///
-/// Both routes that settle a collection ([`EntrySet::spawn`] and [`EntrySet::collect_now`]) come
-/// here, so a drag and a clipboard copy tell the user the same way whichever the selection was.
-/// The collection of a drag runs while the drop target waits, off the UI thread, so the notice is
-/// posted rather than shown.
-fn notify_omitted(notify: Option<isize>, collected: &Collected) {
-    let (Some(hwnd), Some(example)) = (notify, collected.omitted.first()) else {
-        return;
-    };
-    crate::presentation::windows::main_window::app_message::post_app_message(
-        windows::Win32::Foundation::HWND(hwnd as *mut _),
-        crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesOmitted {
-            count: collected.omitted.len(),
-            example: example.clone(),
-        },
     );
 }
 

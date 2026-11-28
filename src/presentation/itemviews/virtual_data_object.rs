@@ -800,6 +800,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 .entries
                 .wait()
                 .ok_or(windows::core::Error::from(E_FAIL))?;
+            // A receiver asking for the descriptors is where what was left out for its name goes
+            // missing, so the user is told here, once (#3235).
+            self.entries.report_omitted(&collected);
             let bytes = serialize_group_descriptor(&self.descriptor_entries(&collected.entries));
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
@@ -2511,35 +2514,70 @@ mod tests {
         Arc::new(fs)
     }
 
-    /// Items left out for their name are told to the UI thread **once per collection**, with the
-    /// count and the first one (#3235). The collection of a drag runs off the UI thread, so a
-    /// missing post would leave only a log line; one post per item would stack a toast per item.
+    /// The data object a drop target / paste target would be handed over `set`.
+    fn data_object_over(fs: Arc<MockFileSystem>, set: Arc<EntrySet>) -> IDataObject {
+        VirtualFileDataObject::new(
+            fs,
+            set,
+            Vec::new(),
+            HWND::default(),
+            false,
+            Some(DROPEFFECT_COPY),
+        )
+        .into()
+    }
+
+    /// Items left out for their name are told to the UI thread when a receiver asks for the
+    /// descriptors, **once** however often it asks, with the count and the first one (#3235). A
+    /// missing post would leave only a log line; one post per request would stack the toasts.
     #[test]
-    fn left_out_names_post_one_notice_to_the_ui_thread() {
+    fn left_out_names_post_one_notice_when_the_descriptors_are_asked_for() {
         let window = MessageWindow::new();
+        let fs = fs_with_unplaceable_children();
         let set = EntrySet::spawn(
-            fs_with_unplaceable_children(),
+            fs.clone(),
             vec![dir_source("gdrive://d", "d")],
             Some(window.0.0 as isize),
         );
-        assert!(set.wait().is_some(), "collection succeeds");
+        let data = data_object_over(fs, set);
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 2);
+        assert_eq!(descriptor_count(&data).expect("descriptor again"), 2);
         assert_eq!(
             window.drain_entries_omitted(),
             vec![(2, "d\\2024/Q1.pdf".to_string())]
         );
     }
 
-    /// A collection that leaves nothing out posts no notice (a notice on every drag would teach the
-    /// user to ignore it).
+    /// **Nothing is posted until a receiver asks for the descriptors** (#3235). A drop or paste into
+    /// NextFiler itself goes through the internal transfer and never asks — there the items are
+    /// carried by the transfer, which reports its own failures — and neither does a cancelled drag
+    /// nor a copy never pasted. A notice from the collection alone would say "not passed on" for
+    /// something that did not happen.
     #[test]
-    fn a_collection_that_leaves_nothing_out_posts_no_notice() {
+    fn a_finished_collection_alone_posts_no_notice() {
         let window = MessageWindow::new();
         let set = EntrySet::spawn(
-            fs_with_one_child(),
+            fs_with_unplaceable_children(),
             vec![dir_source("gdrive://d", "d")],
             Some(window.0.0 as isize),
         );
-        assert!(set.wait().is_some(), "collection succeeds");
+        assert_eq!(set.wait().expect("collected").omitted.len(), 2);
+        assert_eq!(window.drain_entries_omitted(), Vec::new());
+    }
+
+    /// A collection that leaves nothing out posts no notice even when the descriptors are asked for
+    /// (a notice on every drag would teach the user to ignore it).
+    #[test]
+    fn a_collection_that_leaves_nothing_out_posts_no_notice() {
+        let window = MessageWindow::new();
+        let fs = fs_with_one_child();
+        let set = EntrySet::spawn(
+            fs.clone(),
+            vec![dir_source("gdrive://d", "d")],
+            Some(window.0.0 as isize),
+        );
+        let data = data_object_over(fs, set);
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 2);
         assert_eq!(window.drain_entries_omitted(), Vec::new());
     }
 
@@ -2556,13 +2594,14 @@ mod tests {
             file_type: crate::domain::FileType::File,
             subkind: None,
         };
-        let fs = MockFileSystem::new(vec![]);
+        let fs = Arc::new(MockFileSystem::new(vec![]));
         let set = EntrySet::collect_now(
-            &fs,
+            fs.as_ref(),
             vec![file("ok.txt"), file("C:x.txt")],
             Some(window.0.0 as isize),
         );
-        assert_eq!(set.wait().expect("collected").entries.len(), 1);
+        let data = data_object_over(fs, set);
+        assert_eq!(descriptor_count(&data).expect("descriptor"), 1);
         assert_eq!(
             window.drain_entries_omitted(),
             vec![(1, "C:x.txt".to_string())]
