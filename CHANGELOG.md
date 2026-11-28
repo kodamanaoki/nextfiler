@@ -9,6 +9,8 @@ not listed.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-28
+
 ### Added
 
 - Spanish, Brazilian Portuguese and French user interface languages (#3018, #3019, #3020).
@@ -18,19 +20,29 @@ not listed.
 - Google Vids files are downloaded as MP4 (#3079).
 - The version of a file that a mirror sync overwrites can be restored from the Virtual Trash
   (#3088).
+- Each release ships a CycloneDX SBOM (`SBOM.cdx.json`) of the crates linked into the executable
+  (#3209).
 
 ### Changed
 
 - The menu bar is regrouped into submenus, so that every menu fits on a small screen (#3016).
 - When a folder sync leaves items out because of their name, it names them when it finishes
-  (#3234).
+  (#3234), and a drag out or a copy to the clipboard that leaves items out by name says so in a
+  notice (#3235).
+- FTPS and WebDAV accept a certificate that Windows verifies for the host without the first-use
+  prompt; the prompts that remain are for certificates Windows cannot verify and show the
+  certificate's subject and issuer (#3223).
+- The back / forward history, which was never restored, is no longer written to the settings file
+  (#3059).
 - Dependencies are updated, among them sevenz-rust2 0.25, russh 0.65, russh-sftp 4.0, suppaftp 13,
-  resvg 0.50, url 2.5.9 and heapless 0.9.4 (#3123, #3197, #3207). The third-party license notice
-  now carries every license text that zstd-sys bundles (#3125).
+  resvg 0.50, url 2.5.9 and heapless 0.9.4 (#3123, #3197, #3207), and `.xz` support moves from
+  xz2 to liblzma, which bundles a current xz (#3208). The third-party license notice now carries
+  every license text that zstd-sys bundles (#3125).
 - The application manifest declares `asInvoker` (#3240).
 - The user documentation and `config.toml.example` are corrected where they described behavior
   that differs from the app, and cover features they left out (#3033, #3034, #3036, #3037, #3038,
-  #3039, #3040, #3041).
+  #3039, #3040, #3041). The installation guide lists every file of the zip and warns that Smart
+  App Control can block the unsigned executable (#3307).
 
 ### Fixed
 
@@ -49,6 +61,10 @@ not listed.
   - Archive entry names with `.` segments are read correctly in zip, 7z, rar and tar (#3050,
     #3078, #3193), and a content-only encrypted 7z asks for its key (#3051).
   - Extracting a 7z stops at the first failure and reports that failure (#3123).
+  - An archive entry named like `C:x.txt` keeps the folder it is in, and one at the archive root
+    keeps its spelling (#3250, #3292).
+  - Names such as `CONIN$`, `CONOUT$` and `COM¹` are checked by the same reserved-name rule
+    everywhere, and existing items with such a name can be deleted and renamed (#3252).
 - Crashes
   - Closing the window while a Recycle Bin confirmation, the security warning of a file being
     opened, a remote edit or the Properties sheet is open no longer crashes or uses freed state
@@ -100,12 +116,15 @@ not listed.
 ### Security
 
 - Copying, syncing and extracting keep every name inside the destination folder, including names
-  with a drive prefix in archives (#3211, #3212).
+  with a drive prefix in archives (#3211, #3212), and a name like `C:..` at an archive root is no
+  longer read as the root itself (#3292).
 - Files extracted or copied in from archives and remote file systems carry the Mark of the Web,
   and files dragged or pasted out of them to Explorer are given the zone of their source where the
-  transfer allows it (#3213, #3259, #3260). A file whose name is too long for the mark, a transfer
-  broken off midway, and receivers other than Explorer for all but the first file can still leave
-  a file unmarked.
+  transfer allows it (#3213, #3259, #3260). Virtual files pasted in from another application carry
+  the zone the sender offers, and files pasted from an Explorer zip folder carry the zip's zone
+  (#3263, #3294). A file whose name is too long for the mark, a transfer broken off midway,
+  receivers other than Explorer for all but the first file, and senders that offer no zone can
+  still leave a file unmarked.
 - The git overlay no longer runs commands configured by the repository (#3214).
 - `;` in a folder or value passed to Windows Terminal is escaped, so that it cannot start another
   command (#3215, #3243).
@@ -114,13 +133,15 @@ not listed.
   before the settings are replaced (#3217, #3246).
 - The OAuth sign-in listens on both loopback addresses (#3218), the authorization code flow sends
   and checks `state` (#3220), and the pCloud token is posted to the listener instead of being put
-  in a URL (#3219).
+  in a URL (#3219). The client id is URL-encoded in the authorization URL (#3279), and a Microsoft
+  tenant id that would change the sign-in URL is refused (#3298).
 - The single-instance pipe is used only when it belongs to the same user (#3221).
 - The warning for a changed host key or certificate, and the first-use prompt while the trust
   records cannot be read, default to No (#3222, #3277).
 - Folder change notifications are bounded to the written buffer, and names that point outside the
   watched folder are refused (#3224, #3284).
-- A reply from Everything without a payload is treated as empty (#3226).
+- A reply from Everything without a payload is treated as empty (#3226), and a search takes only
+  the reply that carries its own request id from Everything's window (#3283).
 - The release executable is built with Control Flow Guard and CET shadow stack compatibility
   (#3204), and carries no paths of the build machine (#3239).
 
@@ -158,6 +179,7 @@ remains.
   does is described in the
   [feature overview](https://github.com/kodamanaoki/nextfiler/blob/main/docs/user/features.md).
 
-[Unreleased]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/kodamanaoki/nextfiler/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/kodamanaoki/nextfiler/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/kodamanaoki/nextfiler/tree/v0.1.0
