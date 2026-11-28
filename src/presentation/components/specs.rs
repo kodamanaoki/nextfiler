@@ -930,6 +930,17 @@ pub trait TreeViewOperation {
     /// Removes the child `child` of `parent` (for REMOVED of the tree differential update #549).
     /// Returns `true` if it could be removed.
     fn remove_child(&self, parent: usize, child: usize) -> bool;
+    /// Inserts one new root `item` at position `slot` among the roots (clamped to the end) and
+    /// returns its handle. Other nodes keep their expansion state. The default does nothing.
+    fn insert_root(&self, _slot: usize, _item: FileItem) -> Option<usize> {
+        None
+    }
+    /// Removes the root `node` together with everything below it. Returns `true` if it could be
+    /// removed. The caller clears the selection (a removed root has no landing). The default does
+    /// nothing.
+    fn remove_root(&self, _node: usize) -> bool {
+        false
+    }
     /// Moves the child `child` of `parent` to **before** the `slot`-th child in the current order
     /// (the D&D reordering of Pinned #1899). Returns `true` if the order changed.
     ///

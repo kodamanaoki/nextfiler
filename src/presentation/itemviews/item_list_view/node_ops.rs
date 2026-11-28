@@ -465,6 +465,53 @@ impl ItemListView {
         true
     }
 
+    /// Inserts one new root `item` at position `slot` among the roots and returns its handle
+    /// (the same boilerplate as `append_child`).
+    pub fn insert_root(&self, slot: usize, item: FileItem) -> Option<usize> {
+        // Insertion shifts the display index. An inline rename in progress is dismissed (#1050).
+        inline_edit::cancel(self.handle);
+        let state = (unsafe { state_mut(self.handle) })?;
+        let prev_selected = current_selected_node(state);
+        let (handle, count) = {
+            let tree = state.model.as_deref_mut().and_then(|m| m.as_tree_mut())?;
+            let handle = tree.insert_root(slot, item);
+            (handle, tree.count())
+        };
+        sync_model_layout(state);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        Some(handle)
+    }
+
+    /// Removes the root `node` with everything below it. `true` if it was removed (the same
+    /// boilerplate as `remove_child`).
+    pub fn remove_root(&self, node: usize) -> bool {
+        // Removal shifts the display index. An inline rename in progress is dismissed (#1050).
+        inline_edit::cancel(self.handle);
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        let prev_selected = current_selected_node(state);
+        let (removed, count) = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return false;
+            };
+            let removed = tree.remove_root(node);
+            (removed, tree.count())
+        };
+        if !removed {
+            return false;
+        }
+        sync_model_layout(state);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        true
+    }
+
     /// Moves the child `child` of node `parent` to **before** the `slot`-th child in the current
     /// order (D&D reordering of pins #1899). `true` if the order changed. Keeps the selection on
     /// the same node even if the reordering shifts the display index (the same boilerplate as

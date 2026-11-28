@@ -458,6 +458,12 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn remove_child(&self, parent: usize, child: usize) -> bool {
         self.remove_child(parent, child)
     }
+    fn insert_root(&self, slot: usize, item: FileItem) -> Option<usize> {
+        self.insert_root(slot, item)
+    }
+    fn remove_root(&self, node: usize) -> bool {
+        self.remove_root(node)
+    }
     fn move_child(&self, parent: usize, child: usize, slot: usize) -> bool {
         self.move_child(parent, child, slot)
     }

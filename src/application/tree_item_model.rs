@@ -503,6 +503,33 @@ impl TreeItemModel {
         true
     }
 
+    /// Inserts one new root `item` at position `slot` among the roots (clamped to the end) and
+    /// returns its handle. The roots are never sorted, so the position is exactly `slot`. The
+    /// expansion and load state of every other node is left untouched (unlike `set_model`, which
+    /// rebuilds and collapses everything). Rebuilds the visible list.
+    pub fn insert_root(&mut self, slot: usize, item: FileItem) -> usize {
+        let idx = self.push_node(item, 0, None);
+        let pos = slot.min(self.roots.len());
+        self.roots.insert(pos, idx);
+        self.rebuild_visible();
+        idx
+    }
+
+    /// Removes the root `node` (a section heading and, with it, everything below). Returns `true`
+    /// if removed, `false` if `node` is not a root. The node stays in the arena but is no longer
+    /// referenced (the same policy as [`Self::remove_child`]). Rebuilds the visible list.
+    ///
+    /// After removal `selection_landing(node)` returns `None` (a root has no parent), so the
+    /// caller clears the selection if it was on or under the removed root.
+    pub fn remove_root(&mut self, node: usize) -> bool {
+        let Some(pos) = self.roots.iter().position(|&r| r == node) else {
+            return false;
+        };
+        self.roots.remove(pos);
+        self.rebuild_visible();
+        true
+    }
+
     /// Moves the child `child` of `parent` to **before** the `slot`-th child in the current order
     /// (`slot == the number of children` means the end). Returns `true` if the order changed
     /// (drag-and-drop reordering of Pinned #1899).
@@ -1241,6 +1268,42 @@ mod tests {
         // A handle that is not a child, or out of range, gives false.
         assert!(!model.remove_child(root, kids[1]));
         assert!(!model.remove_child(root, 999));
+    }
+
+    #[test]
+    fn insert_root_keeps_order_and_expansion() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b"), dir("c")]);
+        let roots = model.root_nodes();
+        model.set_node_expanded(roots[0], true);
+        model.set_node_children(roots[0], vec![dir("a1"), dir("a2")]);
+        let x = model.insert_root(2, dir("x"));
+        let texts: Vec<String> = model
+            .root_nodes()
+            .iter()
+            .filter_map(|&n| model.node_text(n))
+            .collect();
+        assert_eq!(texts, vec!["a", "b", "x", "c"]);
+        assert!(model.is_node_expanded(roots[0]));
+        assert_eq!(names(&model), vec!["a", "a1", "a2", "b", "x", "c"]);
+        assert_eq!(
+            model.visible_index_of(x),
+            model.visible_index_of(roots[1]).map(|i| i + 1)
+        );
+    }
+
+    #[test]
+    fn remove_root_hides_it_and_its_children() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let roots = model.root_nodes();
+        model.set_node_expanded(roots[1], true);
+        let kids = model.set_node_children(roots[1], vec![dir("b1")]);
+        assert!(model.remove_root(roots[1]));
+        assert_eq!(model.root_nodes(), vec![roots[0]]);
+        assert_eq!(model.visible_index_of(roots[1]), None);
+        assert_eq!(model.visible_index_of(kids[0]), None);
+        assert!(model.selection_landing(roots[1]).is_none());
+        assert!(!model.remove_root(roots[1]));
+        assert!(!model.remove_root(kids[0]));
     }
 
     /// `move_child` moves only the order and keeps the **expansion state and descendants** of the
