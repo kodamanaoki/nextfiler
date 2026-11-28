@@ -408,7 +408,9 @@ fn reply_window_accepts_null_copydata() {
 // ─── Reply matching (#3283) ──────────────────────────────────────────────
 
 /// A reply whose `dwData` is not this request's id is dropped as if it never came (any process on
-/// the desktop can send one, and a fixed id let it answer with rows of its own choosing).
+/// the desktop can send one, and a fixed id let it answer with rows of its own choosing). It names
+/// Everything's window, so it is a guess: the request stops waiting, and a later guess — even the
+/// right one — is not taken (one try per request against a 32-bit id).
 #[test]
 fn reply_window_ignores_a_wrong_reply_id() {
     let window = ipc::ReplyWindow::new().unwrap();
@@ -417,7 +419,21 @@ fn reply_window_ignores_a_wrong_reply_id() {
     let cds = copydata_with_id(TEST_REPLY_ID as usize ^ 1, 3, bytes.as_ptr());
     assert_eq!(send_copydata(&window, TEST_SENDER, &cds), 0);
     assert_eq!(window.take_reply(), None);
-    // The real reply still gets through afterwards.
+    assert_eq!(
+        send_copydata(&window, TEST_SENDER, &copydata(3, bytes.as_ptr())),
+        0
+    );
+    assert_eq!(window.take_reply(), None);
+}
+
+/// A stray `WM_COPYDATA` from another window does not cost the request its reply.
+#[test]
+fn reply_window_still_takes_the_reply_after_a_stray_message() {
+    let window = ipc::ReplyWindow::new().unwrap();
+    window.expect_reply(expected());
+    let bytes = [1u8, 2, 3];
+    let stray = copydata_with_id(TEST_REPLY_ID as usize ^ 1, 3, bytes.as_ptr());
+    assert_eq!(send_copydata(&window, TEST_SENDER + 2, &stray), 0);
     assert_eq!(
         send_copydata(&window, TEST_SENDER, &copydata(3, bytes.as_ptr())),
         1
@@ -465,6 +481,130 @@ fn reply_window_takes_one_reply_per_request() {
         0
     );
     assert_eq!(window.take_reply(), Some(first.to_vec()));
+}
+
+// A stand-in for Everything's IPC window on the test thread: `query` sends it the request
+// synchronously, it records the reply window and the id from the request, and answers through
+// `SendMessageW` the way Everything does (`wParam` = its own window) when `FAKE_ANSWERS` is set.
+thread_local! {
+    static FAKE_ANSWERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAKE_SEEN: std::cell::Cell<Option<(usize, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+unsafe extern "system" fn fake_everything_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, SendMessageW, WM_COPYDATA};
+    if msg != WM_COPYDATA {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: `query` sends a `COPYDATASTRUCT` over its request bytes from this same thread.
+    let request = unsafe { ipc::copydata_payload(&*(lparam.0 as *const COPYDATASTRUCT)) };
+    let id = u32::from_le_bytes(request[4..8].try_into().unwrap());
+    FAKE_SEEN.set(Some((wparam.0, id)));
+    if FAKE_ANSWERS.get() {
+        let reply = encode_reply(7, &[(0, "a.txt", r"C:\a.txt", 1, 0, 0, 0x20)]);
+        let cds = copydata_with_id(id as usize, reply.len() as u32, reply.as_ptr());
+        // SAFETY: the reply window lives on this thread, so this runs while `cds` and `reply` live.
+        unsafe {
+            SendMessageW(
+                HWND(wparam.0 as *mut _),
+                WM_COPYDATA,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+            )
+        };
+    }
+    LRESULT(1)
+}
+
+/// A message-only window running [`fake_everything_proc`]. Destroyed on drop.
+struct FakeEverything(windows::Win32::Foundation::HWND);
+
+impl FakeEverything {
+    fn new(answers: bool) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+        };
+        use windows::core::w;
+        static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        let class = w!("NextFilerTestFakeEverything");
+        REGISTERED.get_or_init(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(fake_everything_proc),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            // SAFETY: a static class name and a procedure defined above.
+            unsafe { RegisterClassW(&wc) };
+        });
+        FAKE_ANSWERS.set(answers);
+        FAKE_SEEN.set(None);
+        // SAFETY: a message-only window of the class registered above.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                windows::core::PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        Self(hwnd)
+    }
+}
+
+impl Drop for FakeEverything {
+    fn drop(&mut self) {
+        // SAFETY: a window this test created on this thread.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+    }
+}
+
+/// The whole round trip: the reply that carries the request's id and names the window the request
+/// went to is taken and parsed.
+#[test]
+fn query_takes_the_reply_that_echoes_its_id() {
+    let everything = FakeEverything::new(true);
+    let window = ipc::ReplyWindow::new().unwrap();
+    let deadline = std::time::Duration::from_secs(5);
+    let reply = window
+        .query(everything.0, "x", 0, 10, deadline, None)
+        .unwrap();
+    assert_eq!(reply.total, 7);
+    assert_eq!(reply.hits.len(), 1);
+    let (reply_hwnd, _) = FAKE_SEEN.get().expect("the request reached the window");
+    assert_eq!(reply_hwnd, window.hwnd().0 as usize);
+}
+
+/// A reply that comes after the request stopped waiting (here a timeout) belongs to no request,
+/// even with the right id and sender.
+#[test]
+fn query_drops_a_reply_that_comes_after_it_stopped_waiting() {
+    let everything = FakeEverything::new(false);
+    let window = ipc::ReplyWindow::new().unwrap();
+    let deadline = std::time::Duration::from_millis(30);
+    assert_eq!(
+        window.query(everything.0, "x", 0, 10, deadline, None),
+        Err(IpcError::Timeout)
+    );
+    let (_, id) = FAKE_SEEN.get().expect("the request reached the window");
+    let bytes = [1u8, 2, 3];
+    let late = copydata_with_id(id as usize, 3, bytes.as_ptr());
+    assert_eq!(send_copydata(&window, everything.0.0 as usize, &late), 0);
+    assert_eq!(window.take_reply(), None);
 }
 
 /// The id is drawn per request: never 0 (a zeroed `dwData` must not match) and not a fixed value.
