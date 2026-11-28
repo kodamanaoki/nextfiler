@@ -46,15 +46,18 @@ responsive.
 Download `nextfiler-<version>-x64.zip` from the
 [Releases page](https://github.com/kodamanaoki/nextfiler/releases), extract it to a writable folder,
 and run `nextfiler.exe`. No installation is needed. The zip contains the user guide, a sample
-configuration file and the license notices.
+configuration file, the changelog, the license notices and a software bill of materials (SBOM);
+the [installation guide](docs/user/installation.md#getting-nextfiler) lists every file.
 
 For those who only need to replace the executable, `nextfiler.exe` alone is also available on the
 same page.
 
 NextFiler runs on 64-bit (x64) Windows 10 / 11. The executable is not digitally signed, so Windows
-SmartScreen may warn about an unknown publisher on the first launch. The Releases page shows a
-SHA-256 value for each file to check the download against; see the
-[installation guide](docs/user/installation.md) for both.
+SmartScreen may warn about an unknown publisher on the first launch, and on Windows 11 with Smart
+App Control turned on, Windows may block it with no option to run it;
+[Launching](docs/user/installation.md#launching) covers both. The Releases page shows a SHA-256
+value for each file to check the download against; see
+[Getting NextFiler](docs/user/installation.md#getting-nextfiler).
 
 Settings are saved in `config.toml` in the same directory as the executable. A sample showing how to
 write it, [`config.toml.example`](config.toml.example), is included.
