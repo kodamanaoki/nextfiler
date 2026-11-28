@@ -206,14 +206,15 @@ packaging/package_release.ps1
   ├ Release only (-Version): require a clean checkout of the tag (#3264)
   ├ Require the pinned cargo-deny, and run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
   ├ Release only (-Version): run the search for personal values (publishing.md, #3266; fail without the values file)
-  ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  ├ Run cargo build --release --locked --target <host of rustc -vV>: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  │ (the same --target is passed to gen_third_party_licenses below, so a build.target in a Cargo config cannot split them, #3209)
   │ (with --remap-path-prefix for CARGO_HOME and the sysroot's rust-src, and /d1trimfile for C/C++, #3239)
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
   ├ Run packaging/check_release_exe.ps1 on nextfiler.exe: CRT, mitigations, manifest, build-machine paths
   │ (release_hardening.md section 6)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses, and SBOM.cdx.json (CycloneDX 1.6) from the same collection of crates
-  │ (the crates of the build target, the host target of rustc -vV; THIRD-PARTY-NOTICES.md counts every platform)
+  │ (the crates of that --target; THIRD-PARTY-NOTICES.md counts every platform)
   ├ List and inspect the contents of the zip (fail if developer-only files are mixed in)
   └ Print the SHA-256 of both files; for a release, check the checkout again and record them
 ```
