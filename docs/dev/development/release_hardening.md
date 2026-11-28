@@ -118,11 +118,14 @@ detection nor UAC virtualization applies, so there is no effect; #3240 declares 
 
 The exe is unsigned (`Get-AuthenticodeSignature` reports `NotSigned`). Decision: do not sign for
 now. A paid certificate or Azure Trusted Signing costs money and needs identity verification, and
-releases are built by hand. After the repository is public we apply to the SignPath Foundation
-(free signing for open source) in #3241. The SmartScreen and Smart App Control explanations in
-[Installation and launch](../../user/installation.md) ("Launching"), the note on the unsigned
-executable in the [README](../../../README.md) ("Getting NextFiler", #3231; since #3311 it covers
-Smart App Control too and links to the contents table of the installation guide), and the same note
+releases are built by hand. The application to the SignPath Foundation (free signing for open
+source) was postponed on 2026-11-28: it needs releases built by a GitHub workflow, every bundled
+component under an OSI-approved license, and some project reputation; #3241 records the blockers
+and the documents to update once releases are signed. The SmartScreen and Smart App Control
+explanations in [Installation and launch](../../user/installation.md) ("Launching"), the note on the
+unsigned executable in the [README](../../../README.md) ("Getting NextFiler", #3231; since #3311 it
+covers Smart App Control too and points to "Launching" of the installation guide, and to "Getting
+NextFiler" for the SHA-256 check), and the same note
 in the zip's README (`packaging/README.dist.md`, "Quick start" step 2, #3316) stay as they are; when
 the exe is signed, all three are updated.
 
@@ -173,7 +176,8 @@ downloads back from the draft before it publishes ([Release Procedure](release.m
 
 ## 7. Follow-ups
 
-- #3241: apply to the SignPath Foundation for signing after the repository is public.
+- #3241: signing through the SignPath Foundation, postponed on 2026-11-28 (section 3); it waits
+  for a release workflow, the decision on UnRAR and some project reputation.
 
 The v0.1.0 and v0.1.1 GitHub Releases were deleted in #3204 because of the embedded paths; the
 tags remain.

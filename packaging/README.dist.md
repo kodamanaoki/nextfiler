@@ -11,8 +11,9 @@ A Windows file manager built around keyboard operation.
    `nextfiler.exe` is not digitally signed. On the first launch, Windows SmartScreen may warn about
    an unknown publisher: after checking `nextfiler.exe` against the SHA-256 value the Releases page
    shows for it, choose "More info" and then "Run anyway". On Windows 11 with Smart App Control
-   turned on, Windows may instead block it with no option to run it. `docs\installation.md` covers
-   both in "Launching", and how to check the SHA-256 value in "Getting NextFiler".
+   turned on, Windows may instead block it with no option to run it, and Smart App Control does not
+   let you make an exception for a single app. `docs\installation.md` covers both in "Launching",
+   and how to check the SHA-256 value in "Getting NextFiler".
 
 Settings are saved in `config.toml` in the same folder as `nextfiler.exe` (the app creates it on the
 first launch). If you put NextFiler in a place where writing is restricted, such as under
