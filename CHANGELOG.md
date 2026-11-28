@@ -122,7 +122,9 @@ not listed.
   and files dragged or pasted out of them to Explorer are given the zone of their source where the
   transfer allows it (#3213, #3259, #3260). Virtual files pasted in from another application carry
   the zone the sender offers, and files pasted from an Explorer zip folder carry the zip's zone
-  (#3263, #3294). A file whose name is too long for the mark, a transfer broken off midway,
+  (#3263, #3294). The sender offers one zone for the whole paste, so every file of it gets that
+  zone; between NextFiler windows it is the zone of the first item, and none when the first item
+  has no mark. A file whose name is too long for the mark, a transfer broken off midway,
   receivers other than Explorer for all but the first file, and senders that offer no zone can
   still leave a file unmarked.
 - The git overlay no longer runs commands configured by the repository (#3214).
@@ -140,8 +142,9 @@ not listed.
   records cannot be read, default to No (#3222, #3277).
 - Folder change notifications are bounded to the written buffer, and names that point outside the
   watched folder are refused (#3224, #3284).
-- A reply from Everything without a payload is treated as empty (#3226), and a search takes only
-  the reply that carries its own request id from Everything's window (#3283).
+- A reply from Everything without a payload is refused as malformed instead of being read through
+  a null pointer (#3226), and a search takes only a reply that carries its own request id and
+  names Everything's window as the sender (#3283).
 - The release executable is built with Control Flow Guard and CET shadow stack compatibility
   (#3204), and carries no paths of the build machine (#3239).
 
