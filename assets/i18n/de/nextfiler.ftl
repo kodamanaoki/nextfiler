@@ -1690,6 +1690,7 @@ error-detail-path-not-folder = Dies ist kein Ordner: {$path}
 error-detail-fs-no-set-attributes = An diesem Ort können Dateiattribute nicht geändert werden
 error-detail-name-dots = {$name} kann nicht als Name verwendet werden
 error-detail-sign-in-failed = Die Anmeldung ist fehlgeschlagen ({$detail})
+error-detail-tenant-id-invalid = Die Microsoft-Mandanten-ID in {$key} ist ungültig. Legen Sie die Mandanten-ID (eine GUID), einen Domänennamen oder common / organizations / consumers fest.
 error-detail-not-a-file-write = Dieser Ort ist keine Datei und kann daher nicht beschrieben werden
 error-detail-mega-session-invalid = Die gespeicherte MEGA-Sitzung kann nicht verwendet werden. Bitte melden Sie sich erneut an. ({$detail})
 confirmation-title = Bestätigung
