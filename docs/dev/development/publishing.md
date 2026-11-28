@@ -211,7 +211,9 @@ of each registered detection read the same way, on your own machine and without 
 (comparing hashes of the ranges is enough). A rule such as `private-key` matches several lines, and
 such detections can share their first line, so comparing only `StartLine` is not enough. The ranges
 of the registered detections come from a scan of heads and tags without `.gitleaksignore` (gitleaks
-reads a `.gitleaksignore` in the scanned directory on its own, so keep none there).
+reads a `.gitleaksignore` in the scanned directory on its own, and also one in the current
+directory — a run started inside the checkout picks up the checkout's file — so keep none in
+either).
 
 The `detect` subcommand was split into `git` / `dir` in 8.19, so the old way of writing it (`gitleaks detect
 --source .`) does not work. Put the reports outside the repository (even with `--redact`, the
@@ -266,14 +268,14 @@ commit counts below are what gitleaks reports as scanned, which is a little lowe
 
 ### Final scan of 2026-11-28 (#3202)
 
-gitleaks 8.30.1, on a fresh mirror of GitHub with `main` at `a1214957` (1 branch, 2 tags), run as
+gitleaks 8.30.1, on a fresh mirror of GitHub with `main` at `13a4b0a7` (v0.2.0 merged; 1 branch, 2 tags), run as
 written above. The commit counts are what gitleaks reports as scanned (`git rev-list --count` gives
-2,099 and 5,357 for the same refs).
+2,101 and 5,363 for the same refs).
 
-- **Heads and tags** (2,087 commits scanned, 72.42 MB): **0 detections** with `.gitleaksignore` —
+- **Heads and tags** (2,089 commits scanned, 72.42 MB): **0 detections** with `.gitleaksignore` —
   the pass criterion is met. Without it, 16 detections, whose fingerprints are exactly the 16 entries
   of `.gitleaksignore`: nothing new, and no entry without a detection.
-- **Pull request refs** (5,352 commits scanned that only those refs reach): 16 detections, **all the
+- **Pull request refs** (5,358 commits scanned that only those refs reach): 16 detections, **all the
   same content as a registered detection** over the whole `StartLine`–`EndLine` range (compared by
   hash, with merge diffs); none different. They are not registered.
 
