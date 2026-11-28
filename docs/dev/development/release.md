@@ -212,7 +212,7 @@ packaging/package_release.ps1
   ├ Run packaging/check_release_exe.ps1 on nextfiler.exe: CRT, mitigations, manifest, build-machine paths
   │ (release_hardening.md section 6)
   ├ Pack as listed in packaging/contents.txt
-  ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
+  ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses, and SBOM.cdx.json (CycloneDX 1.6) from the same collection of crates
   ├ List and inspect the contents of the zip (fail if developer-only files are mixed in)
   └ Print the SHA-256 of both files; for a release, check the checkout again and record them
 ```
@@ -269,6 +269,7 @@ The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the 
 | `LICENSE` | The repository root |
 | `THIRD-PARTY-NOTICES.md` | The repository root (items with their own terms and items that require the full text to be reproduced) |
 | `THIRD-PARTY-LICENSES.md` | Generated at release time (the copyright notice of each crate) |
+| `SBOM.cdx.json` | Generated at release time: the CycloneDX 1.6 SBOM of the same crates as `THIRD-PARTY-LICENSES.md` (#3209) |
 
 The list has a single source, [packaging/contents.txt](../../../packaging/contents.txt),
 and both the packaging script and `tests/release_package_test.rs` read it. **When you change
@@ -278,6 +279,10 @@ the bundled items, fix that file** — adding a name on the script side is not f
 the whole file is rewritten every time dependencies are bumped). That the generation is not broken is
 measured on every PR by `tests/third_party_licenses_test.rs` — it looks at **whether the materials (the license files
 placed in the source of each crate) are all there**, so it fails without waiting for a release.
+
+`SBOM.cdx.json` is generated in the same call and likewise not committed. The same test file checks on every PR
+that the SBOM lists exactly the crates of the notice, that it is valid against the official CycloneDX
+schema (vendored in `tests/fixtures/cyclonedx/`), and that every reference in its dependency graph points at a listed component.
 
 You can also make a trial zip at any time. Without `-Version` no tag and no clean tree are needed,
 but `cargo-deny` and network access are (the script runs the supply-chain gate first, and the

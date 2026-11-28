@@ -163,7 +163,7 @@ cargo metadata --format-version 1
 - When more items need a notice, add them to [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md).
   The same test also reconciles the declared number of crates, so if you do not recount, it goes red.
 - **Do not add the copyright notice of each crate by hand.** At every release,
-  `src/bin/gen_third_party_licenses.rs` generates `THIRD-PARTY-LICENSES.md` and bundles it into the zip
+  `src/bin/gen_third_party_licenses.rs` generates `THIRD-PARTY-LICENSES.md` and the CycloneDX `SBOM.cdx.json` (`--sbom`) and bundles them into the zip
   (#1513). For crates that do not bundle a license file, the SPDX text is filled in,
   and the fact that it was filled in is shown at the top of the list. If an identifier is looked up for which there is no text in `packaging/spdx/`,
   **the generation fails and the release stops**, so add the text before running it.

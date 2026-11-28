@@ -24,6 +24,7 @@ first launch). If you put NextFiler in a place where writing is restricted, such
 | `LICENSE` | The license of NextFiler itself (MIT) |
 | `THIRD-PARTY-NOTICES.md` | Notices for those bundled third-party libraries that have terms of their own |
 | `THIRD-PARTY-LICENSES.md` | Ditto: a list of the copyright notices and license terms, crate by crate |
+| `SBOM.cdx.json` | The same crates as a machine-readable software bill of materials (CycloneDX 1.6) |
 
 To write settings by hand, copy `config.toml.example` under the name `config.toml` and keep only the
 items you want to change. You do not need to write all of the items.
