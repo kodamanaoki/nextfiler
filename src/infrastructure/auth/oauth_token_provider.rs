@@ -579,7 +579,7 @@ impl OAuthTokenProvider {
         let state = Self::generate_code_verifier();
         let auth_url = format!(
             "{}?client_id={}&response_type=token&redirect_uri={}&state={}",
-            Self::auth_endpoint_url(config),
+            Self::auth_endpoint_url(config)?,
             urlencoding::encode(&config.client_id),
             urlencoding::encode(&redirect_uri),
             state,
@@ -640,17 +640,18 @@ impl OAuthTokenProvider {
         Ok((None, None, None))
     }
 
-    /// Returns the token endpoint URL.
-    fn token_endpoint_url(config: &AuthConfig) -> String {
-        match config.service_type {
+    /// Returns the token endpoint URL. A Microsoft tenant id that would change its meaning is
+    /// an error (#3298).
+    fn token_endpoint_url(config: &AuthConfig) -> Result<String, AppError> {
+        Ok(match config.service_type {
             ServiceType::GoogleDrive => "https://oauth2.googleapis.com/token".to_string(),
             ServiceType::Dropbox => "https://api.dropboxapi.com/oauth2/token".to_string(),
             ServiceType::Box => "https://api.box.com/oauth2/token".to_string(),
             _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
-                config.tenant_segment()
+                config.tenant_segment()?
             ),
-        }
+        })
     }
 
     /// The endpoint a debug build is told to exchange refresh tokens at instead of the token
@@ -709,18 +710,19 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// Returns the authorization endpoint URL.
-    fn auth_endpoint_url(config: &AuthConfig) -> String {
-        match config.service_type {
+    /// Returns the authorization endpoint URL. A Microsoft tenant id that would change its
+    /// meaning is an error (#3298).
+    fn auth_endpoint_url(config: &AuthConfig) -> Result<String, AppError> {
+        Ok(match config.service_type {
             ServiceType::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             ServiceType::Dropbox => "https://www.dropbox.com/oauth2/authorize".to_string(),
             ServiceType::Box => "https://account.box.com/api/oauth2/authorize".to_string(),
             ServiceType::PCloud => "https://my.pcloud.com/oauth2/authorize".to_string(),
             _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
-                config.tenant_segment()
+                config.tenant_segment()?
             ),
-        }
+        })
     }
 
     /// Whether the authorization code flow uses PKCE (code_challenge / code_verifier).
@@ -738,7 +740,7 @@ impl OAuthTokenProvider {
         redirect_uri: &str,
         state: &str,
         challenge: &str,
-    ) -> String {
+    ) -> Result<String, AppError> {
         let extra_params = match config.service_type {
             ServiceType::GoogleDrive => "&access_type=offline&prompt=consent",
             ServiceType::Dropbox => "&token_access_type=offline",
@@ -750,17 +752,17 @@ impl OAuthTokenProvider {
         } else {
             String::new()
         };
-        format!(
+        Ok(format!(
             "{}?\
              client_id={}&response_type=code&redirect_uri={}&scope={}&state={}{}{}",
-            Self::auth_endpoint_url(config),
+            Self::auth_endpoint_url(config)?,
             urlencoding::encode(&config.client_id),
             urlencoding::encode(redirect_uri),
             urlencoding::encode(&config.scopes.join(" ")),
             state,
             pkce_params,
             extra_params
-        )
+        ))
     }
 
     /// Exchanges the authorization_code for a token.
@@ -770,7 +772,7 @@ impl OAuthTokenProvider {
         code_verifier: &str,
         redirect_uri: &str,
     ) -> Result<AuthToken, AppError> {
-        let token_url = Self::token_endpoint_url(config);
+        let token_url = Self::token_endpoint_url(config)?;
 
         let client = token_client(TOKEN_REQUEST_TIMEOUT);
         let scope = config.scopes.join(" ");
@@ -1033,7 +1035,9 @@ impl OAuthTokenProvider {
         if let Some(url) = Self::debug_refresh_url() {
             return Err(Self::debug_refresh(config, &url, TOKEN_REQUEST_TIMEOUT).await);
         }
-        let token_url = Self::token_endpoint_url(config);
+        // A tenant id that cannot form the URL is a refusal that retrying will not cure; the stored
+        // token stays, since it may still be valid once the setting is put right (#3298).
+        let token_url = Self::token_endpoint_url(config).map_err(RefreshError::Declined)?;
         let mut token =
             Self::exchange_refresh_token(config, refresh_token, &token_url, TOKEN_REQUEST_TIMEOUT)
                 .await?;
@@ -1227,7 +1231,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let redirect_uri = format!("http://localhost:{}", listener.port());
 
             // 2. Build the authentication URL and open the browser.
-            let auth_url = Self::code_auth_url(config, &redirect_uri, &state, &challenge);
+            let auth_url = Self::code_auth_url(config, &redirect_uri, &state, &challenge)?;
             Self::open_browser(&auth_url)?;
 
             // 3. Wait for the authorization response (120-second timeout). Its connection always
@@ -1875,7 +1879,7 @@ mod tests {
             service_type: ServiceType::SharePoint,
         };
         assert_eq!(
-            OAuthTokenProvider::token_endpoint_url(&config),
+            OAuthTokenProvider::token_endpoint_url(&config).unwrap(),
             "https://login.microsoftonline.com/contoso/oauth2/v2.0/token"
         );
     }
@@ -1891,7 +1895,7 @@ mod tests {
             service_type: ServiceType::OneDriveBusiness,
         };
         assert_eq!(
-            OAuthTokenProvider::token_endpoint_url(&config),
+            OAuthTokenProvider::token_endpoint_url(&config).unwrap(),
             "https://login.microsoftonline.com/mybiz/oauth2/v2.0/token"
         );
     }
@@ -1907,7 +1911,7 @@ mod tests {
             service_type: ServiceType::OneDrivePersonal,
         };
         assert_eq!(
-            OAuthTokenProvider::token_endpoint_url(&config),
+            OAuthTokenProvider::token_endpoint_url(&config).unwrap(),
             "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
         );
     }
@@ -1923,7 +1927,7 @@ mod tests {
             service_type: ServiceType::OneDrivePersonal,
         };
         assert_eq!(
-            OAuthTokenProvider::auth_endpoint_url(&config),
+            OAuthTokenProvider::auth_endpoint_url(&config).unwrap(),
             "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
         );
     }
@@ -1939,7 +1943,7 @@ mod tests {
             service_type: ServiceType::GoogleDrive,
         };
         assert_eq!(
-            OAuthTokenProvider::token_endpoint_url(&config),
+            OAuthTokenProvider::token_endpoint_url(&config).unwrap(),
             "https://oauth2.googleapis.com/token"
         );
     }
@@ -1955,7 +1959,7 @@ mod tests {
             service_type: ServiceType::GoogleDrive,
         };
         assert_eq!(
-            OAuthTokenProvider::auth_endpoint_url(&config),
+            OAuthTokenProvider::auth_endpoint_url(&config).unwrap(),
             "https://accounts.google.com/o/oauth2/v2/auth"
         );
     }
@@ -1970,7 +1974,7 @@ mod tests {
     #[test]
     fn test_token_endpoint_url_box() {
         assert_eq!(
-            OAuthTokenProvider::token_endpoint_url(&box_test_config()),
+            OAuthTokenProvider::token_endpoint_url(&box_test_config()).unwrap(),
             "https://api.box.com/oauth2/token"
         );
     }
@@ -1978,7 +1982,7 @@ mod tests {
     #[test]
     fn test_auth_endpoint_url_box() {
         assert_eq!(
-            OAuthTokenProvider::auth_endpoint_url(&box_test_config()),
+            OAuthTokenProvider::auth_endpoint_url(&box_test_config()).unwrap(),
             "https://account.box.com/api/oauth2/authorize"
         );
     }
@@ -2138,7 +2142,8 @@ mod tests {
                 "http://localhost:1",
                 "THE-STATE",
                 "THE-CHALLENGE",
-            );
+            )
+            .unwrap();
             let url = url::Url::parse(&url).expect("the authorization URL should parse");
             let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
             assert_eq!(
@@ -2168,7 +2173,8 @@ mod tests {
                 "http://localhost:1",
                 "THE-STATE",
                 "THE-CHALLENGE",
-            );
+            )
+            .unwrap();
             let url = url::Url::parse(&url).expect("the authorization URL should parse");
             assert_eq!(url.fragment(), None, "{service:?}");
             let params: Vec<(String, String)> = url.query_pairs().into_owned().collect();
@@ -3056,8 +3062,62 @@ mod tests {
     #[test]
     fn test_auth_endpoint_url_pcloud() {
         assert_eq!(
-            OAuthTokenProvider::auth_endpoint_url(&AuthConfig::for_pcloud()),
+            OAuthTokenProvider::auth_endpoint_url(&AuthConfig::for_pcloud()).unwrap(),
             "https://my.pcloud.com/oauth2/authorize"
         );
+    }
+
+    fn microsoft_business_with_tenant(tenant_id: &str) -> AuthConfig {
+        AuthConfig {
+            tenant_id: tenant_id.to_string(),
+            ..AuthConfig::from_microsoft_business_config(&None)
+        }
+    }
+
+    /// A tenant id that would change the meaning of the sign-in URL builds neither endpoint URL
+    /// nor the authorization URL the browser is sent to (#3298).
+    #[test]
+    fn an_invalid_tenant_id_builds_no_endpoint_url() {
+        for tenant in crate::domain::auth::INVALID_TENANT_IDS {
+            let config = microsoft_business_with_tenant(tenant);
+            assert!(
+                OAuthTokenProvider::token_endpoint_url(&config).is_err(),
+                "{tenant:?}"
+            );
+            assert!(
+                OAuthTokenProvider::auth_endpoint_url(&config).is_err(),
+                "{tenant:?}"
+            );
+            assert!(
+                OAuthTokenProvider::code_auth_url(&config, "http://localhost:1", "S", "C").is_err(),
+                "{tenant:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn microsoft_endpoint_urls_carry_a_valid_tenant_id_unchanged() {
+        for tenant in crate::domain::auth::VALID_TENANT_IDS {
+            let config = microsoft_business_with_tenant(tenant);
+            assert_eq!(
+                OAuthTokenProvider::auth_endpoint_url(&config).unwrap(),
+                format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize")
+            );
+            assert_eq!(
+                OAuthTokenProvider::token_endpoint_url(&config).unwrap(),
+                format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+            );
+        }
+    }
+
+    /// A refresh under a tenant id that cannot form the token URL is `Declined`, not `Rejected`:
+    /// the stored token stays, as it may work once the setting is put right (#3298).
+    #[tokio::test]
+    async fn a_refresh_with_an_invalid_tenant_id_is_declined() {
+        let err =
+            OAuthTokenProvider::refresh_token_async(&microsoft_business_with_tenant("a?x=1"), "rt")
+                .await
+                .unwrap_err();
+        assert!(matches!(err, RefreshError::Declined(_)), "{err}");
     }
 }
