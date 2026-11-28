@@ -541,7 +541,9 @@ fn the_release_procedure_lists_every_zip_entry() {
 }
 
 /// `text` with the prose of `table`'s section (the lines between its heading and the table)
-/// rewrapped: `one_line` joins each paragraph into one line, otherwise every word gets a line.
+/// rewrapped: `one_line` joins each paragraph into one line, otherwise every word gets a line. The
+/// blank lines after the heading and before the table stay. Fails when the rewrap changes nothing,
+/// so the caller does not compare a document with itself.
 fn rewrap_zip_table_prose(table: &ZipTable, text: &str, one_line: bool) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines
@@ -554,17 +556,36 @@ fn rewrap_zip_table_prose(table: &ZipTable, text: &str, one_line: bool) -> Strin
             .iter()
             .position(|line| line.trim() == table.header)
             .expect("the table is in its section");
-    let prose = lines[start..end].join("\n");
-    let paragraphs: Vec<String> = prose
+    // Only the lines from the first to the last non-blank one are rewrapped.
+    let blank = |line: &&str| line.trim().is_empty();
+    let first = start
+        + lines[start..end]
+            .iter()
+            .position(|line| !blank(line))
+            .expect("the section has prose before the table");
+    let last = end
+        - lines[start..end]
+            .iter()
+            .rev()
+            .position(|line| !blank(line))
+            .expect("the section has prose before the table");
+    let prose = lines[first..last].join("\n");
+    let rewrapped = prose
         .split("\n\n")
         .map(|paragraph| {
             let words: Vec<&str> = paragraph.split_whitespace().collect();
             words.join(if one_line { " " } else { "\n" })
         })
-        .collect();
-    let mut out: Vec<String> = lines[..start].iter().map(|s| s.to_string()).collect();
-    out.push(paragraphs.join("\n\n"));
-    out.extend(lines[end..].iter().map(|s| s.to_string()));
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert_ne!(
+        rewrapped, prose,
+        "rewrapping the prose above the zip contents table of {} changed nothing",
+        table.doc
+    );
+    let mut out: Vec<String> = lines[..first].iter().map(|s| s.to_string()).collect();
+    out.push(rewrapped);
+    out.extend(lines[last..].iter().map(|s| s.to_string()));
     out.join("\n")
 }
 
@@ -578,11 +599,6 @@ fn zip_tables_survive_rewrapping() {
         let names = zip_table_names(table, &text);
         for one_line in [true, false] {
             let rewrapped = rewrap_zip_table_prose(table, &text, one_line);
-            assert_ne!(
-                rewrapped, text,
-                "the rewrap of {} changed nothing",
-                table.doc
-            );
             assert_eq!(
                 zip_table_names(table, &rewrapped),
                 names,
@@ -599,12 +615,20 @@ fn a_missing_zip_table_row_is_caught() {
     for table in ZIP_TABLES {
         let text = zip_table_doc(table);
         let row = "| `nextfiler.exe` |";
-        let without: String = text
-            .lines()
-            .filter(|line| !line.trim_start().starts_with(row))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_ne!(without, text, "{} has no `nextfiler.exe` row", table.doc);
+        // The first such row after the section heading; release.md has the executable in another
+        // table too.
+        let section = text
+            .find(table.section)
+            .unwrap_or_else(|| panic!("{} has no section `{}`", table.doc, table.section));
+        let at = section
+            + text[section..]
+                .find(&format!("\n{row}"))
+                .unwrap_or_else(|| panic!("{} has no `nextfiler.exe` row", table.doc))
+            + 1;
+        let row_end = text[at..]
+            .find('\n')
+            .map_or(text.len(), |offset| at + offset + 1);
+        let without = format!("{}{}", &text[..at], &text[row_end..]);
         let result = std::panic::catch_unwind(|| {
             assert_zip_table_text_matches_manifest(table, &without);
         });
