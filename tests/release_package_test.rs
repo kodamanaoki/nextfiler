@@ -390,7 +390,9 @@ fn zip_table_names(guide: &str) -> Vec<String> {
     lines
         .by_ref()
         .find(|line| *line == INSTALLATION_TABLE_LEAD)
-        .expect("installation.md no longer has the sentence that leads into the zip contents table");
+        .expect(
+            "installation.md no longer has the sentence that leads into the zip contents table",
+        );
     let mut names = Vec::new();
     // Skip the blank line, the header and the separator row, then read rows until the table ends.
     for row in lines
