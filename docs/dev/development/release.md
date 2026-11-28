@@ -213,6 +213,7 @@ packaging/package_release.ps1
   │ (release_hardening.md section 6)
   ├ Pack as listed in packaging/contents.txt
   ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses, and SBOM.cdx.json (CycloneDX 1.6) from the same collection of crates
+  │ (the crates of the build target, the host target of rustc -vV; THIRD-PARTY-NOTICES.md counts every platform)
   ├ List and inspect the contents of the zip (fail if developer-only files are mixed in)
   └ Print the SHA-256 of both files; for a release, check the checkout again and record them
 ```

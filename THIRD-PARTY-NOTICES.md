@@ -17,13 +17,19 @@ choice is always MIT or Apache-2.0.
 ## Overview of the dependencies
 
 As of 2026-11-28, the dependencies that go into the build (regular dependencies, excluding
-`dev-dependencies` and `build-dependencies`) come to 436 runtime crates. You can recount them with
-the following command; it covers every platform's target-specific dependencies, prints a crate
-again with ` (*)` where it repeats, and counts the application itself, so 1 is taken off.
+`dev-dependencies` and `build-dependencies`) come to 436 runtime crates **across every platform**.
+You can recount them with the following command; it prints a crate again with ` (*)` where it
+repeats, and counts the application itself, so 1 is taken off.
 
 ```bash
 cargo tree --edges normal --target all --prefix none --format "{p}" | sed 's/ (\*)$//' | sort -u | wc -l
 ```
+
+This overview and the license check below count every platform on purpose, so that a dependency
+of a platform not built today cannot bring in an unchecked license. The `THIRD-PARTY-LICENSES.md`
+and `SBOM.cdx.json` in a release zip list fewer crates: only those that the zip's executable was
+built with (`--target x86_64-pc-windows-msvc`, 377 crates on the same day). The other 59 are for
+other platforms, such as WebAssembly, Android, macOS and Linux, and are not in the executable.
 
 **`tests/publishing_test.rs` checks mechanically both this number and that the dependencies can be
 satisfied with permissive licenses alone** (#1837). The check uses an allowlist, so **it also goes

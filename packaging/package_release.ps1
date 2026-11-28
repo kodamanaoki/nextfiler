@@ -358,11 +358,16 @@ if ($collisions.Count -gt 0) {
 # --- Generate the third-party license notice and the SBOM -----------------------
 #
 # One call makes both, from the same collection of crates (#3209). The file names are the
-# `(generated)` lines of contents.txt.
+# `(generated)` lines of contents.txt. Both list the crates of the target the executable above was
+# built for: the build passes no --target, so that is the host target of rustc, and naming it here
+# keeps the two tied (a crate of another platform must not appear in this zip's SBOM).
 
+$hostLine = @(& rustc -vV | Where-Object { $_ -like 'host: *' })
+if ($LASTEXITCODE -ne 0 -or $hostLine.Count -ne 1) { throw 'cannot read the host target from rustc -vV' }
+$buildTarget = $hostLine[0].Substring('host: '.Length).Trim()
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'
 $sbomPath = Join-Path $stageRoot 'SBOM.cdx.json'
-& $GeneratorPath $noticePath $repoRoot --sbom $sbomPath
+& $GeneratorPath $noticePath $repoRoot --sbom $sbomPath --target $buildTarget
 if ($LASTEXITCODE -ne 0) { throw "generating the license notice and the SBOM failed (exit code $LASTEXITCODE)" }
 if (-not (Test-Path -LiteralPath $noticePath)) { throw 'the license notice was not generated' }
 if (-not (Test-Path -LiteralPath $sbomPath)) { throw 'the SBOM was not generated' }

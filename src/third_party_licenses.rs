@@ -431,9 +431,65 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
 /// everything else (license, authors, source directory), because `cargo tree` has no stable
 /// machine-readable output.
 pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
+    runtime_graph_for(repo_root, ALL_TARGETS)
+}
+
+/// The `--target` of `cargo tree` that keeps the dependencies of every platform.
+pub const ALL_TARGETS: &str = "all";
+
+/// [`runtime_graph`] for one build target: [`ALL_TARGETS`], or a target triple such as
+/// `x86_64-pc-windows-msvc`.
+///
+/// # Which target is used where
+///
+/// The checks run when a dependency is added (`tests/publishing_test.rs`: the license allowlist
+/// and the count in `THIRD-PARTY-NOTICES.md`) use [`ALL_TARGETS`], so a copyleft crate cannot slip
+/// in through a platform nobody builds today. The notice and the SBOM shipped in a zip use the
+/// target that zip's executable was built for (#3209 review): `--target all` also keeps
+/// `wasm-bindgen`, `jni`, `core-foundation` and the like, 59 crates on 2026-11-28 that the
+/// Windows x64 executable does not contain. For `x86_64-pc-windows-msvc` the set matched the
+/// normal dependencies a release build compiled, exactly.
+pub fn runtime_graph_for(repo_root: &Path, target: &str) -> Result<RuntimeGraph, String> {
     let graph = metadata_graph(repo_root)?;
-    let built = built_tree(repo_root)?;
+    let built = built_tree(repo_root, target)?;
     keep_built(graph, &built)
+}
+
+/// The target triple the toolchain builds for by default (the `host:` line of `rustc -vV`). The
+/// release build passes no `--target`, so this is the target of its executable.
+pub fn host_target() -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|why| format!("cannot launch rustc -vV: {why}"))?;
+    if !output.status.success() {
+        return Err(format!("rustc -vV failed ({})", output.status));
+    }
+    host_from_rustc_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Reads the `host:` line of `rustc -vV`. Its absence fails: guessing a target would make the
+/// notice describe another executable.
+fn host_from_rustc_version(output: &str) -> Result<String, String> {
+    let host = output
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .ok_or("rustc -vV printed no `host:` line")?;
+    if !is_target_spelling(host) {
+        return Err(format!("cannot read the host target `{host}` of rustc -vV"));
+    }
+    Ok(host.to_string())
+}
+
+/// Whether `target` reads as a target triple (letters, digits, `_`, `-`, `.`) or [`ALL_TARGETS`].
+fn is_target_spelling(target: &str) -> bool {
+    !target.is_empty()
+        && !target.starts_with('-')
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// What `cargo tree -e normal --target all` says a build compiles.
@@ -445,13 +501,16 @@ struct BuiltTree {
     edges: HashSet<(String, String)>,
 }
 
-/// Launches `cargo tree -e normal --target all` and reads the packages and edges it prints.
-fn built_tree(repo_root: &Path) -> Result<BuiltTree, String> {
+/// Launches `cargo tree -e normal --target <target>` and reads the packages and edges it prints.
+fn built_tree(repo_root: &Path, target: &str) -> Result<BuiltTree, String> {
+    if !is_target_spelling(target) {
+        return Err(format!("`{target}` is not a target triple"));
+    }
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let output = Command::new(cargo)
         .args([
-            "tree", "--edges", "normal", "--target", "all", "--prefix", "depth", "--format", "{p}",
-            "--locked",
+            "tree", "--edges", "normal", "--target", target, "--prefix", "depth", "--format",
+            "{p}", "--locked",
         ])
         .current_dir(repo_root)
         .output()
@@ -1084,9 +1143,17 @@ pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
     Ok(collect_graph(repo_root)?.notices)
 }
 
-/// Builds the notices for all the runtime dependencies, keeping the dependency edges.
+/// Builds the notices for all the runtime dependencies of every platform, keeping the dependency
+/// edges.
 pub fn collect_graph(repo_root: &Path) -> Result<Collection, String> {
-    let graph = runtime_graph(repo_root)?;
+    collect_graph_for(repo_root, ALL_TARGETS)
+}
+
+/// Builds the notices for the runtime dependencies of one build target (see
+/// [`runtime_graph_for`]), keeping the dependency edges. The generator uses the target of the
+/// executable it describes.
+pub fn collect_graph_for(repo_root: &Path, target: &str) -> Result<Collection, String> {
+    let graph = runtime_graph_for(repo_root, target)?;
     let mut notices = Vec::new();
     for package in graph.crates {
         let expression = package.license.clone().ok_or_else(|| {
@@ -1195,7 +1262,8 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
         out,
         "The {product} executable contains the following {} third-party crates. Their copyright\n\
          notices and license terms are reproduced below. This document is generated from the\n\
-         runtime dependencies reported by `cargo metadata`.",
+         runtime dependencies that a build of this executable compiles (`cargo metadata`,\n\
+         narrowed by `cargo tree` to the build target).",
         notices.len()
     )
     .map_err(|why| why.to_string())?;
@@ -1713,6 +1781,21 @@ mod tests {
             panic!("an edge cargo metadata does not have should fail");
         };
         assert!(why.contains("c@1.0.0 -> b@1.0.0"), "{why}");
+    }
+
+    /// The host target is the `host:` line of `rustc -vV`; without one, or with an unreadable
+    /// one, it fails instead of guessing. It goes red if another line is taken or a guess is made.
+    #[test]
+    fn the_host_target_is_read_from_rustc() {
+        let output = "rustc 1.95.0 (abc 2026-01-01)\nbinary: rustc\nhost: x86_64-pc-windows-msvc\n\
+                      release: 1.95.0\n";
+        assert_eq!(
+            host_from_rustc_version(output).as_deref(),
+            Ok("x86_64-pc-windows-msvc")
+        );
+        assert!(host_from_rustc_version("rustc 1.95.0\nrelease: 1.95.0\n").is_err());
+        assert!(host_from_rustc_version("host: --all\n").is_err());
+        assert!(host_from_rustc_version("host: x86 64\n").is_err());
     }
 
     /// The serial number fits the pattern of the CycloneDX schema (lowercase, version 4, RFC

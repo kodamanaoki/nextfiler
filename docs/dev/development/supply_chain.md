@@ -95,11 +95,17 @@ vendored tree:
 - The application itself is `metadata.component`, and the edges of the normal dependencies are
   `dependencies`.
 - `metadata.timestamp` and the random `serialNumber` change at every generation.
-- The crates are those a build compiles: the walk of `cargo metadata` is narrowed to the set of
-  `cargo tree --edges normal --target all`, because the resolver of `cargo metadata` also reports
-  crates that only a dev-dependency's features (or an unused weak feature) turn on — 11 of 447 on
-  2026-11-28, none of them in the executable. A line of `cargo tree` that cannot be read, or a
-  compiled crate missing from `cargo metadata`, fails the generation.
+- The crates and edges are those a build compiles: the walk of `cargo metadata` is narrowed to the
+  packages and edges of `cargo tree --edges normal`, because the resolver of `cargo metadata` also
+  reports crates that only a dev-dependency's features (or an unused weak feature) turn on — 11 of
+  447 on 2026-11-28, none of them in the executable — and edges to optional dependencies whose
+  feature is off (19). A line of `cargo tree` that cannot be read, or a compiled crate or edge
+  missing from `cargo metadata`, fails the generation.
+- The notice and the SBOM in a zip are for the target its executable was built for
+  (`--target`, passed by `package_release.ps1` from `rustc -vV`; 377 crates for
+  `x86_64-pc-windows-msvc`, which matched the normal dependencies a release build compiled). The
+  license allowlist and the count in `THIRD-PARTY-NOTICES.md` use `--target all` (436), so a
+  platform nobody builds today cannot bring in an unchecked license.
 - Generation fails if a crate comes from a source other than crates.io.
 - `tests/third_party_licenses_test.rs` checks that the SBOM has the same crates as the notice, that it is
   valid against the official schema, and that its references are consistent.

@@ -21,9 +21,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use nextfiler::third_party_licenses::{
-    CYCLONEDX_SPEC_VERSION, PERMISSIVE_LICENSES, PREFERRED_LICENSES, SbomMetadata, collect,
-    collect_graph, license_id_from_file_name, new_serial_number, read_license, render,
-    render_cyclonedx,
+    ALL_TARGETS, CYCLONEDX_SPEC_VERSION, Collection, PERMISSIVE_LICENSES, PREFERRED_LICENSES,
+    SbomMetadata, collect, collect_graph_for, host_target, license_id_from_file_name,
+    new_serial_number, read_license, render, render_cyclonedx,
 };
 
 fn repo_root() -> PathBuf {
@@ -408,13 +408,12 @@ fn the_rendered_index_links_land_on_text_headings() {
 // The CycloneDX SBOM (#3209)
 // ---------------------------------------------------------------------------
 
-/// Renders the SBOM of the real dependency tree and returns it with the collection it came from.
-fn rendered_sbom() -> (
-    nextfiler::third_party_licenses::Collection,
-    serde_json::Value,
-) {
-    let collection =
-        collect_graph(&repo_root()).unwrap_or_else(|why| panic!("cannot collect the graph: {why}"));
+/// Renders the SBOM of the real dependency tree for the host target (the target of the release
+/// build) and returns it with the collection it came from.
+fn rendered_sbom() -> (Collection, serde_json::Value) {
+    let target = host_target().unwrap_or_else(|why| panic!("cannot tell the host target: {why}"));
+    let collection = collect_graph_for(&repo_root(), &target)
+        .unwrap_or_else(|why| panic!("cannot collect the graph: {why}"));
     let serial = new_serial_number();
     let meta = SbomMetadata {
         product: "NextFiler",
@@ -432,22 +431,50 @@ fn rendered_sbom() -> (
     (collection, value)
 }
 
+/// The `(name, version)` rows of the `## Crates` table of a rendered notice, in order, duplicates
+/// kept. Only that table is read: the table of crates without a license text above it uses the
+/// same first two columns.
+fn notice_table_rows(notice: &str) -> Vec<(String, String)> {
+    let table = notice
+        .split_once("\n## Crates\n")
+        .map(|(_, rest)| rest)
+        .expect("the notice has no `## Crates` section");
+    let table = table.split("\n## ").next().unwrap_or(table);
+    table
+        .lines()
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let name = cells.get(1)?.strip_prefix('`')?.strip_suffix('`')?;
+            Some((name.to_owned(), (*cells.get(2)?).to_owned()))
+        })
+        .collect()
+}
+
 /// The SBOM lists exactly the crates that the license notice lists.
 ///
-/// Both are built from one `Collection`; if the SBOM drops a component or adds one, the two
-/// documents shipped together disagree about what the product contains, and this goes red.
+/// Both are built from one `Collection`, and the crates are compared as they appear in the
+/// rendered notice's table, not as the collection holds them. It goes red if the SBOM drops or
+/// adds a component, or if the notice renderer drops, adds or repeats a row.
 #[test]
 fn the_sbom_lists_the_same_crates_as_the_notice() {
     let (collection, sbom) = rendered_sbom();
     let notice = render(&collection.notices, "NextFiler", "0.0.0")
         .unwrap_or_else(|why| panic!("cannot render: {why}"));
 
-    let mut from_notice = BTreeSet::new();
-    for n in &collection.notices {
-        let row = format!("| `{}` | {} |", n.package.name, n.package.version);
-        assert!(notice.contains(&row), "the notice has no row {row}");
-        from_notice.insert((n.package.name.clone(), n.package.version.clone()));
-    }
+    let rows = notice_table_rows(&notice);
+    let from_notice: BTreeSet<(String, String)> = rows.iter().cloned().collect();
+    assert_eq!(
+        rows.len(),
+        from_notice.len(),
+        "the notice table repeats a crate"
+    );
+    assert_eq!(
+        from_notice.len(),
+        collection.notices.len(),
+        "the notice table has {} rows for {} crates",
+        from_notice.len(),
+        collection.notices.len()
+    );
     let components = sbom["components"]
         .as_array()
         .expect("components is an array");
@@ -598,4 +625,45 @@ fn crates_only_dev_dependency_features_reach_are_not_listed() {
             "{name} is listed, but only a dev-dependency's features reach it"
         );
     }
+}
+
+/// The notice and the SBOM of a release list the crates of its build target only, and those are a
+/// subset of the every-platform list that the dependency checks use (#3209 review).
+///
+/// `chrono` pulls `wasm-bindgen` for `wasm32` only, so it is in the every-platform list but not in
+/// the Windows x64 one. It goes red if the release lists stop being narrowed to the build target
+/// (the SBOM of the Windows zip would then name WebAssembly crates), or if the target list holds
+/// a crate the every-platform list lacks. If `wasm-bindgen` ever leaves the tree, pick another
+/// crate that only a non-Windows platform reaches.
+#[test]
+fn the_release_lists_only_the_build_target_crates() {
+    fn names(collection: Collection) -> BTreeSet<(String, String)> {
+        collection
+            .notices
+            .into_iter()
+            .map(|n| (n.package.name, n.package.version))
+            .collect()
+    }
+    let target = host_target().unwrap_or_else(|why| panic!("cannot tell the host target: {why}"));
+    let for_target = names(
+        collect_graph_for(&repo_root(), &target)
+            .unwrap_or_else(|why| panic!("cannot collect for {target}: {why}")),
+    );
+    let every = names(
+        collect_graph_for(&repo_root(), ALL_TARGETS)
+            .unwrap_or_else(|why| panic!("cannot collect for every platform: {why}")),
+    );
+    let extra: Vec<_> = for_target.difference(&every).collect();
+    assert!(
+        extra.is_empty(),
+        "{target} lists crates the every-platform list lacks: {extra:?}"
+    );
+    assert!(
+        every.iter().any(|(name, _)| name == "wasm-bindgen"),
+        "wasm-bindgen is no longer in the every-platform list; pick another witness"
+    );
+    assert!(
+        !for_target.iter().any(|(name, _)| name == "wasm-bindgen"),
+        "wasm-bindgen is listed for {target}, which does not build it"
+    );
 }
