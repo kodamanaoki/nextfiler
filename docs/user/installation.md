@@ -22,8 +22,10 @@ The zip contains the following.
 | `nextfiler.exe` | The program itself |
 | `README.md` | What to read first after extracting |
 | `config.toml.example` | A sample configuration file |
+| `CHANGELOG.md` | What changed in each version |
 | `docs\` | This guide |
 | `LICENSE` / `THIRD-PARTY-NOTICES.md` / `THIRD-PARTY-LICENSES.md` | The license, and notices for the third-party software that is bundled |
+| `SBOM.cdx.json` | The same bundled third-party software as a machine-readable software bill of materials (CycloneDX 1.6) |
 
 For those who already use NextFiler and only want to replace the executable, `nextfiler.exe` alone
 is also available on the same page.
@@ -69,6 +71,9 @@ Double-click `nextfiler.exe`. The configuration file is created automatically on
 On the first launch, Windows SmartScreen may show a warning. `nextfiler.exe` is not digitally
 signed, so the publisher is shown as unknown. If you downloaded it from the official Releases page,
 choose "More info" and then "Run anyway".
+
+On Windows 11 with Smart App Control turned on, Windows may instead block `nextfiler.exe` with no
+option to run it, because it is not signed; this remains so until the releases are digitally signed.
 
 ## The configuration file and the files created next to it
 
