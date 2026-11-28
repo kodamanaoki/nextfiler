@@ -95,9 +95,10 @@ impl MainWindowInitializer {
         // enumeration is kept as the origin of the plug/unplug diff (see the Devices block).
         //
         // Nothing else has to know: every later writer of a section (`refresh_drives_section`,
-        // `refresh_devices_section`, `add_pin_to_tree`, ...) looks the heading up and returns when
-        // it is absent, and `sync_tree_to_current` skips an ancestor that has no node, so opening
-        // a path inside a hidden section neither fails nor re-creates the node.
+        // `add_pin_to_tree`, ...) looks the heading up and returns when it is absent, and
+        // `sync_tree_to_current` skips an ancestor that has no node, so opening a path inside a
+        // hidden section neither fails nor re-creates the node. The one writer that may create a
+        // heading, `refresh_devices_section` (#3323), checks `hidden_sections` explicitly.
         let visible = |root_path: &str| !config.window.is_tree_section_hidden(root_path);
         state.ui.tree_view_state.hidden_sections = TreeController::hidden_section_roots(&config);
         // Recorded for the same reason (#3031): the Tags section below also depends on
@@ -530,9 +531,10 @@ impl MainWindowInitializer {
 
         // 4.5) Devices — a section header (devices:// pseudo file system, #1401). The children are
         //    the WPD (MTP/PTP) devices connected at startup, and the destination is
-        //    `wpd://<name>/`. Unlike WSL, **the header is shown even with 0 devices** (devices
-        //    are plugged and unplugged after startup, and the header is the entrance). The
-        //    enumeration only reads the OS PnP list and does not communicate with the devices.
+        //    `wpd://<name>/`. Like WSL, **no devices = no section**: plugging the first device in
+        //    inserts the heading and unplugging the last one removes it
+        //    (`refresh_devices_section`, #2758 / #3323). The enumeration only reads the OS PnP
+        //    list and does not communicate with the devices.
         //    The children get resolved=true plus a stock icon (`wpd://` has no real path even if
         //    sent to role resolution).
         //
@@ -556,19 +558,14 @@ impl MainWindowInitializer {
         // Make it the origin of the plug/unplug diff (#2758). It is set again every time the tree
         // is rebuilt, so the reference for matching does not disagree with the tree's children.
         crate::presentation::windows::window_state::WpdDeviceController::remember(state, devices);
-        let devices_idx = if devices_visible {
+        // The collapsed state to restore when the section has no node and comes back later.
+        state.ui.tree_view_state.devices_collapsed = collapsed_sections.contains(DEVICES_ROOT_PATH);
+        let devices_idx = if devices_visible && !device_children.is_empty() {
             let idx = specs.len();
             specs.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-section-devices"),
-                    std::path::PathBuf::from(DEVICES_ROOT_PATH),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
+                item: TreeController::devices_section_item(),
                 vpath: VirtualPath::Physical(std::path::PathBuf::from(DEVICES_ROOT_PATH)),
-                icon: header_icon(DEVICES_ROOT_PATH),
+                icon: TreeController::devices_header_icon(),
                 resolved: true,
             });
             Some(idx)
@@ -1247,6 +1244,39 @@ mod tests {
             "enabled tags must bring the Tags section back"
         );
         assert!(!state.ui.tree_view_state.tags_disabled);
+    }
+
+    /// The Devices section is built only while a device is connected (#3323), and the collapsed
+    /// entry of the config is kept for the moment it comes back.
+    ///
+    /// The enumeration is the real machine's, so the assertion is "heading iff devices".
+    ///
+    /// **Fails when**: the heading is pushed with 0 devices (or left out with devices), or
+    /// `devices_collapsed` is not seeded from `collapsed_tree_sections`.
+    #[test]
+    fn build_tree_roots_shows_devices_only_with_a_device() {
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+
+        let config_file = TempConfig::new();
+        let repo = config_file.shared();
+        let mut config = repo.load();
+        config.window.collapsed_tree_sections = Some(vec![DEVICES_ROOT_PATH.to_string()]);
+        repo.save(&config).expect("failed to save config");
+
+        let mut state = create_test_state();
+        state.services.config_repository = Some(repo);
+        state.ui.tree_view_state.view = Some(Box::new(
+            crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
+        ));
+
+        MainWindowInitializer::rebuild_tree_roots(&mut state);
+
+        let connected = !crate::infrastructure::wpd_filesystem::connected_devices().is_empty();
+        assert_eq!(
+            root_paths(&state).iter().any(|r| r == DEVICES_ROOT_PATH),
+            connected
+        );
+        assert!(state.ui.tree_view_state.devices_collapsed);
     }
 
     /// Hiding the always-present sections (Home, Pinned, Drives) removes them too, and the shell

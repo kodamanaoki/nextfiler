@@ -34,6 +34,11 @@ pub struct TreeViewState {
     /// the config's set differs from this one, and saving keeps the collapsed state of these
     /// sections, which have no node to read it from.
     pub hidden_sections: Vec<&'static str>,
+    /// The collapsed state of the Devices section to use while the section has no node (0 devices,
+    /// #3323): `refresh_devices_section` records it when the last device goes away and applies it
+    /// when the first one comes back, and saving keeps it. While the node exists, the node's own
+    /// expansion is the truth. `build_tree_roots` seeds it from `collapsed_tree_sections`.
+    pub devices_collapsed: bool,
     /// Whether the current tree model was built with `[tags] enabled = false` (#3031), which
     /// leaves the Tags section out. `build_tree_roots` sets it, and a settings change rebuilds
     /// the tree when the config disagrees. Stored negated so that `Default` (`false`) matches an
