@@ -377,6 +377,10 @@ fn the_distributed_readme_names_files_that_ship() {
 /// alone does not find it.
 const INSTALLATION_TABLE_LEAD: &str = "The zip contains the following.";
 
+/// The header and the separator row of that table.
+const INSTALLATION_TABLE_HEADER: &str = "| File | Contents |";
+const INSTALLATION_TABLE_SEPARATOR: &str = "| --- | --- |";
+
 /// The top-level entries of the zip as `contents.txt` names them: a directory line (`docs/`) is
 /// one entry, not the files inside it.
 fn manifest_destinations() -> BTreeSet<String> {
@@ -393,15 +397,31 @@ fn zip_table_names(guide: &str) -> Vec<String> {
         .expect(
             "installation.md no longer has the sentence that leads into the zip contents table",
         );
+    let mut lines = lines.skip_while(|line| line.is_empty());
+    // The header and the separator have to be the two-column ones: with a separator of another
+    // width, GitHub does not render the rows as a table at all, and the names below would still
+    // read the same (PR#3318 review).
+    assert_eq!(
+        lines.next(),
+        Some(INSTALLATION_TABLE_HEADER),
+        "the zip contents table of installation.md no longer starts with its header"
+    );
+    assert_eq!(
+        lines.next(),
+        Some(INSTALLATION_TABLE_SEPARATOR),
+        "the zip contents table of installation.md no longer has its two-column separator row"
+    );
     let mut names = Vec::new();
-    // Skip the blank line, the header and the separator row, then read rows until the table ends.
-    for row in lines
-        .skip_while(|line| line.is_empty())
-        .skip(2)
-        .take_while(|line| line.starts_with('|'))
-    {
+    for row in lines.take_while(|line| line.starts_with('|')) {
         let first = row.trim_start_matches('|').split('|').next().unwrap_or("");
-        names.extend(code_spans(first).iter().map(|span| span.replace('\\', "/")));
+        let spans = code_spans(first);
+        // A row whose names are not code would drop out of the comparison and pass, however wrong
+        // it is (PR#3318 review).
+        assert!(
+            !spans.is_empty(),
+            "a row of the zip contents table of installation.md names no file in code: {row}"
+        );
+        names.extend(spans.iter().map(|span| span.replace('\\', "/")));
     }
     names
 }
