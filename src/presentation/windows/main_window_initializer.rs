@@ -26,6 +26,20 @@ impl MainWindowInitializer {
     /// custom SVG icon are assigned to the returned node handles. Cloud roots are excluded from
     /// role resolution (#477).
     fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
+        Self::build_tree_roots_with_devices(
+            state,
+            tv,
+            crate::infrastructure::wpd_filesystem::connected_devices(),
+        );
+    }
+
+    /// The body of [`build_tree_roots`](Self::build_tree_roots) with the device enumeration passed
+    /// in, so the Devices gate can be checked without a real device.
+    fn build_tree_roots_with_devices(
+        state: &mut WindowState,
+        tv: &dyn TreeViewOperation,
+        devices: Vec<crate::infrastructure::wpd_filesystem::WpdDeviceEntry>,
+    ) {
         use crate::application::item_model::IconRef;
         use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
         use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
@@ -35,7 +49,6 @@ impl MainWindowInitializer {
         use crate::infrastructure::synced_folders_filesystem::{SYNCED_ROOT_PATH, synced_folders};
         use crate::infrastructure::system_icon::resolve_icon;
         use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
-        use crate::infrastructure::wpd_filesystem::connected_devices;
         use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, wsl_distributions};
 
         // Icon-fetch tuning (#1374). This is tree construction = the **UI thread**, so the shell
@@ -543,7 +556,6 @@ impl MainWindowInitializer {
         //    open from the address bar or the history. Starting the diff from an empty list would
         //    make the first notification treat every connected device as newly arrived (a spurious
         //    re-read of those tabs) and lose the name shift of a device that was already there.
-        let devices = connected_devices();
         let devices_visible = visible(DEVICES_ROOT_PATH);
         let device_children: Vec<RootSpec> = devices
             .iter()
@@ -771,6 +783,21 @@ impl MainWindowInitializer {
             // The rebuild removes the node that the selection was locked on, so the tree selection
             // lock is released too (#1898). Realigning is done by the caller's `PanelHost::reload`
             // (it passes straight through while locked).
+            TreeController::release_lock_without_realign(state);
+        }
+    }
+
+    /// Test variant of [`rebuild_tree_roots`](Self::rebuild_tree_roots) with an injected device
+    /// enumeration. It runs the same post-steps.
+    #[cfg(test)]
+    fn rebuild_tree_roots_with_devices(
+        state: &mut WindowState,
+        devices: Vec<crate::infrastructure::wpd_filesystem::WpdDeviceEntry>,
+    ) {
+        if let Some(view) = state.ui.tree_view_state.view.take() {
+            Self::build_tree_roots_with_devices(state, view.as_ref(), devices);
+            state.ui.tree_view_state.view = Some(view);
+            OmnibarController::reapply_tree_filter(state);
             TreeController::release_lock_without_realign(state);
         }
     }
@@ -1113,6 +1140,8 @@ mod tests {
     /// Cloud (a service is enabled, so the Cloud section would otherwise appear), or hides more
     /// than what is listed.
     ///
+    /// Devices is tested with one injected device, so the hidden gate is what keeps it out.
+    ///
     /// **Not detected here**: WSL and Synced folders. Their children come from the machine (the
     /// registry, other apps' settings) and there is no seam to stub them, so on a machine without
     /// them the section is absent whether or not it is hidden. The assertion still holds on a
@@ -1152,7 +1181,7 @@ mod tests {
             crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
         ));
 
-        MainWindowInitializer::rebuild_tree_roots(&mut state);
+        MainWindowInitializer::rebuild_tree_roots_with_devices(&mut state, vec![test_device()]);
 
         let roots = root_paths(&state);
         let dropbox_root = crate::application::navigator::cloud_services()
@@ -1246,13 +1275,20 @@ mod tests {
         assert!(!state.ui.tree_view_state.tags_disabled);
     }
 
+    /// One injected device for the tests that cannot depend on the real machine.
+    fn test_device() -> crate::infrastructure::wpd_filesystem::WpdDeviceEntry {
+        crate::infrastructure::wpd_filesystem::WpdDeviceEntry {
+            name: "Cam".to_string(),
+            pnp_id: "usb#1".to_string(),
+        }
+    }
+
     /// The Devices section is built only while a device is connected (#3323), and the collapsed
     /// entry of the config is kept for the moment it comes back.
     ///
-    /// The enumeration is the real machine's, so the assertion is "heading iff devices".
-    ///
-    /// **Fails when**: the heading is pushed with 0 devices (or left out with devices), or
-    /// `devices_collapsed` is not seeded from `collapsed_tree_sections`.
+    /// **Fails when**: the heading is pushed with 0 devices (or left out with a device), the
+    /// device child is not registered, or `devices_collapsed` is not seeded from
+    /// `collapsed_tree_sections`.
     #[test]
     fn build_tree_roots_shows_devices_only_with_a_device() {
         use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
@@ -1263,20 +1299,35 @@ mod tests {
         config.window.collapsed_tree_sections = Some(vec![DEVICES_ROOT_PATH.to_string()]);
         repo.save(&config).expect("failed to save config");
 
-        let mut state = create_test_state();
-        state.services.config_repository = Some(repo);
-        state.ui.tree_view_state.view = Some(Box::new(
-            crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
-        ));
+        for with_device in [false, true] {
+            let mut state = create_test_state();
+            state.services.config_repository = Some(repo.clone());
+            state.ui.tree_view_state.view = Some(Box::new(
+                crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
+            ));
+            let devices = if with_device {
+                vec![test_device()]
+            } else {
+                Vec::new()
+            };
 
-        MainWindowInitializer::rebuild_tree_roots(&mut state);
+            MainWindowInitializer::rebuild_tree_roots_with_devices(&mut state, devices);
 
-        let connected = !crate::infrastructure::wpd_filesystem::connected_devices().is_empty();
-        assert_eq!(
-            root_paths(&state).iter().any(|r| r == DEVICES_ROOT_PATH),
-            connected
-        );
-        assert!(state.ui.tree_view_state.devices_collapsed);
+            assert_eq!(
+                root_paths(&state).iter().any(|r| r == DEVICES_ROOT_PATH),
+                with_device
+            );
+            assert_eq!(
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .values()
+                    .any(|v| *v == TreeController::device_root_vpath("Cam")),
+                with_device
+            );
+            assert!(state.ui.tree_view_state.devices_collapsed);
+        }
     }
 
     /// Hiding the always-present sections (Home, Pinned, Drives) removes them too, and the shell
@@ -1307,7 +1358,7 @@ mod tests {
             crate::tests::mocks::ui_mock::MockTreeView::new(Vec::new()),
         ));
 
-        MainWindowInitializer::rebuild_tree_roots(&mut state);
+        MainWindowInitializer::rebuild_tree_roots_with_devices(&mut state, vec![test_device()]);
 
         let roots = root_paths(&state);
         for root in [

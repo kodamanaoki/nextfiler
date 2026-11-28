@@ -1130,6 +1130,7 @@ impl TreeController {
     /// current enumeration (no name sorting, as in `build_tree_roots`).
     pub fn refresh_devices_section(
         state: &mut WindowState,
+        hwnd: HWND,
         changes: &crate::infrastructure::wpd_filesystem::DeviceChanges,
         devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
     ) {
@@ -1156,10 +1157,25 @@ impl TreeController {
             if let Some(tv) = &state.ui.tree_view_state.view {
                 state.ui.tree_view_state.devices_collapsed = !tv.is_node_expanded(devices_node);
             }
+            // Decide before the removal whether the selection (and so the #1898 lock target) is on
+            // or under the heading: `remove_root` clears it, and the lock must not outlive it.
+            let selection_goes = state.ui.tree_view_state.view.as_ref().is_some_and(|tv| {
+                let mut cur = tv.selected_node();
+                while let Some(node) = cur {
+                    if node == devices_node {
+                        return true;
+                    }
+                    cur = tv.node_parent(node);
+                }
+                false
+            });
             Self::clear_tree_subtree_state(state, devices_node);
             Self::clear_tree_node_state(state, devices_node);
             if let Some(tv) = &state.ui.tree_view_state.view {
                 tv.remove_root(devices_node);
+            }
+            if selection_goes && Self::set_locked(state, hwnd, false) {
+                super::StatusUiController::update_status_info(state);
             }
             Self::submit_role_resolves_for_visible_tree_nodes(state);
             return;
@@ -9895,7 +9911,7 @@ mod tests {
 
         let new = vec![device("usb#1", "Pixel"), device("usb#2", "Pixel (2)")];
         let changes = diff_device_snapshots(&old, &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         let after = device_children(&state, section);
         let names: Vec<&str> = after.iter().map(|(_, n)| n.as_str()).collect();
@@ -9924,7 +9940,7 @@ mod tests {
 
         let new = vec![device("b", "Phone")];
         let changes = diff_device_snapshots(&old, &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         assert_eq!(
             device_children(&state, section),
@@ -9966,7 +9982,7 @@ mod tests {
         let (mut state, roots) = tree_without_devices_section();
         let new = vec![device("a", "Cam")];
         let changes = diff_device_snapshots(&[], &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         let now = tv.root_nodes();
@@ -10010,7 +10026,7 @@ mod tests {
         state.ui.tree_view_state.devices_collapsed = true;
         let new = vec![device("a", "Cam")];
         let changes = diff_device_snapshots(&[], &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         let section = TreeController::find_tree_item_by_virtual_path(
             &state,
@@ -10043,7 +10059,7 @@ mod tests {
                 }
             }
             let changes = diff_device_snapshots(&old, &[]);
-            TreeController::refresh_devices_section(&mut state, &changes, &[]);
+            TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &[]);
 
             let tv = state.ui.tree_view_state.view.as_ref().unwrap();
             assert!(tv.root_nodes().is_empty());
@@ -10051,6 +10067,51 @@ mod tests {
             assert!(!state.ui.tree_view_state.item_map.contains_key(&child));
             assert_eq!(state.ui.tree_view_state.devices_collapsed, collapse);
         }
+    }
+
+    /// N -> 0 while the selection is on the heading's child: the tree lock (#1898) is released
+    /// because its target is gone. A selection on another root keeps the lock.
+    ///
+    /// **Fails when**: the lock stays on after its target was removed, or it is released although
+    /// the selection was elsewhere.
+    #[test]
+    fn removing_devices_section_releases_a_lock_on_it() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let old = vec![device("a", "Cam")];
+        let (mut state, section) = devices_section_state(&old);
+        let child = device_children(&state, section)[0].0;
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(child);
+        state.ui.tree_view_state.locked = true;
+        let changes = diff_device_snapshots(&old, &[]);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &[]);
+        assert!(!state.ui.tree_view_state.locked);
+    }
+
+    /// N -> 0 with the selection on another root: the lock stays.
+    #[test]
+    fn removing_devices_section_keeps_a_lock_elsewhere() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let (mut state, roots) = tree_without_devices_section();
+        let new = vec![device("a", "Cam")];
+        let changes = diff_device_snapshots(&[], &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(roots[0]);
+        state.ui.tree_view_state.locked = true;
+        let changes = diff_device_snapshots(&new, &[]);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &[]);
+        assert!(state.ui.tree_view_state.locked);
     }
 
     /// A section hidden in settings is not created when a device is connected (#2999 wins).
@@ -10062,7 +10123,7 @@ mod tests {
         state.ui.tree_view_state.hidden_sections = vec![DEVICES_ROOT_PATH];
         let new = vec![device("a", "Cam")];
         let changes = diff_device_snapshots(&[], &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         assert_eq!(tv.root_nodes(), roots);

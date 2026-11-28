@@ -233,7 +233,7 @@ impl WpdDeviceController {
             return;
         }
         log::info!("WPD devices changed: {changes:?}");
-        TreeController::refresh_devices_section(state, &changes, &devices);
+        TreeController::refresh_devices_section(state, hwnd, &changes, &devices);
         let before = std::mem::replace(&mut state.ui.wpd_device_watch.seen, devices.clone());
         Self::apply_to_tabs(
             state,
