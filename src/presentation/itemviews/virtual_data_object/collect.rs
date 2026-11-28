@@ -443,8 +443,14 @@ impl SourceItem {
 /// Records "the source of this top-level item cannot be deleted". Whatever the reason, it goes
 /// into **the same single list** (see the description of [`Collected::retained_tops`]). Duplicates
 /// are not added.
+///
+/// Only the last entry is compared: [`collect_entries`] finishes each top-level item, subtree
+/// included, before it starts the next, so `top_index` never goes down and an index already
+/// recorded can only be the last one. Searching the whole list made a selection of files that are
+/// all converted on export — collected on the UI thread since #3235 — quadratic.
 fn retain_top(retained: &mut Vec<usize>, top_index: usize) {
-    if !retained.contains(&top_index) {
+    debug_assert!(retained.last().is_none_or(|&last| last <= top_index));
+    if retained.last() != Some(&top_index) {
         retained.push(top_index);
     }
 }
