@@ -1312,7 +1312,7 @@ impl TreeController {
         let child_icon = Self::device_icon();
         for child in &handles {
             if child_icon.index >= 0 {
-                tv.apply_resolved_icon_for_node(*child, child_icon.clone());
+                tv.apply_resolved_icon_for_node(*child, child_icon);
             }
         }
         if !collapsed {
