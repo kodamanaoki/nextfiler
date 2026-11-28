@@ -206,13 +206,15 @@ packaging/package_release.ps1
   ├ Release only (-Version): require a clean checkout of the tag (#3264)
   ├ Require the pinned cargo-deny, and run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
   ├ Release only (-Version): run the search for personal values (publishing.md, #3266; fail without the values file)
-  ├ Run cargo build --release --locked: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  ├ Run cargo build --release --locked --target x86_64-pc-windows-msvc (the package is x64 only): nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  │ (the same --target is passed to gen_third_party_licenses below, so a build.target in a Cargo config cannot split them, #3209)
   │ (with --remap-path-prefix for CARGO_HOME and the sysroot's rust-src, and /d1trimfile for C/C++, #3239)
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)
   ├ Run packaging/check_release_exe.ps1 on nextfiler.exe: CRT, mitigations, manifest, build-machine paths
   │ (release_hardening.md section 6)
   ├ Pack as listed in packaging/contents.txt
-  ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses
+  ├ Generate THIRD-PARTY-LICENSES.md with gen_third_party_licenses, and SBOM.cdx.json (CycloneDX 1.6) from the same collection of crates
+  │ (the crates of that --target; THIRD-PARTY-NOTICES.md counts every platform)
   ├ List and inspect the contents of the zip (fail if developer-only files are mixed in)
   └ Print the SHA-256 of both files; for a release, check the checkout again and record them
 ```
@@ -269,6 +271,7 @@ The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the 
 | `LICENSE` | The repository root |
 | `THIRD-PARTY-NOTICES.md` | The repository root (items with their own terms and items that require the full text to be reproduced) |
 | `THIRD-PARTY-LICENSES.md` | Generated at release time (the copyright notice of each crate) |
+| `SBOM.cdx.json` | Generated at release time: the CycloneDX 1.6 SBOM of the same crates as `THIRD-PARTY-LICENSES.md` (#3209) |
 
 The list has a single source, [packaging/contents.txt](../../../packaging/contents.txt),
 and both the packaging script and `tests/release_package_test.rs` read it. **When you change
@@ -278,6 +281,10 @@ the bundled items, fix that file** — adding a name on the script side is not f
 the whole file is rewritten every time dependencies are bumped). That the generation is not broken is
 measured on every PR by `tests/third_party_licenses_test.rs` — it looks at **whether the materials (the license files
 placed in the source of each crate) are all there**, so it fails without waiting for a release.
+
+`SBOM.cdx.json` is generated in the same call and likewise not committed. The same test file checks on every PR
+that the SBOM lists exactly the crates of the notice, that it is valid against the official CycloneDX
+schema (vendored in `tests/fixtures/cyclonedx/`), and that every reference in its dependency graph points at a listed component.
 
 You can also make a trial zip at any time. Without `-Version` no tag and no clean tree are needed,
 but `cargo-deny` and network access are (the script runs the supply-chain gate first, and the

@@ -155,6 +155,13 @@ $sysroot = $sysroot.TrimEnd('\', '/')
 $commitLine = & $rustc -vV | Where-Object { $_ -match '^commit-hash:\s*(\S+)' } | Select-Object -First 1
 if (-not $commitLine) { throw "cannot read the commit hash from $rustc -vV" }
 $commitHash = ($commitLine -replace '^commit-hash:\s*', '').Trim()
+# The target is named on the command line of both the build and the license generator (#3209,
+# PR#3302 review): `build.target` in a Cargo config file or CARGO_BUILD_TARGET would otherwise
+# move the build to another target while the notice and the SBOM describe a different one. An
+# explicit --target overrides both. The package is x64 only (`-x64` in its name, and
+# check_release_exe.ps1 requires COFF machine 0x8664), so the target is the x64 MSVC triple
+# itself, not the rustc host: an ARM64 Windows host cross-building for x64 keeps working.
+$buildTarget = 'x86_64-pc-windows-msvc'
 $remaps = @(
     "--remap-path-prefix=$cargoHome=/cargo",
     "--remap-path-prefix=$(Join-Path $sysroot 'lib\rustlib\src\rust')=/rustc/$commitHash"
@@ -205,7 +212,7 @@ try {
     if ($enableShellEscaped) { $env:CC_SHELL_ESCAPED_FLAGS = '1' }
     $env:CFLAGS = (@($savedCcEnv['CFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
     $env:CXXFLAGS = (@($savedCcEnv['CXXFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
-    $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
+    $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --target $buildTarget --config $remapConfig --message-format=json-render-diagnostics
 }
 finally {
     Remove-Item -LiteralPath $remapConfig -Force -ErrorAction SilentlyContinue
@@ -317,7 +324,9 @@ foreach ($item in $manifest) {
         }
         '(generated)' {
             # A generated file. Its content is made below (here it is only put on the list).
-            if ($item.To -ne 'THIRD-PARTY-LICENSES.md') { throw "an unrecognized generated file: $($item.To)" }
+            # These two names must match the `(generated)` lines of contents.txt, and the
+            # generation step below.
+            if ($item.To -notin @('THIRD-PARTY-LICENSES.md', 'SBOM.cdx.json')) { throw "an unrecognized generated file: $($item.To)" }
             $expected.Add($item.To) | Out-Null
         }
         default {
@@ -353,12 +362,24 @@ if ($collisions.Count -gt 0) {
     throw "two or more sources land in the same place in the zip: $(($collisions | ForEach-Object { $_.Name }) -join ', ')"
 }
 
-# --- Generate the third-party license notice ------------------------------------
+# --- Generate the third-party license notice and the SBOM -----------------------
+#
+# One call makes both, from the same collection of crates (#3209). The file names are the
+# `(generated)` lines of contents.txt. Both list the crates of $buildTarget, the --target the
+# executable above was built with, so a crate of another platform does not appear in this zip.
 
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'
-& $GeneratorPath $noticePath $repoRoot
-if ($LASTEXITCODE -ne 0) { throw "generating the license notice failed (exit code $LASTEXITCODE)" }
+$sbomPath = Join-Path $stageRoot 'SBOM.cdx.json'
+& $GeneratorPath $noticePath $repoRoot --sbom $sbomPath --target $buildTarget
+if ($LASTEXITCODE -ne 0) { throw "generating the license notice and the SBOM failed (exit code $LASTEXITCODE)" }
 if (-not (Test-Path -LiteralPath $noticePath)) { throw 'the license notice was not generated' }
+if (-not (Test-Path -LiteralPath $sbomPath)) { throw 'the SBOM was not generated' }
+try {
+    $sbom = Get-Content -LiteralPath $sbomPath -Raw -Encoding UTF8 | ConvertFrom-Json
+} catch {
+    throw "the generated SBOM is not readable as JSON: $($_.Exception.Message)"
+}
+if ($sbom.bomFormat -ne 'CycloneDX') { throw "the generated SBOM is not a CycloneDX document (bomFormat: $($sbom.bomFormat))" }
 
 # --- Pack -----------------------------------------------------------------------
 

@@ -14,7 +14,7 @@ when you add a dependency or cut a release.
 | Personal values | No file, and no file name, contains a value that points to an individual | `tests/publishing_test.rs`, [with the values supplied](#personal-values) |
 | License | `Cargo.toml` / `LICENSE` / `README.md` are consistent | `tests/publishing_test.rs` |
 | Bundled files | The notices for dependencies with their own terms are in [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) | ✕ (check by hand when you add a dependency) |
-| Bundled files | The copyright notice of each crate goes into the release zip | `tests/third_party_licenses_test.rs` |
+| Bundled files | The copyright notice of each crate, and the CycloneDX SBOM of the same crates, go into the release zip | `tests/third_party_licenses_test.rs` |
 | Dependencies | No known vulnerability, unsound or unmaintained crate, yanked crate or non-crates.io source ships unless `deny.toml` accepts it with a reason ([Supply-Chain Audit](supply_chain.md)) | `cargo deny check` in `packaging/package_release.ps1` |
 | Source | Each threat area (credentials, transport identity, OAuth, untrusted names, process launch, IPC, DLL loading, MOTW, `unsafe`/FFI, config parsing) has a recorded verdict, every finding has its own Issue ([Source Security Review](security_review.md)), and **every finding is fixed or accepted with a recorded reason before the switch to public** (the condition of the tracking Issue #3205; filing alone does not satisfy it) | ✕ (check the findings listed in §1 of the review; re-run the review when an area gains an entry point) |
 | Distribution | Developer documents are not mixed into the zip | `tests/release_package_test.rs` and the listing at packaging time |
@@ -150,7 +150,8 @@ cargo metadata --format-version 1
   incompatible with a binary distributed under MIT (#1837. Upstream replaced it with `heapless` in `hadris-common 2.1.0`,
   and we resolved it by raising `hadris-iso` to version 2).
   **`tests/publishing_test.rs` enforces this by machine** — it counts the whole reachable set of normal dependencies
-  from `cargo metadata`, and goes red if any crate cannot be satisfied by permissive licenses alone.
+  from `cargo metadata`, narrowed to the crates `cargo tree --edges normal --target all` says a build compiles
+  (the resolver of `cargo metadata` also reports crates that only a dev-dependency's features turn on, #3209), and goes red if any crate cannot be satisfied by permissive licenses alone.
   Those where an `OR` lets you choose the permissive side (such as `self_cell`'s `Apache-2.0 OR GPL-2.0-only`) pass.
   The decision uses the **allowlist** `PERMISSIVE_LICENSES`, so **an unfamiliar SPDX identifier
   goes red regardless of whether it is copyleft** — decide on its substance before adding it to the table. If it were a denylist
@@ -163,7 +164,7 @@ cargo metadata --format-version 1
 - When more items need a notice, add them to [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md).
   The same test also reconciles the declared number of crates, so if you do not recount, it goes red.
 - **Do not add the copyright notice of each crate by hand.** At every release,
-  `src/bin/gen_third_party_licenses.rs` generates `THIRD-PARTY-LICENSES.md` and bundles it into the zip
+  `src/bin/gen_third_party_licenses.rs` generates `THIRD-PARTY-LICENSES.md` and the CycloneDX `SBOM.cdx.json` (`--sbom`) and bundles them into the zip
   (#1513). For crates that do not bundle a license file, the SPDX text is filled in,
   and the fact that it was filled in is shown at the top of the list. If an identifier is looked up for which there is no text in `packaging/spdx/`,
   **the generation fails and the release stops**, so add the text before running it.

@@ -17,6 +17,7 @@
 
 (build) -> nextfiler.exe
 (generated) -> THIRD-PARTY-LICENSES.md
+(generated) -> SBOM.cdx.json
 packaging/README.dist.md -> README.md
 config.toml.example -> config.toml.example
 CHANGELOG.md -> CHANGELOG.md

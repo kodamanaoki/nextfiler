@@ -1,7 +1,8 @@
 //! The third-party license notices bundled with the release artifacts (#1513).
 //!
 //! **The app itself does not use it.** The release packaging (`packaging/package_release.ps1`)
-//! calls it through [`gen_third_party_licenses`] and writes out `THIRD-PARTY-LICENSES.md`.
+//! calls it through [`gen_third_party_licenses`] and writes out `THIRD-PARTY-LICENSES.md` and,
+//! from the same [`Collection`], the CycloneDX SBOM `SBOM.cdx.json` ([`render_cyclonedx`], #3209).
 //! It is placed in the library because `tests/publishing_test.rs` (the copyleft check of #1837)
 //! and `tests/third_party_licenses_test.rs` (the coverage of the texts) call the same decisions —
 //! **if the SPDX reading and the allow list were kept in 2 places, loosening one would let the
@@ -366,10 +367,324 @@ pub struct RuntimeCrate {
     pub repository: Option<String>,
     /// The directory that has `Cargo.toml`. The license files are directly under it.
     pub source_dir: PathBuf,
+    /// The `source` of `cargo metadata` (`registry+https://github.com/rust-lang/crates.io-index`
+    /// for crates.io). The SBOM writes a `pkg:cargo` purl, which names a crates.io crate, so a
+    /// crate from anywhere else is refused there (#3209).
+    pub source: Option<String>,
+    /// The [`bom_ref`]s of the crates this one depends on as a normal dependency, sorted. They
+    /// become the `dependencies` of the SBOM (#3209).
+    pub dependencies: Vec<String>,
+}
+
+/// The runtime dependencies together with the edges from the application itself.
+pub struct RuntimeGraph {
+    /// The package name and version of the workspace root (the application).
+    pub root_name: String,
+    pub root_version: String,
+    /// The [`bom_ref`]s of the direct normal dependencies of the workspace root, sorted.
+    pub root_dependencies: Vec<String>,
+    /// Every runtime dependency, sorted by name and version.
+    pub crates: Vec<RuntimeCrate>,
+}
+
+impl RuntimeGraph {
+    fn root_is(&self, name: &str, version: &str) -> bool {
+        self.root_name == name && self.root_version == version
+    }
+}
+
+/// The identifier of a crate inside the SBOM (`<name>@<version>`). It is unique because
+/// `cargo metadata` resolves each name and version once (all crates come from crates.io).
+pub fn bom_ref(name: &str, version: &str) -> String {
+    format!("{name}@{version}")
 }
 
 /// Launches `cargo metadata` and returns the runtime dependencies (the reachable set excluding
 /// `dev-dependencies` and `build-dependencies`).
+///
+/// It is [`runtime_graph`] without the edges of the root.
+pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, String> {
+    Ok(runtime_graph(repo_root)?.crates)
+}
+
+/// Returns the runtime dependencies with their normal-dependency edges: the graph of
+/// `cargo metadata` ([`metadata_graph`]), narrowed to the packages that `cargo tree -e normal`
+/// says a build of the application compiles ([`built_packages`], [`keep_built`]).
+///
+/// # Why `cargo metadata` alone over-counts
+///
+/// The `resolve` of `cargo metadata` comes from the dependency resolver, which **does not apply
+/// the feature resolver of resolver 2**: a feature that only a dev-dependency turns on still shows
+/// as a normal edge (`jsonschema` → `hashbrown/allocator-api2`, `mockito` → `hyper/http2` → `h2`),
+/// and an optional dependency behind a weak feature can show although nothing turns it on
+/// (`ssh-cipher` → `des`). Measured on 2026-11-28, 11 of 447 crates were such, none of them in
+/// the executable. Listing them would put crates the release does not contain into the notice and
+/// the SBOM (#3209).
+///
+/// The same holds for the edges: an edge to an optional dependency whose feature is off stays in
+/// the `resolve` even when both ends are built (`url` → `serde`; 19 edges measured), so the edges
+/// are narrowed to those of `cargo tree` too.
+///
+/// `cargo tree -e normal` resolves features as a build of the package does (dev units off), so its
+/// set is what is actually compiled; `--target all` keeps the target-specific dependencies of
+/// every platform, as the walk of `cargo metadata` does. `cargo metadata` stays the source of
+/// everything else (license, authors, source directory), because `cargo tree` has no stable
+/// machine-readable output.
+pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
+    runtime_graph_for(repo_root, ALL_TARGETS)
+}
+
+/// The `--target` of `cargo tree` that keeps the dependencies of every platform.
+pub const ALL_TARGETS: &str = "all";
+
+/// [`runtime_graph`] for one build target: [`ALL_TARGETS`], or a target triple such as
+/// `x86_64-pc-windows-msvc`.
+///
+/// # Which target is used where
+///
+/// The checks run when a dependency is added (`tests/publishing_test.rs`: the license allowlist
+/// and the count in `THIRD-PARTY-NOTICES.md`) use [`ALL_TARGETS`], so a copyleft crate cannot slip
+/// in through a platform nobody builds today. The notice and the SBOM shipped in a zip use the
+/// target that zip's executable was built for (#3209 review): `--target all` also keeps
+/// `wasm-bindgen`, `jni`, `core-foundation` and the like, 59 crates on 2026-11-28 that the
+/// Windows x64 executable does not contain. For `x86_64-pc-windows-msvc` the set matched the
+/// normal dependencies a release build compiled, exactly.
+pub fn runtime_graph_for(repo_root: &Path, target: &str) -> Result<RuntimeGraph, String> {
+    let graph = metadata_graph(repo_root)?;
+    let built = built_tree(repo_root, target)?;
+    keep_built(graph, &built)
+}
+
+/// The target triple the toolchain builds for by default (the `host:` line of `rustc -vV`). The
+/// release build passes no `--target`, so this is the target of its executable.
+pub fn host_target() -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|why| format!("cannot launch rustc -vV: {why}"))?;
+    if !output.status.success() {
+        return Err(format!("rustc -vV failed ({})", output.status));
+    }
+    host_from_rustc_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Reads the `host:` line of `rustc -vV`. Its absence fails: guessing a target would make the
+/// notice describe another executable.
+fn host_from_rustc_version(output: &str) -> Result<String, String> {
+    let host = output
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .ok_or("rustc -vV printed no `host:` line")?;
+    if !is_target_spelling(host) {
+        return Err(format!("cannot read the host target `{host}` of rustc -vV"));
+    }
+    Ok(host.to_string())
+}
+
+/// Whether `target` reads as a target triple (letters, digits, `_`, `-`, `.`) or [`ALL_TARGETS`].
+fn is_target_spelling(target: &str) -> bool {
+    !target.is_empty()
+        && !target.starts_with('-')
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// What `cargo tree -e normal --target all` says a build compiles.
+#[derive(Debug, Default)]
+struct BuiltTree {
+    /// `(name, version)` of every package, the workspace root included.
+    packages: HashSet<(String, String)>,
+    /// `(from, to)` as [`bom_ref`]s, for every normal-dependency edge.
+    edges: HashSet<(String, String)>,
+}
+
+/// Launches `cargo tree -e normal --target <target>` and reads the packages and edges it prints.
+fn built_tree(repo_root: &Path, target: &str) -> Result<BuiltTree, String> {
+    if !is_target_spelling(target) {
+        return Err(format!("`{target}` is not a target triple"));
+    }
+    let cargo = option_env!("CARGO").unwrap_or("cargo");
+    let output = Command::new(cargo)
+        .args([
+            "tree", "--edges", "normal", "--target", target, "--prefix", "depth", "--format",
+            "{p}", "--locked",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|why| format!("cannot launch cargo tree: {why}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree failed ({}):\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    parse_cargo_tree(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Reads the output of `cargo tree --prefix depth --format {p}`: per line the depth, then
+/// `<name> v<version>`, optionally followed by `(<path or url>)`, `(proc-macro)` and `(*)` (a
+/// package already expanded above). The parent of a line is the nearest line above it one level
+/// shallower; that pair is an edge.
+///
+/// **A line of any other shape fails the generation.** The text form of `cargo tree` is not a
+/// stable interface, and silently skipping a line it no longer reads would drop a crate from the
+/// notice — the direction that breaks the license obligation.
+fn parse_cargo_tree(output: &str) -> Result<BuiltTree, String> {
+    let mut built = BuiltTree::default();
+    // The bom-ref of the latest line at each depth.
+    let mut path: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let unreadable = || format!("cannot read a line of cargo tree: `{line}`");
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        let depth: usize = line[..digits].parse().map_err(|_| unreadable())?;
+        if depth > path.len() || (depth == 0 && !path.is_empty()) {
+            return Err(unreadable());
+        }
+        let line_body = &line[digits..];
+        let (name, rest) = line_body.split_once(' ').ok_or_else(unreadable)?;
+        let (version, notes) = rest.split_once(' ').unwrap_or((rest, ""));
+        let version = version.strip_prefix('v').ok_or_else(unreadable)?;
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let version_ok = version.starts_with(|c: char| c.is_ascii_digit())
+            && version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+        if !name_ok || !version_ok {
+            return Err(unreadable());
+        }
+        // The fixed markers come last; what remains is at most one source note, read to the end
+        // of the line so that a path with `)` in it (`C:\work (x86)\…`) still reads.
+        let mut notes = notes.trim();
+        loop {
+            if let Some(rest) = notes.strip_suffix("(*)") {
+                notes = rest.trim_end();
+            } else if let Some(rest) = notes.strip_suffix("(proc-macro)") {
+                notes = rest.trim_end();
+            } else {
+                break;
+            }
+        }
+        if !notes.is_empty() && !(notes.starts_with('(') && notes.ends_with(')')) {
+            return Err(unreadable());
+        }
+
+        let reference = bom_ref(name, version);
+        path.truncate(depth);
+        if let Some(parent) = path.last() {
+            built.edges.insert((parent.clone(), reference.clone()));
+        }
+        path.push(reference);
+        built
+            .packages
+            .insert((name.to_string(), version.to_string()));
+    }
+    if built.packages.is_empty() {
+        return Err("cargo tree printed no package".to_string());
+    }
+    Ok(built)
+}
+
+/// Drops from `graph` the crates that a build does not compile, and every edge that a build does
+/// not have (to a dropped crate, or to an optional dependency whose feature is off).
+///
+/// It fails when `built` has a crate or an edge the graph does not: the walk of `cargo metadata` is
+/// meant to be the wider of the two, so something only `cargo tree` sees means the two disagree in
+/// the direction that would leave a compiled crate without its notice (or the SBOM without an
+/// edge the executable has).
+fn keep_built(graph: RuntimeGraph, built: &BuiltTree) -> Result<RuntimeGraph, String> {
+    let listed: HashSet<(&str, &str)> = graph
+        .crates
+        .iter()
+        .map(|c| (c.name.as_str(), c.version.as_str()))
+        .collect();
+    let mut missing: Vec<String> = built
+        .packages
+        .iter()
+        .filter(|(name, version)| {
+            !listed.contains(&(name.as_str(), version.as_str())) && !graph.root_is(name, version)
+        })
+        .map(|(name, version)| format!("{name} {version}"))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(format!(
+            "cargo tree compiles crates that cargo metadata does not list as runtime dependencies: {}",
+            missing.join(", ")
+        ));
+    }
+
+    let root_ref = bom_ref(&graph.root_name, &graph.root_version);
+    let mut metadata_edges: HashSet<(&str, &str)> = graph
+        .root_dependencies
+        .iter()
+        .map(|to| (root_ref.as_str(), to.as_str()))
+        .collect();
+    let crate_refs: Vec<String> = graph
+        .crates
+        .iter()
+        .map(|c| bom_ref(&c.name, &c.version))
+        .collect();
+    for (from, package) in crate_refs.iter().zip(&graph.crates) {
+        metadata_edges.extend(
+            package
+                .dependencies
+                .iter()
+                .map(|to| (from.as_str(), to.as_str())),
+        );
+    }
+    let mut unknown_edges: Vec<String> = built
+        .edges
+        .iter()
+        .filter(|(from, to)| !metadata_edges.contains(&(from.as_str(), to.as_str())))
+        .map(|(from, to)| format!("{from} -> {to}"))
+        .collect();
+    if !unknown_edges.is_empty() {
+        unknown_edges.sort();
+        return Err(format!(
+            "cargo tree has edges that cargo metadata does not: {}",
+            unknown_edges.join(", ")
+        ));
+    }
+
+    let has_edge = |from: &str, to: &str| built.edges.contains(&(from.to_string(), to.to_string()));
+    let crates = graph
+        .crates
+        .into_iter()
+        .filter(|c| {
+            built
+                .packages
+                .contains(&(c.name.clone(), c.version.clone()))
+        })
+        .map(|mut c| {
+            let from = bom_ref(&c.name, &c.version);
+            c.dependencies.retain(|to| has_edge(&from, to));
+            c
+        })
+        .collect();
+    let mut root_dependencies = graph.root_dependencies;
+    root_dependencies.retain(|to| has_edge(&root_ref, to));
+    Ok(RuntimeGraph {
+        root_name: graph.root_name,
+        root_version: graph.root_version,
+        root_dependencies,
+        crates,
+    })
+}
+
+/// Launches `cargo metadata` and returns the runtime dependencies with their normal-dependency
+/// edges, as the dependency resolver reports them (a superset of what is built; see
+/// [`runtime_graph`]).
 ///
 /// # Why `Cargo.lock` is not read directly
 ///
@@ -382,7 +697,7 @@ pub struct RuntimeCrate {
 /// It is a nested `cargo` launch, but `cargo metadata` involves no build and does not contend for
 /// the lock (measured 265ms). `--locked` is attached so that this call does not rewrite
 /// `Cargo.lock`.
-pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, String> {
+fn metadata_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
     // `CARGO` is set only when cargo compiled this crate. The generator is always built through
     // cargo, so in practice it is always set, but it works with the cargo on the PATH even if it
     // is not.
@@ -419,15 +734,28 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
         .as_str()
         .ok_or("resolve.root is missing (cannot get the workspace root)")?;
 
-    let mut seen = HashSet::new();
+    let ref_of = |id: &str| -> Result<String, String> {
+        let package = packages
+            .get(id)
+            .ok_or_else(|| format!("{id} is in resolve but not in packages"))?;
+        Ok(bom_ref(
+            package["name"].as_str().unwrap_or(id),
+            package["version"].as_str().unwrap_or_default(),
+        ))
+    };
+
+    // The normal-dependency edges of every reached node, keyed by its id. The walk and the edges
+    // come from the same `dep_kinds` test, so an edge never points outside the reached set.
+    let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
-        if !seen.insert(current) {
+        if edges.contains_key(current) {
             continue;
         }
         let node = nodes
             .get(current)
             .ok_or("there is an id not in resolve.nodes")?;
+        let mut targets = Vec::new();
         for dep in node["deps"].as_array().ok_or("deps is not an array")? {
             let normal = dep["dep_kinds"]
                 .as_array()
@@ -435,15 +763,31 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
                 .iter()
                 .any(|kind| kind["kind"].is_null());
             if normal {
-                stack.push(dep["pkg"].as_str().ok_or("pkg is missing")?);
+                let pkg = dep["pkg"].as_str().ok_or("pkg is missing")?;
+                targets.push(ref_of(pkg)?);
+                stack.push(pkg);
             }
         }
+        targets.sort();
+        targets.dedup();
+        edges.insert(current, targets);
     }
-    seen.remove(root);
+    let root_dependencies = edges.remove(root).unwrap_or_default();
+    let root_package = packages
+        .get(root)
+        .ok_or("the workspace root is not in packages")?;
+    let root_name = root_package["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let root_version = root_package["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
-    let mut crates: Vec<RuntimeCrate> = seen
+    let mut crates: Vec<RuntimeCrate> = edges
         .into_iter()
-        .map(|id| {
+        .map(|(id, dependencies)| {
             let package = packages[id];
             RuntimeCrate {
                 name: package["name"].as_str().unwrap_or(id).to_string(),
@@ -464,11 +808,18 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_default(),
+                source: package["source"].as_str().map(str::to_string),
+                dependencies,
             }
         })
         .collect();
     crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    Ok(crates)
+    Ok(RuntimeGraph {
+        root_name,
+        root_version,
+        root_dependencies,
+        crates,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -777,10 +1128,34 @@ fn read_text(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&raw).replace("\r\n", "\n"))
 }
 
+/// The notices for all the runtime dependencies, with the edges of the application itself.
+///
+/// The license notice and the SBOM are both built from one of these, so the two can never list
+/// different crates (#3209).
+pub struct Collection {
+    /// The [`bom_ref`]s of the direct normal dependencies of the application.
+    pub root_dependencies: Vec<String>,
+    pub notices: Vec<CrateNotice>,
+}
+
 /// Builds the notices for all the runtime dependencies.
 pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
+    Ok(collect_graph(repo_root)?.notices)
+}
+
+/// Builds the notices for all the runtime dependencies of every platform, keeping the dependency
+/// edges.
+pub fn collect_graph(repo_root: &Path) -> Result<Collection, String> {
+    collect_graph_for(repo_root, ALL_TARGETS)
+}
+
+/// Builds the notices for the runtime dependencies of one build target (see
+/// [`runtime_graph_for`]), keeping the dependency edges. The generator uses the target of the
+/// executable it describes.
+pub fn collect_graph_for(repo_root: &Path, target: &str) -> Result<Collection, String> {
+    let graph = runtime_graph_for(repo_root, target)?;
     let mut notices = Vec::new();
-    for package in runtime_dependencies(repo_root)? {
+    for package in graph.crates {
         let expression = package.license.clone().ok_or_else(|| {
             format!(
                 "{} {} does not declare `license`. Check the bundled files by eye",
@@ -806,7 +1181,10 @@ pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
             texts,
         });
     }
-    Ok(notices)
+    Ok(Collection {
+        root_dependencies: graph.root_dependencies,
+        notices,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -884,7 +1262,8 @@ pub fn render(notices: &[CrateNotice], product: &str, version: &str) -> Result<S
         out,
         "The {product} executable contains the following {} third-party crates. Their copyright\n\
          notices and license terms are reproduced below. This document is generated from the\n\
-         runtime dependencies reported by `cargo metadata`.",
+         runtime dependencies that a build of this executable compiles (`cargo metadata`,\n\
+         narrowed by `cargo tree` to the build target).",
         notices.len()
     )
     .map_err(|why| why.to_string())?;
@@ -973,6 +1352,190 @@ fn escape_cell(value: &str) -> String {
     value.replace('|', "\\|")
 }
 
+// ---------------------------------------------------------------------------
+// SBOM (CycloneDX, #3209)
+// ---------------------------------------------------------------------------
+
+/// The CycloneDX version the SBOM declares. `tests/third_party_licenses_test.rs` validates the
+/// output against the official schema of this version (`tests/fixtures/cyclonedx/`), so raising it
+/// means replacing those schema files as well.
+pub const CYCLONEDX_SPEC_VERSION: &str = "1.6";
+
+/// The `source` spellings of crates.io in `cargo metadata` (the git index and the sparse index).
+/// A `pkg:cargo` purl names a crate on crates.io; for a crate from anywhere else it would point
+/// at a different crate of the same name, so such a crate is refused instead.
+const CRATES_IO_SOURCES: &[&str] = &[
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+];
+
+/// What the SBOM says about the application itself and about how the SBOM was made.
+pub struct SbomMetadata<'a> {
+    /// The product name shown to users (`NextFiler`).
+    pub product: &'a str,
+    pub version: &'a str,
+    /// The SPDX expression of the application's own license (`license` of `Cargo.toml`).
+    pub license: &'a str,
+    pub repository: Option<&'a str>,
+    /// The tool that wrote the SBOM (`gen_third_party_licenses`) and its version.
+    pub tool: &'a str,
+    pub tool_version: &'a str,
+    /// The generation time, RFC 3339 in UTC. Taken as an argument so tests can fix it.
+    pub timestamp: &'a str,
+    /// `urn:uuid:<version 4 UUID>`. Taken as an argument so tests can fix it.
+    pub serial_number: &'a str,
+}
+
+/// Rewrites a declared license expression into SPDX syntax. Cargo still accepts the old `/` for
+/// OR (`MIT/Apache-2.0`, 17 crates in the tree), but a CycloneDX `expression` must be SPDX.
+/// [`tokenize`] reads `/` as OR as well, so the meaning does not change.
+pub fn spdx_expression(declared: &str) -> String {
+    declared
+        .replace('/', " OR ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Percent-encodes one purl segment (everything except the unreserved characters of RFC 3986).
+/// Crate names never need it, but a version with build metadata (`1.0.0+abc`) does.
+fn purl_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// A fresh `serialNumber`: `urn:uuid:` and a random version 4 UUID (RFC 9562), in the lowercase
+/// form the CycloneDX schema's pattern requires.
+pub fn new_serial_number() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// The CycloneDX `licenses` of one declared expression.
+fn sbom_licenses(expression: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "expression": spdx_expression(expression),
+        "acknowledgement": "declared",
+    }])
+}
+
+/// Builds the SBOM (CycloneDX JSON) from the same collection as the license notice.
+///
+/// Every crate is a `library` component with its `pkg:cargo` purl and its **declared** license
+/// expression (not the alternative chosen for the notice). The application is
+/// `metadata.component`, and `dependencies` holds the normal-dependency edges of every component.
+pub fn render_cyclonedx(collection: &Collection, meta: &SbomMetadata) -> Result<String, String> {
+    let root_ref = bom_ref(meta.product, meta.version);
+
+    let mut refs = HashSet::new();
+    refs.insert(root_ref.clone());
+    let mut components = Vec::with_capacity(collection.notices.len());
+    let mut dependencies = vec![serde_json::json!({
+        "ref": root_ref,
+        "dependsOn": collection.root_dependencies,
+    })];
+    for notice in &collection.notices {
+        let package = &notice.package;
+        let source = package.source.as_deref().unwrap_or("(none)");
+        if !CRATES_IO_SOURCES.contains(&source) {
+            return Err(format!(
+                "{} {} does not come from crates.io (source: {source}); a pkg:cargo purl would \
+                 name a different crate",
+                package.name, package.version
+            ));
+        }
+        let reference = bom_ref(&package.name, &package.version);
+        if !refs.insert(reference.clone()) {
+            return Err(format!("the bom-ref {reference} appears twice"));
+        }
+        let expression = package.license.as_deref().ok_or_else(|| {
+            format!(
+                "{} {} does not declare `license`",
+                package.name, package.version
+            )
+        })?;
+
+        let mut component = serde_json::json!({
+            "type": "library",
+            "bom-ref": reference,
+            "name": package.name,
+            "version": package.version,
+            "purl": format!(
+                "pkg:cargo/{}@{}",
+                purl_segment(&package.name),
+                purl_segment(&package.version)
+            ),
+            "licenses": sbom_licenses(expression),
+        });
+        if let Some(repository) = &package.repository {
+            component["externalReferences"] = serde_json::json!([{
+                "type": "vcs",
+                "url": repository,
+            }]);
+        }
+        components.push(component);
+        dependencies.push(serde_json::json!({
+            "ref": reference,
+            "dependsOn": package.dependencies,
+        }));
+    }
+
+    let mut root = serde_json::json!({
+        "type": "application",
+        "bom-ref": root_ref,
+        "name": meta.product,
+        "version": meta.version,
+        "licenses": sbom_licenses(meta.license),
+    });
+    if let Some(repository) = meta.repository {
+        root["externalReferences"] = serde_json::json!([{
+            "type": "vcs",
+            "url": repository,
+        }]);
+    }
+
+    let bom = serde_json::json!({
+        "$schema": format!("http://cyclonedx.org/schema/bom-{CYCLONEDX_SPEC_VERSION}.schema.json"),
+        "bomFormat": "CycloneDX",
+        "specVersion": CYCLONEDX_SPEC_VERSION,
+        "serialNumber": meta.serial_number,
+        "version": 1,
+        "metadata": {
+            "timestamp": meta.timestamp,
+            "tools": {
+                "components": [{
+                    "type": "application",
+                    "name": meta.tool,
+                    "version": meta.tool_version,
+                }],
+            },
+            "component": root,
+        },
+        "components": components,
+        "dependencies": dependencies,
+    });
+    let mut out = serde_json::to_string_pretty(&bom).map_err(|why| why.to_string())?;
+    out.push('\n');
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,8 +1554,271 @@ mod tests {
             authors: vec!["Someone".to_string()],
             repository: None,
             source_dir: dir.path().to_path_buf(),
+            source: None,
+            dependencies: Vec::new(),
         };
         (dir, package)
+    }
+
+    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    /// A notice for a crate that needs no files on disk (the SBOM never reads them).
+    fn sbom_notice(name: &str, version: &str, license: &str, source: &str) -> CrateNotice {
+        CrateNotice {
+            package: RuntimeCrate {
+                name: name.to_string(),
+                version: version.to_string(),
+                license: Some(license.to_string()),
+                authors: Vec::new(),
+                repository: Some(format!("https://example.invalid/{name}")),
+                source_dir: PathBuf::new(),
+                source: Some(source.to_string()),
+                dependencies: Vec::new(),
+            },
+            chosen: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+
+    fn sbom_meta() -> SbomMetadata<'static> {
+        SbomMetadata {
+            product: "NextFiler",
+            version: "9.9.9",
+            license: "MIT",
+            repository: None,
+            tool: "gen_third_party_licenses",
+            tool_version: "9.9.9",
+            timestamp: "2026-01-01T00:00:00Z",
+            serial_number: "urn:uuid:00000000-0000-4000-8000-000000000000",
+        }
+    }
+
+    /// Cargo's old `/` is rewritten into SPDX `OR`. It goes red if the declared expression is
+    /// copied verbatim, which a CycloneDX consumer reads as a malformed expression.
+    #[test]
+    fn legacy_slash_becomes_spdx_or() {
+        assert_eq!(spdx_expression("MIT/Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(spdx_expression("MIT / Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(
+            spdx_expression("(MIT/Apache-2.0) AND Unicode-3.0"),
+            "(MIT OR Apache-2.0) AND Unicode-3.0"
+        );
+        assert_eq!(
+            spdx_expression("Apache-2.0 WITH LLVM-exception"),
+            "Apache-2.0 WITH LLVM-exception"
+        );
+    }
+
+    /// One component carries the `pkg:cargo` purl (with a `+` encoded), the declared expression
+    /// (not the chosen alternative) marked `declared`, and its repository. It goes red if any of
+    /// those fields is dropped or spelled differently.
+    #[test]
+    fn sbom_component_has_cargo_purl_and_declared_expression() {
+        let mut notice = sbom_notice("foo", "1.2.3+build.4", "MIT/Apache-2.0", CRATES_IO);
+        notice.chosen = vec!["MIT"];
+        notice.package.dependencies = vec!["bar@0.1.0".to_string()];
+        let collection = Collection {
+            root_dependencies: vec!["foo@1.2.3+build.4".to_string()],
+            notices: vec![notice, sbom_notice("bar", "0.1.0", "MIT", CRATES_IO)],
+        };
+        let rendered = render_cyclonedx(&collection, &sbom_meta()).expect("the SBOM should build");
+        let bom: serde_json::Value = serde_json::from_str(&rendered).expect("the SBOM is JSON");
+
+        let foo = &bom["components"][0];
+        assert_eq!(foo["purl"], "pkg:cargo/foo@1.2.3%2Bbuild.4");
+        assert_eq!(foo["bom-ref"], "foo@1.2.3+build.4");
+        assert_eq!(foo["licenses"][0]["expression"], "MIT OR Apache-2.0");
+        assert_eq!(foo["licenses"][0]["acknowledgement"], "declared");
+        assert_eq!(
+            foo["externalReferences"][0]["url"],
+            "https://example.invalid/foo"
+        );
+        assert_eq!(bom["metadata"]["component"]["bom-ref"], "NextFiler@9.9.9");
+        assert_eq!(bom["dependencies"][0]["dependsOn"][0], "foo@1.2.3+build.4");
+        assert_eq!(bom["dependencies"][1]["ref"], "foo@1.2.3+build.4");
+        assert_eq!(bom["dependencies"][1]["dependsOn"][0], "bar@0.1.0");
+    }
+
+    /// A crate from a git or path source is refused: `pkg:cargo/<name>@<version>` would name the
+    /// crates.io crate of that name instead. It goes red if the source is not checked.
+    #[test]
+    fn sbom_rejects_a_crate_not_from_crates_io() {
+        let collection = Collection {
+            root_dependencies: Vec::new(),
+            notices: vec![sbom_notice(
+                "foo",
+                "1.0.0",
+                "MIT",
+                "git+https://example.invalid/foo?rev=abc#abc",
+            )],
+        };
+        let why =
+            render_cyclonedx(&collection, &sbom_meta()).expect_err("a git crate should be refused");
+        assert!(why.contains("does not come from crates.io"), "{why}");
+    }
+
+    /// The shapes `cargo tree --prefix depth --format {p}` prints are read: packages folded, and
+    /// each line paired with the nearest shallower line above it. It goes red if a note such as
+    /// `(*)`, `(proc-macro)` or a path with `)` in it makes a line unreadable, or if a parent is
+    /// taken from the wrong line.
+    #[test]
+    fn cargo_tree_lines_are_read() {
+        let built = parse_cargo_tree(
+            "0nextfiler v0.1.1 (C:\\work (x86)\\nextfiler)\n\
+             1aes v0.9.4\n\
+             2cipher v0.5.2\n\
+             1serde_derive v1.0.229 (proc-macro)\n\
+             2cipher v0.5.2 (*)\n\
+             1foo v1.0.0-rc.1+build.2 (https://example.invalid/foo#abc) (*)\n\
+             \n",
+        )
+        .expect("the lines should be readable");
+        let mut packages: Vec<_> = built.packages.into_iter().collect();
+        packages.sort();
+        assert_eq!(
+            packages,
+            [
+                ("aes", "0.9.4"),
+                ("cipher", "0.5.2"),
+                ("foo", "1.0.0-rc.1+build.2"),
+                ("nextfiler", "0.1.1"),
+                ("serde_derive", "1.0.229"),
+            ]
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+        );
+        let mut edges: Vec<_> = built.edges.into_iter().collect();
+        edges.sort();
+        assert_eq!(
+            edges,
+            [
+                ("aes@0.9.4", "cipher@0.5.2"),
+                ("nextfiler@0.1.1", "aes@0.9.4"),
+                ("nextfiler@0.1.1", "foo@1.0.0-rc.1+build.2"),
+                ("nextfiler@0.1.1", "serde_derive@1.0.229"),
+                ("serde_derive@1.0.229", "cipher@0.5.2"),
+            ]
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+        );
+    }
+
+    /// A line of another shape, or no package at all, fails instead of being skipped. It goes red
+    /// if an unread line is let through, which would drop a compiled crate from the notice.
+    #[test]
+    fn an_unreadable_cargo_tree_line_fails() {
+        for output in [
+            "0aes 0.9.4\n",
+            "0aes v0.9.4 [build-dependencies]\n",
+            "├── aes v0.9.4\n",
+            "aes v0.9.4\n",
+            "0aes v0.9.4 (unclosed\n",
+            "0app v0.1.0\n2aes v0.9.4\n",
+            "0app v0.1.0\n0other v0.1.0\n",
+            "warning: something\n",
+            "",
+        ] {
+            assert!(
+                parse_cargo_tree(output).is_err(),
+                "`{output}` should not be readable"
+            );
+        }
+    }
+
+    fn graph_crate(name: &str, dependencies: &[&str]) -> RuntimeCrate {
+        let mut package = sbom_notice(name, "1.0.0", "MIT", CRATES_IO).package;
+        package.dependencies = dependencies.iter().map(|d| d.to_string()).collect();
+        package
+    }
+
+    /// The resolver's view: `dev-only` is reached only through a dev-dependency's feature, and
+    /// `a -> c` is an optional dependency whose feature is off although both ends are built.
+    fn sample_graph() -> RuntimeGraph {
+        RuntimeGraph {
+            root_name: "app".to_string(),
+            root_version: "0.1.0".to_string(),
+            root_dependencies: vec![
+                "a@1.0.0".to_string(),
+                "c@1.0.0".to_string(),
+                "dev-only@1.0.0".to_string(),
+            ],
+            crates: vec![
+                graph_crate("a", &["b@1.0.0", "c@1.0.0", "dev-only@1.0.0"]),
+                graph_crate("b", &[]),
+                graph_crate("c", &[]),
+                graph_crate("dev-only", &["b@1.0.0"]),
+            ],
+        }
+    }
+
+    /// What a build compiles for [`sample_graph`].
+    const SAMPLE_TREE: &str = "0app v0.1.0 (C:\\work\\app)\n1a v1.0.0\n2b v1.0.0\n1c v1.0.0\n";
+
+    /// A crate only the dependency resolver reports is dropped together with every edge to it,
+    /// and an edge a build does not have is dropped even when both ends stay. It goes red if the
+    /// crate stays, or if the SBOM keeps an edge the executable does not have (`a -> c`).
+    #[test]
+    fn crates_and_edges_a_build_does_not_have_are_dropped() {
+        let built = parse_cargo_tree(SAMPLE_TREE).expect("the sample tree reads");
+        let kept = keep_built(sample_graph(), &built).expect("the graph should narrow");
+        let names: Vec<&str> = kept.crates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(kept.root_dependencies, ["a@1.0.0", "c@1.0.0"]);
+        assert_eq!(kept.crates[0].dependencies, ["b@1.0.0"]);
+    }
+
+    /// A crate or an edge that is compiled but missing from the walk of `cargo metadata` fails the
+    /// generation. It goes red if such a crate is ignored, which would ship it without a notice.
+    #[test]
+    fn a_compiled_crate_or_edge_missing_from_metadata_fails() {
+        let unlisted =
+            parse_cargo_tree(&format!("{SAMPLE_TREE}1unlisted v1.0.0\n")).expect("reads");
+        let Err(why) = keep_built(sample_graph(), &unlisted) else {
+            panic!("an unlisted compiled crate should fail");
+        };
+        assert!(why.contains("unlisted 1.0.0"), "{why}");
+
+        let extra_edge = parse_cargo_tree(&format!("{SAMPLE_TREE}2b v1.0.0 (*)\n")).expect("reads");
+        let Err(why) = keep_built(sample_graph(), &extra_edge) else {
+            panic!("an edge cargo metadata does not have should fail");
+        };
+        assert!(why.contains("c@1.0.0 -> b@1.0.0"), "{why}");
+    }
+
+    /// The host target is the `host:` line of `rustc -vV`; without one, or with an unreadable
+    /// one, it fails instead of guessing. It goes red if another line is taken or a guess is made.
+    #[test]
+    fn the_host_target_is_read_from_rustc() {
+        let output = "rustc 1.95.0 (abc 2026-01-01)\nbinary: rustc\nhost: x86_64-pc-windows-msvc\n\
+                      release: 1.95.0\n";
+        assert_eq!(
+            host_from_rustc_version(output).as_deref(),
+            Ok("x86_64-pc-windows-msvc")
+        );
+        assert!(host_from_rustc_version("rustc 1.95.0\nrelease: 1.95.0\n").is_err());
+        assert!(host_from_rustc_version("host: --all\n").is_err());
+        assert!(host_from_rustc_version("host: x86 64\n").is_err());
+    }
+
+    /// The serial number fits the pattern of the CycloneDX schema (lowercase, version 4, RFC
+    /// variant). It goes red if the version or variant bits are not set.
+    #[test]
+    fn the_serial_number_is_a_version_4_uuid_urn() {
+        for _ in 0..32 {
+            let serial = new_serial_number();
+            let uuid = serial.strip_prefix("urn:uuid:").expect("urn:uuid: prefix");
+            let groups: Vec<&str> = uuid.split('-').collect();
+            assert_eq!(
+                groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
+                vec![8, 4, 4, 4, 12],
+                "{serial}"
+            );
+            assert!(
+                uuid.chars()
+                    .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{serial}"
+            );
+            assert!(groups[2].starts_with('4'), "{serial}");
+            assert!(matches!(&groups[3][..1], "8" | "9" | "a" | "b"), "{serial}");
+        }
     }
 
     /// The labels of the texts decided for `expression`, in name order.
