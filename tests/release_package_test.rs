@@ -434,7 +434,14 @@ fn zip_table_names(table: &ZipTable, text: &str) -> Vec<String> {
         "the zip contents table of {doc} no longer has its two-column separator row"
     );
     let mut names = Vec::new();
-    for row in lines.take_while(|line| line.starts_with('|')) {
+    // GitHub keeps a table going until a blank line, so a row written without the leading pipe
+    // is still rendered as a row; stopping at the first such line would leave it out of the
+    // comparison (PR#3320 review). Read up to the blank line and reject that form.
+    for row in lines.take_while(|line| !line.is_empty()) {
+        assert!(
+            row.starts_with('|'),
+            "a row of the zip contents table of {doc} does not start with `|`: {row}"
+        );
         let first = row.trim_start_matches('|').split('|').next().unwrap_or("");
         let spans = code_spans(first);
         // A row whose names are not code would drop out of the comparison and pass, however wrong
