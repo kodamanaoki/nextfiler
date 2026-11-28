@@ -7739,4 +7739,23 @@ fn normalizing_a_drive_like_name_at_the_archive_root_keeps_its_spelling() {
         internal_of(&archive_at(r"C:sub\.\e\..\a.txt").normalize()),
         PathBuf::from(r"C:sub\a.txt")
     );
+    // Only the name right after the prefix belongs to it.
+    assert_eq!(
+        internal_of(&archive_at(r"C:a\b").normalize()),
+        PathBuf::from(r"C:a\b")
+    );
+    // `Path` parses `C:.` / `C:..` as the prefix and a `.` / `..` step, but they are names: going
+    // up from `C:` would turn `C:..` into the archive root and `C:..\x` into the root entry `x`.
+    assert_eq!(
+        internal_of(&archive_at("C:..").normalize()),
+        PathBuf::from("C:..")
+    );
+    assert_eq!(
+        internal_of(&archive_at(r"C:..\x").normalize()),
+        PathBuf::from(r"C:..\x")
+    );
+    assert_eq!(
+        internal_of(&archive_at("C:.").normalize()),
+        PathBuf::from("C:.")
+    );
 }

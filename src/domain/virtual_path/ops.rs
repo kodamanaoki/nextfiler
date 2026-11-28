@@ -71,6 +71,13 @@ fn normalize_archive_internal(path: &Path) -> PathBuf {
     for component in path.components() {
         let continues_prefix = std::mem::take(&mut open_prefix);
         match component {
+            // `C:.` / `C:..` is one name too: the dots are part of it, not a step up from it
+            // (popping would turn `C:..` into the archive root).
+            Component::CurDir | Component::ParentDir if continues_prefix => {
+                if let Some(first) = parts.last_mut() {
+                    first.push(component.as_os_str());
+                }
+            }
             Component::CurDir | Component::RootDir => {}
             Component::ParentDir => {
                 parts.pop();
