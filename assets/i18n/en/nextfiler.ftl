@@ -74,6 +74,11 @@ toast-clipboard-cut-local-only = Only local files can be cut to the clipboard
 toast-clipboard-copy-unsupported = These items cannot be copied to the clipboard
 toast-clipboard-failed = Failed to set the clipboard
 toast-virtual-entries-failed = Failed to list the items to transfer
+# Items a drag or clipboard copy to another app leaves out because their name cannot be used in the folder the other app writes to (#3235). $name is the first of them, by its place within the dragged items (such as "folder\..\x.bat").
+toast-virtual-entries-omitted = { $count ->
+    [one] "{$name}" was not passed on: its name cannot be used in the destination folder
+   *[other] {$count} items, such as "{$name}", were not passed on: their names cannot be used in the destination folder
+}
 # Bulk folder creation (#1365)
 toast-create-dirs-done = Created {$created} folder(s)
 toast-create-dirs-done-skipped = Created {$created} folder(s) ({$skipped} skipped)

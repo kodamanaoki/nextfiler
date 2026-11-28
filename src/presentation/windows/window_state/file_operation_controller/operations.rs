@@ -8414,23 +8414,19 @@ impl FileOperationController {
         use crate::domain::FileType;
         use crate::presentation::itemviews::virtual_data_object::collect::EntrySet;
 
-        // If the selection is only files whose kind is settled, no collection is needed (it is
-        // settled on the spot with zero round trips). If even one folder / ambiguous kind is
-        // mixed in, send it to a background thread.
+        // If the selection is only files whose kind is settled, it is collected on the spot with
+        // zero round trips. If even one folder / ambiguous kind is mixed in, send it to a
+        // background thread.
         let files_only = top
             .iter()
             .all(|e| matches!(e.file_type, FileType::File | FileType::Archive));
         if files_only {
-            // Assemble the descriptors through **the same single path as the collection route**
-            // (`into_entry`). If the fields were filled directly here, the handling of the name
-            // and size of an item that is converted on export (#1874) would go into only one of
-            // the routes — the same Google Doc would land under different names for a files-only
-            // selection (this arm) and a selection mixed with folders.
-            EntrySet::ready(
-                top.into_iter()
-                    .map(|e| e.into_entry(src_fs.as_ref(), false))
-                    .collect(),
-            )
+            // Go through **the same collection as the background route** (`collect_entries`). If
+            // the descriptors were assembled here, the name check (#3211) and its notice (#3235),
+            // and the name and size of an item converted on export (#1874), would go into only
+            // one of the routes — this arm once skipped the name check, so a Drive file
+            // `2024/Q1.pdf` dragged on its own went into the descriptor as is.
+            EntrySet::collect_now(src_fs.as_ref(), top, Some(main_hwnd.0 as isize))
         } else {
             EntrySet::spawn(src_fs.clone(), top, Some(main_hwnd.0 as isize))
         }
@@ -8515,6 +8511,24 @@ impl FileOperationController {
         if let Some(toast) = &mut state.ui.toast_manager {
             toast.show(ToastOptions::warning(crate::fl!(
                 "toast-virtual-entries-failed"
+            )));
+        }
+    }
+
+    /// The handler for `AppMessage::VirtualEntriesOmitted` (#3235): the collection of virtual
+    /// entries left out `count` items because their name cannot be used in the folder the drop
+    /// target writes to (#3211). `example` is the first of them, by its location within the drag.
+    ///
+    /// Nothing arrives at the drop target for them and, on a move, their source is kept; this is
+    /// the only place the user learns why they are missing.
+    pub fn handle_virtual_entries_omitted(state: &mut WindowState, count: usize, example: &str) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(crate::fl!(
+                "toast-virtual-entries-omitted",
+                count = count,
+                name = example
             )));
         }
     }

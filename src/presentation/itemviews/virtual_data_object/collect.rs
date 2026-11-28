@@ -75,6 +75,14 @@ pub struct Collected {
     ///
     /// [`deletable_move_sources`]: super::deletable_move_sources
     pub retained_tops: Vec<usize>,
+    /// The items left out **because of their name** (#3211), each by its location within the drag
+    /// (`"parent\\name"`), in the order they were met. The user is told about them once
+    /// ([`notify_omitted`], #3235): nothing arrives at the drop target for them, and without the
+    /// notice only a log line would say why.
+    ///
+    /// An omitted link is not listed here: it is left out by design (#1535), not because the user
+    /// could not have it.
+    pub omitted: Vec<String>,
 }
 
 /// A shared handle to the virtual entry list. It is either collected ([`ready`](Self::ready)) or
@@ -115,11 +123,53 @@ impl EntrySet {
             state: Mutex::new(EntryState::Ready(Arc::new(Collected {
                 entries,
                 retained_tops,
+                omitted: Vec::new(),
             }))),
             ready: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             top_len,
         })
+    }
+
+    /// Collects the top-level items `top` **on the calling thread**, for a selection of files only
+    /// (`File` / `Archive`).
+    ///
+    /// Such a selection needs no round trip ([`collect_entries`] neither lists nor fires
+    /// `get_item` for a file whose kind is settled), so it is settled on the spot — but it goes
+    /// through [`collect_entries`] and not straight to [`ready`](Self::ready), so the name check
+    /// (#3211) and the notice of what it left out (#3235) are the same as for a selection with
+    /// folders. The files-only route used to build the descriptors itself and skipped the name
+    /// check: a Drive file `2024/Q1.pdf` or an SFTP file `..\..\x.bat` dragged on its own went
+    /// into `cFileName` as is.
+    ///
+    /// The caller guarantees the selection holds files only; anything else would make this do its
+    /// round trips on the calling thread (the UI thread, for the drag and the clipboard).
+    pub fn collect_now(
+        fs: &dyn FileSystem,
+        top: Vec<SourceItem>,
+        notify: Option<isize>,
+    ) -> Arc<Self> {
+        debug_assert!(
+            top.iter()
+                .all(|e| matches!(e.file_type, FileType::File | FileType::Archive)),
+            "collect_now is for a selection of files only"
+        );
+        let set = Arc::new(Self {
+            state: Mutex::new(EntryState::Pending),
+            ready: Condvar::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            top_len: top.len(),
+        });
+        let result = collect_entries(fs, &top, &set.cancel);
+        match &result {
+            Ok(collected) => notify_omitted(notify, collected),
+            Err(e) => {
+                log::warn!("#1521: failed to collect virtual entries: {e:?}");
+                notify_failure(notify);
+            }
+        }
+        set.finish(result.ok());
+        set
     }
 
     /// Flattens the top-level items `top` on a background thread. **The call returns
@@ -156,11 +206,15 @@ impl EntrySet {
                 // forever).
                 let _guard = FinishGuard(worker.clone());
                 let result = collect_entries(fs.as_ref(), &top, &cancel);
-                if let Err(e) = &result {
-                    log::warn!("#1521: failed to collect virtual entries: {e:?}");
-                    // Cancellation is not a failure (e.g. a drag that ended without being dropped).
-                    if !matches!(e, AppError::OperationCancelled) {
-                        notify_failure(notify);
+                match &result {
+                    Ok(collected) => notify_omitted(notify, collected),
+                    Err(e) => {
+                        log::warn!("#1521: failed to collect virtual entries: {e:?}");
+                        // Cancellation is not a failure (e.g. a drag that ended without being
+                        // dropped).
+                        if !matches!(e, AppError::OperationCancelled) {
+                            notify_failure(notify);
+                        }
                     }
                 }
                 worker.finish(result.ok());
@@ -263,6 +317,26 @@ fn notify_failure(notify: Option<isize>) {
     crate::presentation::windows::main_window::app_message::post_app_message(
         windows::Win32::Foundation::HWND(hwnd as *mut _),
         crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed,
+    );
+}
+
+/// Tells the UI thread, **once per collection**, that items were left out because of their name
+/// (#3235). Nothing is posted when nothing was left out, or when there is no `notify`.
+///
+/// Both routes that settle a collection ([`EntrySet::spawn`] and [`EntrySet::collect_now`]) come
+/// here, so a drag and a clipboard copy tell the user the same way whichever the selection was.
+/// The collection of a drag runs while the drop target waits, off the UI thread, so the notice is
+/// posted rather than shown.
+fn notify_omitted(notify: Option<isize>, collected: &Collected) {
+    let (Some(hwnd), Some(example)) = (notify, collected.omitted.first()) else {
+        return;
+    };
+    crate::presentation::windows::main_window::app_message::post_app_message(
+        windows::Win32::Foundation::HWND(hwnd as *mut _),
+        crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesOmitted {
+            count: collected.omitted.len(),
+            example: example.clone(),
+        },
     );
 }
 
@@ -426,6 +500,7 @@ pub fn collect_entries(
 ) -> Result<Collected, AppError> {
     let mut out = Vec::with_capacity(top.len());
     let mut retained_tops: Vec<usize> = Vec::new();
+    let mut omitted: Vec<String> = Vec::new();
     // Push in reverse so that the pop order matches the order of top.
     let mut stack: Vec<Pending> = top
         .iter()
@@ -458,6 +533,7 @@ pub fn collect_entries(
                 item.name
             );
             retain_top(&mut retained_tops, top_index);
+            omitted.push(item.rel_name_of(&item.name));
             continue;
         }
         if !resolve_kind(fs, &mut item)? {
@@ -540,6 +616,7 @@ pub fn collect_entries(
     Ok(Collected {
         entries: out,
         retained_tops,
+        omitted,
     })
 }
 
@@ -818,6 +895,55 @@ mod tests {
         let out = collect_entries(fs.as_ref(), &top, &AtomicBool::new(false)).unwrap();
         assert_eq!(names(&out), vec!["d", "d\\f.txt", "ok.txt"]);
         assert_eq!(out.retained_tops, vec![0, 2]);
+        // What was left out is reported to the caller, by its location within the drag and in the
+        // order met, so the user can be told (#3235).
+        assert_eq!(
+            out.omitted,
+            vec![
+                "d\\..\\..\\evil.bat",
+                "d\\a/b.txt",
+                "d\\C:evil.txt",
+                "..\\top.bat",
+            ]
+        );
+    }
+
+    /// A selection of files only is collected on the spot through **the same name check** as a
+    /// selection with folders (#3235). The files-only route used to build the descriptors itself
+    /// and put `..\top.bat` into `cFileName` as is. It still makes no round trip: `CountingFs`
+    /// panics on a `get_item` it has no answer for, and counts the listings.
+    #[test]
+    fn a_files_only_selection_goes_through_the_same_name_check() {
+        let fs = CountingFs::new(vec![]);
+        let set = EntrySet::collect_now(
+            fs.as_ref(),
+            vec![
+                file("ok.txt", "x://ok.txt", 1),
+                file("..\\top.bat", "x://top", 1),
+            ],
+            None,
+        );
+        assert!(!set.is_pending());
+        let out = set.wait().expect("collected");
+        assert_eq!(names(&out), vec!["ok.txt"]);
+        assert_eq!(out.retained_tops, vec![1]);
+        assert_eq!(out.omitted, vec!["..\\top.bat"]);
+        assert_eq!(fs.list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A collection with ordinary names reports nothing left out, and neither does an omitted link
+    /// (#1535): that one is left out by design, not because of its name.
+    #[test]
+    fn ordinary_names_and_omitted_links_are_not_reported() {
+        let fs = CountingFs::new(vec![(
+            "x://d",
+            vec![("f.txt", FileType::File, 1), ("ln", FileType::Symlink, 0)],
+        )]);
+        let out =
+            collect_entries(fs.as_ref(), &[dir("d", "x://d")], &AtomicBool::new(false)).unwrap();
+        assert_eq!(names(&out), vec!["d", "d\\f.txt"]);
+        assert!(out.omitted.is_empty(), "{:?}", out.omitted);
     }
 
     /// **A link underneath is not descended** (#1535). SFTP / FTP return a link as

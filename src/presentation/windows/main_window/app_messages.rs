@@ -540,6 +540,16 @@ pub unsafe fn handle(
                     });
                 }
             }
+            // --- Items the collection of virtual entries left out for their name (#3235) ---
+            AppMessage::VirtualEntriesOmitted { count, example } => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_virtual_entries_omitted(
+                        unsafe { &mut *state_ptr },
+                        count,
+                        &example,
+                    );
+                }
+            }
             // --- Scan result of the item-state overlay (#479) ---
             AppMessage::OverlayStatesScanned { dir_key, states } => {
                 if !state_ptr.is_null() {
