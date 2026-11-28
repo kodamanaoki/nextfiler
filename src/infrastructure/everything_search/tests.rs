@@ -337,12 +337,43 @@ fn only_everything_1_4_is_accepted_for_the_index() {
 
 // ─── WM_COPYDATA payload (#3226) ─────────────────────────────────────────
 
+/// The id and sender a test reply window waits for.
+const TEST_REPLY_ID: u32 = 0xF3A9_17C5;
+const TEST_SENDER: usize = 0x206C2;
+
+fn expected() -> ipc::ExpectedReply {
+    ipc::ExpectedReply {
+        id: TEST_REPLY_ID,
+        sender: windows::Win32::Foundation::HWND(TEST_SENDER as *mut _),
+    }
+}
+
 fn copydata(cb: u32, data: *const u8) -> COPYDATASTRUCT {
+    copydata_with_id(TEST_REPLY_ID as usize, cb, data)
+}
+
+fn copydata_with_id(id: usize, cb: u32, data: *const u8) -> COPYDATASTRUCT {
     COPYDATASTRUCT {
-        dwData: ipc::REPLY_ID,
+        dwData: id,
         cbData: cb,
         lpData: data as *mut _,
     }
+}
+
+/// Sends `cds` to the reply window as `sender` and returns what the procedure answered.
+fn send_copydata(window: &ipc::ReplyWindow, sender: usize, cds: &COPYDATASTRUCT) -> isize {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPYDATA};
+    // SAFETY: a window of this thread, so the procedure runs synchronously while `cds` lives.
+    unsafe {
+        SendMessageW(
+            window.hwnd(),
+            WM_COPYDATA,
+            Some(WPARAM(sender)),
+            Some(LPARAM(cds as *const COPYDATASTRUCT as isize)),
+        )
+    }
+    .0
 }
 
 /// Any process can send a `WM_COPYDATA` with a null pointer. It is an empty payload, not a slice
@@ -367,21 +398,81 @@ fn copydata_payload_copies_bytes() {
 /// `parse_reply` then rejects), so the window procedure goes through the null-safe copy.
 #[test]
 fn reply_window_accepts_null_copydata() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPYDATA};
     let window = ipc::ReplyWindow::new().unwrap();
-    let cds = copydata(0, std::ptr::null());
-    // SAFETY: a window of this thread, so the procedure runs synchronously while `cds` lives.
-    let result = unsafe {
-        SendMessageW(
-            window.hwnd(),
-            WM_COPYDATA,
-            Some(WPARAM(0)),
-            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
-        )
-    };
-    assert_eq!(result.0, 1);
+    window.expect_reply(expected());
+    let result = send_copydata(&window, TEST_SENDER, &copydata(0, std::ptr::null()));
+    assert_eq!(result, 1);
     assert_eq!(window.take_reply(), Some(Vec::new()));
+}
+
+// ─── Reply matching (#3283) ──────────────────────────────────────────────
+
+/// A reply whose `dwData` is not this request's id is dropped as if it never came (any process on
+/// the desktop can send one, and a fixed id let it answer with rows of its own choosing).
+#[test]
+fn reply_window_ignores_a_wrong_reply_id() {
+    let window = ipc::ReplyWindow::new().unwrap();
+    window.expect_reply(expected());
+    let bytes = [1u8, 2, 3];
+    let cds = copydata_with_id(TEST_REPLY_ID as usize ^ 1, 3, bytes.as_ptr());
+    assert_eq!(send_copydata(&window, TEST_SENDER, &cds), 0);
+    assert_eq!(window.take_reply(), None);
+    // The real reply still gets through afterwards.
+    assert_eq!(
+        send_copydata(&window, TEST_SENDER, &copydata(3, bytes.as_ptr())),
+        1
+    );
+    assert_eq!(window.take_reply(), Some(bytes.to_vec()));
+}
+
+/// A reply with the right id from a window other than Everything's is dropped too.
+#[test]
+fn reply_window_ignores_a_reply_from_another_window() {
+    let window = ipc::ReplyWindow::new().unwrap();
+    window.expect_reply(expected());
+    let bytes = [1u8, 2, 3];
+    let cds = copydata(3, bytes.as_ptr());
+    assert_eq!(send_copydata(&window, TEST_SENDER + 2, &cds), 0);
+    assert_eq!(send_copydata(&window, 0, &cds), 0);
+    assert_eq!(window.take_reply(), None);
+}
+
+/// With no request outstanding (before the first query, or after one timed out) nothing is a reply.
+#[test]
+fn reply_window_ignores_a_reply_with_no_request_outstanding() {
+    let window = ipc::ReplyWindow::new().unwrap();
+    let bytes = [1u8, 2, 3];
+    assert_eq!(
+        send_copydata(&window, TEST_SENDER, &copydata(3, bytes.as_ptr())),
+        0
+    );
+    assert_eq!(window.take_reply(), None);
+}
+
+/// One request takes one reply: a second matching copy cannot replace the one already taken.
+#[test]
+fn reply_window_takes_one_reply_per_request() {
+    let window = ipc::ReplyWindow::new().unwrap();
+    window.expect_reply(expected());
+    let first = [1u8, 2, 3];
+    let second = [9u8, 9];
+    assert_eq!(
+        send_copydata(&window, TEST_SENDER, &copydata(3, first.as_ptr())),
+        1
+    );
+    assert_eq!(
+        send_copydata(&window, TEST_SENDER, &copydata(2, second.as_ptr())),
+        0
+    );
+    assert_eq!(window.take_reply(), Some(first.to_vec()));
+}
+
+/// The id is drawn per request: never 0 (a zeroed `dwData` must not match) and not a fixed value.
+#[test]
+fn reply_ids_are_nonzero_and_vary() {
+    let ids: std::collections::HashSet<u32> = (0..64).map(|_| ipc::new_reply_id()).collect();
+    assert!(!ids.contains(&0));
+    assert!(ids.len() > 1, "{ids:?}");
 }
 
 /// A switch can start with `/` too (the official command line specification). A prefix match does
@@ -403,9 +494,10 @@ fn config_override_accepts_slash_switches() {
 #[test]
 fn request_layout_matches_the_query2_header() {
     use windows::Win32::Foundation::HWND;
-    let bytes = ipc::encode_request(HWND(0x1234 as *mut _), "\"C:\\\" x", 7, 1000);
+    let bytes = ipc::encode_request(HWND(0x1234 as *mut _), 0xF3A9_17C5, "\"C:\\\" x", 7, 1000);
     let dword = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
     assert_eq!(dword(0), 0x1234, "reply hwnd");
+    assert_eq!(dword(1), 0xF3A9_17C5, "reply id (the reply's dwData)");
     assert_eq!(dword(2), 0, "search flags");
     assert_eq!(dword(3), 7, "offset");
     assert_eq!(dword(4), 1000, "max results");

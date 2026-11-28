@@ -605,6 +605,13 @@ puts it in the request, and Everything sends the result back to that window with
 (`ReplyWindow::query` runs `PeekMessageW` while watching the deadline and cancellation). If it were run on the UI thread, then while waiting for the reply
 it would also handle unrelated messages such as painting and input.
 
+Any process on the desktop can send the reply window a `WM_COPYDATA`, so the window takes only the reply the outstanding request
+waits for (#3283): its `dwData` must be the random id drawn for that request (put in `reply_copydata_message`; Everything returns
+it zero-extended), and its `wParam` must be Everything's IPC window (Everything passes the same `HWND` that `FindWindowW` returns;
+both measured on 1.4.1.1032, 2026-11-28). Anything else, and anything with no request outstanding, is dropped as if it never came,
+so a fake reply at most makes the request time out. The `wParam` is chosen by the sender and only drops stray messages; the
+unguessable id is what keeps a fake reply out.
+
 ### Division of `supports` and `covers`
 
 The decision is split into two stages because the threads that call them differ.

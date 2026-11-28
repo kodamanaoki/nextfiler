@@ -15,7 +15,8 @@
 //! 4. Everything **sends the result list (`EVERYTHING_IPC_LIST2`) back to our own window by
 //!    `WM_COPYDATA`**. The reply arrives by `SendMessage`, so to receive it we must be pulling
 //!    messages — [`ReplyWindow::query`] runs `PeekMessageW` while watching the deadline and the
-//!    cancellation.
+//!    cancellation. Only the `WM_COPYDATA` that carries this request's random id and Everything's
+//!    window as `wParam` is taken as the reply (#3283).
 //!
 //! This round trip is completed on the **listing worker's thread**. Running it on the UI thread
 //! would also dispatch unrelated messages (painting, input) while waiting for the reply.
@@ -64,10 +65,39 @@ const IPC_WINDOW_CLASSES: [PCWSTR; 1] = [w!("EVERYTHING_TASKBAR_NOTIFICATION")];
 /// `COPYDATASTRUCT.dwData`: `EVERYTHING_IPC_COPYDATA_QUERY2W`.
 const COPYDATA_QUERY2W: usize = 18;
 
-/// The `dwData` of the reply. A value that is put in the request and that Everything returns as it
-/// is. It is a mark so that a `WM_COPYDATA` arriving from something other than Everything is not
-/// mistaken for the reply; the value itself has no meaning.
-pub(super) const REPLY_ID: usize = 0x4E46_3635; // "NF65"
+/// A fresh `dwData` for the reply to one request (#3283).
+///
+/// It is put in the request (`reply_copydata_message`) and Everything returns it as the reply's
+/// `dwData` (zero-extended; measured with a value that has the top bit set). Any process on the
+/// desktop can send our reply window a `WM_COPYDATA`, and a fixed value would let it answer with a
+/// failure or rows of its own choosing; a per-request random value cannot be guessed from outside
+/// (the request goes only to Everything's window). 0 is avoided so that a zeroed `dwData` never
+/// matches.
+pub(super) fn new_reply_id() -> u32 {
+    rand::random::<u32>().max(1)
+}
+
+/// The reply one request is waiting for (#3283): the id put in the request, and Everything's IPC
+/// window, which Everything passes as the reply's `wParam` (measured: the same `HWND` that
+/// `FindWindowW` returns).
+///
+/// The `wParam` is chosen by the sender, so this half only drops stray messages and does not prove
+/// who sent them; the unguessable id is what keeps a fake reply out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExpectedReply {
+    pub id: u32,
+    pub sender: HWND,
+}
+
+/// Whether a `WM_COPYDATA` with this `dwData` / `wParam` is the reply being waited for. With no
+/// request outstanding nothing is.
+pub(super) fn accepts_reply(
+    expected: Option<ExpectedReply>,
+    dw_data: usize,
+    wparam: usize,
+) -> bool {
+    expected.is_some_and(|e| dw_data == e.id as usize && wparam == e.sender.0 as usize)
+}
 
 /// The `wParam` values for the version numbers that `EVERYTHING_WM_IPC` (`WM_USER`) can look up.
 const IPC_GET_MAJOR_VERSION: usize = 0;
@@ -250,7 +280,13 @@ pub fn probe_version_parts(hwnd: HWND) -> Option<[usize; 4]> {
 /// (NUL-terminated). `search_flags` is 0 (case-insensitive, match whole words, no regular
 /// expression) — the interpretation of words is fixed by quoting in [`syntax`](super::syntax), so
 /// there is no reason to raise a flag here.
-pub fn encode_request(reply_hwnd: HWND, search: &str, offset: u32, max_results: u32) -> Vec<u8> {
+pub fn encode_request(
+    reply_hwnd: HWND,
+    reply_id: u32,
+    search: &str,
+    offset: u32,
+    max_results: u32,
+) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(28 + search.len() * 2 + 2);
     // `HWND` is 64 bits but the IPC header holds a DWORD. Everything turns the low 32 bits back
     // into an `HWND` (it relies on the Win32 guarantee that a window handle fits in 32 bits. The
@@ -258,7 +294,7 @@ pub fn encode_request(reply_hwnd: HWND, search: &str, offset: u32, max_results: 
     let hwnd_dword = (reply_hwnd.0 as usize & 0xFFFF_FFFF) as u32;
     for dword in [
         hwnd_dword,
-        REPLY_ID as u32,
+        reply_id,
         0,
         offset,
         max_results,
@@ -410,9 +446,13 @@ pub struct ReplyWindow {
     slot: Box<ReplySlot>,
 }
 
-/// The place where the arrived reply is kept. Only one thread touches it, so a `Cell` is enough.
+/// The place where the arrived reply is kept, and the reply the outstanding request waits for. Only
+/// one thread touches it, so a `Cell` is enough.
 #[derive(Default)]
-struct ReplySlot(std::cell::Cell<Option<Vec<u8>>>);
+struct ReplySlot {
+    reply: std::cell::Cell<Option<Vec<u8>>>,
+    expected: std::cell::Cell<Option<ExpectedReply>>,
+}
 
 fn reply_window_class() -> PCWSTR {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -449,8 +489,9 @@ pub(super) unsafe fn copydata_payload(cds: &COPYDATASTRUCT) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }.to_vec()
 }
 
-/// Copies the reply that arrived by `WM_COPYDATA` into the slot. Anything else gets the default
-/// handling.
+/// Copies the reply that arrived by `WM_COPYDATA` into the slot. A `WM_COPYDATA` that is not the
+/// reply the outstanding request waits for ([`accepts_reply`]) is dropped as if it never came
+/// (#3283), and anything else gets the default handling.
 unsafe extern "system" fn reply_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -458,19 +499,21 @@ unsafe extern "system" fn reply_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_COPYDATA {
-        // SAFETY: `lparam` is a `COPYDATASTRUCT` prepared by the sender, valid while this message
-        // is being handled.
-        let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-        if cds.dwData == REPLY_ID {
-            // SAFETY: `GWLP_USERDATA` holds the pointer to the `ReplySlot` that `ReplyWindow::new`
-            // put there (valid for the whole lifetime of the window). A `WM_COPYDATA` that arrives
-            // before it is set is dropped.
-            let slot = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ReplySlot;
-            if let Some(slot) = unsafe { slot.as_ref() } {
+        // SAFETY: `GWLP_USERDATA` holds the pointer to the `ReplySlot` that `ReplyWindow::new` put
+        // there (valid for the whole lifetime of the window). A `WM_COPYDATA` that arrives before it
+        // is set is dropped.
+        let slot = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ReplySlot;
+        if let Some(slot) = unsafe { slot.as_ref() } {
+            // SAFETY: `lparam` is a `COPYDATASTRUCT` prepared by the sender, valid while this
+            // message is being handled.
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if accepts_reply(slot.expected.get(), cds.dwData, wparam.0) {
                 // SAFETY: `cds` is the sender's `COPYDATASTRUCT`; the system marshals `lpData` into
                 // this process as `cbData` readable bytes whenever it is non-null.
                 let bytes = unsafe { copydata_payload(cds) };
-                slot.0.set(Some(bytes));
+                // One reply per request: a later copy cannot overwrite the one taken.
+                slot.expected.set(None);
+                slot.reply.set(Some(bytes));
                 return LRESULT(1);
             }
         }
@@ -516,7 +559,13 @@ impl ReplyWindow {
     /// Takes what the window procedure stored, for tests.
     #[cfg(test)]
     pub(super) fn take_reply(&self) -> Option<Vec<u8>> {
-        self.slot.0.take()
+        self.slot.reply.take()
+    }
+
+    /// Sets the reply being waited for as [`query`](Self::query) does, for tests.
+    #[cfg(test)]
+    pub(super) fn expect_reply(&self, expected: ExpectedReply) {
+        self.slot.expected.set(Some(expected));
     }
 
     /// Queries one page and waits for the reply.
@@ -525,6 +574,9 @@ impl ReplyWindow {
     /// do not freeze here when Everything does not respond (loading its DB, or hung). The reply
     /// arrives at this window by `WM_COPYDATA`, so we watch `deadline` and `cancel` while pulling
     /// messages with `PeekMessageW`.
+    ///
+    /// Only the reply that carries this request's fresh id and comes from `everything` is taken
+    /// (#3283); anything else is dropped, so a fake reply at most makes this wait until `deadline`.
     pub fn query(
         &self,
         everything: HWND,
@@ -534,14 +586,44 @@ impl ReplyWindow {
         deadline: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Reply, IpcError> {
+        let reply_id = new_reply_id();
+        self.slot.reply.set(None);
+        self.slot.expected.set(Some(ExpectedReply {
+            id: reply_id,
+            sender: everything,
+        }));
+        let result = self.round_trip(
+            everything,
+            reply_id,
+            search,
+            offset,
+            max_results,
+            deadline,
+            cancel,
+        );
+        // A reply that arrives after we stopped waiting (timeout, cancel) belongs to no request.
+        self.slot.expected.set(None);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn round_trip(
+        &self,
+        everything: HWND,
+        reply_id: u32,
+        search: &str,
+        offset: u32,
+        max_results: u32,
+        deadline: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Reply, IpcError> {
         let started = Instant::now();
-        let request = encode_request(self.hwnd, search, offset, max_results);
+        let request = encode_request(self.hwnd, reply_id, search, offset, max_results);
         let cds = COPYDATASTRUCT {
             dwData: COPYDATA_QUERY2W,
             cbData: request.len() as u32,
             lpData: request.as_ptr() as *mut _,
         };
-        self.slot.0.set(None);
         let mut accepted: usize = 0;
         // SAFETY: `everything` is the IPC window that was found, and `cds` and `request` live for
         // this call.
@@ -564,7 +646,7 @@ impl ReplyWindow {
         }
         loop {
             self.pump();
-            if let Some(bytes) = self.slot.0.take() {
+            if let Some(bytes) = self.slot.reply.take() {
                 return parse_reply(&bytes);
             }
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
