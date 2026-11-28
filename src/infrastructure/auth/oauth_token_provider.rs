@@ -2116,17 +2116,22 @@ mod tests {
         }
     }
 
-    /// Every code-flow service is sent the `state` it is checked against, Box — which has no
-    /// PKCE — included (#3220). Leaving it out of the URL would refuse every sign-in.
-    #[test]
-    fn every_code_flow_sends_the_state() {
-        for config in [
+    /// One configuration per service that signs in through `code_auth_url`.
+    fn code_flow_test_configs() -> [AuthConfig; 5] {
+        [
             AuthConfig::from_microsoft_business_config(&None),
             AuthConfig::from_onedrive_personal_config(&None),
             google_test_config(),
             AuthConfig::from_dropbox_config(&None),
             box_test_config(),
-        ] {
+        ]
+    }
+
+    /// Every code-flow service is sent the `state` it is checked against, Box — which has no
+    /// PKCE — included (#3220). Leaving it out of the URL would refuse every sign-in.
+    #[test]
+    fn every_code_flow_sends_the_state() {
+        for config in code_flow_test_configs() {
             let service = config.service_type;
             let url = OAuthTokenProvider::code_auth_url(
                 &config,
@@ -2155,13 +2160,7 @@ mod tests {
     #[test]
     fn every_code_flow_encodes_the_client_id() {
         const CLIENT_ID: &str = "a&b=c#d e+f%";
-        for mut config in [
-            AuthConfig::from_microsoft_business_config(&None),
-            AuthConfig::from_onedrive_personal_config(&None),
-            google_test_config(),
-            AuthConfig::from_dropbox_config(&None),
-            box_test_config(),
-        ] {
+        for mut config in code_flow_test_configs() {
             config.client_id = CLIENT_ID.to_string();
             let service = config.service_type;
             let url = OAuthTokenProvider::code_auth_url(
