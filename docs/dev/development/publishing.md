@@ -150,7 +150,8 @@ cargo metadata --format-version 1
   incompatible with a binary distributed under MIT (#1837. Upstream replaced it with `heapless` in `hadris-common 2.1.0`,
   and we resolved it by raising `hadris-iso` to version 2).
   **`tests/publishing_test.rs` enforces this by machine** — it counts the whole reachable set of normal dependencies
-  from `cargo metadata`, and goes red if any crate cannot be satisfied by permissive licenses alone.
+  from `cargo metadata`, narrowed to the crates `cargo tree --edges normal --target all` says a build compiles
+  (the resolver of `cargo metadata` also reports crates that only a dev-dependency's features turn on, #3209), and goes red if any crate cannot be satisfied by permissive licenses alone.
   Those where an `OR` lets you choose the permissive side (such as `self_cell`'s `Apache-2.0 OR GPL-2.0-only`) pass.
   The decision uses the **allowlist** `PERMISSIVE_LICENSES`, so **an unfamiliar SPDX identifier
   goes red regardless of whether it is copyleft** — decide on its substance before adding it to the table. If it were a denylist

@@ -95,6 +95,11 @@ vendored tree:
 - The application itself is `metadata.component`, and the edges of the normal dependencies are
   `dependencies`.
 - `metadata.timestamp` and the random `serialNumber` change at every generation.
+- The crates are those a build compiles: the walk of `cargo metadata` is narrowed to the set of
+  `cargo tree --edges normal --target all`, because the resolver of `cargo metadata` also reports
+  crates that only a dev-dependency's features (or an unused weak feature) turn on — 11 of 447 on
+  2026-11-28, none of them in the executable. A line of `cargo tree` that cannot be read, or a
+  compiled crate missing from `cargo metadata`, fails the generation.
 - Generation fails if a crate comes from a source other than crates.io.
 - `tests/third_party_licenses_test.rs` checks that the SBOM has the same crates as the notice, that it is
   valid against the official schema, and that its references are consistent.

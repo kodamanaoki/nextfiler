@@ -378,10 +378,19 @@ pub struct RuntimeCrate {
 
 /// The runtime dependencies together with the edges from the application itself.
 pub struct RuntimeGraph {
+    /// The package name and version of the workspace root (the application).
+    pub root_name: String,
+    pub root_version: String,
     /// The [`bom_ref`]s of the direct normal dependencies of the workspace root, sorted.
     pub root_dependencies: Vec<String>,
     /// Every runtime dependency, sorted by name and version.
     pub crates: Vec<RuntimeCrate>,
+}
+
+impl RuntimeGraph {
+    fn root_is(&self, name: &str, version: &str) -> bool {
+        self.root_name == name && self.root_version == version
+    }
 }
 
 /// The identifier of a crate inside the SBOM (`<name>@<version>`). It is unique because
@@ -398,8 +407,151 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
     Ok(runtime_graph(repo_root)?.crates)
 }
 
+/// Returns the runtime dependencies with their normal-dependency edges: the graph of
+/// `cargo metadata` ([`metadata_graph`]), narrowed to the packages that `cargo tree -e normal`
+/// says a build of the application compiles ([`built_packages`], [`keep_built`]).
+///
+/// # Why `cargo metadata` alone over-counts
+///
+/// The `resolve` of `cargo metadata` comes from the dependency resolver, which **does not apply
+/// the feature resolver of resolver 2**: a feature that only a dev-dependency turns on still shows
+/// as a normal edge (`jsonschema` → `hashbrown/allocator-api2`, `mockito` → `hyper/http2` → `h2`),
+/// and an optional dependency behind a weak feature can show although nothing turns it on
+/// (`ssh-cipher` → `des`). Measured on 2026-11-28, 11 of 447 crates were such, none of them in
+/// the executable. Listing them would put crates the release does not contain into the notice and
+/// the SBOM (#3209).
+///
+/// `cargo tree -e normal` resolves features as a build of the package does (dev units off), so its
+/// set is what is actually compiled; `--target all` keeps the target-specific dependencies of
+/// every platform, as the walk of `cargo metadata` does. `cargo metadata` stays the source of
+/// everything else (license, authors, source directory), because `cargo tree` has no stable
+/// machine-readable output.
+pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
+    let graph = metadata_graph(repo_root)?;
+    let built = built_packages(repo_root)?;
+    keep_built(graph, &built)
+}
+
+/// Launches `cargo tree -e normal --target all` and returns the `(name, version)` of every
+/// package a build compiles through normal dependencies, the workspace root included.
+fn built_packages(repo_root: &Path) -> Result<HashSet<(String, String)>, String> {
+    let cargo = option_env!("CARGO").unwrap_or("cargo");
+    let output = Command::new(cargo)
+        .args([
+            "tree", "--edges", "normal", "--target", "all", "--prefix", "none", "--format", "{p}",
+            "--locked",
+        ])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|why| format!("cannot launch cargo tree: {why}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree failed ({}):\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    parse_cargo_tree(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Reads the output of `cargo tree --prefix none --format {p}`: one `<name> v<version>` per line,
+/// optionally followed by parenthesized notes (`(<path or url>)`, `(*)`, `(proc-macro)`).
+///
+/// **A line of any other shape fails the generation.** The text form of `cargo tree` is not a
+/// stable interface, and silently skipping a line it no longer reads would drop a crate from the
+/// notice — the direction that breaks the license obligation.
+fn parse_cargo_tree(output: &str) -> Result<HashSet<(String, String)>, String> {
+    let mut packages = HashSet::new();
+    for line in output.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let unreadable = || format!("cannot read a line of cargo tree: `{line}`");
+        let (name, rest) = line.split_once(' ').ok_or_else(unreadable)?;
+        let (version, mut notes) = rest.split_once(' ').unwrap_or((rest, ""));
+        let version = version.strip_prefix('v').ok_or_else(unreadable)?;
+        let name_ok = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let version_ok = version.starts_with(|c: char| c.is_ascii_digit())
+            && version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+        if !name_ok || !version_ok {
+            return Err(unreadable());
+        }
+        while !notes.is_empty() {
+            let note = notes.strip_prefix('(').ok_or_else(unreadable)?;
+            let close = note.find(')').ok_or_else(unreadable)?;
+            notes = note[close + 1..].trim_start();
+        }
+        packages.insert((name.to_string(), version.to_string()));
+    }
+    if packages.is_empty() {
+        return Err("cargo tree printed no package".to_string());
+    }
+    Ok(packages)
+}
+
+/// Drops from `graph` the crates that a build does not compile, and the edges to them.
+///
+/// It fails when `built` has a crate the graph does not: the walk of `cargo metadata` is meant to
+/// be the wider of the two, so a crate only `cargo tree` sees means the two disagree in the
+/// direction that would leave a compiled crate without its notice.
+fn keep_built(
+    graph: RuntimeGraph,
+    built: &HashSet<(String, String)>,
+) -> Result<RuntimeGraph, String> {
+    let listed: HashSet<(&str, &str)> = graph
+        .crates
+        .iter()
+        .map(|c| (c.name.as_str(), c.version.as_str()))
+        .collect();
+    let mut missing: Vec<String> = built
+        .iter()
+        .filter(|(name, version)| {
+            !listed.contains(&(name.as_str(), version.as_str())) && !graph.root_is(name, version)
+        })
+        .map(|(name, version)| format!("{name} {version}"))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(format!(
+            "cargo tree compiles crates that cargo metadata does not list as runtime dependencies: {}",
+            missing.join(", ")
+        ));
+    }
+
+    let kept: HashSet<String> = graph
+        .crates
+        .iter()
+        .filter(|c| built.contains(&(c.name.clone(), c.version.clone())))
+        .map(|c| bom_ref(&c.name, &c.version))
+        .collect();
+    let crates = graph
+        .crates
+        .into_iter()
+        .filter(|c| kept.contains(&bom_ref(&c.name, &c.version)))
+        .map(|mut c| {
+            c.dependencies.retain(|to| kept.contains(to));
+            c
+        })
+        .collect();
+    let mut root_dependencies = graph.root_dependencies;
+    root_dependencies.retain(|to| kept.contains(to));
+    Ok(RuntimeGraph {
+        root_name: graph.root_name,
+        root_version: graph.root_version,
+        root_dependencies,
+        crates,
+    })
+}
+
 /// Launches `cargo metadata` and returns the runtime dependencies with their normal-dependency
-/// edges.
+/// edges, as the dependency resolver reports them (a superset of what is built; see
+/// [`runtime_graph`]).
 ///
 /// # Why `Cargo.lock` is not read directly
 ///
@@ -412,7 +564,7 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
 /// It is a nested `cargo` launch, but `cargo metadata` involves no build and does not contend for
 /// the lock (measured 265ms). `--locked` is attached so that this call does not rewrite
 /// `Cargo.lock`.
-pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
+fn metadata_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
     // `CARGO` is set only when cargo compiled this crate. The generator is always built through
     // cargo, so in practice it is always set, but it works with the cargo on the PATH even if it
     // is not.
@@ -488,6 +640,17 @@ pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
         edges.insert(current, targets);
     }
     let root_dependencies = edges.remove(root).unwrap_or_default();
+    let root_package = packages
+        .get(root)
+        .ok_or("the workspace root is not in packages")?;
+    let root_name = root_package["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let root_version = root_package["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let mut crates: Vec<RuntimeCrate> = edges
         .into_iter()
@@ -519,6 +682,8 @@ pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
         .collect();
     crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     Ok(RuntimeGraph {
+        root_name,
+        root_version,
         root_dependencies,
         crates,
     })
@@ -1348,6 +1513,108 @@ mod tests {
         let why =
             render_cyclonedx(&collection, &sbom_meta()).expect_err("a git crate should be refused");
         assert!(why.contains("does not come from crates.io"), "{why}");
+    }
+
+    /// The shapes `cargo tree --prefix none --format {p}` prints are read, duplicates folded. It
+    /// goes red if a note such as `(*)` or `(proc-macro)` makes a line unreadable.
+    #[test]
+    fn cargo_tree_lines_are_read() {
+        let built = parse_cargo_tree(
+            "nextfiler v0.1.1 (C:\\work\\nextfiler)\n\
+             aes v0.9.4\n\
+             serde_derive v1.0.229 (proc-macro)\n\
+             aes v0.9.4 (*)\n\
+             foo v1.0.0-rc.1+build.2 (https://example.invalid/foo#abc) (*)\n\
+             \n",
+        )
+        .expect("the lines should be readable");
+        let mut got: Vec<_> = built.into_iter().collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("aes", "0.9.4"),
+                ("foo", "1.0.0-rc.1+build.2"),
+                ("nextfiler", "0.1.1"),
+                ("serde_derive", "1.0.229"),
+            ]
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+        );
+    }
+
+    /// A line of another shape, or no package at all, fails instead of being skipped. It goes red
+    /// if an unread line is let through, which would drop a compiled crate from the notice.
+    #[test]
+    fn an_unreadable_cargo_tree_line_fails() {
+        for output in [
+            "aes 0.9.4\n",
+            "aes v0.9.4 [build-dependencies]\n",
+            "├── aes v0.9.4\n",
+            "aes v0.9.4 (unclosed\n",
+            "warning: something\n",
+            "",
+        ] {
+            assert!(
+                parse_cargo_tree(output).is_err(),
+                "`{output}` should not be readable"
+            );
+        }
+    }
+
+    fn graph_crate(name: &str, dependencies: &[&str]) -> RuntimeCrate {
+        let mut package = sbom_notice(name, "1.0.0", "MIT", CRATES_IO).package;
+        package.dependencies = dependencies.iter().map(|d| d.to_string()).collect();
+        package
+    }
+
+    fn built_set(names: &[&str]) -> HashSet<(String, String)> {
+        names
+            .iter()
+            .map(|n| {
+                if *n == "app" {
+                    ("app".to_string(), "0.1.0".to_string())
+                } else {
+                    (n.to_string(), "1.0.0".to_string())
+                }
+            })
+            .collect()
+    }
+
+    fn sample_graph() -> RuntimeGraph {
+        RuntimeGraph {
+            root_name: "app".to_string(),
+            root_version: "0.1.0".to_string(),
+            root_dependencies: vec!["a@1.0.0".to_string(), "dev-only@1.0.0".to_string()],
+            crates: vec![
+                graph_crate("a", &["b@1.0.0", "dev-only@1.0.0"]),
+                graph_crate("b", &[]),
+                graph_crate("dev-only", &["b@1.0.0"]),
+            ],
+        }
+    }
+
+    /// A crate only the dependency resolver reports (a dev-dependency feature turned it on) is
+    /// dropped together with every edge to it. It goes red if the crate stays, or if an edge is
+    /// left pointing at a component the SBOM no longer lists.
+    #[test]
+    fn crates_a_build_does_not_compile_are_dropped() {
+        let kept = keep_built(sample_graph(), &built_set(&["app", "a", "b"]))
+            .expect("the graph should narrow");
+        let names: Vec<&str> = kept.crates.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(kept.root_dependencies, ["a@1.0.0"]);
+        assert_eq!(kept.crates[0].dependencies, ["b@1.0.0"]);
+    }
+
+    /// A crate that is compiled but missing from the walk of `cargo metadata` fails the
+    /// generation. It goes red if such a crate is ignored, which would ship it without a notice.
+    #[test]
+    fn a_compiled_crate_missing_from_metadata_fails() {
+        let Err(why) = keep_built(sample_graph(), &built_set(&["app", "a", "b", "unlisted"]))
+        else {
+            panic!("an unlisted compiled crate should fail");
+        };
+        assert!(why.contains("unlisted 1.0.0"), "{why}");
     }
 
     /// The serial number fits the pattern of the CycloneDX schema (lowercase, version 4, RFC

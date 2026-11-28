@@ -579,3 +579,23 @@ fn every_sbom_dependency_points_at_a_listed_component() {
         "some component has no entry in dependencies[]"
     );
 }
+
+/// Crates that only a dev-dependency's features turn on are not listed (#3209).
+///
+/// `cargo metadata` reports them as normal dependencies: `mockito` (dev) turns on `hyper/http2`,
+/// which pulls `h2`, and `jsonschema` (dev) turns on `hashbrown/allocator-api2`. A release build
+/// compiles neither (measured with `cargo build --release --bin nextfiler` on 2026-11-28). It goes
+/// red if the list stops being narrowed to what `cargo tree --edges normal` compiles — the notice
+/// and the SBOM would then name crates the release does not contain. If one of them becomes a real
+/// dependency, pick another crate that only a dev-dependency reaches.
+#[test]
+fn crates_only_dev_dependency_features_reach_are_not_listed() {
+    let notices =
+        collect(&repo_root()).unwrap_or_else(|why| panic!("cannot collect the notices: {why}"));
+    for name in ["h2", "allocator-api2"] {
+        assert!(
+            !notices.iter().any(|n| n.package.name == name),
+            "{name} is listed, but only a dev-dependency's features reach it"
+        );
+    }
+}
