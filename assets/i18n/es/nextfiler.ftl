@@ -1697,6 +1697,7 @@ error-detail-path-not-folder = No es una carpeta: {$path}
 error-detail-fs-no-set-attributes = Esta ubicación no permite cambiar los atributos de los archivos
 error-detail-name-dots = «{$name}» no se puede usar como nombre
 error-detail-sign-in-failed = Error al iniciar sesión ({$detail})
+error-detail-tenant-id-invalid = El ID de inquilino de Microsoft en {$key} no es válido. Establezca el ID de inquilino (un GUID), un nombre de dominio o common / organizations / consumers.
 error-detail-not-a-file-write = Esta ubicación no es un archivo, por lo que no se puede escribir en ella
 error-detail-mega-session-invalid = No se puede usar la sesión de MEGA guardada. Inicie sesión de nuevo. ({$detail})
 confirmation-title = Confirmación

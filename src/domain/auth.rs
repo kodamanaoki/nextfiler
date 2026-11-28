@@ -174,17 +174,72 @@ pub(crate) fn resolve_tenant_id(value: &Option<String>) -> String {
     normalize_optional(value).unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
 }
 
+/// Whether `value` can stand as the tenant segment of a Microsoft Identity Platform URL
+/// (`https://login.microsoftonline.com/{tenant}/...`, #3298).
+///
+/// Real tenant ids are GUIDs, domain names, or `common` / `organizations` / `consumers`: ASCII
+/// letters, digits, `-` and `.`. Anything else would change the meaning of the URL — `/` adds a
+/// segment, `?` and `#` move the rest of the URL into a query or a fragment — and a segment of
+/// dots alone (`.`, `..`) is removed by URL parsing, so those are refused too. Encoding does not
+/// help with the dots, which is why the value is checked rather than escaped.
+pub(crate) fn is_valid_tenant_id(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !value.bytes().all(|b| b == b'.')
+}
+
+/// Tenant ids that [`is_valid_tenant_id`] must refuse: each one changes the sign-in URL (#3298).
+#[cfg(test)]
+pub(crate) const INVALID_TENANT_IDS: &[&str] = &[
+    "a/b",
+    "a?x=1",
+    "a#f",
+    "a b",
+    "..",
+    ".",
+    "../common",
+    "x@host",
+    "",
+];
+
+/// Tenant ids that [`is_valid_tenant_id`] must accept: the forms real tenant ids take.
+#[cfg(test)]
+pub(crate) const VALID_TENANT_IDS: &[&str] = &[
+    "11111111-2222-3333-4444-555555555555",
+    "contoso.onmicrosoft.com",
+    "common",
+    "organizations",
+    "consumers",
+];
+
 impl AuthConfig {
     /// Returns the tenant segment used for the Microsoft Identity Platform endpoint.
     /// "consumers" for OneDrivePersonal (MSA), tenant_id otherwise
-    pub fn tenant_segment(&self) -> &str {
-        match self.service_type {
-            ServiceType::OneDrivePersonal => "consumers",
+    ///
+    /// A `tenant_id` that [`is_valid_tenant_id`] refuses is an error naming the config key it
+    /// came from (#3298). It does not fall back to `common`: that would sign in under a different
+    /// tenant scope than the one configured.
+    pub fn tenant_segment(&self) -> Result<&str, AppError> {
+        let key = match self.service_type {
+            ServiceType::OneDrivePersonal => return Ok("consumers"),
             ServiceType::GoogleDrive
             | ServiceType::Dropbox
             | ServiceType::Box
-            | ServiceType::PCloud => "",
-            _ => &self.tenant_id,
+            | ServiceType::PCloud => return Ok(""),
+            ServiceType::SharePoint => "[sharepoint] tenant_id",
+            ServiceType::OneDriveBusiness => "[onedrive] tenant_id",
+        };
+        if is_valid_tenant_id(&self.tenant_id) {
+            Ok(&self.tenant_id)
+        } else {
+            Err(AppError::AuthenticationError(
+                crate::domain::error::ErrorDetail::key_with(
+                    "error-detail-tenant-id-invalid",
+                    vec![("key", key.to_string())],
+                ),
+            ))
         }
     }
 
@@ -995,7 +1050,7 @@ mod tests {
     #[test]
     fn test_box_tenant_segment_is_empty() {
         let config = AuthConfig::for_box(Some("c".to_string()), Some("s".to_string()));
-        assert_eq!(config.tenant_segment(), "");
+        assert_eq!(config.tenant_segment().unwrap(), "");
     }
 
     #[test]
@@ -1014,7 +1069,7 @@ mod tests {
             scopes: vec![],
             service_type: ServiceType::SharePoint,
         };
-        assert_eq!(config.tenant_segment(), "contoso");
+        assert_eq!(config.tenant_segment().unwrap(), "contoso");
     }
 
     #[test]
@@ -1026,7 +1081,7 @@ mod tests {
             scopes: vec![],
             service_type: ServiceType::OneDriveBusiness,
         };
-        assert_eq!(config.tenant_segment(), "mybiz");
+        assert_eq!(config.tenant_segment().unwrap(), "mybiz");
     }
 
     #[test]
@@ -1038,7 +1093,7 @@ mod tests {
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,
         };
-        assert_eq!(config.tenant_segment(), "consumers");
+        assert_eq!(config.tenant_segment().unwrap(), "consumers");
     }
 
     #[test]
@@ -1062,7 +1117,7 @@ mod tests {
         });
         let config = AuthConfig::from_sharepoint_config(&sp);
         assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
-        assert_eq!(config.tenant_segment(), "common");
+        assert_eq!(config.tenant_segment().unwrap(), "common");
     }
 
     #[test]
@@ -1088,7 +1143,7 @@ mod tests {
         let config = AuthConfig::from_sharepoint_config(&sp);
         assert_eq!(config.tenant_id, "11111111-2222-3333-4444-555555555555");
         assert_eq!(
-            config.tenant_segment(),
+            config.tenant_segment().unwrap(),
             "11111111-2222-3333-4444-555555555555"
         );
     }
@@ -1114,5 +1169,61 @@ mod tests {
         let config = AuthConfig::from_microsoft_business_config(&sp);
         assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
         assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
+    }
+
+    fn with_tenant(service_type: ServiceType, tenant_id: &str) -> AuthConfig {
+        AuthConfig {
+            client_id: "c".to_string(),
+            client_secret: None,
+            tenant_id: tenant_id.to_string(),
+            scopes: vec![],
+            service_type,
+        }
+    }
+
+    fn tenant_error_naming(key: &str) -> AppError {
+        AppError::AuthenticationError(crate::domain::error::ErrorDetail::key_with(
+            "error-detail-tenant-id-invalid",
+            vec![("key", key.to_string())],
+        ))
+    }
+
+    /// A tenant id that would change the meaning of the sign-in URL is refused with an error
+    /// naming its config key, instead of being put into the path (#3298).
+    #[test]
+    fn a_tenant_id_that_would_change_the_url_is_refused() {
+        for tenant in INVALID_TENANT_IDS {
+            let error = with_tenant(ServiceType::SharePoint, tenant)
+                .tenant_segment()
+                .expect_err(tenant);
+            assert_eq!(
+                format!("{error:?}"),
+                format!("{:?}", tenant_error_naming("[sharepoint] tenant_id")),
+                "{tenant:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tenant_id_of_onedrive_business_is_named_by_its_own_key() {
+        let error = with_tenant(ServiceType::OneDriveBusiness, "a/b")
+            .tenant_segment()
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:?}"),
+            format!("{:?}", tenant_error_naming("[onedrive] tenant_id"))
+        );
+    }
+
+    #[test]
+    fn well_formed_tenant_ids_are_accepted_unchanged() {
+        for service_type in [ServiceType::SharePoint, ServiceType::OneDriveBusiness] {
+            for tenant in VALID_TENANT_IDS {
+                assert_eq!(
+                    with_tenant(service_type, tenant).tenant_segment().unwrap(),
+                    *tenant
+                );
+            }
+        }
     }
 }

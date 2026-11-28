@@ -1705,6 +1705,7 @@ error-detail-path-not-folder = Ceci n'est pas un dossier : {$path}
 error-detail-fs-no-set-attributes = Cet emplacement ne permet pas de modifier les attributs de fichier
 error-detail-name-dots = {$name} ne peut pas être utilisé comme nom
 error-detail-sign-in-failed = Échec de la connexion ({$detail})
+error-detail-tenant-id-invalid = L'ID de locataire Microsoft dans {$key} n'est pas valide. Définissez l'ID de locataire (un GUID), un nom de domaine ou common / organizations / consumers.
 error-detail-not-a-file-write = Cet emplacement n'est pas un fichier, il ne peut donc pas être écrit
 error-detail-mega-session-invalid = La session MEGA enregistrée est inutilisable. Veuillez vous reconnecter. ({$detail})
 confirmation-title = Confirmation

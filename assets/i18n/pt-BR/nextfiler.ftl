@@ -1733,6 +1733,7 @@ error-detail-path-not-folder = Isto não é uma pasta: {$path}
 error-detail-fs-no-set-attributes = Este local não permite alterar os atributos do arquivo
 error-detail-name-dots = {$name} não pode ser usado como nome
 error-detail-sign-in-failed = Falha ao entrar ({$detail})
+error-detail-tenant-id-invalid = O ID de locatário da Microsoft em {$key} não é válido. Defina o ID de locatário (um GUID), um nome de domínio ou common / organizations / consumers.
 error-detail-not-a-file-write = Este local não é um arquivo, portanto não pode ser gravado
 error-detail-mega-session-invalid = A sessão salva do MEGA não pode ser usada. Entre novamente. ({$detail})
 confirmation-title = Confirmação

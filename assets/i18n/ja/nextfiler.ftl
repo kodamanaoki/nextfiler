@@ -1656,6 +1656,7 @@ error-detail-path-not-folder = フォルダーではありません: {$path}
 error-detail-fs-no-set-attributes = この場所ではファイル属性を変更できません
 error-detail-name-dots = {$name} は名前に使用できません
 error-detail-sign-in-failed = サインインに失敗しました（{$detail}）
+error-detail-tenant-id-invalid = {$key} の Microsoft テナント ID が正しくありません。テナント ID（GUID）、ドメイン名、または common / organizations / consumers を設定してください。
 error-detail-not-a-file-write = この場所はファイルではないため書き込めません
 error-detail-mega-session-invalid = 保存された MEGA のセッションを使用できません。もう一度サインインしてください（{$detail}）
 

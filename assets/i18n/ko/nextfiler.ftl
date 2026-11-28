@@ -1586,6 +1586,7 @@ error-detail-path-not-folder = 폴더가 아닙니다: {$path}
 error-detail-fs-no-set-attributes = 이 위치는 파일 특성 변경을 허용하지 않습니다
 error-detail-name-dots = {$name}은(는) 이름으로 사용할 수 없습니다
 error-detail-sign-in-failed = 로그인에 실패했습니다({$detail})
+error-detail-tenant-id-invalid = {$key}의 Microsoft 테넌트 ID가 올바르지 않습니다. 테넌트 ID(GUID), 도메인 이름 또는 common / organizations / consumers를 설정하세요.
 error-detail-not-a-file-write = 이 위치는 파일이 아니므로 쓸 수 없습니다
 error-detail-mega-session-invalid = 저장된 MEGA 세션을 사용할 수 없습니다. 다시 로그인하십시오. ({$detail})
 confirmation-title = 확인

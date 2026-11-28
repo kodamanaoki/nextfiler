@@ -1692,6 +1692,7 @@ error-detail-path-not-folder = This is not a folder: {$path}
 error-detail-fs-no-set-attributes = This location does not allow file attributes to be changed
 error-detail-name-dots = {$name} cannot be used as a name
 error-detail-sign-in-failed = Sign-in failed ({$detail})
+error-detail-tenant-id-invalid = The Microsoft tenant ID in {$key} is not valid. Set the tenant ID (a GUID), a domain name, or common / organizations / consumers.
 error-detail-not-a-file-write = This location is not a file, so it cannot be written
 error-detail-mega-session-invalid = The saved MEGA session cannot be used. Please sign in again. ({$detail})
 

@@ -1551,6 +1551,7 @@ error-detail-path-not-folder = 这不是文件夹：{$path}
 error-detail-fs-no-set-attributes = 此位置不允许更改文件属性
 error-detail-name-dots = {$name} 不能用作名称
 error-detail-sign-in-failed = 登录失败（{$detail}）
+error-detail-tenant-id-invalid = {$key} 中的 Microsoft 租户 ID 无效。请设置租户 ID（GUID）、域名，或 common / organizations / consumers。
 error-detail-not-a-file-write = 此位置不是文件，因此无法写入
 error-detail-mega-session-invalid = 已保存的 MEGA 会话无法使用。请重新登录。（{$detail}）
 confirmation-title = 确认

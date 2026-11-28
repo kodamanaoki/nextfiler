@@ -127,7 +127,9 @@ response becomes an empty string).
 | pCloud | `https://my.pcloud.com/oauth2/authorize` (`response_type=token`) | **None** (token flow; the token is returned directly in the authorization response) |
 
 `{tenant}` is the value returned by `AuthConfig::tenant_segment()` (described later). Services other
-than Microsoft do not put a tenant in the URL, so `tenant_segment()` returns an empty string.
+than Microsoft do not put a tenant in the URL, so `tenant_segment()` returns an empty string. A
+`tenant_id` that would change the meaning of the URL is an error there, before any URL is built
+(see "Validating tenant_id" below).
 
 | Service | PKCE | `client_secret` | Redirect port | Additional parameters of the authorization request |
 |---|---|---|---|---|
@@ -305,6 +307,23 @@ ServiceType::PCloud            → tenant_segment() = ""  (same as above)
 ```
 
 Personal (MSA) ignores the `tenant_id` in the config file and always uses the `consumers` endpoint.
+
+### Validating tenant_id
+
+`tenant_segment()` returns `Result`: for SharePoint and OneDrive for Business it accepts `tenant_id`
+only when it is made of ASCII letters, digits, `-` and `.`, and is not made of dots alone
+(`is_valid_tenant_id` in [src/domain/auth.rs](../../../../src/domain/auth.rs), #3298). Real tenant
+ids — GUIDs, domain names, `common` / `organizations` / `consumers` — all have that form. Anything
+else would change the URL: `/` adds a path segment, `?` and `#` move the rest of the request into a
+query or a fragment, and a `.` / `..` segment is removed by URL parsing (so encoding alone does not
+help). Both the authorize and the token URL are built from this one check.
+
+A refused value is an `AuthenticationError` with `error-detail-tenant-id-invalid`, naming the config
+key (`[sharepoint] tenant_id`; `[onedrive] tenant_id` for an OneDrive for Business config). It does
+**not** fall back to `common`: that would sign in under a different tenant scope than the one
+configured. The sign-in stops before the browser is opened. A refresh under such a value is
+`RefreshError::Declined` without sending a request, so the running session ends but the stored
+sign-in stays for when the setting is put right.
 
 ### Resolving tenant_id and the shipped default
 
