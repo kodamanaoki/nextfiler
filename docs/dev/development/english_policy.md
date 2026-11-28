@@ -149,11 +149,12 @@ same PR as the translation of the document they read:
 | `tests/publishing_test.rs` | `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD-PARTY-NOTICES.md` |
 | `tests/architecture_dependency_doc_test.rs` | `docs/dev/architecture.md` |
 | `tests/timestamp_support_doc_test.rs` | the timestamp support table |
-| `tests/release_package_test.rs` | the code spans in `packaging/README.dist.md` |
+| `tests/release_package_test.rs` | the code spans in `packaging/README.dist.md`; since #3264, the commands in the code blocks of `docs/dev/development/release.md` (and, in all of its text, no `gh release create`, `upload` or `edit`), and `release.md` and `docs/dev/development/supply_chain.md` must not repeat the cargo-deny version; since #3312 and #3319, the zip contents tables of `docs/user/installation.md` and `release.md`, found by their section headings |
 | unit tests in `src/presentation/command_registry.rs` | `docs/dev/specs/operations/commands.md` (`include_str!`) |
 | unit tests in `src/presentation/keyboard/binding.rs` | `docs/dev/specs/operations/keyboard.md` (`include_str!`) |
 
-This list is the state at #2593. Before translating a document, search `tests/` and `src/` for
+This list is the state at #2593, except for what the row of `tests/release_package_test.rs`
+says was added later (#3321). Before translating a document, search `tests/` and `src/` for
 its file name; a test that reads it is part of the translation.
 
 ### 4.4 Style

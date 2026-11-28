@@ -377,10 +377,12 @@ fn the_distributed_readme_names_files_that_ship() {
 struct ZipTable {
     /// The document, relative to the repository.
     doc: &'static str,
-    /// The line right before the table (after trimming). A document can have another table with
-    /// the same header (installation.md lists the files created next to the executable under
-    /// `| File | Contents |` too), so the header alone does not find it.
-    lead: &'static str,
+    /// The heading of the section the table is in; the table is the first one with `header` in
+    /// that section. A document can have another table with the same header (installation.md
+    /// lists the files created next to the executable under `| File | Contents |` too), so the
+    /// header alone does not find it. A heading, unlike the prose around the table, does not move
+    /// when a paragraph is rewrapped (#3321).
+    section: &'static str,
     /// The header row of the table.
     header: &'static str,
 }
@@ -388,16 +390,25 @@ struct ZipTable {
 /// The table in the user guide (#3312).
 const INSTALLATION_TABLE: ZipTable = ZipTable {
     doc: "docs/user/installation.md",
-    lead: "The zip contains the following.",
+    section: "## Getting NextFiler",
     header: "| File | Contents |",
 };
 
 /// The table in the release procedure (#3319).
 const RELEASE_PROCEDURE_TABLE: ZipTable = ZipTable {
     doc: "docs/dev/development/release.md",
-    lead: "(the packaging script checks that every path in the zip is under this folder).",
+    section: "### Contents of the distribution (#1513)",
     header: "| Bundled item (inside `nextfiler-<tag>-x64/`) | Source |",
 };
+
+/// Both zip contents tables.
+const ZIP_TABLES: [&ZipTable; 2] = [&INSTALLATION_TABLE, &RELEASE_PROCEDURE_TABLE];
+
+/// Whether `line` (trimmed) is a Markdown heading. Lines inside code fences are not passed here.
+fn is_heading(line: &str) -> bool {
+    let hashes = line.len() - line.trim_start_matches('#').len();
+    (1..=6).contains(&hashes) && line[hashes..].starts_with(' ')
+}
 
 /// The separator row both tables have.
 const ZIP_TABLE_SEPARATOR: &str = "| --- | --- |";
@@ -415,19 +426,38 @@ fn zip_table_names(table: &ZipTable, text: &str) -> Vec<String> {
     let mut lines = text.lines().map(str::trim);
     lines
         .by_ref()
-        .find(|line| *line == table.lead)
+        .find(|line| *line == table.section)
         .unwrap_or_else(|| {
-            panic!("{doc} no longer has the line that leads into the zip contents table")
+            panic!(
+                "{doc} no longer has the section `{}` with the zip contents table",
+                table.section
+            )
         });
-    let mut lines = lines.skip_while(|line| line.is_empty());
+    // The table is the first one with its header before the next heading. A `#` line inside a
+    // code fence is not a heading.
+    let mut in_fence = false;
+    lines
+        .by_ref()
+        .find(|line| {
+            if line.starts_with("```") {
+                in_fence = !in_fence;
+            } else if !in_fence && is_heading(line) {
+                panic!(
+                    "the section `{}` of {doc} no longer has the zip contents table",
+                    table.section
+                );
+            }
+            !in_fence && *line == table.header
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the section `{}` of {doc} no longer has the zip contents table",
+                table.section
+            )
+        });
     // The header and the separator have to be the two-column ones: with a separator of another
     // width, GitHub does not render the rows as a table at all, and the names below would still
-    // read the same (PR#3318 review).
-    assert_eq!(
-        lines.next(),
-        Some(table.header),
-        "the zip contents table of {doc} no longer starts with its header"
-    );
+    // read the same (PR#3318 review). A header row with other columns is not found above.
     assert_eq!(
         lines.next(),
         Some(ZIP_TABLE_SEPARATOR),
@@ -455,12 +485,22 @@ fn zip_table_names(table: &ZipTable, text: &str) -> Vec<String> {
     names
 }
 
+/// The text of the document `table` is in.
+fn zip_table_doc(table: &ZipTable) -> String {
+    let doc = table.doc;
+    fs::read_to_string(common::repo_root().join(doc))
+        .unwrap_or_else(|e| panic!("cannot read {doc}: {e}"))
+}
+
 /// The table names each entry of `contents.txt` once, and nothing else.
 fn assert_zip_table_matches_manifest(table: &ZipTable) {
+    assert_zip_table_text_matches_manifest(table, &zip_table_doc(table));
+}
+
+/// [`assert_zip_table_matches_manifest`] on `text` in place of the document.
+fn assert_zip_table_text_matches_manifest(table: &ZipTable, text: &str) {
     let doc = table.doc;
-    let text = fs::read_to_string(common::repo_root().join(doc))
-        .unwrap_or_else(|e| panic!("cannot read {doc}: {e}"));
-    let listed = zip_table_names(table, &text);
+    let listed = zip_table_names(table, text);
     assert!(
         listed.len() >= 5,
         "only {} names were read from the contents table of {doc}. The scan has become a no-op",
@@ -498,6 +538,134 @@ fn the_installation_guide_lists_every_zip_entry() {
 #[test]
 fn the_release_procedure_lists_every_zip_entry() {
     assert_zip_table_matches_manifest(&RELEASE_PROCEDURE_TABLE);
+}
+
+/// `text` with the prose of `table`'s section (the lines between its heading and the table)
+/// rewrapped: `one_line` joins each paragraph into one line, otherwise every word gets a line. The
+/// blank lines after the heading and before the table stay. Also returns whether the prose
+/// changed: prose already in one line per paragraph is unchanged by `one_line`.
+fn rewrap_zip_table_prose(table: &ZipTable, text: &str, one_line: bool) -> (String, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim() == table.section)
+        .expect("the section heading is in the document")
+        + 1;
+    let end = start
+        + lines[start..]
+            .iter()
+            .position(|line| line.trim() == table.header)
+            .expect("the table is in its section");
+    // Only the lines from the first to the last non-blank one are rewrapped.
+    let blank = |line: &&str| line.trim().is_empty();
+    let first = start
+        + lines[start..end]
+            .iter()
+            .position(|line| !blank(line))
+            .expect("the section has prose before the table");
+    let last = end
+        - lines[start..end]
+            .iter()
+            .rev()
+            .position(|line| !blank(line))
+            .expect("the section has prose before the table");
+    let prose = lines[first..last].join("\n");
+    let rewrapped = prose
+        .split("\n\n")
+        .map(|paragraph| {
+            let words: Vec<&str> = paragraph.split_whitespace().collect();
+            words.join(if one_line { " " } else { "\n" })
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let changed = rewrapped != prose;
+    let mut out: Vec<String> = lines[..first].iter().map(|s| s.to_string()).collect();
+    out.push(rewrapped);
+    out.extend(lines[last..].iter().map(|s| s.to_string()));
+    (out.join("\n"), changed)
+}
+
+/// Rewrapping the paragraphs above either table does not lose it (#3321): the table used to be
+/// found by the exact text of the line before it, the second line of a wrapped sentence in
+/// release.md.
+#[test]
+fn zip_tables_survive_rewrapping() {
+    for table in ZIP_TABLES {
+        let text = zip_table_doc(table);
+        let names = zip_table_names(table, &text);
+        // Either form may leave the prose as it is (one line per paragraph already is the first
+        // form), but not both, or the document would only be compared with itself (PR#3322
+        // review).
+        let mut any_changed = false;
+        for one_line in [true, false] {
+            let (rewrapped, changed) = rewrap_zip_table_prose(table, &text, one_line);
+            any_changed |= changed;
+            assert_eq!(
+                zip_table_names(table, &rewrapped),
+                names,
+                "rewrapping the prose above the zip contents table of {} changed what is read",
+                table.doc
+            );
+        }
+        assert!(
+            any_changed,
+            "no rewrap changed the prose above the zip contents table of {}",
+            table.doc
+        );
+    }
+}
+
+/// A row removed from either table still fails the comparison (#3321).
+#[test]
+fn a_missing_zip_table_row_is_caught() {
+    for table in ZIP_TABLES {
+        let text = zip_table_doc(table);
+        let row = "| `nextfiler.exe` |";
+        // The first such row after the section heading; release.md has the executable in another
+        // table too.
+        let section = text
+            .find(table.section)
+            .unwrap_or_else(|| panic!("{} has no section `{}`", table.doc, table.section));
+        let at = section
+            + text[section..]
+                .find(&format!("\n{row}"))
+                .unwrap_or_else(|| panic!("{} has no `nextfiler.exe` row", table.doc))
+            + 1;
+        let row_end = text[at..]
+            .find('\n')
+            .map_or(text.len(), |offset| at + offset + 1);
+        let without = format!("{}{}", &text[..at], &text[row_end..]);
+        let result = std::panic::catch_unwind(|| {
+            assert_zip_table_text_matches_manifest(table, &without);
+        });
+        assert!(
+            result.is_err(),
+            "the zip contents table of {} passed without its `nextfiler.exe` row",
+            table.doc
+        );
+    }
+}
+
+/// With the zip contents table gone from its section, the table with the same header in a later
+/// section of installation.md (the files created next to the executable) is not read in its
+/// place (#3321).
+#[test]
+#[should_panic(expected = "no longer has the zip contents table")]
+fn a_zip_table_is_not_taken_from_another_section() {
+    let text = zip_table_doc(&INSTALLATION_TABLE);
+    let first = text
+        .find(INSTALLATION_TABLE.header)
+        .expect("installation.md has the header");
+    assert!(
+        text[first + 1..].contains(INSTALLATION_TABLE.header),
+        "installation.md no longer has a second table with the same header; this test checks nothing"
+    );
+    // Drop the first table: its header and every row up to the blank line after it.
+    let end = text[first..]
+        .find("\n\n")
+        .map_or(text.len(), |offset| first + offset);
+    let without = format!("{}{}", &text[..first], &text[end..]);
+    zip_table_names(&INSTALLATION_TABLE, &without);
 }
 
 /// The parts enclosed in backticks.
