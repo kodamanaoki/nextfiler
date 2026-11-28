@@ -89,9 +89,12 @@ would still pass the CRT check), and after building when the exe still contains 
 path, the sysroot or any `lib\rustlib\src\rust` path (a `build.rustc` in a Cargo config file,
 which stable Cargo cannot report, picks another toolchain).
 
-The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in `lzma-sys` embeds
-`__FILE__` as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h` and `...\index.h`
-(the trial in #3204 counted ASCII only and missed them). The script appends MSVC's
+The C/C++ code of the `-sys` crates is out of rustc's reach: xz's `assert` in the former `lzma-sys`
+embedded `__FILE__` as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_common.h` and
+`...\index.h` (the trial in #3204 counted ASCII only and missed them). Its successor `liblzma-sys`
+(#3208) defines `NDEBUG` in release builds: a plain `cargo build --release` exe had 0 UTF-16
+`registry\src` strings, against 2 in the `lzma-sys` exe with the same scan (2026-11-28). The trim
+stays, so that a C dependency with an `assert` is covered too. The script appends MSVC's
 `/d1trimfile:<CARGO_HOME>\` to `CFLAGS` / `CXXFLAGS` for its build (`cc` joins them with the
 target-specific `/guard:cf`), which leaves `registry\src\...`. The switch is undocumented but
 long-lived; if a toolset dropped it, the check of the exe stops the release. Under

@@ -594,8 +594,8 @@ fn the_packaging_script_remaps_the_build_machine_paths() {
             && has(&["Test-Path -LiteralPath \"Env:$name\""]),
         "package_release.ps1 no longer stops when RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS is set"
     );
-    // rustc's remap does not reach C: xz's `assert` in lzma-sys embeds `__FILE__` under CARGO_HOME
-    // as UTF-16 unless MSVC trims it.
+    // rustc's remap does not reach C: a C `assert` embeds `__FILE__` under CARGO_HOME as UTF-16
+    // unless MSVC trims it (xz in the former lzma-sys did; liblzma-sys builds with NDEBUG, #3208).
     assert!(
         has(&["$trimFlag = \"/d1trimfile:$cargoHome\\\""])
             && has(&["$env:CFLAGS =", "$trimFlag"])

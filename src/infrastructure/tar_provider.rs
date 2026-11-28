@@ -7,12 +7,12 @@ use crate::infrastructure::local_filesystem::archive_source::{
 use crate::infrastructure::transfer_utils::check_cancellation;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
+use liblzma::read::XzDecoder;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
-use xz2::read::XzDecoder;
 
 /// The reader of the archive that `open_tar` returns. The kind of decoder is decided by the
 /// extension, so it is boxed.
@@ -529,7 +529,7 @@ mod tests {
     }
 
     fn create_tar_xz(path: &Path, raw_tar: &[u8]) {
-        use xz2::write::XzEncoder;
+        use liblzma::write::XzEncoder;
         let file = File::create(path).unwrap();
         let mut enc = XzEncoder::new(file, 6);
         enc.write_all(raw_tar).unwrap();

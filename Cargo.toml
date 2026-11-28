@@ -170,7 +170,7 @@ unrar = "0.5.8"
 tar = "0.4.46"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 bzip2 = "0.6.1"
-xz2 = "0.1.7"
+liblzma = "0.4.9"
 zstd = "0.14.4"
 lz4_flex = "0.14"
 cab = "0.6.0"

@@ -244,7 +244,7 @@ fn decode_prefix<'a, O: SourceOpener + 'a>(
 ) -> Result<Vec<u8>, AppError> {
     let failure = source.failure();
     // new_multi_decoder: also extracts concatenated XZ streams correctly
-    let decoder = xz2::read::XzDecoder::new_multi_decoder(source);
+    let decoder = liblzma::read::XzDecoder::new_multi_decoder(source);
     io_or_recorded(&failure, read_prefix(decoder, limit))
 }
 
@@ -258,7 +258,7 @@ mod tests {
 
     fn create_xz(path: &Path, content: &[u8]) {
         let file = std::fs::File::create(path).unwrap();
-        let mut enc = xz2::write::XzEncoder::new(file, 6);
+        let mut enc = liblzma::write::XzEncoder::new(file, 6);
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
     }
@@ -266,10 +266,10 @@ mod tests {
     /// Creates a file made by concatenating two XZ streams.
     fn create_xz_concatenated(path: &Path, content1: &[u8], content2: &[u8]) {
         let file = std::fs::File::create(path).unwrap();
-        let mut enc = xz2::write::XzEncoder::new(file, 6);
+        let mut enc = liblzma::write::XzEncoder::new(file, 6);
         enc.write_all(content1).unwrap();
         let file = enc.finish().unwrap();
-        let mut enc2 = xz2::write::XzEncoder::new(file, 6);
+        let mut enc2 = liblzma::write::XzEncoder::new(file, 6);
         enc2.write_all(content2).unwrap();
         enc2.finish().unwrap();
     }
