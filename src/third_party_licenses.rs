@@ -1,7 +1,8 @@
 //! The third-party license notices bundled with the release artifacts (#1513).
 //!
 //! **The app itself does not use it.** The release packaging (`packaging/package_release.ps1`)
-//! calls it through [`gen_third_party_licenses`] and writes out `THIRD-PARTY-LICENSES.md`.
+//! calls it through [`gen_third_party_licenses`] and writes out `THIRD-PARTY-LICENSES.md` and,
+//! from the same [`Collection`], the CycloneDX SBOM `SBOM.cdx.json` ([`render_cyclonedx`], #3209).
 //! It is placed in the library because `tests/publishing_test.rs` (the copyleft check of #1837)
 //! and `tests/third_party_licenses_test.rs` (the coverage of the texts) call the same decisions —
 //! **if the SPDX reading and the allow list were kept in 2 places, loosening one would let the
@@ -366,10 +367,39 @@ pub struct RuntimeCrate {
     pub repository: Option<String>,
     /// The directory that has `Cargo.toml`. The license files are directly under it.
     pub source_dir: PathBuf,
+    /// The `source` of `cargo metadata` (`registry+https://github.com/rust-lang/crates.io-index`
+    /// for crates.io). The SBOM writes a `pkg:cargo` purl, which names a crates.io crate, so a
+    /// crate from anywhere else is refused there (#3209).
+    pub source: Option<String>,
+    /// The [`bom_ref`]s of the crates this one depends on as a normal dependency, sorted. They
+    /// become the `dependencies` of the SBOM (#3209).
+    pub dependencies: Vec<String>,
+}
+
+/// The runtime dependencies together with the edges from the application itself.
+pub struct RuntimeGraph {
+    /// The [`bom_ref`]s of the direct normal dependencies of the workspace root, sorted.
+    pub root_dependencies: Vec<String>,
+    /// Every runtime dependency, sorted by name and version.
+    pub crates: Vec<RuntimeCrate>,
+}
+
+/// The identifier of a crate inside the SBOM (`<name>@<version>`). It is unique because
+/// `cargo metadata` resolves each name and version once (all crates come from crates.io).
+pub fn bom_ref(name: &str, version: &str) -> String {
+    format!("{name}@{version}")
 }
 
 /// Launches `cargo metadata` and returns the runtime dependencies (the reachable set excluding
 /// `dev-dependencies` and `build-dependencies`).
+///
+/// It is [`runtime_graph`] without the edges of the root.
+pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, String> {
+    Ok(runtime_graph(repo_root)?.crates)
+}
+
+/// Launches `cargo metadata` and returns the runtime dependencies with their normal-dependency
+/// edges.
 ///
 /// # Why `Cargo.lock` is not read directly
 ///
@@ -382,7 +412,7 @@ pub struct RuntimeCrate {
 /// It is a nested `cargo` launch, but `cargo metadata` involves no build and does not contend for
 /// the lock (measured 265ms). `--locked` is attached so that this call does not rewrite
 /// `Cargo.lock`.
-pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, String> {
+pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
     // `CARGO` is set only when cargo compiled this crate. The generator is always built through
     // cargo, so in practice it is always set, but it works with the cargo on the PATH even if it
     // is not.
@@ -419,15 +449,28 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
         .as_str()
         .ok_or("resolve.root is missing (cannot get the workspace root)")?;
 
-    let mut seen = HashSet::new();
+    let ref_of = |id: &str| -> Result<String, String> {
+        let package = packages
+            .get(id)
+            .ok_or_else(|| format!("{id} is in resolve but not in packages"))?;
+        Ok(bom_ref(
+            package["name"].as_str().unwrap_or(id),
+            package["version"].as_str().unwrap_or_default(),
+        ))
+    };
+
+    // The normal-dependency edges of every reached node, keyed by its id. The walk and the edges
+    // come from the same `dep_kinds` test, so an edge never points outside the reached set.
+    let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
-        if !seen.insert(current) {
+        if edges.contains_key(current) {
             continue;
         }
         let node = nodes
             .get(current)
             .ok_or("there is an id not in resolve.nodes")?;
+        let mut targets = Vec::new();
         for dep in node["deps"].as_array().ok_or("deps is not an array")? {
             let normal = dep["dep_kinds"]
                 .as_array()
@@ -435,15 +478,20 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
                 .iter()
                 .any(|kind| kind["kind"].is_null());
             if normal {
-                stack.push(dep["pkg"].as_str().ok_or("pkg is missing")?);
+                let pkg = dep["pkg"].as_str().ok_or("pkg is missing")?;
+                targets.push(ref_of(pkg)?);
+                stack.push(pkg);
             }
         }
+        targets.sort();
+        targets.dedup();
+        edges.insert(current, targets);
     }
-    seen.remove(root);
+    let root_dependencies = edges.remove(root).unwrap_or_default();
 
-    let mut crates: Vec<RuntimeCrate> = seen
+    let mut crates: Vec<RuntimeCrate> = edges
         .into_iter()
-        .map(|id| {
+        .map(|(id, dependencies)| {
             let package = packages[id];
             RuntimeCrate {
                 name: package["name"].as_str().unwrap_or(id).to_string(),
@@ -464,11 +512,16 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_default(),
+                source: package["source"].as_str().map(str::to_string),
+                dependencies,
             }
         })
         .collect();
     crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    Ok(crates)
+    Ok(RuntimeGraph {
+        root_dependencies,
+        crates,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -777,10 +830,26 @@ fn read_text(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&raw).replace("\r\n", "\n"))
 }
 
+/// The notices for all the runtime dependencies, with the edges of the application itself.
+///
+/// The license notice and the SBOM are both built from one of these, so the two can never list
+/// different crates (#3209).
+pub struct Collection {
+    /// The [`bom_ref`]s of the direct normal dependencies of the application.
+    pub root_dependencies: Vec<String>,
+    pub notices: Vec<CrateNotice>,
+}
+
 /// Builds the notices for all the runtime dependencies.
 pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
+    Ok(collect_graph(repo_root)?.notices)
+}
+
+/// Builds the notices for all the runtime dependencies, keeping the dependency edges.
+pub fn collect_graph(repo_root: &Path) -> Result<Collection, String> {
+    let graph = runtime_graph(repo_root)?;
     let mut notices = Vec::new();
-    for package in runtime_dependencies(repo_root)? {
+    for package in graph.crates {
         let expression = package.license.clone().ok_or_else(|| {
             format!(
                 "{} {} does not declare `license`. Check the bundled files by eye",
@@ -806,7 +875,10 @@ pub fn collect(repo_root: &Path) -> Result<Vec<CrateNotice>, String> {
             texts,
         });
     }
-    Ok(notices)
+    Ok(Collection {
+        root_dependencies: graph.root_dependencies,
+        notices,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1045,190 @@ fn escape_cell(value: &str) -> String {
     value.replace('|', "\\|")
 }
 
+// ---------------------------------------------------------------------------
+// SBOM (CycloneDX, #3209)
+// ---------------------------------------------------------------------------
+
+/// The CycloneDX version the SBOM declares. `tests/third_party_licenses_test.rs` validates the
+/// output against the official schema of this version (`tests/fixtures/cyclonedx/`), so raising it
+/// means replacing those schema files as well.
+pub const CYCLONEDX_SPEC_VERSION: &str = "1.6";
+
+/// The `source` spellings of crates.io in `cargo metadata` (the git index and the sparse index).
+/// A `pkg:cargo` purl names a crate on crates.io; for a crate from anywhere else it would point
+/// at a different crate of the same name, so such a crate is refused instead.
+const CRATES_IO_SOURCES: &[&str] = &[
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+];
+
+/// What the SBOM says about the application itself and about how the SBOM was made.
+pub struct SbomMetadata<'a> {
+    /// The product name shown to users (`NextFiler`).
+    pub product: &'a str,
+    pub version: &'a str,
+    /// The SPDX expression of the application's own license (`license` of `Cargo.toml`).
+    pub license: &'a str,
+    pub repository: Option<&'a str>,
+    /// The tool that wrote the SBOM (`gen_third_party_licenses`) and its version.
+    pub tool: &'a str,
+    pub tool_version: &'a str,
+    /// The generation time, RFC 3339 in UTC. Taken as an argument so tests can fix it.
+    pub timestamp: &'a str,
+    /// `urn:uuid:<version 4 UUID>`. Taken as an argument so tests can fix it.
+    pub serial_number: &'a str,
+}
+
+/// Rewrites a declared license expression into SPDX syntax. Cargo still accepts the old `/` for
+/// OR (`MIT/Apache-2.0`, 17 crates in the tree), but a CycloneDX `expression` must be SPDX.
+/// [`tokenize`] reads `/` as OR as well, so the meaning does not change.
+pub fn spdx_expression(declared: &str) -> String {
+    declared
+        .replace('/', " OR ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Percent-encodes one purl segment (everything except the unreserved characters of RFC 3986).
+/// Crate names never need it, but a version with build metadata (`1.0.0+abc`) does.
+fn purl_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// A fresh `serialNumber`: `urn:uuid:` and a random version 4 UUID (RFC 9562), in the lowercase
+/// form the CycloneDX schema's pattern requires.
+pub fn new_serial_number() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// The CycloneDX `licenses` of one declared expression.
+fn sbom_licenses(expression: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "expression": spdx_expression(expression),
+        "acknowledgement": "declared",
+    }])
+}
+
+/// Builds the SBOM (CycloneDX JSON) from the same collection as the license notice.
+///
+/// Every crate is a `library` component with its `pkg:cargo` purl and its **declared** license
+/// expression (not the alternative chosen for the notice). The application is
+/// `metadata.component`, and `dependencies` holds the normal-dependency edges of every component.
+pub fn render_cyclonedx(collection: &Collection, meta: &SbomMetadata) -> Result<String, String> {
+    let root_ref = bom_ref(meta.product, meta.version);
+
+    let mut refs = HashSet::new();
+    refs.insert(root_ref.clone());
+    let mut components = Vec::with_capacity(collection.notices.len());
+    let mut dependencies = vec![serde_json::json!({
+        "ref": root_ref,
+        "dependsOn": collection.root_dependencies,
+    })];
+    for notice in &collection.notices {
+        let package = &notice.package;
+        let source = package.source.as_deref().unwrap_or("(none)");
+        if !CRATES_IO_SOURCES.contains(&source) {
+            return Err(format!(
+                "{} {} does not come from crates.io (source: {source}); a pkg:cargo purl would \
+                 name a different crate",
+                package.name, package.version
+            ));
+        }
+        let reference = bom_ref(&package.name, &package.version);
+        if !refs.insert(reference.clone()) {
+            return Err(format!("the bom-ref {reference} appears twice"));
+        }
+        let expression = package.license.as_deref().ok_or_else(|| {
+            format!(
+                "{} {} does not declare `license`",
+                package.name, package.version
+            )
+        })?;
+
+        let mut component = serde_json::json!({
+            "type": "library",
+            "bom-ref": reference,
+            "name": package.name,
+            "version": package.version,
+            "purl": format!(
+                "pkg:cargo/{}@{}",
+                purl_segment(&package.name),
+                purl_segment(&package.version)
+            ),
+            "licenses": sbom_licenses(expression),
+        });
+        if let Some(repository) = &package.repository {
+            component["externalReferences"] = serde_json::json!([{
+                "type": "vcs",
+                "url": repository,
+            }]);
+        }
+        components.push(component);
+        dependencies.push(serde_json::json!({
+            "ref": reference,
+            "dependsOn": package.dependencies,
+        }));
+    }
+
+    let mut root = serde_json::json!({
+        "type": "application",
+        "bom-ref": root_ref,
+        "name": meta.product,
+        "version": meta.version,
+        "licenses": sbom_licenses(meta.license),
+    });
+    if let Some(repository) = meta.repository {
+        root["externalReferences"] = serde_json::json!([{
+            "type": "vcs",
+            "url": repository,
+        }]);
+    }
+
+    let bom = serde_json::json!({
+        "$schema": format!("http://cyclonedx.org/schema/bom-{CYCLONEDX_SPEC_VERSION}.schema.json"),
+        "bomFormat": "CycloneDX",
+        "specVersion": CYCLONEDX_SPEC_VERSION,
+        "serialNumber": meta.serial_number,
+        "version": 1,
+        "metadata": {
+            "timestamp": meta.timestamp,
+            "tools": {
+                "components": [{
+                    "type": "application",
+                    "name": meta.tool,
+                    "version": meta.tool_version,
+                }],
+            },
+            "component": root,
+        },
+        "components": components,
+        "dependencies": dependencies,
+    });
+    let mut out = serde_json::to_string_pretty(&bom).map_err(|why| why.to_string())?;
+    out.push('\n');
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,8 +1247,130 @@ mod tests {
             authors: vec!["Someone".to_string()],
             repository: None,
             source_dir: dir.path().to_path_buf(),
+            source: None,
+            dependencies: Vec::new(),
         };
         (dir, package)
+    }
+
+    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+    /// A notice for a crate that needs no files on disk (the SBOM never reads them).
+    fn sbom_notice(name: &str, version: &str, license: &str, source: &str) -> CrateNotice {
+        CrateNotice {
+            package: RuntimeCrate {
+                name: name.to_string(),
+                version: version.to_string(),
+                license: Some(license.to_string()),
+                authors: Vec::new(),
+                repository: Some(format!("https://example.invalid/{name}")),
+                source_dir: PathBuf::new(),
+                source: Some(source.to_string()),
+                dependencies: Vec::new(),
+            },
+            chosen: Vec::new(),
+            texts: Vec::new(),
+        }
+    }
+
+    fn sbom_meta() -> SbomMetadata<'static> {
+        SbomMetadata {
+            product: "NextFiler",
+            version: "9.9.9",
+            license: "MIT",
+            repository: None,
+            tool: "gen_third_party_licenses",
+            tool_version: "9.9.9",
+            timestamp: "2026-01-01T00:00:00Z",
+            serial_number: "urn:uuid:00000000-0000-4000-8000-000000000000",
+        }
+    }
+
+    /// Cargo's old `/` is rewritten into SPDX `OR`. It goes red if the declared expression is
+    /// copied verbatim, which a CycloneDX consumer reads as a malformed expression.
+    #[test]
+    fn legacy_slash_becomes_spdx_or() {
+        assert_eq!(spdx_expression("MIT/Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(spdx_expression("MIT / Apache-2.0"), "MIT OR Apache-2.0");
+        assert_eq!(
+            spdx_expression("(MIT/Apache-2.0) AND Unicode-3.0"),
+            "(MIT OR Apache-2.0) AND Unicode-3.0"
+        );
+        assert_eq!(
+            spdx_expression("Apache-2.0 WITH LLVM-exception"),
+            "Apache-2.0 WITH LLVM-exception"
+        );
+    }
+
+    /// One component carries the `pkg:cargo` purl (with a `+` encoded), the declared expression
+    /// (not the chosen alternative) marked `declared`, and its repository. It goes red if any of
+    /// those fields is dropped or spelled differently.
+    #[test]
+    fn sbom_component_has_cargo_purl_and_declared_expression() {
+        let mut notice = sbom_notice("foo", "1.2.3+build.4", "MIT/Apache-2.0", CRATES_IO);
+        notice.chosen = vec!["MIT"];
+        notice.package.dependencies = vec!["bar@0.1.0".to_string()];
+        let collection = Collection {
+            root_dependencies: vec!["foo@1.2.3+build.4".to_string()],
+            notices: vec![notice, sbom_notice("bar", "0.1.0", "MIT", CRATES_IO)],
+        };
+        let rendered = render_cyclonedx(&collection, &sbom_meta()).expect("the SBOM should build");
+        let bom: serde_json::Value = serde_json::from_str(&rendered).expect("the SBOM is JSON");
+
+        let foo = &bom["components"][0];
+        assert_eq!(foo["purl"], "pkg:cargo/foo@1.2.3%2Bbuild.4");
+        assert_eq!(foo["bom-ref"], "foo@1.2.3+build.4");
+        assert_eq!(foo["licenses"][0]["expression"], "MIT OR Apache-2.0");
+        assert_eq!(foo["licenses"][0]["acknowledgement"], "declared");
+        assert_eq!(
+            foo["externalReferences"][0]["url"],
+            "https://example.invalid/foo"
+        );
+        assert_eq!(bom["metadata"]["component"]["bom-ref"], "NextFiler@9.9.9");
+        assert_eq!(bom["dependencies"][0]["dependsOn"][0], "foo@1.2.3+build.4");
+        assert_eq!(bom["dependencies"][1]["ref"], "foo@1.2.3+build.4");
+        assert_eq!(bom["dependencies"][1]["dependsOn"][0], "bar@0.1.0");
+    }
+
+    /// A crate from a git or path source is refused: `pkg:cargo/<name>@<version>` would name the
+    /// crates.io crate of that name instead. It goes red if the source is not checked.
+    #[test]
+    fn sbom_rejects_a_crate_not_from_crates_io() {
+        let collection = Collection {
+            root_dependencies: Vec::new(),
+            notices: vec![sbom_notice(
+                "foo",
+                "1.0.0",
+                "MIT",
+                "git+https://example.invalid/foo?rev=abc#abc",
+            )],
+        };
+        let why =
+            render_cyclonedx(&collection, &sbom_meta()).expect_err("a git crate should be refused");
+        assert!(why.contains("does not come from crates.io"), "{why}");
+    }
+
+    /// The serial number fits the pattern of the CycloneDX schema (lowercase, version 4, RFC
+    /// variant). It goes red if the version or variant bits are not set.
+    #[test]
+    fn the_serial_number_is_a_version_4_uuid_urn() {
+        for _ in 0..32 {
+            let serial = new_serial_number();
+            let uuid = serial.strip_prefix("urn:uuid:").expect("urn:uuid: prefix");
+            let groups: Vec<&str> = uuid.split('-').collect();
+            assert_eq!(
+                groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
+                vec![8, 4, 4, 4, 12],
+                "{serial}"
+            );
+            assert!(
+                uuid.chars()
+                    .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "{serial}"
+            );
+            assert!(groups[2].starts_with('4'), "{serial}");
+            assert!(matches!(&groups[3][..1], "8" | "9" | "a" | "b"), "{serial}");
+        }
     }
 
     /// The labels of the texts decided for `expression`, in name order.
