@@ -242,6 +242,10 @@ syn = { version = "3", features = ["full", "parsing", "visit"] }
 # host-side `proc-macro2` used by the proc-macro crates is resolved separately under resolver 2,
 # so it is not affected).
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# Validates the generated CycloneDX SBOM against the official CycloneDX JSON schema, offline
+# (#3209). Dev-only, so it does not enter the exe. The default features (HTTP / file reference
+# resolution) are turned off; the schema references are registered from the fixtures instead.
+jsonschema = { version = "0.63", default-features = false }
 
 [build-dependencies]
 winres = "0.1.12"

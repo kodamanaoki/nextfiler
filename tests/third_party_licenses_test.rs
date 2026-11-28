@@ -21,8 +21,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use nextfiler::third_party_licenses::{
-    PERMISSIVE_LICENSES, PREFERRED_LICENSES, collect, license_id_from_file_name, read_license,
-    render,
+    CYCLONEDX_SPEC_VERSION, PERMISSIVE_LICENSES, PREFERRED_LICENSES, SbomMetadata, collect,
+    collect_graph, license_id_from_file_name, new_serial_number, read_license, render,
+    render_cyclonedx,
 };
 
 fn repo_root() -> PathBuf {
@@ -400,5 +401,181 @@ fn the_rendered_index_links_land_on_text_headings() {
         japanese.is_empty(),
         "Japanese remains in the generated notice:\n{}",
         japanese.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The CycloneDX SBOM (#3209)
+// ---------------------------------------------------------------------------
+
+/// Renders the SBOM of the real dependency tree and returns it with the collection it came from.
+fn rendered_sbom() -> (
+    nextfiler::third_party_licenses::Collection,
+    serde_json::Value,
+) {
+    let collection =
+        collect_graph(&repo_root()).unwrap_or_else(|why| panic!("cannot collect the graph: {why}"));
+    let serial = new_serial_number();
+    let meta = SbomMetadata {
+        product: "NextFiler",
+        version: "0.0.0",
+        license: "MIT",
+        repository: Some("https://example.com/nextfiler"),
+        tool: "gen_third_party_licenses",
+        tool_version: "0.0.0",
+        timestamp: "2026-01-01T00:00:00Z",
+        serial_number: &serial,
+    };
+    let text = render_cyclonedx(&collection, &meta)
+        .unwrap_or_else(|why| panic!("cannot render the SBOM: {why}"));
+    let value = serde_json::from_str(&text).expect("the SBOM is not JSON");
+    (collection, value)
+}
+
+/// The SBOM lists exactly the crates that the license notice lists.
+///
+/// Both are built from one `Collection`; if the SBOM drops a component or adds one, the two
+/// documents shipped together disagree about what the product contains, and this goes red.
+#[test]
+fn the_sbom_lists_the_same_crates_as_the_notice() {
+    let (collection, sbom) = rendered_sbom();
+    let notice = render(&collection.notices, "NextFiler", "0.0.0")
+        .unwrap_or_else(|why| panic!("cannot render: {why}"));
+
+    let mut from_notice = BTreeSet::new();
+    for n in &collection.notices {
+        let row = format!("| `{}` | {} |", n.package.name, n.package.version);
+        assert!(notice.contains(&row), "the notice has no row {row}");
+        from_notice.insert((n.package.name.clone(), n.package.version.clone()));
+    }
+    let components = sbom["components"]
+        .as_array()
+        .expect("components is an array");
+    let from_sbom: BTreeSet<(String, String)> = components
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().expect("name").to_owned(),
+                c["version"].as_str().expect("version").to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        components.len(),
+        from_notice.len(),
+        "the SBOM has {} components, the notice {} crates",
+        components.len(),
+        from_notice.len()
+    );
+    assert_eq!(from_sbom, from_notice);
+}
+
+/// Reads one fixture schema and returns its parsed JSON.
+fn read_schema(name: &str) -> serde_json::Value {
+    let path = repo_root().join("tests/fixtures/cyclonedx").join(name);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|why| panic!("cannot read {}: {why}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|why| panic!("{name} is not JSON: {why}"))
+}
+
+/// The SBOM is valid against the official CycloneDX schema of the version it declares.
+///
+/// Fails when the SBOM breaks the schema (a wrong type, a missing required field, a malformed
+/// date-time / IRI), or when `CYCLONEDX_SPEC_VERSION` and the vendored schema drift apart. The
+/// references of the schema are resolved from the fixtures only (no network). A deliberately
+/// broken copy must be rejected, so a validator that accepts everything cannot pass silently.
+#[test]
+fn the_sbom_is_valid_against_its_declared_cyclonedx_schema() {
+    let (_, sbom) = rendered_sbom();
+    let bom_schema = read_schema("bom-1.6.schema.json");
+    let spdx_schema = read_schema("spdx.schema.json");
+    let jsf_schema = read_schema("jsf-0.82.schema.json");
+
+    let id_of = |schema: &serde_json::Value| {
+        schema["$id"]
+            .as_str()
+            .expect("the schema has no $id")
+            .to_owned()
+    };
+    let bom_id = id_of(&bom_schema);
+    assert!(
+        bom_id.contains(&format!("bom-{CYCLONEDX_SPEC_VERSION}.schema.json")),
+        "the vendored schema is {bom_id}, but CYCLONEDX_SPEC_VERSION is {CYCLONEDX_SPEC_VERSION}"
+    );
+    assert_eq!(
+        sbom["specVersion"].as_str(),
+        Some(CYCLONEDX_SPEC_VERSION),
+        "the SBOM declares another specVersion"
+    );
+
+    let registry = jsonschema::Registry::new()
+        .add(id_of(&spdx_schema), &spdx_schema)
+        .expect("cannot register the SPDX schema")
+        .add(id_of(&jsf_schema), &jsf_schema)
+        .expect("cannot register the JSF schema")
+        .prepare()
+        .expect("cannot prepare the registry");
+    let validator = jsonschema::options()
+        .with_registry(&registry)
+        .offline()
+        .should_validate_formats(true)
+        .build(&bom_schema)
+        .expect("cannot build the validator");
+
+    let errors: Vec<String> = validator
+        .iter_errors(&sbom)
+        .map(|e| format!("{} (at {})", e, e.instance_path()))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "the SBOM breaks the schema:\n{}",
+        errors.join("\n")
+    );
+
+    // Self-check: one broken spot must be rejected.
+    let mut broken = sbom.clone();
+    broken["components"][0]["type"] = serde_json::json!("not-a-type");
+    assert!(
+        !validator.is_valid(&broken),
+        "the validator accepted a component of type not-a-type; it checks nothing"
+    );
+    let mut bad_time = sbom.clone();
+    bad_time["metadata"]["timestamp"] = serde_json::json!("yesterday");
+    assert!(
+        !validator.is_valid(&bad_time),
+        "the validator accepted a malformed timestamp; format checking is off"
+    );
+}
+
+/// Every reference in the SBOM's dependency graph points at a component that is listed.
+///
+/// A dangling `ref` / `dependsOn` (a crate dropped from `components` but still an edge) makes the
+/// graph unreadable for SBOM consumers; the schema alone does not catch it.
+#[test]
+fn every_sbom_dependency_points_at_a_listed_component() {
+    let (_, sbom) = rendered_sbom();
+    let root = sbom["metadata"]["component"]["bom-ref"]
+        .as_str()
+        .expect("root bom-ref");
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
+    listed.insert(root);
+    for c in sbom["components"].as_array().expect("components") {
+        let r = c["bom-ref"].as_str().expect("component bom-ref");
+        assert!(listed.insert(r), "the bom-ref {r} appears twice");
+    }
+
+    let mut with_entry: BTreeSet<&str> = BTreeSet::new();
+    for d in sbom["dependencies"].as_array().expect("dependencies") {
+        let r = d["ref"].as_str().expect("dependency ref");
+        assert!(listed.contains(r), "dependencies[].ref {r} is not listed");
+        assert!(with_entry.insert(r), "{r} has two dependency entries");
+        for to in d["dependsOn"].as_array().expect("dependsOn") {
+            let to = to.as_str().expect("dependsOn item");
+            assert!(listed.contains(to), "{r} depends on unlisted {to}");
+        }
+    }
+    assert_eq!(
+        with_entry, listed,
+        "some component has no entry in dependencies[]"
     );
 }
