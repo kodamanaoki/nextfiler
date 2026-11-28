@@ -73,8 +73,9 @@ signed, so the publisher is shown as unknown. If you downloaded it from the offi
 choose "More info" and then "Run anyway".
 
 On Windows 11 with Smart App Control turned on, Windows may instead block `nextfiler.exe` with no
-option to run it, because it is not signed. Smart App Control has no exception for a single app, and
-this remains so until the releases are digitally signed.
+option to run it. This happens because `nextfiler.exe` is not digitally signed, and it can happen
+until the releases are signed. Smart App Control does not let you make an exception for a single
+app.
 
 ## The configuration file and the files created next to it
 
