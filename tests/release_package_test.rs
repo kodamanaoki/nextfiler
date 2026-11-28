@@ -542,9 +542,9 @@ fn the_release_procedure_lists_every_zip_entry() {
 
 /// `text` with the prose of `table`'s section (the lines between its heading and the table)
 /// rewrapped: `one_line` joins each paragraph into one line, otherwise every word gets a line. The
-/// blank lines after the heading and before the table stay. Fails when the rewrap changes nothing,
-/// so the caller does not compare a document with itself.
-fn rewrap_zip_table_prose(table: &ZipTable, text: &str, one_line: bool) -> String {
+/// blank lines after the heading and before the table stay. Also returns whether the prose
+/// changed: prose already in one line per paragraph is unchanged by `one_line`.
+fn rewrap_zip_table_prose(table: &ZipTable, text: &str, one_line: bool) -> (String, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines
         .iter()
@@ -578,15 +578,11 @@ fn rewrap_zip_table_prose(table: &ZipTable, text: &str, one_line: bool) -> Strin
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    assert_ne!(
-        rewrapped, prose,
-        "rewrapping the prose above the zip contents table of {} changed nothing",
-        table.doc
-    );
+    let changed = rewrapped != prose;
     let mut out: Vec<String> = lines[..first].iter().map(|s| s.to_string()).collect();
     out.push(rewrapped);
     out.extend(lines[last..].iter().map(|s| s.to_string()));
-    out.join("\n")
+    (out.join("\n"), changed)
 }
 
 /// Rewrapping the paragraphs above either table does not lose it (#3321): the table used to be
@@ -597,8 +593,13 @@ fn zip_tables_survive_rewrapping() {
     for table in ZIP_TABLES {
         let text = zip_table_doc(table);
         let names = zip_table_names(table, &text);
+        // Either form may leave the prose as it is (one line per paragraph already is the first
+        // form), but not both, or the document would only be compared with itself (PR#3322
+        // review).
+        let mut any_changed = false;
         for one_line in [true, false] {
-            let rewrapped = rewrap_zip_table_prose(table, &text, one_line);
+            let (rewrapped, changed) = rewrap_zip_table_prose(table, &text, one_line);
+            any_changed |= changed;
             assert_eq!(
                 zip_table_names(table, &rewrapped),
                 names,
@@ -606,6 +607,11 @@ fn zip_tables_survive_rewrapping() {
                 table.doc
             );
         }
+        assert!(
+            any_changed,
+            "no rewrap changed the prose above the zip contents table of {}",
+            table.doc
+        );
     }
 }
 
