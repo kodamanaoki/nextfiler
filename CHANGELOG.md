@@ -116,8 +116,8 @@ not listed.
 ### Security
 
 - Copying, syncing and extracting keep every name inside the destination folder, including names
-  with a drive prefix in archives (#3211, #3212), and a name like `C:..` at an archive root is no
-  longer read as the root itself (#3292).
+  with a drive prefix in archives (#3211, #3212). A drag out or a clipboard copy leaves out a name
+  that would point outside the drop folder, also when only files are selected (#3211, #3235).
 - Files extracted or copied in from archives and remote file systems carry the Mark of the Web,
   and files dragged or pasted out of them to Explorer are given the zone of their source where the
   transfer allows it (#3213, #3259, #3260). Virtual files pasted in from another application carry
