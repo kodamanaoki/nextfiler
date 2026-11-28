@@ -206,7 +206,7 @@ packaging/package_release.ps1
   ├ Release only (-Version): require a clean checkout of the tag (#3264)
   ├ Require the pinned cargo-deny, and run cargo deny check advisories bans sources (fail on an advisory that deny.toml does not accept, #3203)
   ├ Release only (-Version): run the search for personal values (publishing.md, #3266; fail without the values file)
-  ├ Run cargo build --release --locked --target <host of rustc -vV>: nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
+  ├ Run cargo build --release --locked --target x86_64-pc-windows-msvc (the package is x64 only): nextfiler.exe and gen_third_party_licenses.exe, at the paths Cargo reports
   │ (the same --target is passed to gen_third_party_licenses below, so a build.target in a Cargo config cannot split them, #3209)
   │ (with --remap-path-prefix for CARGO_HOME and the sysroot's rust-src, and /d1trimfile for C/C++, #3239)
   │ (gen_app_icon.exe is also built, but it is a tool for regenerating the .ico during development and is not part of the distribution)

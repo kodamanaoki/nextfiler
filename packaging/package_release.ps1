@@ -157,11 +157,11 @@ if (-not $commitLine) { throw "cannot read the commit hash from $rustc -vV" }
 $commitHash = ($commitLine -replace '^commit-hash:\s*', '').Trim()
 # The target is named on the command line of both the build and the license generator (#3209,
 # PR#3302 review): `build.target` in a Cargo config file or CARGO_BUILD_TARGET would otherwise
-# move the build to another target while the notice and the SBOM still describe the host. An
-# explicit --target overrides both. It is this compiler's host, the target a plain build makes.
-$hostLine = @(& $rustc -vV | Where-Object { $_ -like 'host: *' })
-if ($LASTEXITCODE -ne 0 -or $hostLine.Count -ne 1) { throw "cannot read the host target from $rustc -vV" }
-$buildTarget = $hostLine[0].Substring('host: '.Length).Trim()
+# move the build to another target while the notice and the SBOM describe a different one. An
+# explicit --target overrides both. The package is x64 only (`-x64` in its name, and
+# check_release_exe.ps1 requires COFF machine 0x8664), so the target is the x64 MSVC triple
+# itself, not the rustc host: an ARM64 Windows host cross-building for x64 keeps working.
+$buildTarget = 'x86_64-pc-windows-msvc'
 $remaps = @(
     "--remap-path-prefix=$cargoHome=/cargo",
     "--remap-path-prefix=$(Join-Path $sysroot 'lib\rustlib\src\rust')=/rustc/$commitHash"

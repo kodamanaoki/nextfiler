@@ -102,7 +102,7 @@ vendored tree:
   feature is off (19). A line of `cargo tree` that cannot be read, or a compiled crate or edge
   missing from `cargo metadata`, fails the generation.
 - The notice and the SBOM in a zip are for the target its executable was built for
-  (`--target`, passed by `package_release.ps1` from `rustc -vV`; 377 crates for
+  (`--target x86_64-pc-windows-msvc`, passed by `package_release.ps1` to the build and the generator; 377 crates for
   `x86_64-pc-windows-msvc`, which matched the normal dependencies a release build compiled). The
   license allowlist and the count in `THIRD-PARTY-NOTICES.md` use `--target all` (436), so a
   platform nobody builds today cannot bring in an unchecked license.

@@ -267,10 +267,23 @@ fn install_all(outputs: &[(PathBuf, String)]) -> Result<(), String> {
             for path in placed {
                 let _ = std::fs::remove_file(path);
             }
+            let mut unrestored = Vec::new();
             for (path, previous) in moved_aside {
-                let _ = std::fs::rename(previous, path);
+                if let Err(restore) = std::fs::rename(&previous, path) {
+                    // The earlier file is only in its set-aside copy now: keep that copy (take it
+                    // off the clean-up list) and say where it is.
+                    reserved.retain(|p| p != &previous);
+                    unrestored.push(format!(
+                        "the earlier {} could not be put back ({restore}) and is kept at {}",
+                        path.display(),
+                        previous.display()
+                    ));
+                }
             }
-            return Err(why);
+            if unrestored.is_empty() {
+                return Err(why);
+            }
+            return Err(format!("{why}; {}", unrestored.join("; ")));
         }
         Ok(())
     })();
