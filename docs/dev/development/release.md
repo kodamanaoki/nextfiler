@@ -276,6 +276,9 @@ The zip has exactly one `nextfiler-<tag>-x64/` folder at the top level, and the 
 The list has a single source, [packaging/contents.txt](../../../packaging/contents.txt),
 and both the packaging script and `tests/release_package_test.rs` read it. **When you change
 the bundled items, fix that file** — adding a name on the script side is not followed by the checks.
+The table above and the contents table of [Installation and launch](../../user/installation.md)
+("Getting NextFiler") are hand-written copies of the same list; the test also checks that each
+names exactly the entries of `contents.txt` (#3312, #3319), so update both with it.
 
 `THIRD-PARTY-LICENSES.md` is not committed and is generated at every release (it is about 400 KB, and
 the whole file is rewritten every time dependencies are bumped). That the generation is not broken is

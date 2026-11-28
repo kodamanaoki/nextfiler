@@ -3,7 +3,9 @@
 # Write one "<source relative to the repository> -> <location inside the zip>" per line. Both
 # `packaging/package_release.ps1` (which does the actual packing) and
 # `tests/release_package_test.rs` (which checks that the sources exist and that the spelling of
-# the distributed README matches) read this one file.
+# the distributed README matches) read this one file. The test also checks that the contents
+# tables of `docs/user/installation.md` and `docs/dev/development/release.md`, which are
+# hand-written for readers, name exactly the entries listed here (#3312, #3319).
 # **If the list of contents were kept in two places, fixing only one of them would silently leave
 # the other stale.**
 #
