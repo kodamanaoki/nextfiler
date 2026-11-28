@@ -807,7 +807,11 @@ fn assert_resume_request(body: &str) {
     let commands = commands.as_array().unwrap_or_else(|| panic!("{body}"));
     assert_eq!(commands.len(), 1, "{body}");
     let command = commands[0].as_object().unwrap_or_else(|| panic!("{body}"));
-    assert_eq!(command.get("a").and_then(Value::as_str), Some("us"), "{body}");
+    assert_eq!(
+        command.get("a").and_then(Value::as_str),
+        Some("us"),
+        "{body}"
+    );
     assert!(
         command
             .get("sek")
