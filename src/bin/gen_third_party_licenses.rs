@@ -32,6 +32,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             sbom = Some(PathBuf::from(path));
+        } else if arg.starts_with('-') {
+            // `--sbom=path` and the like would otherwise be taken as the repository root.
+            eprintln!("unknown option `{arg}`\n{USAGE}");
+            return ExitCode::FAILURE;
         } else {
             positional.push(PathBuf::from(arg));
         }
@@ -91,8 +95,9 @@ fn main() -> ExitCode {
     for (path, content) in &outputs {
         if let Err(why) = write_file(path, content) {
             eprintln!("{why}");
-            // Do not leave the notice behind without its SBOM (or the other way round).
-            for done in written {
+            // Do not leave the notice behind without its SBOM (or the other way round), nor the
+            // partly written file itself.
+            for done in written.into_iter().chain([path.as_path()]) {
                 let _ = std::fs::remove_file(done);
             }
             return ExitCode::FAILURE;

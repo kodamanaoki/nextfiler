@@ -421,6 +421,10 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
 /// the executable. Listing them would put crates the release does not contain into the notice and
 /// the SBOM (#3209).
 ///
+/// The same holds for the edges: an edge to an optional dependency whose feature is off stays in
+/// the `resolve` even when both ends are built (`url` → `serde`; 19 edges measured), so the edges
+/// are narrowed to those of `cargo tree` too.
+///
 /// `cargo tree -e normal` resolves features as a build of the package does (dev units off), so its
 /// set is what is actually compiled; `--target all` keeps the target-specific dependencies of
 /// every platform, as the walk of `cargo metadata` does. `cargo metadata` stays the source of
@@ -428,17 +432,25 @@ pub fn runtime_dependencies(repo_root: &Path) -> Result<Vec<RuntimeCrate>, Strin
 /// machine-readable output.
 pub fn runtime_graph(repo_root: &Path) -> Result<RuntimeGraph, String> {
     let graph = metadata_graph(repo_root)?;
-    let built = built_packages(repo_root)?;
+    let built = built_tree(repo_root)?;
     keep_built(graph, &built)
 }
 
-/// Launches `cargo tree -e normal --target all` and returns the `(name, version)` of every
-/// package a build compiles through normal dependencies, the workspace root included.
-fn built_packages(repo_root: &Path) -> Result<HashSet<(String, String)>, String> {
+/// What `cargo tree -e normal --target all` says a build compiles.
+#[derive(Debug, Default)]
+struct BuiltTree {
+    /// `(name, version)` of every package, the workspace root included.
+    packages: HashSet<(String, String)>,
+    /// `(from, to)` as [`bom_ref`]s, for every normal-dependency edge.
+    edges: HashSet<(String, String)>,
+}
+
+/// Launches `cargo tree -e normal --target all` and reads the packages and edges it prints.
+fn built_tree(repo_root: &Path) -> Result<BuiltTree, String> {
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let output = Command::new(cargo)
         .args([
-            "tree", "--edges", "normal", "--target", "all", "--prefix", "none", "--format", "{p}",
+            "tree", "--edges", "normal", "--target", "all", "--prefix", "depth", "--format", "{p}",
             "--locked",
         ])
         .current_dir(repo_root)
@@ -454,22 +466,32 @@ fn built_packages(repo_root: &Path) -> Result<HashSet<(String, String)>, String>
     parse_cargo_tree(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Reads the output of `cargo tree --prefix none --format {p}`: one `<name> v<version>` per line,
-/// optionally followed by parenthesized notes (`(<path or url>)`, `(*)`, `(proc-macro)`).
+/// Reads the output of `cargo tree --prefix depth --format {p}`: per line the depth, then
+/// `<name> v<version>`, optionally followed by `(<path or url>)`, `(proc-macro)` and `(*)` (a
+/// package already expanded above). The parent of a line is the nearest line above it one level
+/// shallower; that pair is an edge.
 ///
 /// **A line of any other shape fails the generation.** The text form of `cargo tree` is not a
 /// stable interface, and silently skipping a line it no longer reads would drop a crate from the
 /// notice — the direction that breaks the license obligation.
-fn parse_cargo_tree(output: &str) -> Result<HashSet<(String, String)>, String> {
-    let mut packages = HashSet::new();
+fn parse_cargo_tree(output: &str) -> Result<BuiltTree, String> {
+    let mut built = BuiltTree::default();
+    // The bom-ref of the latest line at each depth.
+    let mut path: Vec<String> = Vec::new();
     for line in output.lines() {
         let line = line.trim_end();
         if line.is_empty() {
             continue;
         }
         let unreadable = || format!("cannot read a line of cargo tree: `{line}`");
-        let (name, rest) = line.split_once(' ').ok_or_else(unreadable)?;
-        let (version, mut notes) = rest.split_once(' ').unwrap_or((rest, ""));
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        let depth: usize = line[..digits].parse().map_err(|_| unreadable())?;
+        if depth > path.len() || (depth == 0 && !path.is_empty()) {
+            return Err(unreadable());
+        }
+        let line_body = &line[digits..];
+        let (name, rest) = line_body.split_once(' ').ok_or_else(unreadable)?;
+        let (version, notes) = rest.split_once(' ').unwrap_or((rest, ""));
         let version = version.strip_prefix('v').ok_or_else(unreadable)?;
         let name_ok = !name.is_empty()
             && name
@@ -482,34 +504,53 @@ fn parse_cargo_tree(output: &str) -> Result<HashSet<(String, String)>, String> {
         if !name_ok || !version_ok {
             return Err(unreadable());
         }
-        while !notes.is_empty() {
-            let note = notes.strip_prefix('(').ok_or_else(unreadable)?;
-            let close = note.find(')').ok_or_else(unreadable)?;
-            notes = note[close + 1..].trim_start();
+        // The fixed markers come last; what remains is at most one source note, read to the end
+        // of the line so that a path with `)` in it (`C:\work (x86)\…`) still reads.
+        let mut notes = notes.trim();
+        loop {
+            if let Some(rest) = notes.strip_suffix("(*)") {
+                notes = rest.trim_end();
+            } else if let Some(rest) = notes.strip_suffix("(proc-macro)") {
+                notes = rest.trim_end();
+            } else {
+                break;
+            }
         }
-        packages.insert((name.to_string(), version.to_string()));
+        if !notes.is_empty() && !(notes.starts_with('(') && notes.ends_with(')')) {
+            return Err(unreadable());
+        }
+
+        let reference = bom_ref(name, version);
+        path.truncate(depth);
+        if let Some(parent) = path.last() {
+            built.edges.insert((parent.clone(), reference.clone()));
+        }
+        path.push(reference);
+        built
+            .packages
+            .insert((name.to_string(), version.to_string()));
     }
-    if packages.is_empty() {
+    if built.packages.is_empty() {
         return Err("cargo tree printed no package".to_string());
     }
-    Ok(packages)
+    Ok(built)
 }
 
-/// Drops from `graph` the crates that a build does not compile, and the edges to them.
+/// Drops from `graph` the crates that a build does not compile, and every edge that a build does
+/// not have (to a dropped crate, or to an optional dependency whose feature is off).
 ///
-/// It fails when `built` has a crate the graph does not: the walk of `cargo metadata` is meant to
-/// be the wider of the two, so a crate only `cargo tree` sees means the two disagree in the
-/// direction that would leave a compiled crate without its notice.
-fn keep_built(
-    graph: RuntimeGraph,
-    built: &HashSet<(String, String)>,
-) -> Result<RuntimeGraph, String> {
+/// It fails when `built` has a crate or an edge the graph does not: the walk of `cargo metadata` is
+/// meant to be the wider of the two, so something only `cargo tree` sees means the two disagree in
+/// the direction that would leave a compiled crate without its notice (or the SBOM without an
+/// edge the executable has).
+fn keep_built(graph: RuntimeGraph, built: &BuiltTree) -> Result<RuntimeGraph, String> {
     let listed: HashSet<(&str, &str)> = graph
         .crates
         .iter()
         .map(|c| (c.name.as_str(), c.version.as_str()))
         .collect();
     let mut missing: Vec<String> = built
+        .packages
         .iter()
         .filter(|(name, version)| {
             !listed.contains(&(name.as_str(), version.as_str())) && !graph.root_is(name, version)
@@ -524,23 +565,56 @@ fn keep_built(
         ));
     }
 
-    let kept: HashSet<String> = graph
+    let root_ref = bom_ref(&graph.root_name, &graph.root_version);
+    let mut metadata_edges: HashSet<(&str, &str)> = graph
+        .root_dependencies
+        .iter()
+        .map(|to| (root_ref.as_str(), to.as_str()))
+        .collect();
+    let crate_refs: Vec<String> = graph
         .crates
         .iter()
-        .filter(|c| built.contains(&(c.name.clone(), c.version.clone())))
         .map(|c| bom_ref(&c.name, &c.version))
         .collect();
+    for (from, package) in crate_refs.iter().zip(&graph.crates) {
+        metadata_edges.extend(
+            package
+                .dependencies
+                .iter()
+                .map(|to| (from.as_str(), to.as_str())),
+        );
+    }
+    let mut unknown_edges: Vec<String> = built
+        .edges
+        .iter()
+        .filter(|(from, to)| !metadata_edges.contains(&(from.as_str(), to.as_str())))
+        .map(|(from, to)| format!("{from} -> {to}"))
+        .collect();
+    if !unknown_edges.is_empty() {
+        unknown_edges.sort();
+        return Err(format!(
+            "cargo tree has edges that cargo metadata does not: {}",
+            unknown_edges.join(", ")
+        ));
+    }
+
+    let has_edge = |from: &str, to: &str| built.edges.contains(&(from.to_string(), to.to_string()));
     let crates = graph
         .crates
         .into_iter()
-        .filter(|c| kept.contains(&bom_ref(&c.name, &c.version)))
+        .filter(|c| {
+            built
+                .packages
+                .contains(&(c.name.clone(), c.version.clone()))
+        })
         .map(|mut c| {
-            c.dependencies.retain(|to| kept.contains(to));
+            let from = bom_ref(&c.name, &c.version);
+            c.dependencies.retain(|to| has_edge(&from, to));
             c
         })
         .collect();
     let mut root_dependencies = graph.root_dependencies;
-    root_dependencies.retain(|to| kept.contains(to));
+    root_dependencies.retain(|to| has_edge(&root_ref, to));
     Ok(RuntimeGraph {
         root_name: graph.root_name,
         root_version: graph.root_version,
@@ -1515,30 +1589,47 @@ mod tests {
         assert!(why.contains("does not come from crates.io"), "{why}");
     }
 
-    /// The shapes `cargo tree --prefix none --format {p}` prints are read, duplicates folded. It
-    /// goes red if a note such as `(*)` or `(proc-macro)` makes a line unreadable.
+    /// The shapes `cargo tree --prefix depth --format {p}` prints are read: packages folded, and
+    /// each line paired with the nearest shallower line above it. It goes red if a note such as
+    /// `(*)`, `(proc-macro)` or a path with `)` in it makes a line unreadable, or if a parent is
+    /// taken from the wrong line.
     #[test]
     fn cargo_tree_lines_are_read() {
         let built = parse_cargo_tree(
-            "nextfiler v0.1.1 (C:\\work\\nextfiler)\n\
-             aes v0.9.4\n\
-             serde_derive v1.0.229 (proc-macro)\n\
-             aes v0.9.4 (*)\n\
-             foo v1.0.0-rc.1+build.2 (https://example.invalid/foo#abc) (*)\n\
+            "0nextfiler v0.1.1 (C:\\work (x86)\\nextfiler)\n\
+             1aes v0.9.4\n\
+             2cipher v0.5.2\n\
+             1serde_derive v1.0.229 (proc-macro)\n\
+             2cipher v0.5.2 (*)\n\
+             1foo v1.0.0-rc.1+build.2 (https://example.invalid/foo#abc) (*)\n\
              \n",
         )
         .expect("the lines should be readable");
-        let mut got: Vec<_> = built.into_iter().collect();
-        got.sort();
+        let mut packages: Vec<_> = built.packages.into_iter().collect();
+        packages.sort();
         assert_eq!(
-            got,
+            packages,
             [
                 ("aes", "0.9.4"),
+                ("cipher", "0.5.2"),
                 ("foo", "1.0.0-rc.1+build.2"),
                 ("nextfiler", "0.1.1"),
                 ("serde_derive", "1.0.229"),
             ]
             .map(|(n, v)| (n.to_string(), v.to_string()))
+        );
+        let mut edges: Vec<_> = built.edges.into_iter().collect();
+        edges.sort();
+        assert_eq!(
+            edges,
+            [
+                ("aes@0.9.4", "cipher@0.5.2"),
+                ("nextfiler@0.1.1", "aes@0.9.4"),
+                ("nextfiler@0.1.1", "foo@1.0.0-rc.1+build.2"),
+                ("nextfiler@0.1.1", "serde_derive@1.0.229"),
+                ("serde_derive@1.0.229", "cipher@0.5.2"),
+            ]
+            .map(|(f, t)| (f.to_string(), t.to_string()))
         );
     }
 
@@ -1547,10 +1638,13 @@ mod tests {
     #[test]
     fn an_unreadable_cargo_tree_line_fails() {
         for output in [
-            "aes 0.9.4\n",
-            "aes v0.9.4 [build-dependencies]\n",
+            "0aes 0.9.4\n",
+            "0aes v0.9.4 [build-dependencies]\n",
             "├── aes v0.9.4\n",
-            "aes v0.9.4 (unclosed\n",
+            "aes v0.9.4\n",
+            "0aes v0.9.4 (unclosed\n",
+            "0app v0.1.0\n2aes v0.9.4\n",
+            "0app v0.1.0\n0other v0.1.0\n",
             "warning: something\n",
             "",
         ] {
@@ -1567,54 +1661,58 @@ mod tests {
         package
     }
 
-    fn built_set(names: &[&str]) -> HashSet<(String, String)> {
-        names
-            .iter()
-            .map(|n| {
-                if *n == "app" {
-                    ("app".to_string(), "0.1.0".to_string())
-                } else {
-                    (n.to_string(), "1.0.0".to_string())
-                }
-            })
-            .collect()
-    }
-
+    /// The resolver's view: `dev-only` is reached only through a dev-dependency's feature, and
+    /// `a -> c` is an optional dependency whose feature is off although both ends are built.
     fn sample_graph() -> RuntimeGraph {
         RuntimeGraph {
             root_name: "app".to_string(),
             root_version: "0.1.0".to_string(),
-            root_dependencies: vec!["a@1.0.0".to_string(), "dev-only@1.0.0".to_string()],
+            root_dependencies: vec![
+                "a@1.0.0".to_string(),
+                "c@1.0.0".to_string(),
+                "dev-only@1.0.0".to_string(),
+            ],
             crates: vec![
-                graph_crate("a", &["b@1.0.0", "dev-only@1.0.0"]),
+                graph_crate("a", &["b@1.0.0", "c@1.0.0", "dev-only@1.0.0"]),
                 graph_crate("b", &[]),
+                graph_crate("c", &[]),
                 graph_crate("dev-only", &["b@1.0.0"]),
             ],
         }
     }
 
-    /// A crate only the dependency resolver reports (a dev-dependency feature turned it on) is
-    /// dropped together with every edge to it. It goes red if the crate stays, or if an edge is
-    /// left pointing at a component the SBOM no longer lists.
+    /// What a build compiles for [`sample_graph`].
+    const SAMPLE_TREE: &str = "0app v0.1.0 (C:\\work\\app)\n1a v1.0.0\n2b v1.0.0\n1c v1.0.0\n";
+
+    /// A crate only the dependency resolver reports is dropped together with every edge to it,
+    /// and an edge a build does not have is dropped even when both ends stay. It goes red if the
+    /// crate stays, or if the SBOM keeps an edge the executable does not have (`a -> c`).
     #[test]
-    fn crates_a_build_does_not_compile_are_dropped() {
-        let kept = keep_built(sample_graph(), &built_set(&["app", "a", "b"]))
-            .expect("the graph should narrow");
+    fn crates_and_edges_a_build_does_not_have_are_dropped() {
+        let built = parse_cargo_tree(SAMPLE_TREE).expect("the sample tree reads");
+        let kept = keep_built(sample_graph(), &built).expect("the graph should narrow");
         let names: Vec<&str> = kept.crates.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["a", "b"]);
-        assert_eq!(kept.root_dependencies, ["a@1.0.0"]);
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(kept.root_dependencies, ["a@1.0.0", "c@1.0.0"]);
         assert_eq!(kept.crates[0].dependencies, ["b@1.0.0"]);
     }
 
-    /// A crate that is compiled but missing from the walk of `cargo metadata` fails the
+    /// A crate or an edge that is compiled but missing from the walk of `cargo metadata` fails the
     /// generation. It goes red if such a crate is ignored, which would ship it without a notice.
     #[test]
-    fn a_compiled_crate_missing_from_metadata_fails() {
-        let Err(why) = keep_built(sample_graph(), &built_set(&["app", "a", "b", "unlisted"]))
-        else {
+    fn a_compiled_crate_or_edge_missing_from_metadata_fails() {
+        let unlisted =
+            parse_cargo_tree(&format!("{SAMPLE_TREE}1unlisted v1.0.0\n")).expect("reads");
+        let Err(why) = keep_built(sample_graph(), &unlisted) else {
             panic!("an unlisted compiled crate should fail");
         };
         assert!(why.contains("unlisted 1.0.0"), "{why}");
+
+        let extra_edge = parse_cargo_tree(&format!("{SAMPLE_TREE}2b v1.0.0 (*)\n")).expect("reads");
+        let Err(why) = keep_built(sample_graph(), &extra_edge) else {
+            panic!("an edge cargo metadata does not have should fail");
+        };
+        assert!(why.contains("c@1.0.0 -> b@1.0.0"), "{why}");
     }
 
     /// The serial number fits the pattern of the CycloneDX schema (lowercase, version 4, RFC

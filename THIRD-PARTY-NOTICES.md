@@ -18,11 +18,11 @@ choice is always MIT or Apache-2.0.
 
 As of 2026-11-28, the dependencies that go into the build (regular dependencies, excluding
 `dev-dependencies` and `build-dependencies`) come to 436 runtime crates. You can recount them with
-the following command (it lists the application itself too, and every platform's
-target-specific dependencies).
+the following command; it covers every platform's target-specific dependencies, prints a crate
+again with ` (*)` where it repeats, and counts the application itself, so 1 is taken off.
 
 ```bash
-cargo tree --edges normal --target all --prefix none --format "{p}"
+cargo tree --edges normal --target all --prefix none --format "{p}" | sed 's/ (\*)$//' | sort -u | wc -l
 ```
 
 **`tests/publishing_test.rs` checks mechanically both this number and that the dependencies can be
