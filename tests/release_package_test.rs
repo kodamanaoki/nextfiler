@@ -578,7 +578,11 @@ fn zip_tables_survive_rewrapping() {
         let names = zip_table_names(table, &text);
         for one_line in [true, false] {
             let rewrapped = rewrap_zip_table_prose(table, &text, one_line);
-            assert_ne!(rewrapped, text, "the rewrap of {} changed nothing", table.doc);
+            assert_ne!(
+                rewrapped, text,
+                "the rewrap of {} changed nothing",
+                table.doc
+            );
             assert_eq!(
                 zip_table_names(table, &rewrapped),
                 names,
