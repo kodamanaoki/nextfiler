@@ -908,26 +908,17 @@ mod tests {
     /// pasted file. Runs on its own STA thread, as the shell objects need COM.
     fn shell_paste_mark(item: PathBuf) -> Option<ZoneId> {
         std::thread::spawn(move || {
-            use windows::Win32::System::Com::{
-                COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-            };
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-                .ok()
-                .expect("com");
-            let mark = {
-                let data: IDataObject = unsafe {
-                    crate::presentation::itemviews::shell_binding::shell_ui_object_of(&[
-                        item.clone()
-                    ])
-                }
-                .expect("the shell's data object");
-                let group = materialize_file_group(&data).expect("materialized");
-                let pasted = group.paths.first().expect("one file").clone();
-                let mark = crate::infrastructure::zone_identifier::read(&pasted);
-                let _ = fs::remove_dir_all(&group.temp_dir);
-                mark
-            };
-            unsafe { CoUninitialize() };
+            let _com = crate::infrastructure::com_scope::ComScope::new();
+            let data: IDataObject = unsafe {
+                crate::presentation::itemviews::shell_binding::shell_ui_object_of(
+                    std::slice::from_ref(&item),
+                )
+            }
+            .expect("the shell's data object");
+            let group = materialize_file_group(&data).expect("materialized");
+            let pasted = group.paths.first().expect("one file").clone();
+            let mark = crate::infrastructure::zone_identifier::read(&pasted);
+            let _ = fs::remove_dir_all(&group.temp_dir);
             mark
         })
         .join()
