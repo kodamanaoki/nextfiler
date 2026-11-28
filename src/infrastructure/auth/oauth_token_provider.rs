@@ -754,7 +754,7 @@ impl OAuthTokenProvider {
             "{}?\
              client_id={}&response_type=code&redirect_uri={}&scope={}&state={}{}{}",
             Self::auth_endpoint_url(config),
-            config.client_id,
+            urlencoding::encode(&config.client_id),
             urlencoding::encode(redirect_uri),
             urlencoding::encode(&config.scopes.join(" ")),
             state,
@@ -2144,6 +2144,47 @@ mod tests {
             assert_eq!(
                 params.contains_key("code_challenge"),
                 service != ServiceType::Box,
+                "{service:?}"
+            );
+        }
+    }
+
+    /// A client id holding URL-reserved characters reaches every code-flow service as one
+    /// value (#3279): no parameter is added and no fragment is cut off. Inserting the id without
+    /// encoding turns this red.
+    #[test]
+    fn every_code_flow_encodes_the_client_id() {
+        const CLIENT_ID: &str = "a&b=c#d e+f%";
+        for mut config in [
+            AuthConfig::from_microsoft_business_config(&None),
+            AuthConfig::from_onedrive_personal_config(&None),
+            google_test_config(),
+            AuthConfig::from_dropbox_config(&None),
+            box_test_config(),
+        ] {
+            config.client_id = CLIENT_ID.to_string();
+            let service = config.service_type;
+            let url = OAuthTokenProvider::code_auth_url(
+                &config,
+                "http://localhost:1",
+                "THE-STATE",
+                "THE-CHALLENGE",
+            );
+            let url = url::Url::parse(&url).expect("the authorization URL should parse");
+            assert_eq!(url.fragment(), None, "{service:?}");
+            let params: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+            let client_ids: Vec<&str> = params
+                .iter()
+                .filter(|(k, _)| k == "client_id")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(client_ids, [CLIENT_ID], "{service:?}");
+            assert!(
+                !params.iter().any(|(k, _)| k == "b"),
+                "{service:?}: {params:?}"
+            );
+            assert!(
+                params.iter().any(|(k, v)| k == "state" && v == "THE-STATE"),
                 "{service:?}"
             );
         }
