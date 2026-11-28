@@ -155,6 +155,13 @@ $sysroot = $sysroot.TrimEnd('\', '/')
 $commitLine = & $rustc -vV | Where-Object { $_ -match '^commit-hash:\s*(\S+)' } | Select-Object -First 1
 if (-not $commitLine) { throw "cannot read the commit hash from $rustc -vV" }
 $commitHash = ($commitLine -replace '^commit-hash:\s*', '').Trim()
+# The target is named on the command line of both the build and the license generator (#3209,
+# PR#3302 review): `build.target` in a Cargo config file or CARGO_BUILD_TARGET would otherwise
+# move the build to another target while the notice and the SBOM still describe the host. An
+# explicit --target overrides both. It is this compiler's host, the target a plain build makes.
+$hostLine = @(& $rustc -vV | Where-Object { $_ -like 'host: *' })
+if ($LASTEXITCODE -ne 0 -or $hostLine.Count -ne 1) { throw "cannot read the host target from $rustc -vV" }
+$buildTarget = $hostLine[0].Substring('host: '.Length).Trim()
 $remaps = @(
     "--remap-path-prefix=$cargoHome=/cargo",
     "--remap-path-prefix=$(Join-Path $sysroot 'lib\rustlib\src\rust')=/rustc/$commitHash"
@@ -205,7 +212,7 @@ try {
     if ($enableShellEscaped) { $env:CC_SHELL_ESCAPED_FLAGS = '1' }
     $env:CFLAGS = (@($savedCcEnv['CFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
     $env:CXXFLAGS = (@($savedCcEnv['CXXFLAGS'], $trimFlag) | Where-Object { $_ }) -join ' '
-    $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --config $remapConfig --message-format=json-render-diagnostics
+    $buildMessages = & cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --release --locked --target $buildTarget --config $remapConfig --message-format=json-render-diagnostics
 }
 finally {
     Remove-Item -LiteralPath $remapConfig -Force -ErrorAction SilentlyContinue
@@ -358,13 +365,9 @@ if ($collisions.Count -gt 0) {
 # --- Generate the third-party license notice and the SBOM -----------------------
 #
 # One call makes both, from the same collection of crates (#3209). The file names are the
-# `(generated)` lines of contents.txt. Both list the crates of the target the executable above was
-# built for: the build passes no --target, so that is the host target of rustc, and naming it here
-# keeps the two tied (a crate of another platform must not appear in this zip's SBOM).
+# `(generated)` lines of contents.txt. Both list the crates of $buildTarget, the --target the
+# executable above was built with, so a crate of another platform does not appear in this zip.
 
-$hostLine = @(& rustc -vV | Where-Object { $_ -like 'host: *' })
-if ($LASTEXITCODE -ne 0 -or $hostLine.Count -ne 1) { throw 'cannot read the host target from rustc -vV' }
-$buildTarget = $hostLine[0].Substring('host: '.Length).Trim()
 $noticePath = Join-Path $stageRoot 'THIRD-PARTY-LICENSES.md'
 $sbomPath = Join-Path $stageRoot 'SBOM.cdx.json'
 & $GeneratorPath $noticePath $repoRoot --sbom $sbomPath --target $buildTarget

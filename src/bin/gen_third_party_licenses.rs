@@ -114,6 +114,17 @@ fn main() -> ExitCode {
         }
     }
 
+    // The parents are made first, so that the comparison below resolves them as they will be
+    // (a parent that does not exist yet could be reached through a junction or a symbolic link).
+    for (path, _) in &outputs {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(why) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("cannot create {}: {why}", parent.display());
+            return ExitCode::FAILURE;
+        }
+    }
     if let [(notice, _), (sbom, _)] = outputs.as_slice()
         && same_destination(notice, sbom)
     {
@@ -148,21 +159,18 @@ fn main() -> ExitCode {
 }
 
 /// Whether two output paths name the same file, however they are spelled (case, `.`, `..`,
-/// relative or absolute). Windows file names are compared without case.
+/// relative or absolute, a junction or a symbolic link on the way). The parents must exist (the
+/// caller makes them), so that they resolve to where the files will be. Windows file names are
+/// compared without case.
 fn same_destination(a: &Path, b: &Path) -> bool {
     fn identity(path: &Path) -> String {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
-            match (path.parent(), path.file_name()) {
-                (Some(parent), Some(name)) => {
-                    let parent = if parent.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        parent
-                    };
-                    std::fs::canonicalize(parent)
-                        .map(|parent| parent.join(name))
-                        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or(path.into()))
-                }
+            let parent = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            match (std::fs::canonicalize(parent), path.file_name()) {
+                (Ok(parent), Some(name)) => parent.join(name),
                 _ => std::path::absolute(path).unwrap_or(path.into()),
             }
         });
@@ -171,18 +179,42 @@ fn same_destination(a: &Path, b: &Path) -> bool {
     identity(a) == identity(b)
 }
 
+/// Creates, exclusively, a new empty file next to `path` whose name no one else uses
+/// (`<name>.<tag>-<process id>-<random>`), and returns it with its path. A name that exists is
+/// never opened, so a file of the user's — or the other output — is never written or removed.
+fn reserve_sibling(path: &Path, tag: &str) -> Result<(PathBuf, std::fs::File), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    for _ in 0..16 {
+        let candidate = path.with_file_name(format!(
+            "{name}.{tag}-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(why) => return Err(format!("cannot create {}: {why}", candidate.display())),
+        }
+    }
+    Err(format!(
+        "cannot find a free name next to {}",
+        path.display()
+    ))
+}
+
 /// Puts every output in place, or leaves every destination as it was.
 ///
-/// Each content is first written next to its destination (`<name>.partial`); only when all of
+/// Each content is first written to a staging file next to its destination; only when all of
 /// them are written are the destinations replaced. A file that already stands at a destination is
-/// moved aside (`<name>.previous`) and put back if a later step fails, so a failed run never
-/// deletes or half-replaces an earlier notice or SBOM.
+/// moved aside and put back if a later step fails, so a failed run never deletes or half-replaces
+/// an earlier notice or SBOM. The staging and set-aside names are reserved exclusively
+/// ([`reserve_sibling`]), and only the paths this run reserved or placed are ever removed.
 fn install_all(outputs: &[(PathBuf, String)]) -> Result<(), String> {
-    fn sibling(path: &Path, suffix: &str) -> PathBuf {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(suffix);
-        path.with_file_name(name)
-    }
+    use std::io::Write as _;
 
     for (path, _) in outputs {
         if path.is_dir() {
@@ -190,67 +222,62 @@ fn install_all(outputs: &[(PathBuf, String)]) -> Result<(), String> {
         }
     }
 
-    // 1. Write every content to its staging file.
-    let mut staged: Vec<PathBuf> = Vec::new();
-    let mut failure = None;
-    for (path, content) in outputs {
-        let partial = sibling(path, ".partial");
-        let result = (|| {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)
-                    .map_err(|why| format!("cannot create {}: {why}", parent.display()))?;
-            }
-            std::fs::write(&partial, content)
-                .map_err(|why| format!("cannot write {}: {why}", partial.display()))
-        })();
-        staged.push(partial);
-        if let Err(why) = result {
-            failure = Some(why);
-            break;
+    // Every path this run reserved; whatever is still in it at the end is removed.
+    let mut reserved: Vec<PathBuf> = Vec::new();
+    let result = (|| {
+        // 1. Write every content to its staging file.
+        let mut staged = Vec::new();
+        for (path, content) in outputs {
+            let (partial, mut file) = reserve_sibling(path, "partial")?;
+            reserved.push(partial.clone());
+            file.write_all(content.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|why| format!("cannot write {}: {why}", partial.display()))?;
+            staged.push(partial);
         }
-    }
-    if let Some(why) = failure {
-        for partial in &staged {
-            let _ = std::fs::remove_file(partial);
-        }
-        return Err(why);
-    }
 
-    // 2. Move each staging file into place, keeping what stood there until all have moved.
-    let mut moved_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut placed: Vec<&Path> = Vec::new();
-    let mut failure = None;
-    for ((path, _), partial) in outputs.iter().zip(&staged) {
-        if path.exists() {
-            let previous = sibling(path, ".previous");
-            if let Err(why) = std::fs::rename(path, &previous) {
-                failure = Some(format!("cannot move {} aside: {why}", path.display()));
+        // 2. Move each staging file into place, keeping what stood there until all have moved.
+        let mut moved_aside: Vec<(&Path, PathBuf)> = Vec::new();
+        let mut placed: Vec<&Path> = Vec::new();
+        let mut failure = None;
+        for ((path, _), partial) in outputs.iter().zip(&staged) {
+            if path.exists() {
+                let previous = match reserve_sibling(path, "previous") {
+                    Ok((previous, _)) => previous,
+                    Err(why) => {
+                        failure = Some(why);
+                        break;
+                    }
+                };
+                reserved.push(previous.clone());
+                // Replaces the empty file reserved above, which is ours.
+                if let Err(why) = std::fs::rename(path, &previous) {
+                    failure = Some(format!("cannot move {} aside: {why}", path.display()));
+                    break;
+                }
+                moved_aside.push((path, previous));
+            }
+            if let Err(why) = std::fs::rename(partial, path) {
+                failure = Some(format!("cannot write {}: {why}", path.display()));
                 break;
             }
-            moved_aside.push((path.clone(), previous));
+            placed.push(path);
         }
-        if let Err(why) = std::fs::rename(partial, path) {
-            failure = Some(format!("cannot write {}: {why}", path.display()));
-            break;
+        if let Some(why) = failure {
+            for path in placed {
+                let _ = std::fs::remove_file(path);
+            }
+            for (path, previous) in moved_aside {
+                let _ = std::fs::rename(previous, path);
+            }
+            return Err(why);
         }
-        placed.push(path);
+        Ok(())
+    })();
+    for path in reserved {
+        // A staging file that moved into place, or a set-aside file that moved back, is no
+        // longer at its reserved name, so this removes only leftovers of this run.
+        let _ = std::fs::remove_file(path);
     }
-    if let Some(why) = failure {
-        for path in placed {
-            let _ = std::fs::remove_file(path);
-        }
-        for (path, previous) in moved_aside {
-            let _ = std::fs::rename(previous, path);
-        }
-        for partial in &staged {
-            let _ = std::fs::remove_file(partial);
-        }
-        return Err(why);
-    }
-    for (_, previous) in moved_aside {
-        let _ = std::fs::remove_file(previous);
-    }
-    Ok(())
+    result
 }
