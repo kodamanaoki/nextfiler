@@ -124,7 +124,8 @@ component under an OSI-approved license, and some project reputation; #3241 reco
 and the documents to update once releases are signed. The SmartScreen and Smart App Control
 explanations in [Installation and launch](../../user/installation.md) ("Launching"), the note on the
 unsigned executable in the [README](../../../README.md) ("Getting NextFiler", #3231; since #3311 it
-covers Smart App Control too and points to "Launching" of the installation guide), and the same note
+covers Smart App Control too and points to "Launching" of the installation guide, and to "Getting
+NextFiler" for the SHA-256 check), and the same note
 in the zip's README (`packaging/README.dist.md`, "Quick start" step 2, #3316) stay as they are; when
 the exe is signed, all three are updated.
 
@@ -175,7 +176,8 @@ downloads back from the draft before it publishes ([Release Procedure](release.m
 
 ## 7. Follow-ups
 
-- #3241: apply to the SignPath Foundation for signing after the repository is public.
+- #3241: signing through the SignPath Foundation, postponed on 2026-11-28 (section 3); it waits
+  for a release workflow, the decision on UnRAR and some project reputation.
 
 The v0.1.0 and v0.1.1 GitHub Releases were deleted in #3204 because of the embedded paths; the
 tags remain.
