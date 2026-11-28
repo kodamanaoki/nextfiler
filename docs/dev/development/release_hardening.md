@@ -119,7 +119,7 @@ detection nor UAC virtualization applies, so there is no effect; #3240 declares 
 The exe is unsigned (`Get-AuthenticodeSignature` reports `NotSigned`). Decision: do not sign for
 now. A paid certificate or Azure Trusted Signing costs money and needs identity verification, and
 releases are built by hand. After the repository is public we apply to the SignPath Foundation
-(free signing for open source) in #3241. The SmartScreen explanation in
+(free signing for open source) in #3241. The SmartScreen and Smart App Control explanations in
 [Installation and launch](../../user/installation.md) ("Launching") and the note on the unsigned
 executable in the [README](../../../README.md) ("Getting NextFiler", #3231) stay as they are; when
 the exe is signed, both are updated.
