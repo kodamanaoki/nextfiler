@@ -264,4 +264,18 @@ commit counts below are what gitleaks reports as scanned, which is a little lowe
   content as the registered entries** over the whole range of each detection (also with merge
   diffs); none different. They are not registered.
 
-The final scan right before the switch, and its record here, belong to #3202.
+### Final scan of 2026-11-28 (#3202)
+
+gitleaks 8.30.1, on a fresh mirror of GitHub with `main` at `a1214957` (1 branch, 2 tags), run as
+written above. The commit counts are what gitleaks reports as scanned (`git rev-list --count` gives
+2,099 and 5,357 for the same refs).
+
+- **Heads and tags** (2,087 commits scanned, 72.42 MB): **0 detections** with `.gitleaksignore` —
+  the pass criterion is met. Without it, 16 detections, whose fingerprints are exactly the 16 entries
+  of `.gitleaksignore`: nothing new, and no entry without a detection.
+- **Pull request refs** (5,352 commits scanned that only those refs reach): 16 detections, **all the
+  same content as a registered detection** over the whole `StartLine`–`EndLine` range (compared by
+  hash, with merge diffs); none different. They are not registered.
+
+The commit that adds this record was scanned too (`origin/main..HEAD`); its result is on the pull
+request.
