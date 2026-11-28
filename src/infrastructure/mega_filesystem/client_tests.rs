@@ -792,7 +792,7 @@ async fn session_blob_roundtrip_and_resume() {
     assert!(resumed.rsa.is_some());
     assert_eq!(resumed.session_key, Some(SERVER_SEK));
     assert_eq!(client.session().unwrap().sid, session.sid);
-    // The resume request has no user / uh, and sends only a sek that is a new random number.
+    // The resume request is one `us` command with a sek and no user / uh.
     let body = &seen.lock().unwrap()[0].1;
     assert_resume_request(body);
     // Saving the resumed session again gives the same form.
