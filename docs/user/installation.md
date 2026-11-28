@@ -25,7 +25,7 @@ The zip contains the following.
 | `CHANGELOG.md` | What changed in each version |
 | `docs\` | This guide |
 | `LICENSE` / `THIRD-PARTY-NOTICES.md` / `THIRD-PARTY-LICENSES.md` | The license, and notices for the third-party software that is bundled |
-| `SBOM.cdx.json` | The same bundled third-party software as a machine-readable software bill of materials (CycloneDX 1.6) |
+| `SBOM.cdx.json` | The third-party software listed in `THIRD-PARTY-LICENSES.md`, as a machine-readable software bill of materials (CycloneDX 1.6) |
 
 For those who already use NextFiler and only want to replace the executable, `nextfiler.exe` alone
 is also available on the same page.
@@ -73,7 +73,8 @@ signed, so the publisher is shown as unknown. If you downloaded it from the offi
 choose "More info" and then "Run anyway".
 
 On Windows 11 with Smart App Control turned on, Windows may instead block `nextfiler.exe` with no
-option to run it, because it is not signed; this remains so until the releases are digitally signed.
+option to run it, because it is not signed. Smart App Control has no exception for a single app, and
+this remains so until the releases are digitally signed.
 
 ## The configuration file and the files created next to it
 
