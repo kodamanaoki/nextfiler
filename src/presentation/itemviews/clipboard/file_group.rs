@@ -11,7 +11,9 @@
 //!
 //! The zone the sender offers (`CFSTR_ZONEIDENTIFIER`) is written to every materialized file as
 //! its Mark of the Web, which the transfer then carries (#3263). NextFiler's own sender offers it,
-//! and a paste into another NextFiler window comes through here (measured in #3263).
+//! and a paste into another NextFiler window comes through here (measured in #3263). A sender that
+//! offers no zone but names the archive the files come from through the shell items, as an
+//! Explorer zip folder does, marks them with that archive's zone (#3294).
 //!
 //! Materialization is done **synchronously on the UI thread**. An `IDataObject` belongs to the
 //! apartment it was obtained in, and handing it to a worker thread needs marshaling
@@ -25,6 +27,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CLIPBRD_E_BAD_DATA, DV_E_FORMATETC, S_OK};
@@ -37,8 +40,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_ZONEIDENTIFIER, FD_ATTRIBUTES, FILEDESCRIPTORW,
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_SHELLIDLIST, CFSTR_ZONEIDENTIFIER,
+    FD_ATTRIBUTES, FILEDESCRIPTORW, GPFIDL_DEFAULT, SHGetPathFromIDListEx,
 };
 use windows::core::HSTRING;
 
@@ -265,7 +270,8 @@ fn answer_for_error(code: windows::core::HRESULT) -> ZoneAnswer<'static> {
 }
 
 /// Asks `data` once for the zone it offers (`CFSTR_ZONEIDENTIFIER`, `lindex = -1`, as the shell
-/// asks, #3236) and interprets it with [`zone_from_answer`].
+/// asks, #3236) and interprets it with [`zone_from_answer`]. When the format is not offered at
+/// all, the zone of the archive behind the shell items decides ([`zone_behind_shell_ids`], #3294).
 fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifier::ZoneId> {
     let cf = unsafe { RegisterClipboardFormatW(CFSTR_ZONEIDENTIFIER) } as u16;
     if cf == 0 {
@@ -280,7 +286,11 @@ fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifie
     };
     unsafe {
         if data.QueryGetData(&fmt) != S_OK {
-            return zone_from_answer(ZoneAnswer::NotOffered);
+            // A sender that offers no zone at all may still name the archive the files come
+            // from: an Explorer zip folder offers the shell items, whose zip carries the mark the
+            // shell's own copy writes (#3294). A refusal below is the sender's "none" and is kept.
+            return zone_from_answer(ZoneAnswer::NotOffered)
+                .or_else(|| zone_behind_shell_ids(data));
         }
         let mut medium = match data.GetData(&fmt) {
             Ok(medium) => medium,
@@ -305,6 +315,157 @@ fn read_offered_zone(data: &IDataObject) -> Option<crate::domain::zone_identifie
         };
         ReleaseStgMedium(&mut medium);
         zone
+    }
+}
+
+/// The zone of the archive behind the shell items `data` offers (`CFSTR_SHELLIDLIST`), for a
+/// sender that offers no zone of its own (#3294). `None` puts no mark.
+///
+/// An Explorer zip folder offers `FileGroupDescriptorW` + `FileContents` + `Shell IDList Array`
+/// and no `ZoneIdentifier`, while the shell's own copy out of it writes the zip's zone (measured in
+/// #3263 and #3294, Windows 11 26300). The parent of the items is the zip itself when they are at
+/// its root, or a folder inside it, which has no file system path; so the parent is walked up to
+/// its nearest ancestor that has one ([`zone_behind_parent`]).
+fn zone_behind_shell_ids(data: &IDataObject) -> Option<crate::domain::zone_identifier::ZoneId> {
+    let cf = unsafe { RegisterClipboardFormatW(CFSTR_SHELLIDLIST) } as u16;
+    if cf == 0 {
+        return None;
+    }
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        if data.QueryGetData(&fmt) != S_OK {
+            return None;
+        }
+        // A sender that fails to hand the items over names no archive: no mark, as for any
+        // sender that offers no zone (the zone was never offered, so there is nothing unreadable).
+        let mut medium = data.GetData(&fmt).ok()?;
+        let parent = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let size = GlobalSize(medium.u.hGlobal);
+            let p = GlobalLock(medium.u.hGlobal) as *const u8;
+            if p.is_null() {
+                None
+            } else {
+                let parent = parent_idlist(p, size);
+                let _ = GlobalUnlock(medium.u.hGlobal);
+                parent
+            }
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        zone_behind_parent(&parent?)
+    }
+}
+
+/// Copies the parent ID list (with its terminator) out of a `CIDA` (`cidl`, then `cidl + 1`
+/// offsets, the first of which is the parent's) of `size` bytes at `p`. `None` when a count, an
+/// offset or an item ID would run past `size`, or the list has no terminator inside it.
+///
+/// It reads only the bytes it walks, one bounded unaligned read at a time, never a slice over the
+/// whole block: `GlobalSize` is the size of the allocation, whose spare bytes may be uninitialized
+/// (the same care as in [`read_offered_zone`], PR#3295 review).
+///
+/// # Safety
+///
+/// `p` points to at least `size` readable bytes.
+unsafe fn parent_idlist(p: *const u8, size: usize) -> Option<Vec<u8>> {
+    let read_u32 = |at: usize| -> Option<u32> {
+        (at.checked_add(4)? <= size)
+            .then(|| unsafe { std::ptr::read_unaligned(p.add(at) as *const u32) })
+    };
+    let read_u16 = |at: usize| -> Option<u16> {
+        (at.checked_add(2)? <= size)
+            .then(|| unsafe { std::ptr::read_unaligned(p.add(at) as *const u16) })
+    };
+    let cidl = read_u32(0)? as usize;
+    // The offsets array must fit: one for the parent and one per item.
+    let offsets_end = cidl.checked_add(1)?.checked_mul(4)?.checked_add(4)?;
+    if offsets_end > size {
+        return None;
+    }
+    let start = read_u32(4)? as usize;
+    let mut at = start;
+    loop {
+        let cb = read_u16(at)? as usize;
+        if cb == 0 {
+            break;
+        }
+        // An item ID holds at least its own `cb`; a shorter one would loop in place.
+        if cb < 2 {
+            return None;
+        }
+        at = at.checked_add(cb)?;
+    }
+    let end = at + 2;
+    let mut bytes = vec![0u8; end - start];
+    // SAFETY: `start..end` was checked to lie inside the `size` readable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(p.add(start), bytes.as_mut_ptr(), end - start) };
+    Some(bytes)
+}
+
+/// The zone of the archive at or above the absolute ID list `pidl` (terminated, as
+/// [`parent_idlist`] copies it), for [`zone_behind_shell_ids`].
+///
+/// The list is cut back one item ID at a time until the shell resolves it to a file system path.
+/// That nearest path decides: a **file** is the archive the items come from, and its mark is read
+/// as the origin of a fetched copy ([`read_as_origin`], so an unreadable mark is Internet, as in
+/// extraction, #3213; the local machine `0` puts no mark, as for an offered zone). A **folder**
+/// is not an archive, so no mark (a namespace such as a phone has no path down to the desktop,
+/// which is a folder).
+///
+/// [`read_as_origin`]: crate::infrastructure::zone_identifier::read_as_origin
+fn zone_behind_parent(pidl: &[u8]) -> Option<crate::domain::zone_identifier::ZoneId> {
+    use crate::domain::zone_identifier::ZoneId;
+    // The start of each item ID; cutting at one of them leaves that many leading IDs.
+    let mut starts = Vec::new();
+    let mut at = 0usize;
+    while let Some(cb) = pidl
+        .get(at..at.checked_add(2)?)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+    {
+        if cb < 2 {
+            break;
+        }
+        starts.push(at);
+        at = at.checked_add(cb)?;
+    }
+    let mut cut = pidl.get(..at)?.to_vec();
+    let mut path_buf = vec![0u16; 32768];
+    loop {
+        cut.extend_from_slice(&[0, 0]);
+        // SAFETY: `cut` is a terminated ID list built from item IDs whose sizes were checked
+        // above, and `path_buf` is a writable buffer of the length passed.
+        let resolved = unsafe {
+            SHGetPathFromIDListEx(
+                cut.as_ptr() as *const ITEMIDLIST,
+                &mut path_buf,
+                GPFIDL_DEFAULT,
+            )
+        }
+        .as_bool();
+        cut.truncate(cut.len() - 2);
+        if resolved {
+            let len = path_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(path_buf.len());
+            let path = PathBuf::from(std::ffi::OsString::from_wide(&path_buf[..len]));
+            if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            return match crate::infrastructure::zone_identifier::read_as_origin(&path) {
+                Some(ZoneId::LocalMachine) => None,
+                zone => zone,
+            };
+        }
+        let last = starts.pop()?;
+        cut.truncate(last);
     }
 }
 
@@ -722,6 +883,152 @@ mod tests {
             zone_from_answer(ZoneAnswer::Block(&[2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])),
             Some(ZoneId::Trusted)
         );
+    }
+
+    /// Writes `dir/m.zip` holding `a.txt` and `sub/b.txt`, marked with `zone` (`None`: unmarked).
+    fn zip_fixture(dir: &Path, zone: Option<ZoneId>) -> PathBuf {
+        let zip_path = dir.join("m.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).expect("create zip"));
+        let options = zip::write::FileOptions::<()>::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("a.txt", options).expect("a.txt");
+        zip.write_all(b"a").expect("write a");
+        zip.add_directory("sub/", options).expect("sub");
+        zip.start_file("sub/b.txt", options).expect("b.txt");
+        zip.write_all(b"b").expect("write b");
+        zip.finish().expect("finish zip");
+        if let Some(zone) = zone {
+            crate::infrastructure::zone_identifier::write(&zip_path, zone).expect("mark zip");
+        }
+        zip_path
+    }
+
+    /// Pastes `item` (a path the shell parses, such as one inside a zip folder) the way Explorer
+    /// offers it — the data object of its parent shell folder — and returns the mark of the
+    /// pasted file. Runs on its own STA thread, as the shell objects need COM.
+    fn shell_paste_mark(item: PathBuf) -> Option<ZoneId> {
+        std::thread::spawn(move || {
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+            };
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .expect("com");
+            let mark = {
+                let data: IDataObject = unsafe {
+                    crate::presentation::itemviews::shell_binding::shell_ui_object_of(&[
+                        item.clone()
+                    ])
+                }
+                .expect("the shell's data object");
+                let group = materialize_file_group(&data).expect("materialized");
+                let pasted = group.paths.first().expect("one file").clone();
+                let mark = crate::infrastructure::zone_identifier::read(&pasted);
+                let _ = fs::remove_dir_all(&group.temp_dir);
+                mark
+            };
+            unsafe { CoUninitialize() };
+            mark
+        })
+        .join()
+        .expect("join")
+    }
+
+    /// A file pasted from a marked zip folder gets the zip's zone, at its root and in a folder
+    /// inside it (the parent has no path there, so the walk goes up to the zip). Fails when the
+    /// shell items are not read, or when the walk stops at the first item ID that has no path.
+    #[test]
+    fn a_file_from_a_marked_zip_folder_gets_the_zip_zone() {
+        let work = tempfile::TempDir::new().expect("temp");
+        let zip = zip_fixture(work.path(), Some(ZoneId::Internet));
+        assert_eq!(shell_paste_mark(zip.join("a.txt")), Some(ZoneId::Internet));
+        assert_eq!(
+            shell_paste_mark(zip.join("sub").join("b.txt")),
+            Some(ZoneId::Internet)
+        );
+    }
+
+    /// An unmarked zip, or one marked as the local machine (`0`), leaves the pasted file
+    /// unmarked. Fails when a zone is made up for an origin that has none.
+    #[test]
+    fn a_file_from_an_unmarked_zip_folder_gets_no_mark() {
+        let work = tempfile::TempDir::new().expect("temp");
+        let zip = zip_fixture(work.path(), None);
+        assert_eq!(shell_paste_mark(zip.join("sub").join("b.txt")), None);
+        crate::infrastructure::zone_identifier::write(&zip, ZoneId::LocalMachine).expect("mark");
+        assert_eq!(shell_paste_mark(zip.join("a.txt")), None);
+    }
+
+    /// The absolute ID list of `path`, terminated, as a `CIDA` carries its parent.
+    fn idlist_of(path: &Path) -> Vec<u8> {
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, ILGetSize};
+        let wide = HSTRING::from(path.as_os_str());
+        unsafe {
+            let pidl = ILCreateFromPathW(&wide);
+            assert!(!pidl.is_null(), "parse {}", path.display());
+            let bytes =
+                std::slice::from_raw_parts(pidl as *const u8, ILGetSize(Some(pidl)) as usize)
+                    .to_vec();
+            ILFree(Some(pidl));
+            bytes
+        }
+    }
+
+    /// The nearest path decides: a folder is not an archive, even a marked one, while a marked
+    /// file is. Fails when a folder's mark is taken as an archive's.
+    #[test]
+    fn a_folder_behind_the_items_gives_no_mark() {
+        let work = tempfile::TempDir::new().expect("temp");
+        let marked = work.path().join("x.txt");
+        fs::write(&marked, b"x").expect("write");
+        crate::infrastructure::zone_identifier::write(&marked, ZoneId::Internet).expect("mark");
+        // The folder carries a mark too (NTFS allows one), so only the folder rule keeps it out.
+        let folder = work.path().join("d");
+        fs::create_dir(&folder).expect("dir");
+        crate::infrastructure::zone_identifier::write(&folder, ZoneId::Internet).expect("mark");
+        assert_eq!(zone_behind_parent(&idlist_of(&folder)), None);
+        assert_eq!(
+            zone_behind_parent(&idlist_of(&marked)),
+            Some(ZoneId::Internet)
+        );
+    }
+
+    /// Builds a `CIDA` of `cidl` items whose parent is `parent`, followed by `tail` bytes.
+    fn cida(cidl: u32, parent: &[u8]) -> Vec<u8> {
+        let header = 4 + 4 * (cidl as usize + 1);
+        let mut bytes = cidl.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(header as u32).to_le_bytes());
+        for _ in 0..cidl {
+            // Every item points at the terminator of the parent, an empty child.
+            bytes.extend_from_slice(&((header + parent.len() - 2) as u32).to_le_bytes());
+        }
+        bytes.extend_from_slice(parent);
+        bytes
+    }
+
+    /// The parent ID list comes out of a `CIDA` with its terminator, and nothing past the block
+    /// is read. Fails when a count, an offset or an item ID that runs past the block is followed.
+    #[test]
+    fn parent_idlist_is_bounded_by_the_block() {
+        // Two item IDs (`cb` 4 and 3) and the terminator.
+        let parent = [4u8, 0, 0xaa, 0xbb, 3, 0, 0xcc, 0, 0];
+        let block = cida(1, &parent);
+        let read = |b: &[u8]| unsafe { parent_idlist(b.as_ptr(), b.len()) };
+        assert_eq!(read(&block), Some(parent.to_vec()));
+        // Cut anywhere before the terminator's end: no list.
+        for len in 0..block.len() {
+            assert_eq!(read(&block[..len]), None, "cut at {len}");
+        }
+        // A count whose offsets do not fit.
+        let mut huge = block.clone();
+        huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read(&huge), None);
+        // A parent offset past the block.
+        let mut far = block.clone();
+        far[4..8].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(read(&far), None);
+        // An item ID of size 1 would never advance.
+        assert_eq!(read(&cida(1, &[1u8, 0, 0, 0])), None);
     }
 
     fn entry(rel: &str, is_dir: bool) -> GroupEntry {

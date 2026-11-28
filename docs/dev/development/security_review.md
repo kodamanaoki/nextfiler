@@ -375,7 +375,7 @@ libraries by absolute path.
 | Copy from SFTP, FTP, WebDAV, S3, portable devices (WPD) and the clouds to a local folder (`copy_one_item`) | Yes (#3213) — Internet (`FileSystem::fetched_copy_zone`'s default). Unlike Explorer for portable devices, on purpose: the same zone the Open route has put on a device's files since #2896, and a device's files can come from anywhere; it costs only Protected View and an Unblock checkbox on non-programs |
 | Local-to-local copy (`IFileOperation`) | Kept by the OS; the streaming route (e.g. out of search results or a tag view) carries the file's own mark |
 | Drag-and-drop or paste out of an archive / remote / tag view to another application (`virtual_data_object`) | The first entry, when it is a file (#3259) — `CFSTR_ZONEIDENTIFIER` with the zone `fetched_copy_zone` answers for the first entry (`GetData` refuses it when there is none); the receiver writes the mark. The other files, for Explorer only (#3260) — `<file>:Zone.Identifier` descriptors with each file's own zone. Other receivers get no mark for them, except NextFiler itself, which puts the first entry's zone on every file (#3263) |
-| Paste of another application's virtual files (`clipboard/file_group.rs`, `FileGroupDescriptorW` + `FileContents`) | Yes (#3263) — the zone the sender offers in `CFSTR_ZONEIDENTIFIER`, on every materialized file (folders are not marked), which the transfer then carries; none when the format is not offered, refused, or `0`; Internet when it is offered but cannot be read. A failure to write it is only logged. A sender that offers no zone, such as an Explorer zip folder, leaves no mark (#3294) |
+| Paste of another application's virtual files (`clipboard/file_group.rs`, `FileGroupDescriptorW` + `FileContents`) | Yes (#3263) — the zone the sender offers in `CFSTR_ZONEIDENTIFIER`, on every materialized file (folders are not marked), which the transfer then carries; none when the format is refused or `0`; Internet when it is offered but cannot be read. When it is not offered at all, the zone of the archive behind the shell items the sender offers (`Shell IDList Array`, the nearest ancestor of their parent that has a path, when it is a file), as an Explorer zip folder offers them (#3294); no mark when there are none or that ancestor is a folder. A failure to write it is only logged |
 
 Extraction and copy write the mark **best effort**: a destination without alternate data streams
 (FAT) cannot hold it, so a failure is logged and the file is kept, as in Explorer. The copy writes
@@ -436,7 +436,7 @@ running app):
 | A probe offering one virtual file and zone `3` | no | `3` | through `file_group`, no mark (the format was never asked for) | `ZoneId=3` |
 | The same probe with no zone | no | not offered | no mark | no mark |
 | NextFiler itself: a file in a marked zip copied in one window, pasted in another (`--new-window`) | no | `3` | through `file_group` (the record of our own virtual copy is per window), no mark | `ZoneId=3` (#3259) |
-| Explorer: a file in a marked zip folder | no | not offered (`DV_E_FORMATETC`; the `FileContents` stream has no `IZoneIdentifier`) | through `file_group`, no mark | `ZoneId=3` and `ReferrerUrl=<zip>`, apparently written by the zip folder itself from the `Shell IDList Array` it also offers — #3294 |
+| Explorer: a file in a marked zip folder | no | not offered (`DV_E_FORMATETC`; the `FileContents` stream has no `IZoneIdentifier`) | through `file_group`, no mark | `ZoneId=3` and `ReferrerUrl=<zip>`, apparently written by the zip folder itself from the `Shell IDList Array` it also offers — marked since #3294 |
 
 So a real sender reaches the route and offers a zone. With #3263 the zone is asked for once
 (`lindex = -1`, as the shell asks) after the bodies, and written to every file of the group, not
@@ -452,6 +452,19 @@ mixed origins copied in one window (a tag view) and pasted in another gets the f
 on every file — no mark when the first is unmarked, and a weaker zone than a later file's own when
 the first is, say, Trusted. The per-file descriptors of #3260 go to Explorer only. Not measured: mail clients (Outlook's attachments), browsers and Remote Desktop as
 senders, and zones other than `3` from a real sender.
+
+The Explorer zip folder, measured in #3294 (Windows 11 26300): the parent of the `Shell IDList
+Array` it offers resolves (`SHGetPathFromIDListEx`) to the zip itself for an item at the zip's
+root, and fails for an item in a folder inside the zip, whose next ancestor is the zip. The shell's
+own copy out of it writes `ZoneId=3` and `ReferrerUrl=<zip>`. So a sender that offers no zone at
+all has the parent walked up to its nearest ancestor with a path: a file is the archive, read as
+the origin of a fetched copy (unreadable is Internet, `0` is no mark), and a folder means no mark
+(a namespace with no path, such as a phone, reaches the desktop, a folder). A sender that offers
+the zone and refuses it keeps no mark; the walk is only for one that does not offer it. Only
+`ZoneId` is written, as in extraction (no `ReferrerUrl`). The handing of the shell items to
+`IFileOperation`, which would also mark the result, was not taken: it would bypass the transfer job
+(cloud destinations, the history, the progress). Not measured: archive folders other than zip
+(the 7z / rar folders of recent Windows), and a zip on a network share.
 
 No `IAttachmentExecute` call; the routes rely on the mark they write so SmartScreen and the
 attachment warnings apply.
