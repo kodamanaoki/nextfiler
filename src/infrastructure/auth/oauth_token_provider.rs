@@ -1032,12 +1032,13 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
     ) -> Result<AuthToken, RefreshError> {
+        // A tenant id that cannot form the URL is a refusal that retrying will not cure; the stored
+        // token stays, since it may still be valid once the setting is put right (#3298). Checked
+        // before the debug endpoint is chosen, so that override never sends a refresh for it.
+        let token_url = Self::token_endpoint_url(config).map_err(RefreshError::Declined)?;
         if let Some(url) = Self::debug_refresh_url() {
             return Err(Self::debug_refresh(config, &url, TOKEN_REQUEST_TIMEOUT).await);
         }
-        // A tenant id that cannot form the URL is a refusal that retrying will not cure; the stored
-        // token stays, since it may still be valid once the setting is put right (#3298).
-        let token_url = Self::token_endpoint_url(config).map_err(RefreshError::Declined)?;
         let mut token =
             Self::exchange_refresh_token(config, refresh_token, &token_url, TOKEN_REQUEST_TIMEOUT)
                 .await?;
