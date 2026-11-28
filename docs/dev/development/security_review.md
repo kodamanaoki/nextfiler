@@ -436,7 +436,7 @@ running app):
 | A probe offering one virtual file and zone `3` | no | `3` | through `file_group`, no mark (the format was never asked for) | `ZoneId=3` |
 | The same probe with no zone | no | not offered | no mark | no mark |
 | NextFiler itself: a file in a marked zip copied in one window, pasted in another (`--new-window`) | no | `3` | through `file_group` (the record of our own virtual copy is per window), no mark | `ZoneId=3` (#3259) |
-| Explorer: a file in a marked zip folder | no | not offered (`DV_E_FORMATETC`; the `FileContents` stream has no `IZoneIdentifier`) | through `file_group`, no mark | `ZoneId=3` and `ReferrerUrl=<zip>`, apparently written by the zip folder itself from the `Shell IDList Array` it also offers — marked since #3294 |
+| Explorer: a file in a marked zip folder | no | not offered (`DV_E_FORMATETC`; the `FileContents` stream has no `IZoneIdentifier`) | through `file_group`, no mark (marked with the zip's zone since #3294) | `ZoneId=3` and `ReferrerUrl=<zip>`, apparently written by the zip folder itself from the `Shell IDList Array` it also offers |
 
 So a real sender reaches the route and offers a zone. With #3263 the zone is asked for once
 (`lindex = -1`, as the shell asks) after the bodies, and written to every file of the group, not
