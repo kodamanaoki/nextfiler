@@ -1468,6 +1468,16 @@ impl TreeController {
             .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy()))
     }
 
+    /// What the log says about a connection-type location whose expansion failed (#3327): only the
+    /// scheme. The failure reaches only the log, and logs are attached to bug reports, so neither
+    /// the URL (account / access key ID, host, folder names) nor the error text (which repeats the
+    /// endpoint) is written; the caller adds the error's message key as its classification.
+    fn scheme_for_log(location: &VirtualPath) -> String {
+        crate::domain::virtual_path::url_scheme(&location.to_canonical_url())
+            .unwrap_or("connection")
+            .to_string()
+    }
+
     /// Whether `node`'s children should be fetched for `load`. Nothing is fetched when they are
     /// already loaded (a replacement for the native TreeView's "has a dummy child" check).
     /// `Reload` removes this guard — it is a request that assumes the contents may have changed
@@ -1739,7 +1749,11 @@ impl TreeController {
                     Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path(), load)
                 }
                 Some(Err(e)) => {
-                    log::warn!("tree: cannot expand {}: {e}", vp.to_canonical_url());
+                    log::warn!(
+                        "tree: cannot expand a {} folder: {}",
+                        Self::scheme_for_log(&vp),
+                        e.message_key()
+                    );
                     // Collapse it, so the arrow points right instead of showing an expanded node
                     // with no children (found on a real machine).
                     Self::collapse_to_unloaded(state, h_item);
@@ -1868,7 +1882,11 @@ impl TreeController {
                     .filter(|vp| vp.is_connection())
                     .cloned()
                 {
-                    log::warn!("tree: listing of {} failed: {e}", vp.to_canonical_url());
+                    log::warn!(
+                        "tree: listing of a {} folder failed: {}",
+                        Self::scheme_for_log(&vp),
+                        e.message_key()
+                    );
                     if !vp.is_wpd() {
                         Self::collapse_to_unloaded(state, h_item);
                     }
@@ -10831,6 +10849,25 @@ mod tests {
                 Some(PathBuf::from(row_path)),
                 "{parent:?}"
             );
+        }
+    }
+
+    /// The log of a failed connection expansion names only the scheme (#3327 review).
+    ///
+    /// **Fails when**: the URL is logged — for S3 it carries the access key ID, and for every
+    /// connection the host and the folder names, into a log users attach to bug reports.
+    #[test]
+    fn a_failed_connection_expansion_logs_only_the_scheme() {
+        let s3 = VirtualPath::S3 {
+            host: "minio.internal".to_string(),
+            port: 9000,
+            user: "AKIAEXAMPLEKEY".to_string(),
+            path: "/private-bucket/secret".to_string(),
+            secure: false,
+        };
+        for (location, scheme) in [(s3, "s3http"), (sftp_pin("/home/alice"), "sftp")] {
+            let logged = TreeController::scheme_for_log(&location);
+            assert_eq!(logged, scheme, "{location:?}");
         }
     }
 
