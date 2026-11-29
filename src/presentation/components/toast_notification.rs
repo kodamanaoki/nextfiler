@@ -19,12 +19,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
     IsWindowVisible, KillTimer, LoadCursorW, RegisterClassW, SW_SHOWNA, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowLongPtrW, ShowWindow, WM_CAPTURECHANGED, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -575,17 +577,37 @@ unsafe extern "system" fn toast_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                // The press is captured, so its release comes back here even outside the toast
+                // and the mark is always cleared (#3330).
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastState;
                 if !state_ptr.is_null() {
                     (*state_ptr).pressed = true;
+                    SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastState;
+                if !state_ptr.is_null() {
+                    (*state_ptr).pressed = false;
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                // Only the release of a press made on this toast is a click (`ToastState::pressed`,
-                // #3330): the release of a press made elsewhere (▶ in the tree) is ignored.
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ToastState;
+                // Only the release, over the toast, of a press made on this toast is a click
+                // (`ToastState::pressed`, #3330): the release of a press made elsewhere (▶ in the
+                // tree) is ignored, and so is a press dragged off the toast.
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastState;
                 if state_ptr.is_null() || !(*state_ptr).pressed {
+                    return LRESULT(0);
+                }
+                (*state_ptr).pressed = false;
+                let _ = ReleaseCapture();
+                let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                if x < client.left || x >= client.right || y < client.top || y >= client.bottom {
                     return LRESULT(0);
                 }
                 // If there is a click URI, open it and then close (#803). Closing before opening
@@ -992,11 +1014,24 @@ mod tests {
             .last()
             .expect("a toast window is built");
 
+        // A point outside the client area (x = -10, y = 0), as `WM_LBUTTONUP` gives it.
+        let outside = LPARAM(i32::from(-10i16 as u16) as isize);
         unsafe {
             SendMessageW(toast, WM_LBUTTONUP, None, None);
             assert!(
                 IsWindow(Some(toast)).as_bool(),
                 "the release of a press made elsewhere closed the toast"
+            );
+            SendMessageW(toast, WM_LBUTTONDOWN, None, None);
+            SendMessageW(toast, WM_LBUTTONUP, None, Some(outside));
+            assert!(
+                IsWindow(Some(toast)).as_bool(),
+                "a press dragged off the toast closed it"
+            );
+            SendMessageW(toast, WM_LBUTTONUP, None, None);
+            assert!(
+                IsWindow(Some(toast)).as_bool(),
+                "the mark of a press dragged off the toast stayed, so a later release closed it"
             );
             SendMessageW(toast, WM_LBUTTONDOWN, None, None);
             SendMessageW(toast, WM_LBUTTONUP, None, None);

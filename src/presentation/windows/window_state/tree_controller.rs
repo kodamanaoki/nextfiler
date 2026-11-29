@@ -1902,9 +1902,9 @@ impl TreeController {
                 // failures are a server that is down, a dropped connection, a failed
                 // authentication or a changed host key — all of which can be fixed and retried.
                 // The reason reaches only the log (except the device guidance below); selecting
-                // the node shows it in the list. The node is also collapsed, so its arrow points right again: left expanded with no
-                // children, it looked like an empty folder that had been read (found on a real
-                // machine).
+                // the node shows it in the list. The node is also collapsed, so its arrow points
+                // right again: left expanded with no children, it looked like an empty folder that
+                // had been read (found on a real machine).
                 if let Some(vp) = state
                     .ui
                     .tree_view_state
