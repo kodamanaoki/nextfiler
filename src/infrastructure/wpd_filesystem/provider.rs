@@ -390,7 +390,9 @@ impl ConnectionProvider for WpdProvider {
 
     /// A failed start does not retry (a transfer's lease has no second round); a session that
     /// failed with a disconnection or a jam is discarded instead of going back to the pool
-    /// ([`discard_if_fatal`]), so the next transfer opens a new one (#3331).
+    /// ([`discard_if_fatal`], #3331). The next transfer's lease comes from the pool's `checkout`:
+    /// another idle session if there is one (it may have died at the same time), and a new
+    /// connection only when none is idle (#3335).
     fn open_read(
         &self,
         mut lease: SessionLease<Self::Session>,
