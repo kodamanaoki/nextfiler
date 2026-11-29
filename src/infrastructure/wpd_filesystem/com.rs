@@ -366,7 +366,8 @@ impl WpdSession {
     /// Maps a read-side failure to [`AppError`]. If it is still `ERROR_BUSY` after waiting with
     /// [`retry_busy`], [`AppError::DeviceBusy`] (guidance for a transfer in progress). On a real
     /// machine, A208SH, when a download stream whose reading had stopped existed, even after
-    /// waiting 1 second the start of a download in another session was refused (wpd.md §7.1).
+    /// waiting 1 second the start of a download in another session was refused (wpd.md §7.1). A
+    /// jammed device becomes [`AppError::DeviceUnresponsive`] (#3331; see [`read_error_of`]).
     fn read_error(&self, e: windows::core::Error) -> AppError {
         read_error_of(e, &self.name)
     }
@@ -974,11 +975,36 @@ fn retry_busy_with<T>(
 }
 
 /// The body of [`WpdSession::read_error`]. `name` is the device name.
+///
+/// - Occupied after the retry (`ERROR_BUSY`) → `DeviceBusy` (#2759).
+/// - The device is jammed (`ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG`) →
+///   `DeviceUnresponsive`, whose guidance is "unlock the device and reconnect the cable" (#3331).
+///   Measured on a real device (A208SH) after a jam during a screen lock: a fresh session in a
+///   fresh process, unlocking, and `WPD_COMMAND_COMMON_RESET_DEVICE` (`E_NOTIMPL`) all kept
+///   returning `ERROR_DEVICE_UNREACHABLE`, and Explorer also listed the folders as empty; only a
+///   replug recovered it. As `Io(NotConnected)` it only showed the raw HRESULT in a modal with
+///   no way out. The pool still discards the session and reopens once
+///   (`WpdProvider::is_fatal_disconnect`), so this is what comes back when the reopened session
+///   fails the same way; searches and jobs still cut off the rest (`is_connection_lost`).
+///   `E_WPD_DEVICE_IS_HUNG` has not been seen in a read on a real device; it is grouped here
+///   because it is the driver's own "the device stopped responding", the same group as in
+///   [`open_error`].
+/// - `ERROR_SEM_TIMEOUT` (a request that waited about 2 minutes) stays a disconnect: how long a
+///   read may wait while the device is locked is #3330.
+/// - Everything else, including a pulled cable, as [`map_hresult`] gives it.
 fn read_error_of(e: windows::core::Error, name: &str) -> AppError {
     if is_busy(&e) {
         return AppError::DeviceBusy(name.to_string());
     }
+    if is_jammed(e.code()) {
+        return AppError::DeviceUnresponsive(name.to_string());
+    }
     map_hresult(e)
+}
+
+/// Whether a read failed because the device is jammed rather than unplugged (#3331).
+fn is_jammed(code: HRESULT) -> bool {
+    code == E_WPD_DEVICE_IS_HUNG || code == win32(ERROR_DEVICE_UNREACHABLE)
 }
 
 /// Whether the HRESULT indicates a disconnection (the cable was pulled, or the device stopped
@@ -994,7 +1020,9 @@ fn is_disconnect(code: HRESULT) -> bool {
             ERROR_SEM_TIMEOUT,
             // While the screen is locked or MTP is jammed (measured on a real machine, A208SH). It
             // does not recover until the device is unplugged and replugged, so it is put on the
-            // side where the rest of a search or job is cut off (`is_connection_lost`).
+            // side where the rest of a search or job is cut off (`is_connection_lost`). A read
+            // maps it to `DeviceUnresponsive` before this (`read_error_of`, #3331); writes and
+            // the middle of a transfer still come here.
             ERROR_DEVICE_UNREACHABLE,
         ]
         .into_iter()
@@ -1239,11 +1267,40 @@ mod tests {
         );
         let err = read(win32(ERROR_NOT_FOUND));
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
-        let err = read(win32(ERROR_DEVICE_UNREACHABLE));
-        assert!(
-            crate::domain::connection_provider::is_disconnect_io_error(&err),
-            "{err:?}"
-        );
+    }
+
+    /// A read on a jammed device gives the "not responding, reconnect the cable" guidance (#3331).
+    /// As a disconnect it was shown as a raw HRESULT in a modal, and the pool's reopening did not
+    /// help (a fresh session kept failing until a replug, on a real device). The pool still
+    /// reopens once for it (`provider::tests::jammed_device_discards_the_session`).
+    #[test]
+    fn jammed_read_maps_to_unresponsive() {
+        for code in [win32(ERROR_DEVICE_UNREACHABLE), E_WPD_DEVICE_IS_HUNG] {
+            let err = read_error_of(windows::core::Error::from_hresult(code), "Pixel 8");
+            assert!(
+                matches!(&err, AppError::DeviceUnresponsive(n) if n == "Pixel 8"),
+                "{code:?} -> {err:?}"
+            );
+            assert!(
+                crate::domain::connection_provider::is_connection_lost(&err),
+                "{code:?} -> {err:?}"
+            );
+        }
+    }
+
+    /// A read that fails because the cable was pulled, or that timed out waiting (#3330), stays a
+    /// disconnect, so the pool still reopens once.
+    #[test]
+    fn unplugged_read_stays_a_disconnect() {
+        for code in [
+            win32(ERROR_DEVICE_NOT_CONNECTED),
+            win32(ERROR_DEV_NOT_EXIST),
+            win32(ERROR_SEM_TIMEOUT),
+            E_WPD_DEVICE_NOT_OPEN,
+        ] {
+            let err = read_error_of(windows::core::Error::from_hresult(code), "Pixel 8");
+            assert!(is_disconnect_io_error(&err), "{code:?} -> {err:?}");
+        }
     }
 
     /// The HRESULTs returned when the cable is pulled are picked up by the reconnect decision
