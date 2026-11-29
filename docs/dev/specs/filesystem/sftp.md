@@ -343,7 +343,8 @@ layers, and "never on the UI thread" cannot be guaranteed.
   the same; S3, Seafile and MEGA have the user in their identity, so a new user is a different
   endpoint there. Connecting again with the same user name and credential keeps the cached file
   system, so running jobs are not affected; it also keeps the pool and its idle sessions, so it is
-  not a way to drop a broken idle session (reads retry on a new session, writes do not —
+  not a way to drop a broken idle session (a disconnection drops them all; reads retry on a new
+  session, writes do not —
   [§8.3](#83-errors-and-reconnection)).
 
 ### 8.2 Time limits
@@ -380,12 +381,18 @@ keepalive bounds them. `inactivity_timeout` is not used, so idle pooled sessions
 `ConnectionAborted`, `BrokenPipe`, `UnexpectedEof`, `TimedOut`, `NotConnected`). On such an error:
 
 - **Reads** (`with_session_read`: listing, stat, existence, `canonicalize`) drop the session
-  and retry once on another session — an idle one if the pool has one, otherwise a new connection.
-  If that one fails the same way, the error is returned.
-- **Writes** (`with_session_write`: create, rename, delete, set time) drop the session and return
-  the error **without retrying**: if the server finished the operation and only the reply was lost,
-  a retry would run it twice or report a false `AlreadyExists` / `PathNotFound`.
-- **Transfers** are not retried; the job reports the failure.
+  and every idle one, and retry once on a new connection. If that one fails the same way, the error
+  is returned.
+- **Writes** (`with_session_write`: create, rename, delete, set time) drop the session and every
+  idle one and return the error **without retrying**: if the server finished the operation and only
+  the reply was lost, a retry would run it twice or report a false `AlreadyExists` / `PathNotFound`.
+- **Transfers** are not retried; the job reports the failure. A failed transfer drops only its own
+  session, because a transfer drops its session on any I/O failure, not only a disconnection.
+
+The idle sessions are dropped with the failed one because they share the endpoint: a server
+restart or a network change kills them all, and keeping them would make the retry pick one of
+them (#3335). The cost is one more connection per healthy idle session the next time it is
+needed, when only one session was cut. Sessions on loan are not touched.
 
 Any other error returns the session to the pool and is passed on.
 
