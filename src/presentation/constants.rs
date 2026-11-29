@@ -373,6 +373,11 @@ pub mod timer {
     /// Automatic advance of the preview slideshow (#2015). Set on the main window, and received by
     /// `SlideshowController::on_tick`.
     pub const SLIDESHOW_TIMER_ID: usize = 9;
+    /// The grace period before the tab of a WPD device that went away is re-read (#3324). A phone
+    /// switched from charge-only to File transfer is removed and re-added within a second, so the
+    /// re-read waits and is dropped if the device comes back. Set on the main window by
+    /// `WpdDeviceController`, and received by `WpdDeviceController::on_unplug_grace_timer`.
+    pub const WPD_UNPLUG_GRACE_TIMER_ID: usize = 10;
 }
 
 pub mod shell {
