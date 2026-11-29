@@ -934,6 +934,7 @@ cmd-archive-encoding = Elegir codificación de nombres de archivo del archivo co
 cmd-archive-password = Introducir contraseña del archivo comprimido
 cmd-view-reset-props = Restablecer configuración de vista de esta carpeta
 placeholder-loading = Cargando…
+placeholder-loading-device-hint = Si el dispositivo está bloqueado, no se puede leer. Desbloquee el dispositivo
 placeholder-empty-folder = Esta carpeta está vacía
 placeholder-no-filter-match = Ningún elemento coincide con el filtro
 placeholder-filter-awaiting-metadata = Leyendo metadatos…

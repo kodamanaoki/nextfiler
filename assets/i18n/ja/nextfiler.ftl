@@ -785,6 +785,7 @@ cmd-archive-password = 書庫のパスワードを入力
 cmd-view-reset-props = このフォルダーの表示設定を既定に戻す
 # ビュー内プレースホルダー（#897）
 placeholder-loading = 読み込み中…
+placeholder-loading-device-hint = 端末がロックされていると読み込めません。ロックを解除してください
 placeholder-empty-folder = このフォルダーは空です
 placeholder-no-filter-match = フィルターに一致する項目はありません
 placeholder-filter-awaiting-metadata = メタデータを読み込み中…

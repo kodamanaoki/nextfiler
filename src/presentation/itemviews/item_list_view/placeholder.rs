@@ -36,6 +36,13 @@ pub enum ViewPlaceholder {
     /// Enumerating (the first batch of the streaming has not arrived). Cleared by any of: the first
     /// batch arriving, completion, or failure.
     Loading,
+    /// [`Loading`](Self::Loading) of a `wpd://` device (#3330). Drawn the same, and once it has
+    /// lasted [`DEVICE_WAIT_HINT_MS`] the hint "a locked device cannot be read, unlock it" is
+    /// added below. A locked Android phone holds a listing for about 2 minutes before the driver
+    /// gives up (measured on A208SH), and "Loading…" alone does not tell a slow folder from a
+    /// locked device. The hint is conditional ("if it is locked") because a large folder can also
+    /// take this long; nothing tells the two apart while waiting. Built by [`Self::loading_for`].
+    LoadingDevice,
     /// Enumeration completed and there were 0 items (an ordinary folder).
     EmptyFolder,
     /// A search (`search://`) completed with 0 hits.
@@ -60,6 +67,43 @@ pub enum ViewPlaceholder {
         key: &'static str,
         args: Vec<(&'static str, ErrorDetail)>,
     },
+}
+
+impl ViewPlaceholder {
+    /// The "Loading…" placeholder for a listing of `path`: [`Self::LoadingDevice`] on a `wpd://`
+    /// device, [`Self::Loading`] elsewhere (#3330).
+    pub fn loading_for(path: &crate::domain::virtual_path::VirtualPath) -> Self {
+        if path.is_wpd() {
+            Self::LoadingDevice
+        } else {
+            Self::Loading
+        }
+    }
+
+    /// Whether this is one of the "Loading…" kinds.
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading | Self::LoadingDevice)
+    }
+}
+
+/// How long [`ViewPlaceholder::LoadingDevice`] waits before adding the unlock hint (#3330). Short
+/// enough to reach the user well inside the driver's two-minute wait, long enough that an ordinary
+/// device listing (a few hundred ms to a few seconds on A208SH) finishes before it appears.
+pub(crate) const DEVICE_WAIT_HINT_MS: u32 = 5_000;
+
+/// Whether the unlock hint is drawn under "Loading…" (#3330): the request is
+/// [`ViewPlaceholder::LoadingDevice`] and it was set at least [`DEVICE_WAIT_HINT_MS`] ago.
+/// `since` is when the view received it (`None` if it never did).
+pub(super) fn shows_device_wait_hint(
+    requested: &ViewPlaceholder,
+    since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    matches!(requested, ViewPlaceholder::LoadingDevice)
+        && since.is_some_and(|t| {
+            now.saturating_duration_since(t)
+                >= std::time::Duration::from_millis(u64::from(DEVICE_WAIT_HINT_MS))
+        })
 }
 
 /// The kind of placeholder actually drawn. The decision result of [`resolve`].
@@ -106,7 +150,9 @@ pub(super) fn resolve(
         return None;
     }
     match requested {
-        ViewPlaceholder::Loading => return Some(PlaceholderVisual::Loading),
+        ViewPlaceholder::Loading | ViewPlaceholder::LoadingDevice => {
+            return Some(PlaceholderVisual::Loading);
+        }
         ViewPlaceholder::Error { .. } => return Some(PlaceholderVisual::Error),
         _ => {}
     }
@@ -186,8 +232,14 @@ fn glyph_for(visual: PlaceholderVisual) -> u16 {
 }
 
 /// The localized body text for a kind. Only the cause of `Error` is taken from `requested`.
-fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
+/// `device_hint` adds the unlock hint under "Loading…" ([`shows_device_wait_hint`], #3330).
+fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder, device_hint: bool) -> String {
     match visual {
+        PlaceholderVisual::Loading if device_hint => format!(
+            "{}\n{}",
+            crate::fl!("placeholder-loading"),
+            crate::fl!("placeholder-loading-device-hint")
+        ),
         PlaceholderVisual::Loading => crate::fl!("placeholder-loading"),
         PlaceholderVisual::EmptyFolder => crate::fl!("placeholder-empty-folder"),
         PlaceholderVisual::NoSearchResults => crate::fl!("placeholder-no-search-results"),
@@ -266,7 +318,12 @@ pub(super) fn draw(
     let text_w = scale(TEXT_MAX_WIDTH).min(width - 2 * scale(TEXT_MIN_PADDING));
     // When the view is extremely narrow, give up the body text and draw only the glyph (do not call
     // DrawTextW with a negative width).
-    let text = text_for(visual, &state.placeholder);
+    let device_hint = shows_device_wait_hint(
+        &state.placeholder,
+        state.placeholder_since,
+        std::time::Instant::now(),
+    );
+    let text = text_for(visual, &state.placeholder, device_hint);
     let mut buf: Vec<u16> = text.encode_utf16().collect();
 
     unsafe {
@@ -346,6 +403,82 @@ mod tests {
             key: "error-permission-denied",
             args: vec![("message", ErrorDetail::Raw("denied".to_string()))],
         }
+    }
+
+    /// A listing of a `wpd://` device gets the device kind of "Loading…", and every other place the
+    /// plain one (#3330).
+    ///
+    /// **Fails when**: the device kind is not chosen — the unlock hint never appears during a
+    /// locked phone's two-minute wait — or when it is chosen elsewhere (a slow NAS would be told
+    /// to unlock a device).
+    #[test]
+    fn loading_for_picks_the_device_kind_only_on_a_device() {
+        use crate::domain::virtual_path::VirtualPath;
+        assert_eq!(
+            ViewPlaceholder::loading_for(&VirtualPath::from_string(
+                "wpd://Phone/内部共有ストレージ"
+            )),
+            ViewPlaceholder::LoadingDevice
+        );
+        assert_eq!(
+            ViewPlaceholder::loading_for(&VirtualPath::from_string("wpd://Phone/")),
+            ViewPlaceholder::LoadingDevice
+        );
+        assert_eq!(
+            ViewPlaceholder::loading_for(&VirtualPath::from_physical(PathBuf::from(r"C:\"))),
+            ViewPlaceholder::Loading
+        );
+        assert!(ViewPlaceholder::LoadingDevice.is_loading());
+    }
+
+    /// The device kind is drawn as "Loading…" (the same priority over the filter and an empty
+    /// folder), and stays silent once rows arrive (#3330).
+    #[test]
+    fn device_loading_resolves_as_loading() {
+        for filtered in [false, true] {
+            assert_eq!(
+                resolve(0, filtered, false, &ViewPlaceholder::LoadingDevice),
+                Some(PlaceholderVisual::Loading)
+            );
+        }
+        assert_eq!(
+            resolve(3, false, false, &ViewPlaceholder::LoadingDevice),
+            None
+        );
+    }
+
+    /// The unlock hint waits [`DEVICE_WAIT_HINT_MS`] and is only for the device kind (#3330).
+    ///
+    /// **Fails when**: the hint appears at once (every device listing would flash it), never
+    /// appears, or appears under the plain "Loading…".
+    #[test]
+    fn device_wait_hint_appears_after_the_threshold() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let due = start + Duration::from_millis(u64::from(DEVICE_WAIT_HINT_MS));
+        let device = ViewPlaceholder::LoadingDevice;
+        assert!(!shows_device_wait_hint(&device, Some(start), start));
+        assert!(!shows_device_wait_hint(
+            &device,
+            Some(start),
+            due - Duration::from_millis(1)
+        ));
+        assert!(shows_device_wait_hint(&device, Some(start), due));
+        assert!(!shows_device_wait_hint(&device, None, due));
+        assert!(!shows_device_wait_hint(
+            &ViewPlaceholder::Loading,
+            Some(start),
+            due
+        ));
+
+        let plain = text_for(PlaceholderVisual::Loading, &device, false);
+        let hinted = text_for(PlaceholderVisual::Loading, &device, true);
+        assert_eq!(plain, crate::fl!("placeholder-loading"));
+        assert!(hinted.starts_with(&plain), "{hinted}");
+        assert!(
+            hinted.contains(&crate::fl!("placeholder-loading-device-hint")),
+            "{hinted}"
+        );
     }
 
     /// When the scan is unfinished for a metadata-condition filter, 0 items is not asserted as "No

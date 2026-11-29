@@ -230,7 +230,11 @@ fn settle_background_tab(
     };
     if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
         lv.set_visible(false);
-        lv.set_placeholder(ViewPlaceholder::Loading);
+        lv.set_placeholder(ViewPlaceholder::loading_for(
+            state.ui.pane_manager.panes[pane_index].tabs[new_tab_index]
+                .navigator
+                .get_current_path(),
+        ));
         let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
         state.ui.pane_manager.panes[pane_index].tabs[new_tab_index].list_view = Some(boxed_lv);
     }

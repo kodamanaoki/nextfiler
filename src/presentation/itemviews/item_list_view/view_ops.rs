@@ -973,6 +973,24 @@ impl ItemListView {
         if state.placeholder == placeholder {
             return;
         }
+        // The unlock hint of a device listing is drawn once it has waited long enough (#3330): the
+        // time is noted here and a one-shot timer repaints when it is due. Any other value stops
+        // it. A repeated `LoadingDevice` returned above, so the wait is not restarted by it.
+        let device_wait = matches!(placeholder, ViewPlaceholder::LoadingDevice);
+        state.placeholder_since = device_wait.then(std::time::Instant::now);
+        // SAFETY: the timer of this view's own window, on its UI thread.
+        unsafe {
+            if device_wait {
+                SetTimer(
+                    Some(self.handle),
+                    DEVICE_HINT_TIMER_ID,
+                    placeholder::DEVICE_WAIT_HINT_MS,
+                    None,
+                );
+            } else {
+                let _ = KillTimer(Some(self.handle), DEVICE_HINT_TIMER_ID);
+            }
+        }
         state.placeholder = placeholder;
         self.invalidate();
     }

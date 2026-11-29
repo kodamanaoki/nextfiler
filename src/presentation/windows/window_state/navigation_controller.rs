@@ -1460,7 +1460,7 @@ impl NavigationController {
         if tab.in_flight_listing.is_some()
             && let Some(lv) = &tab.list_view
         {
-            lv.set_placeholder(ViewPlaceholder::Loading);
+            lv.set_placeholder(ViewPlaceholder::loading_for(&current_path));
         }
     }
 
@@ -2195,6 +2195,7 @@ impl NavigationController {
         tab.streaming_listing = None;
         // Note the requested path (needed for the failure version when the job panics, #2646).
         let requested_path = req.path.clone();
+        let loading = ViewPlaceholder::loading_for(&requested_path);
         let requested_fs = std::sync::Arc::downgrade(&req.fs);
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
@@ -2203,7 +2204,7 @@ impl NavigationController {
             // Notify only when the job could be submitted. If no job is created, the listing never
             // starts and "Loading…" would stay without ever going away.
             if moves_elsewhere && let Some(lv) = &tab.list_view {
-                lv.set_placeholder(ViewPlaceholder::Loading);
+                lv.set_placeholder(loading);
             }
         }
         // Align the tab's spinner (#679) with the current in-flight. When submission failed, the
@@ -3675,6 +3676,26 @@ mod tests {
         NavigationController::request_navigation(&mut state, 0, req);
 
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
+    }
+
+    /// A listing that moves to a folder on a `wpd://` device shows the device kind of "Loading…",
+    /// which adds the unlock hint if it waits (#3330).
+    ///
+    /// **Fails when**: the navigation passes the plain `Loading` — a locked phone's two-minute
+    /// wait shows "Loading…" with no hint.
+    #[test]
+    fn request_navigation_announces_device_loading_on_a_device() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_mock_list_view_observed;
+
+        let mut state = create_test_state();
+        let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
+        install_noop_job_manager(&mut state);
+
+        let mut req = nav_request(&state, "C:\\unused", NavKind::Push);
+        req.path = VirtualPath::from_string("wpd://Phone/内部共有ストレージ/DCIM");
+        NavigationController::request_navigation(&mut state, 0, req);
+
+        assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::LoadingDevice);
     }
 
     /// A same-path re-listing (Replace = manual refresh, refresh after a file operation,

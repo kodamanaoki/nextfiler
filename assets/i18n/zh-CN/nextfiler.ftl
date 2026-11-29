@@ -806,6 +806,7 @@ cmd-archive-encoding = 选择压缩包文件名编码
 cmd-archive-password = 输入压缩包密码
 cmd-view-reset-props = 重置此文件夹的视图设置
 placeholder-loading = 正在加载…
+placeholder-loading-device-hint = 设备锁定时无法读取。请解锁设备
 placeholder-empty-folder = 此文件夹为空
 placeholder-no-filter-match = 没有与筛选匹配的项目
 placeholder-filter-awaiting-metadata = 正在读取元数据…

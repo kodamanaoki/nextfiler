@@ -942,6 +942,7 @@ cmd-archive-encoding = Choisir l'encodage des noms de fichiers de l'archive
 cmd-archive-password = Saisir le mot de passe de l'archive
 cmd-view-reset-props = Réinitialiser les paramètres d'affichage de ce dossier
 placeholder-loading = Chargement…
+placeholder-loading-device-hint = Si l'appareil est verrouillé, il ne peut pas être lu. Déverrouillez l'appareil
 placeholder-empty-folder = Ce dossier est vide
 placeholder-no-filter-match = Aucun élément ne correspond au filtre
 placeholder-filter-awaiting-metadata = Lecture des métadonnées…

@@ -924,6 +924,7 @@ cmd-archive-encoding = Zeichencodierung der Archivdateinamen wählen
 cmd-archive-password = Archivkennwort eingeben
 cmd-view-reset-props = Ansichtseinstellungen für diesen Ordner zurücksetzen
 placeholder-loading = Wird geladen…
+placeholder-loading-device-hint = Ein gesperrtes Gerät kann nicht gelesen werden. Entsperren Sie das Gerät
 placeholder-empty-folder = Dieser Ordner ist leer
 placeholder-no-filter-match = Keine Elemente entsprechen dem Filter
 placeholder-filter-awaiting-metadata = Metadaten werden gelesen…

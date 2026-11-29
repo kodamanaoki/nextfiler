@@ -650,6 +650,11 @@ const HOVER_FADE_TIMER_ID: usize = 6;
 /// the streaming enumeration continue.
 const AUTOFIT_TIMER_ID: usize = 7;
 
+/// The ID of the one-shot `SetTimer` that repaints the placeholder when the unlock hint of
+/// [`ViewPlaceholder::LoadingDevice`] becomes due (#3330). Set by `set_placeholder`, killed when
+/// the placeholder changes or the timer fires.
+const DEVICE_HINT_TIMER_ID: usize = 8;
+
 /// The display mode of the view.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ViewMode {
@@ -1204,6 +1209,9 @@ struct ViewState {
     /// draw it in the center. The zero-result case of a filter is derived not from here but from
     /// the model's `is_filtered()`.
     placeholder: ViewPlaceholder,
+    /// When `placeholder` became [`ViewPlaceholder::LoadingDevice`] (#3330); `None` otherwise.
+    /// The unlock hint is drawn once [`placeholder::DEVICE_WAIT_HINT_MS`] has passed.
+    placeholder_since: Option<std::time::Instant>,
     /// The progress state of the inline rename (#899). Defined in [`inline_edit::InlineEdit`].
     inline: inline_edit::InlineEdit,
     /// The state at the time assistive technology was last notified (#802).
@@ -2132,6 +2140,7 @@ impl ItemListView {
             selection_summary_cache: None,
             columns: ColumnState::default(),
             placeholder: ViewPlaceholder::default(),
+            placeholder_since: None,
             inline: inline_edit::InlineEdit::default(),
             last_a11y: accessible::Snapshot::default(),
             uia_root: None,
@@ -3191,6 +3200,13 @@ unsafe extern "system" fn dispatch(
             // settled, so all columns are refit.
             WM_TIMER if wparam.0 == AUTOFIT_TIMER_ID => {
                 autofit::run_pending(hwnd);
+                LRESULT(0)
+            }
+            // The unlock hint of a device listing is due (#3330). The paint decides from the
+            // elapsed time, so a repaint is all that is needed.
+            WM_TIMER if wparam.0 == DEVICE_HINT_TIMER_ID => {
+                let _ = KillTimer(Some(hwnd), DEVICE_HINT_TIMER_ID);
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

@@ -841,6 +841,7 @@ cmd-archive-encoding = 압축 파일 이름 인코딩 선택
 cmd-archive-password = 압축 파일 암호 입력
 cmd-view-reset-props = 이 폴더의 보기 설정 초기화
 placeholder-loading = 불러오는 중…
+placeholder-loading-device-hint = 장치가 잠겨 있으면 읽을 수 없습니다. 장치의 잠금을 해제하십시오
 placeholder-empty-folder = 이 폴더는 비어 있습니다
 placeholder-no-filter-match = 필터와 일치하는 항목이 없습니다
 placeholder-filter-awaiting-metadata = 메타데이터를 읽는 중…
