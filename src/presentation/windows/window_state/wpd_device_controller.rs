@@ -157,6 +157,11 @@ fn tab_device_id(device: &str, held: Option<&str>, before: &[WpdDeviceEntry]) ->
 /// returns within this period, its arrival re-reads the tab ([`tab_action`]: the device came back)
 /// and the pending re-read is dropped; when it does not, the tab shows the not-connected error
 /// this much later than the unplug.
+///
+/// The returning device must have the same PnP ID, or its arrival does not count as the tab's
+/// device (the tab would show the error after the period). On the #3323 test phone it does: the
+/// OS keeps a single instance, `USB\VID_…&PID_…\<serial>`, for it across both modes, with the
+/// last arrival at the time of the re-add (no second instance under another PID).
 pub(crate) const UNPLUG_GRACE_MS: u32 = 2_000;
 
 /// The device (PnP ID) that the tab `path` shows, when this change unplugged it — the case whose
@@ -375,20 +380,25 @@ impl WpdDeviceController {
 
     /// (Re)starts the grace timer ([`UNPLUG_GRACE_MS`]) on `hwnd`. Another removal inside the
     /// period restarts it, so every pending tab waits at least the full period. A null `hwnd`
-    /// (tests) sets nothing — the timer is then fired by hand.
-    fn arm_unplug_grace(hwnd: HWND) {
+    /// (tests) sets nothing — the timer is then fired by hand. `false` when the timer could not
+    /// be set (the caller re-reads at once instead of leaving the tab pending forever).
+    fn arm_unplug_grace(hwnd: HWND) -> bool {
         if hwnd.is_invalid() {
-            return;
+            return true;
         }
         // SAFETY: `hwnd` is the main window of this thread; the same id replaces the running one.
-        unsafe {
+        let set = unsafe {
             SetTimer(
                 Some(hwnd),
                 crate::presentation::constants::timer::WPD_UNPLUG_GRACE_TIMER_ID,
                 UNPLUG_GRACE_MS,
                 None,
-            );
+            )
+        };
+        if set == 0 {
+            log::warn!("WPD: cannot set the unplug grace timer; re-reading at once");
         }
+        set != 0
     }
 
     /// The end of the grace period (`WM_TIMER`, #3324): re-reads each pending tab whose device is
@@ -487,28 +497,31 @@ impl WpdDeviceController {
                     );
                 }
             }
-            match active_action {
-                TabAction::Keep => {}
-                TabAction::Refresh if unplugged.is_some() => {
+            match (active_action, unplugged) {
+                (TabAction::Keep, _) => {}
+                (TabAction::Refresh, Some(id)) => {
                     // The device may be re-enumerating (#3324): wait before showing the error.
                     let view = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
-                    let id = unplugged.unwrap_or_default();
-                    log::info!(
-                        "pane {pane_index}: WPD device {id} went away; re-read after {UNPLUG_GRACE_MS} ms unless it returns"
-                    );
                     let pending = &mut state.ui.wpd_device_watch.pending_unplug;
                     pending.retain(|(v, _)| *v != view);
-                    pending.push((view, id));
-                    Self::arm_unplug_grace(hwnd);
+                    if Self::arm_unplug_grace(hwnd) {
+                        log::info!(
+                            "pane {pane_index}: WPD device {id} went away; re-read after {UNPLUG_GRACE_MS} ms unless it returns"
+                        );
+                        pending.push((view, id));
+                    } else {
+                        // Without the timer the pending re-read would never run: re-read now.
+                        Self::refresh_active_tab(state, pane_index);
+                    }
                 }
-                TabAction::Refresh => {
+                (TabAction::Refresh, None) => {
                     Self::refresh_active_tab(state, pane_index);
                     // The re-read keeps the URL, so the tree's URL-driven following does not run.
                     if follow_tree {
                         TreeController::follow_pane_after_device_change(state, hwnd);
                     }
                 }
-                TabAction::Relocate(dest) => {
+                (TabAction::Relocate(dest), _) => {
                     log::info!(
                         "pane {pane_index} follows its WPD device to {}",
                         dest.to_string_lossy()
@@ -980,6 +993,66 @@ mod tests {
         WpdDeviceController::on_unplug_grace_timer(&mut state, HWND::default());
         assert_eq!(active_listing(&state), None, "nothing more at the end");
         assert!(state.ui.wpd_device_watch.pending_unplug.is_empty());
+    }
+
+    /// The end of the grace period leaves alone a pending tab that is no longer the active tab or
+    /// moved to another device, and defers the re-read of one that is enumerating (#3324,
+    /// self-review).
+    ///
+    /// **Fails when**: the end of the period re-reads whatever tab is active now, re-reads a tab
+    /// that moved to another WPD device (`held` no longer the one that left), or replaces an
+    /// enumeration in progress instead of deferring.
+    #[test]
+    fn grace_timer_skips_tabs_that_moved_and_defers_busy_ones() {
+        use crate::application::job_manager::JobId;
+        use crate::domain::FileSystem;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        // Another tab became active.
+        let (mut state, _) = state_on_connected_pixel();
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![]);
+        let other =
+            state.ui.pane_manager.panes[0].add_tab(VirtualPath::Physical(PathBuf::from("C:\\")));
+        state.ui.pane_manager.panes[0].set_active_tab_index(other);
+        WpdDeviceController::on_unplug_grace_timer(&mut state, HWND::default());
+        assert_eq!(
+            active_listing(&state),
+            None,
+            "the active tab is not the pending one"
+        );
+        assert!(state.ui.wpd_device_watch.pending_unplug.is_empty());
+
+        // The pending tab moved to another device.
+        let (mut state, _) = state_on_connected_pixel();
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![]);
+        let cam: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        state
+            .services
+            .wpd_devices
+            .insert_for_test("usb#9", "Cam", cam.clone());
+        {
+            let nav = &mut state.ui.pane_manager.panes[0].active_tab_mut().navigator;
+            nav.set_current_path_for_test(wpd("Cam", "/"));
+            nav.set_current_fs_for_test(cam);
+        }
+        WpdDeviceController::on_unplug_grace_timer(&mut state, HWND::default());
+        assert_eq!(
+            active_listing(&state),
+            None,
+            "the tab left the unplugged device"
+        );
+
+        // The pending tab is enumerating: deferred, not replaced.
+        let (mut state, view) = state_on_connected_pixel();
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![]);
+        let busy = JobId::from_raw(9_999);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(busy);
+        WpdDeviceController::on_unplug_grace_timer(&mut state, HWND::default());
+        assert_eq!(active_listing(&state), Some(busy));
+        assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
     }
 
     fn interface_event(guid: windows::core::GUID) -> DEV_BROADCAST_DEVICEINTERFACE_W {
