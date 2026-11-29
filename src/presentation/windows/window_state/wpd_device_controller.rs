@@ -278,7 +278,16 @@ impl WpdDeviceController {
     /// after [`DEVICE_WAIT_NOTICE_AFTER`], shows once that a locked device cannot be read. A
     /// request that ended (answered, failed, cancelled or replaced) is dropped silently.
     pub fn on_wait_tick(state: &mut WindowState) {
-        for device in Self::due_waits(state, Instant::now()) {
+        // While the main window is hidden or minimized a toast would be held and shown on restore
+        // without looking at the job again, so a request that finished meanwhile would be
+        // announced as still waiting. Due waits are kept instead and judged again once the window
+        // is back on screen (PR review).
+        let on_screen = state
+            .ui
+            .toast_manager
+            .as_ref()
+            .is_none_or(|toast| toast.can_present_now());
+        for device in Self::due_waits(state, Instant::now(), on_screen) {
             let message = crate::fl!("toast-device-wait", name = device);
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(
@@ -291,15 +300,16 @@ impl WpdDeviceController {
     }
 
     /// The devices to announce now (#3330). Consumes every due or finished wait and keeps the
-    /// rest; one device appears once even if several of its requests are due together.
-    pub(crate) fn due_waits(state: &mut WindowState, now: Instant) -> Vec<String> {
+    /// rest; one device appears once even if several of its requests are due together. When the
+    /// notice cannot be shown now (`on_screen` is false), due waits are kept, not consumed.
+    pub(crate) fn due_waits(state: &mut WindowState, now: Instant, on_screen: bool) -> Vec<String> {
         let waits = std::mem::take(&mut state.ui.wpd_device_watch.waits);
         let mut due: Vec<String> = Vec::new();
         for wait in waits {
             if !Self::is_running(state, wait.job) {
                 continue;
             }
-            if now.saturating_duration_since(wait.since) < DEVICE_WAIT_NOTICE_AFTER {
+            if !on_screen || now.saturating_duration_since(wait.since) < DEVICE_WAIT_NOTICE_AFTER {
                 state.ui.wpd_device_watch.waits.push(wait);
                 continue;
             }
@@ -310,8 +320,12 @@ impl WpdDeviceController {
         due
     }
 
-    /// Whether `job` is still the running listing of a tab or expansion of a tree node.
+    /// Whether `job` is still the running listing of a tab or expansion of a tree node. A node
+    /// removed from the tree (its device was unplugged, `refresh_devices_section`) leaves its
+    /// entry in `in_flight_expansions` until the job ends, so the node must still be in
+    /// `item_map` too (PR review).
     fn is_running(state: &WindowState, job: JobId) -> bool {
+        let tree = &state.ui.tree_view_state;
         state
             .ui
             .pane_manager
@@ -319,12 +333,10 @@ impl WpdDeviceController {
             .iter()
             .flat_map(|pane| pane.tabs.iter())
             .any(|tab| tab.in_flight_listing == Some(job))
-            || state
-                .ui
-                .tree_view_state
+            || tree
                 .in_flight_expansions
-                .values()
-                .any(|&j| j == job)
+                .iter()
+                .any(|(node, &j)| j == job && tree.item_map.contains_key(node))
     }
 
     /// Registers to deliver WPD arrival and removal notifications to `hwnd` (`WM_CREATE`).
@@ -697,6 +709,11 @@ mod tests {
             .tree_view_state
             .in_flight_expansions
             .insert(7, tree);
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(7, wpd("Phone", "/Music"));
         let old = now - DEVICE_WAIT_NOTICE_AFTER - Duration::from_millis(1);
         let wait = |job, device: &str, since| DeviceWait {
             job,
@@ -716,12 +733,17 @@ mod tests {
             .insert(8, young);
         state
             .ui
+            .tree_view_state
+            .item_map
+            .insert(8, wpd("Tablet", "/"));
+        state
+            .ui
             .wpd_device_watch
             .waits
             .push(wait(young, "Tablet", now - Duration::from_secs(1)));
 
         assert_eq!(
-            WpdDeviceController::due_waits(&mut state, now),
+            WpdDeviceController::due_waits(&mut state, now, true),
             vec!["Phone".to_string()],
             "the due ones, one notice per device; the ended one is not announced"
         );
@@ -731,9 +753,65 @@ mod tests {
             "only the young one is kept"
         );
         assert!(
-            WpdDeviceController::due_waits(&mut state, now).is_empty(),
+            WpdDeviceController::due_waits(&mut state, now, true).is_empty(),
             "a device is announced once"
         );
+    }
+
+    /// A due wait is not announced while the notice cannot be shown, nor for a node removed from
+    /// the tree (PR review on #3330).
+    ///
+    /// **Fails when**: a due wait is consumed while the window is minimized — the toast is held
+    /// and shown on restore even if the listing finished meanwhile — or a removed node's job,
+    /// still in `in_flight_expansions`, is taken as a running expansion (an unplugged device
+    /// announced as waiting).
+    #[test]
+    fn a_device_wait_waits_for_the_screen_and_for_a_live_node() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut state = create_test_state();
+        let now = Instant::now();
+        let old = now - DEVICE_WAIT_NOTICE_AFTER - Duration::from_millis(1);
+        let listing = JobId::from_raw(1);
+        let removed = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(listing);
+        // The node of `removed` is no longer in `item_map` (its device left the tree).
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(9, removed);
+        let waits = vec![
+            DeviceWait {
+                job: listing,
+                device: "Phone".into(),
+                since: old,
+            },
+            DeviceWait {
+                job: removed,
+                device: "Camera".into(),
+                since: old,
+            },
+        ];
+        state.ui.wpd_device_watch.waits = waits.clone();
+
+        assert!(
+            WpdDeviceController::due_waits(&mut state, now, false).is_empty(),
+            "nothing is announced off screen"
+        );
+        assert_eq!(
+            state.ui.wpd_device_watch.waits,
+            waits[..1].to_vec(),
+            "the running one is kept for later; the removed node's one is dropped"
+        );
+
+        // The listing finished while the window was minimized: nothing on restore.
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = None;
+        assert!(WpdDeviceController::due_waits(&mut state, now, true).is_empty());
+        assert!(state.ui.wpd_device_watch.waits.is_empty());
     }
 
     /// Only a request to a device is noted (#3330).

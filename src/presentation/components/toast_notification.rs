@@ -334,6 +334,13 @@ impl ToastManager {
         !self.pending.is_empty()
     }
 
+    /// Whether a toast shown now would appear at once, rather than be held until the main window
+    /// returns to the screen. A notice that is only true at the moment it is raised (a device
+    /// request still waiting, #3330) is raised only when this holds.
+    pub fn can_present_now(&self) -> bool {
+        self.parent_is_on_screen()
+    }
+
     /// Whether the main window is on screen. `IsWindowVisible` is the presence of `WS_VISIBLE`, so
     /// a window built without `WS_VISIBLE` by a `--tray` start and the `SW_HIDE` of `hide_to_tray`
     /// are both false alike. Minimization (#2206) only moves it to `(-32000,-32000)` while keeping
