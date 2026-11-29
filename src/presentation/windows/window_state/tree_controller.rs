@@ -1438,7 +1438,7 @@ impl TreeController {
         // the directories that are out of scope for the tree by the same criteria as the list pane.
         let visibility = DirectoryListingController::resolve_visibility(
             state,
-            &VirtualPath::from_string(&path.to_string_lossy()),
+            &Self::visibility_location(state, node, &path),
         );
         Self::submit_tree_expansion(state, node, |jm, node| {
             jm.request_tree_expansion(
@@ -1448,6 +1448,34 @@ impl TreeController {
                 visibility,
             )
         });
+    }
+
+    /// The location whose listing filter (hidden files per folder, #835 / #1457) applies to the
+    /// expansion of `node` listing `path`.
+    ///
+    /// For a connection-type folder (#3327) `path` is the server-side boundary path
+    /// (`/home/alice`), which `from_string` reads as a local path, so a per-folder setting saved
+    /// for `sftp://…` would not be found and the tree would disagree with the list. The node's own
+    /// location is used instead. Other nodes keep reading `path` as before.
+    fn visibility_location(state: &WindowState, node: NodeHandle, path: &Path) -> VirtualPath {
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&node)
+            .filter(|vp| vp.is_connection() && !vp.is_wpd())
+            .cloned()
+            .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy()))
+    }
+
+    /// What the log says about a connection-type location whose expansion failed (#3327): only the
+    /// scheme. The failure reaches only the log, and logs are attached to bug reports, so neither
+    /// the URL (account / access key ID, host, folder names) nor the error text (which repeats the
+    /// endpoint) is written; the caller adds the error's message key as its classification.
+    fn scheme_for_log(location: &VirtualPath) -> String {
+        crate::domain::virtual_path::url_scheme(&location.to_canonical_url())
+            .unwrap_or("connection")
+            .to_string()
     }
 
     /// Whether `node`'s children should be fetched for `load`. Nothing is fetched when they are
@@ -1690,6 +1718,50 @@ impl TreeController {
             }
             return;
         }
+        // A connection-type folder (SFTP / FTP / WebDAV / S3 / Seafile / MEGA), which reaches the
+        // tree only as a pin and its descendants (#3327). The FS is resolved by the active pane's
+        // router, the same route as the breadcrumb flyout, and the path handed to it is the
+        // server-side boundary path. Falling through to the local FS made the listing fail, so a
+        // pinned connection could never be expanded.
+        //
+        // The resolution does not communicate: with saved credentials it builds the FS lazily and
+        // the connection is made by the listing job in the background. When the connection is not
+        // registered (or its credentials were not saved), nothing is submitted and **no dialog is
+        // shown** — a mere expansion must not ask for a connection. The node stays unloaded, so expanding it again after connecting from the
+        // Network menu lists it.
+        if let Some(vp) = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .filter(|vp| vp.is_connection())
+            .cloned()
+        {
+            let pane_index = state.ui.pane_manager.active_pane_index();
+            let resolved = state
+                .ui
+                .pane_manager
+                .panes
+                .get_mut(pane_index)
+                .map(|pane| pane.active_tab_mut().navigator.resolve_fs(&vp));
+            match resolved {
+                Some(Ok(fs)) => {
+                    Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path(), load)
+                }
+                Some(Err(e)) => {
+                    log::warn!(
+                        "tree: cannot expand a {} folder: {}",
+                        Self::scheme_for_log(&vp),
+                        e.message_key()
+                    );
+                    // Collapse it, so the arrow points right instead of showing an expanded node
+                    // with no children (found on a real machine).
+                    Self::collapse_to_unloaded(state, h_item);
+                }
+                None => {}
+            }
+            return;
+        }
         // Google Drive / Dropbox / Box: from_string() misjudges these as Physical from the path
         // (file_id / URL fragment) alone, so the node's own cloud VirtualPath in item_map is taken
         // as authoritative. The old 3 per-service copies (get the fs -> if not signed in, confirm
@@ -1777,7 +1849,7 @@ impl TreeController {
         // empty Vec, so the existing behavior is left as is.
         let dirs = match result {
             Ok(items) => items,
-            Err(_) => {
+            Err(e) => {
                 let has_children = state
                     .ui
                     .tree_view_state
@@ -1794,13 +1866,30 @@ impl TreeController {
                 // the node loaded and empty, and neither re-expanding nor F5 in the list (which
                 // re-lists only the list) would read it again (#3326). It is left unloaded, so
                 // collapsing and expanding it lists it again.
-                if state
+                //
+                // A connection-type folder is left unloaded for the same reason (#3327): its
+                // failures are a server that is down, a dropped connection, a failed
+                // authentication or a changed host key — all of which can be fixed and retried.
+                // The reason reaches only the log; selecting the node shows it in the list. The
+                // node is also collapsed, so its arrow points right again: left expanded with no
+                // children, it looked like an empty folder that had been read (found on a real
+                // machine).
+                if let Some(vp) = state
                     .ui
                     .tree_view_state
                     .item_map
                     .get(&h_item)
-                    .is_some_and(|vp| vp.is_wpd())
+                    .filter(|vp| vp.is_connection())
+                    .cloned()
                 {
+                    log::warn!(
+                        "tree: listing of a {} folder failed: {}",
+                        Self::scheme_for_log(&vp),
+                        e.message_key()
+                    );
+                    if !vp.is_wpd() {
+                        Self::collapse_to_unloaded(state, h_item);
+                    }
                     return;
                 }
                 Vec::new()
@@ -1832,6 +1921,18 @@ impl TreeController {
             .item_map
             .get(&h_item)
             .filter(|vp| vp.is_wpd())
+            .cloned();
+        // The other connection types list their children by server-side boundary paths
+        // (`/home/alice/sub`), which `from_string` would also read as local paths. They are built
+        // from the parent with the row's path, the same rule as a row of the list
+        // (`row_location_of`): for Seafile (directly under the root) and MEGA (at every level) the
+        // display name is not the path segment, so joining by name would point elsewhere (#3327).
+        let parent_connection_vpath: Option<VirtualPath> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .filter(|vp| vp.is_connection() && !vp.is_wpd())
             .cloned();
 
         // While the tree selection is locked (#1898), note the path of the selected node before the
@@ -1876,6 +1977,11 @@ impl TreeController {
                     .as_ref()
                     .and_then(|parent| parent.id_based_child(&path_cow, &dir.name))
                     .or_else(|| parent_wpd_vpath.as_ref().and_then(|p| p.join(&dir.name)))
+                    .or_else(|| {
+                        parent_connection_vpath
+                            .as_ref()
+                            .map(|p| p.sibling_from_fs_path(&dir.path))
+                    })
                     .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
             })
             .collect();
@@ -10555,6 +10661,282 @@ mod tests {
                 device: "Phone".to_string(),
                 path: "/DCIM".to_string(),
             })
+        );
+    }
+
+    /// A tree with the "Pinned" section holding one pin at `pin` (#3327). Returns the state, the
+    /// pin's node, and a job manager is installed so that a submission is observable.
+    fn pinned_connection_state(pin: &VirtualPath) -> (WindowState, NodeHandle) {
+        use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+        let (mut state, _fs) = create_test_state();
+        // Without a job manager every submission is a no-op, and "nothing was submitted" would
+        // hold whatever the code did.
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let view = Box::new(MockTreeView::new(vec![dir_item(PINNED_ROOT_PATH)]));
+        let section = view.root_nodes()[0];
+        let item = FileItem::new(
+            "pin".to_string(),
+            PathBuf::from(pin.to_canonical_url()),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let node = view.set_children_ordered(section, vec![item])[0];
+        let map = &mut state.ui.tree_view_state.item_map;
+        map.insert(
+            section,
+            VirtualPath::Physical(PathBuf::from(PINNED_ROOT_PATH)),
+        );
+        map.insert(node, pin.clone());
+        state.ui.tree_view_state.view = Some(view);
+        (state, node)
+    }
+
+    fn sftp_pin(path: &str) -> VirtualPath {
+        VirtualPath::Sftp {
+            host: "host-3327".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    /// Expanding a pinned SFTP folder lists its server path on that connection's FS (#3327).
+    ///
+    /// **Fails when**: a connection-type node falls through to the local/shell fallback again (the
+    /// listing of the URL fails on the local FS, so a pin could never be expanded), or the path
+    /// handed to the connection FS is the URL instead of the server-side path.
+    #[test]
+    fn expanding_a_pinned_connection_folder_lists_it_on_the_connection_fs() {
+        let pin = sftp_pin("/home/alice");
+        let (mut state, node) = pinned_connection_state(&pin);
+        let sftp_fs = Arc::new(MockFileSystem::new(vec![]));
+        let pane = state.ui.pane_manager.active_pane_index();
+        state.ui.pane_manager.panes[pane]
+            .sftp_connections
+            .inject_for_test("host-3327", 22, sftp_fs.clone());
+
+        TreeController::populate_tree_children(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            node,
+            &pin.to_path_buf(),
+        );
+
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&node),
+            "the listing of the pin is submitted"
+        );
+        let listed = |fs: &MockFileSystem| {
+            fs.get_calls().into_iter().any(|c| {
+                matches!(c, crate::tests::mocks::file_system_mock::CallLog::ListDirectory(p)
+                    if p == Path::new("/home/alice"))
+            })
+        };
+        crate::tests::wait::until(
+            || listed(&sftp_fs),
+            "the SFTP FS to list the server path `/home/alice`",
+        );
+    }
+
+    /// Expanding a pinned connection that is not registered submits nothing (#3327).
+    ///
+    /// **Fails when**: the node falls through to the local fallback again — that submits a
+    /// listing of the URL against the local FS, whose failure was applied as "no children", so the
+    /// pin stayed empty even after connecting.
+    #[test]
+    fn expanding_an_unregistered_connection_submits_nothing() {
+        let pin = sftp_pin("/home/alice");
+        let (mut state, node) = pinned_connection_state(&pin);
+        // The view marks the node expanded before asking for its children.
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .expand_node(node);
+
+        TreeController::populate_tree_children(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            node,
+            &pin.to_path_buf(),
+        );
+
+        assert!(
+            state.ui.tree_view_state.in_flight_expansions.is_empty(),
+            "an unregistered connection submits nothing (and never a local listing)"
+        );
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(!tv.is_node_loaded(node), "the pin stays unloaded");
+        assert!(
+            !tv.is_node_expanded(node),
+            "the pin is collapsed, so its arrow points right again"
+        );
+    }
+
+    /// The children of a connection-type folder keep its scheme and are built from the row's
+    /// server path (#3327).
+    ///
+    /// **Fails when**: the child location is read with `from_string` (a local `Physical` path, so
+    /// selecting the child opens a local folder), or built by joining the display name — for
+    /// Seafile directly under the root (the segment is the repo ID) and for MEGA (the segment is a
+    /// node handle) the name points elsewhere.
+    #[test]
+    fn connection_children_keep_the_scheme_and_use_the_row_path() {
+        let seafile_root = VirtualPath::Seafile {
+            host: "sea.example".to_string(),
+            port: 443,
+            user: "bob@example.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+        };
+        let mega_root = VirtualPath::Mega {
+            user: "carol@example.com".to_string(),
+            path: "/h0".to_string(),
+        };
+        let cases = [
+            (sftp_pin("/home/alice"), "sub", "/home/alice/sub"),
+            (seafile_root, "Library", "/repo-id-1"),
+            (mega_root, "Photos", "/h0/h1"),
+        ];
+        for (parent, name, row_path) in cases {
+            let (mut state, node) = pinned_connection_state(&parent);
+            let job = crate::application::job_manager::JobId::from_raw(3327);
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .insert(node, job);
+
+            TreeController::handle_tree_expansion_complete(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                node as isize,
+                job,
+                Ok(vec![FileItem::new(
+                    name.to_string(),
+                    PathBuf::from(row_path),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )]),
+            );
+
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            let child = tv.node_children(node)[0];
+            assert_eq!(
+                state.ui.tree_view_state.item_map.get(&child),
+                Some(&parent.sibling_from_fs_path(Path::new(row_path))),
+                "{parent:?}"
+            );
+            assert_eq!(
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .get(&child)
+                    .map(|vp| vp.to_fs_path()),
+                Some(PathBuf::from(row_path)),
+                "{parent:?}"
+            );
+        }
+    }
+
+    /// The log of a failed connection expansion names only the scheme (#3327 review).
+    ///
+    /// **Fails when**: the URL is logged — for S3 it carries the access key ID, and for every
+    /// connection the host and the folder names, into a log users attach to bug reports.
+    #[test]
+    fn a_failed_connection_expansion_logs_only_the_scheme() {
+        let s3 = VirtualPath::S3 {
+            host: "minio.internal".to_string(),
+            port: 9000,
+            user: "AKIAEXAMPLEKEY".to_string(),
+            path: "/private-bucket/secret".to_string(),
+            secure: false,
+        };
+        for (location, scheme) in [(s3, "s3http"), (sftp_pin("/home/alice"), "sftp")] {
+            let logged = TreeController::scheme_for_log(&location);
+            assert_eq!(logged, scheme, "{location:?}");
+        }
+    }
+
+    /// The listing filter of a connection-type expansion is the one saved for that folder (#3327).
+    ///
+    /// **Fails when**: the filter is looked up from the server path handed to the FS
+    /// (`/home/alice` read as a local path) — a per-folder "show hidden files" saved for the pin
+    /// then never applies in the tree, and the tree disagrees with the list of the same folder.
+    #[test]
+    fn connection_expansion_filters_with_the_folders_own_settings() {
+        let pin = sftp_pin("/home/alice");
+        let (mut state, node) = pinned_connection_state(&pin);
+        let mut config = crate::domain::config::AppConfig::default();
+        config.set_folder_show_hidden(pin.to_canonical_url(), true);
+        state.services.config_repository = Some(Arc::new(
+            crate::presentation::windows::window_state::pane_test_support::FixedConfigStore(config),
+        ));
+
+        let location = TreeController::visibility_location(&state, node, &pin.to_fs_path());
+
+        assert_eq!(location, pin);
+        assert!(
+            DirectoryListingController::resolve_visibility(&state, &location).show_hidden,
+            "the per-folder setting of the pin reaches the tree's listing"
+        );
+    }
+
+    /// A failed listing of a connection-type folder leaves the node unloaded, so it can be read
+    /// again (#3327, the owner's choice A).
+    ///
+    /// **Fails when**: the failure is applied as "no children" — the arrow disappears and
+    /// expanding it again after the server is back (or after connecting) never lists it.
+    #[test]
+    fn a_failed_connection_listing_leaves_the_node_unloaded() {
+        let pin = sftp_pin("/home/alice");
+        let (mut state, node) = pinned_connection_state(&pin);
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .expand_node(node);
+        let job = crate::application::job_manager::JobId::from_raw(3327);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            node as isize,
+            job,
+            Err(crate::domain::error::AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            ))),
+        );
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            !tv.is_node_loaded(node),
+            "the node stays unloaded so that the next expansion lists it again"
+        );
+        assert!(
+            !tv.is_node_expanded(node),
+            "the node is collapsed, so its arrow points right again instead of an empty expanded node"
         );
     }
 }
