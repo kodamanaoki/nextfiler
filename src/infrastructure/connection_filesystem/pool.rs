@@ -748,6 +748,24 @@ mod tests {
         assert_eq!(connects.load(Ordering::SeqCst), 3);
     }
 
+    /// Fails when: a poisoned transfer lease also drops the idle sessions. A lease is poisoned on
+    /// any I/O failure, not only a disconnection, so it lets go of its own session only.
+    #[test]
+    fn test_poisoned_lease_keeps_the_other_idle_sessions() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _a = pool.acquire_lease().unwrap();
+            let _b = pool.acquire_lease().unwrap();
+        }
+        assert_eq!(pool.idle_count(), 2);
+        {
+            let mut lease = pool.acquire_lease().unwrap();
+            lease.poison();
+        }
+        assert_eq!(pool.idle_count(), 1, "only the poisoned session is gone");
+    }
+
     /// Fails when: idle sessions are dropped on any error, not only on a disconnection (contrast).
     #[test]
     fn test_non_disconnect_error_keeps_idle_sessions() {

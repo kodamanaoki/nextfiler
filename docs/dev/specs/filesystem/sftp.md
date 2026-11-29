@@ -392,7 +392,8 @@ keepalive bounds them. `inactivity_timeout` is not used, so idle pooled sessions
 The idle sessions are dropped with the failed one because they share the endpoint: a server
 restart or a network change kills them all, and keeping them would make the retry pick one of
 them (#3335). The cost is one more connection per healthy idle session the next time it is
-needed, when only one session was cut. Sessions on loan are not touched.
+needed, when only one session was cut. Sessions on loan are not touched, so one that a parallel
+operation returns between the drop and the retry can still be taken by the retry.
 
 Any other error returns the session to the pool and is passed on.
 
