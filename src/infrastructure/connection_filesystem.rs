@@ -109,9 +109,15 @@ pub(crate) fn user_matches(address_user: &str, saved: Option<&str>) -> bool {
     address_user.is_empty() || saved == Some(address_user)
 }
 
-/// Narrows the saved profiles of `scheme://host:port` that match the address's `user` (see
-/// [`user_matches`]) down to one. Zero is unregistered, several is ambiguous (the first is not
-/// silently chosen). Shared by the SFTP / FTP / WebDAV holders (#3337).
+/// Picks the saved profile of `scheme://host:port` for an address whose user name is `user` (see
+/// [`user_matches`]). Shared by the SFTP / FTP / WebDAV holders (#3337).
+///
+/// These holders keep **one credential per endpoint** (the user name is not in
+/// [`ConnectionProfile::credential_key`]), so several rows for one endpoint — only possible by
+/// editing the file by hand — are refused as ambiguous **before** the user name is looked at:
+/// narrowing to the row of the address's user would still read the one credential, which may
+/// belong to another user. Re-registering through the connect dialog collapses the rows into one.
+/// A single row whose user does not match is unregistered.
 pub(crate) fn select_endpoint_profile(
     profiles: Vec<ConnectionProfile>,
     scheme: &str,
@@ -119,24 +125,20 @@ pub(crate) fn select_endpoint_profile(
     port: u16,
     user: &str,
 ) -> Result<ConnectionProfile, AppError> {
-    let mut matches: Vec<ConnectionProfile> = profiles
+    let endpoint = || format!("{scheme}://{host}:{port}");
+    let mut rows: Vec<ConnectionProfile> = profiles
         .into_iter()
-        .filter(|p| {
-            p.scheme == scheme
-                && p.host == host
-                && p.port == Some(port)
-                && user_matches(user, p.username.as_deref())
-        })
+        .filter(|p| p.scheme == scheme && p.host == host && p.port == Some(port))
         .collect();
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => Err(AppError::ConnectionNotRegistered(format!(
-            "{scheme}://{host}:{port}"
-        ))),
-        n => Err(AppError::ConnectionAmbiguous {
-            endpoint: format!("{scheme}://{host}:{port}"),
-            count: n,
-        }),
+    if rows.len() > 1 {
+        return Err(AppError::ConnectionAmbiguous {
+            endpoint: endpoint(),
+            count: rows.len(),
+        });
+    }
+    match rows.pop() {
+        Some(profile) if user_matches(user, profile.username.as_deref()) => Ok(profile),
+        _ => Err(AppError::ConnectionNotRegistered(endpoint())),
     }
 }
 
@@ -1392,32 +1394,56 @@ mod tests {
         }
     }
 
-    /// #3337: The user name of the address selects among the saved connections of one endpoint,
-    /// and an address without one is ambiguous when several users are saved (the first match is
-    /// not chosen silently).
+    /// #3337: One saved row is used by an address of its own user or without a user name, and not
+    /// by another user's address.
     #[test]
-    fn test_select_endpoint_profile_matches_the_user_and_refuses_ambiguity() {
+    fn test_select_endpoint_profile_matches_the_user() {
         let profiles = || {
             vec![
                 endpoint("sftp", 22, Some("alice")),
-                endpoint("sftp", 22, Some("bob")),
                 endpoint("sftp", 2222, Some("carol")),
+                // Another scheme on the same host and port is another endpoint.
+                endpoint("ftp", 22, Some("dave")),
             ]
         };
-        let bob = select_endpoint_profile(profiles(), "sftp", "host", 22, "bob").unwrap();
-        assert_eq!(bob.username.as_deref(), Some("bob"));
-        assert!(matches!(
-            select_endpoint_profile(profiles(), "sftp", "host", 22, ""),
-            Err(AppError::ConnectionAmbiguous { count: 2, .. })
-        ));
+        for user in ["alice", ""] {
+            let alice = select_endpoint_profile(profiles(), "sftp", "host", 22, user).unwrap();
+            assert_eq!(alice.username.as_deref(), Some("alice"), "user {user:?}");
+        }
         assert!(matches!(
             select_endpoint_profile(profiles(), "sftp", "host", 22, "carol"),
             Err(AppError::ConnectionNotRegistered(_))
         ));
         let single = select_endpoint_profile(profiles(), "sftp", "host", 2222, "").unwrap();
         assert_eq!(single.username.as_deref(), Some("carol"));
+        assert!(matches!(
+            select_endpoint_profile(profiles(), "sftp", "host", 21, ""),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
         // An anonymous saved connection is only used by an address without a user name.
         assert!(!user_matches("bob", None));
         assert!(user_matches("", None));
+    }
+
+    /// #3337 (review): Several rows for one endpoint share its single credential, so they are
+    /// refused whatever the address's user — narrowing to bob's row would read a credential that
+    /// may be alice's. Fails if the user name is matched before the rows are counted.
+    #[test]
+    fn test_select_endpoint_profile_refuses_several_rows_for_one_endpoint() {
+        let profiles = || {
+            vec![
+                endpoint("sftp", 22, Some("alice")),
+                endpoint("sftp", 22, Some("bob")),
+            ]
+        };
+        for user in ["bob", "alice", "", "carol"] {
+            assert!(
+                matches!(
+                    select_endpoint_profile(profiles(), "sftp", "host", 22, user),
+                    Err(AppError::ConnectionAmbiguous { count: 2, .. })
+                ),
+                "user {user:?}"
+            );
+        }
     }
 }

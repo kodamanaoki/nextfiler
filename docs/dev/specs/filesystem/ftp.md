@@ -87,7 +87,8 @@ single source of the identity). Consequences:
   An address without a user name uses the saved connection. The names are compared exactly, case
   included, so `Alice@host` does not use a connection saved as `alice` even on a server that
   ignores case. Several saved rows for one endpoint (only possible by editing the file by hand)
-  are refused as `ConnectionAmbiguous`. `FtpConnections::resolve` chooses the row with
+  are refused as `ConnectionAmbiguous` whatever the address's user, because they share the
+  endpoint's one credential; reconnecting through the dialog leaves one row. `FtpConnections::resolve` chooses the row with
   `select_endpoint_profile` (`infrastructure::connection_filesystem`).
 - The credential key is `<scheme>_<host>_p<port>` (`ConnectionProfile::credential_key`, characters
   other than letters, digits and `-` become `_`), for example `ftps_example_com_p21`.

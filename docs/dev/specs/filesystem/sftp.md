@@ -79,7 +79,8 @@ source of the identity; `ConnectionProfile::same_endpoint`). Consequences:
   An address without a user name uses the saved connection. The names are compared exactly, case
   included, so `Alice@host` does not use a connection saved as `alice` even on a server that
   ignores case. Several saved rows for one endpoint (only possible by editing the file by hand)
-  are refused as `ConnectionAmbiguous`. `KeyboardHandler::endpoint_is_connected` passes the
+  are refused as `ConnectionAmbiguous` whatever the address's user, because they share the
+  endpoint's one credential; reconnecting through the dialog leaves one row. `KeyboardHandler::endpoint_is_connected` passes the
   address's user to `SftpConnections::resolve`, which chooses the row with
   `select_endpoint_profile` (`infrastructure::connection_filesystem`).
 - The credential key is `sftp_<host>_p<port>` (`ConnectionProfile::credential_key`, characters
