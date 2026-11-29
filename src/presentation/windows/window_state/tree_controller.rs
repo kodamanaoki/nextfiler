@@ -1150,7 +1150,6 @@ impl TreeController {
         let Some(devices_node) = Self::find_tree_item_by_virtual_path(state, &section) else {
             if !devices.is_empty() {
                 Self::insert_devices_section(state, devices);
-                Self::follow_pane_to_arrived_device(state, hwnd, changes);
             }
             return;
         };
@@ -1217,41 +1216,23 @@ impl TreeController {
         // Adding or removing a device moves the rows below (Network, Recycle Bin, etc.) up or down
         // (the same reason as `refresh_drives_section`, #1104).
         Self::submit_role_resolves_for_visible_tree_nodes(state);
-        Self::follow_pane_to_arrived_device(state, hwnd, changes);
     }
 
-    /// Re-selects the active pane's location in the tree when that location is on a device that
-    /// just arrived (or is `devices://` itself), unless the tree is locked (#1898).
+    /// Re-selects the active pane's location in the tree after a plug or unplug re-read it,
+    /// unless the tree is locked (#1898).
     ///
     /// When the device of the pane goes away, its node goes too and the tree selection is left on
     /// no node (or on the heading). The pane keeps its URL and is re-read when the device comes
-    /// back (`WpdDeviceController::apply_to_tabs`), but a re-read does not change the URL, so the
-    /// tree's usual following (`TreeViewPanel::on_url_changed`) does not run, and the tree would
-    /// show no selection while the pane is inside the device (found on a real machine, #3323).
+    /// back, but a re-read does not change the URL, so the tree's usual following
+    /// (`TreeViewPanel::on_url_changed`) does not run, and the tree would show no selection while
+    /// the pane is inside the device (found on a real machine, #3323).
     ///
-    /// Only an arrival triggers it: a name shift moves the tab to a new URL, and that navigation
-    /// already makes the tree follow. Names are compared ignoring ASCII case, as `tab_action`
-    /// does.
-    fn follow_pane_to_arrived_device(
-        state: &mut WindowState,
-        hwnd: HWND,
-        changes: &crate::infrastructure::wpd_filesystem::DeviceChanges,
-    ) {
-        if Self::is_locked(state) || changes.arrived.is_empty() {
-            return;
-        }
-        let current = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
-            .active_tab()
-            .navigator
-            .get_current_path();
-        let on_arrived = match current {
-            VirtualPath::Wpd { device, .. } => changes
-                .arrived
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(device)),
-            other => *other == Self::devices_section_vpath(),
-        };
-        if on_arrived {
+    /// **Which device the pane is on is not decided here.** The caller
+    /// (`WpdDeviceController::apply_to_tabs`) decides it by the device the tab holds (PnP ID),
+    /// like the re-read itself: matching by name would select another device that took over the
+    /// name while the pane still shows the unplugged one.
+    pub(crate) fn follow_pane_after_device_change(state: &mut WindowState, hwnd: HWND) {
+        if !Self::is_locked(state) {
             Self::sync_tree_with_current_path(state, hwnd);
         }
     }
@@ -10214,6 +10195,7 @@ mod tests {
             let new = vec![device("a", "Cam")];
             let changes = diff_device_snapshots(&[], &new);
             TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+            TreeController::follow_pane_after_device_change(&mut state, HWND::default());
 
             let section = TreeController::find_tree_item_by_virtual_path(
                 &state,
