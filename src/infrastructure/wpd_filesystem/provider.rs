@@ -27,7 +27,9 @@ use super::transfer::{
     UploadTarget, WpdReader, WpdWriter, finish_replacement, set_aside, undo_replacement,
 };
 use crate::domain::connection_profile::ConnectionProfile;
-use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
+use crate::domain::connection_provider::{
+    ConnectionProvider, SessionLease, is_disconnect_io_error,
+};
 use crate::domain::credential::Credential;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType};
@@ -202,6 +204,19 @@ impl ConnectionProvider for WpdProvider {
         let session = WpdSession::open(&self.pnp_id, &self.display_name)?;
         self.cache().clear();
         Ok(session)
+    }
+
+    /// A read on a jammed device ([`AppError::DeviceUnresponsive`], #3331) also discards the
+    /// session and reopens once, like a disconnection.
+    ///
+    /// Reopening does not clear the jam itself (measured on a real device, wpd.md §7), so the
+    /// error returned after the second round is still the guidance. But the dead session must not
+    /// stay in the pool: after the user replugs as the guidance says, a kept session could keep
+    /// answering `ERROR_DEVICE_UNREACHABLE`, and the pool would never reopen (nor clear the path →
+    /// ID record, see [`Self::connect`]). If the cable was pulled, the reopening fails and
+    /// [`AppError::DeviceNotConnected`] wins over this guidance (wpd.md §3.1).
+    fn is_fatal_disconnect(&self, error: &AppError) -> bool {
+        is_disconnect_io_error(error) || matches!(error, AppError::DeviceUnresponsive(_))
     }
 
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
@@ -423,6 +438,20 @@ mod tests {
             size: 0,
             modified: None,
         }
+    }
+
+    /// A jammed read discards the session and reopens once, like a disconnection (#3331): a kept
+    /// dead session would answer the same after the user replugs. Busy is not a disconnection.
+    #[test]
+    fn jammed_device_discards_the_session() {
+        let provider = WpdProvider::new("pnp".into(), "Pixel 8".into());
+        assert!(provider.is_fatal_disconnect(&AppError::DeviceUnresponsive("Pixel 8".into())));
+        assert!(
+            provider
+                .is_fatal_disconnect(&AppError::Io(io::Error::from(io::ErrorKind::NotConnected)))
+        );
+        assert!(!provider.is_fatal_disconnect(&AppError::DeviceBusy("Pixel 8".into())));
+        assert!(!provider.is_fatal_disconnect(&AppError::PathNotFound("x".into())));
     }
 
     /// If the same name is a folder (or storage), it is not replaced by a file. Replacement

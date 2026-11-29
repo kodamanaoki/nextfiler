@@ -982,11 +982,13 @@ fn retry_busy_with<T>(
 ///   Measured on a real device (A208SH) after a jam during a screen lock: a fresh session in a
 ///   fresh process, unlocking, and `WPD_COMMAND_COMMON_RESET_DEVICE` (`E_NOTIMPL`) all kept
 ///   returning `ERROR_DEVICE_UNREACHABLE`, and Explorer also listed the folders as empty; only a
-///   replug recovered it. So reopening the session does not help, and as `Io(NotConnected)` it
-///   only showed the raw HRESULT in a modal with no way out. Not being a disconnect for
-///   [`is_disconnect_io_error`](crate::domain::connection_provider::is_disconnect_io_error), the
-///   pool keeps the session instead of reopening; searches and jobs still cut off the rest
-///   (`is_connection_lost` includes it).
+///   replug recovered it. As `Io(NotConnected)` it only showed the raw HRESULT in a modal with
+///   no way out. The pool still discards the session and reopens once
+///   (`WpdProvider::is_fatal_disconnect`), so this is what comes back when the reopened session
+///   fails the same way; searches and jobs still cut off the rest (`is_connection_lost`).
+///   `E_WPD_DEVICE_IS_HUNG` has not been seen in a read on a real device; it is grouped here
+///   because it is the driver's own "the device stopped responding", the same group as in
+///   [`open_error`].
 /// - `ERROR_SEM_TIMEOUT` (a request that waited about 2 minutes) stays a disconnect: how long a
 ///   read may wait while the device is locked is #3330.
 /// - Everything else, including a pulled cable, as [`map_hresult`] gives it.
@@ -1269,7 +1271,8 @@ mod tests {
 
     /// A read on a jammed device gives the "not responding, reconnect the cable" guidance (#3331).
     /// As a disconnect it was shown as a raw HRESULT in a modal, and the pool's reopening did not
-    /// help (a fresh session kept failing until a replug, on a real device).
+    /// help (a fresh session kept failing until a replug, on a real device). The pool still
+    /// reopens once for it (`provider::tests::jammed_device_discards_the_session`).
     #[test]
     fn jammed_read_maps_to_unresponsive() {
         for code in [win32(ERROR_DEVICE_UNREACHABLE), E_WPD_DEVICE_IS_HUNG] {
@@ -1278,7 +1281,6 @@ mod tests {
                 matches!(&err, AppError::DeviceUnresponsive(n) if n == "Pixel 8"),
                 "{code:?} -> {err:?}"
             );
-            assert!(!is_disconnect_io_error(&err), "{code:?} -> {err:?}");
             assert!(
                 crate::domain::connection_provider::is_connection_lost(&err),
                 "{code:?} -> {err:?}"
