@@ -301,7 +301,7 @@ impl SftpConnections {
             select_endpoint_profile(self.repository.load_all(), SFTP_SCHEME, host, port, user)?;
         let Some(credential) = self.repository.load_credential(&profile) else {
             return Err(AppError::ConnectionNotRegistered(format!(
-                "sftp://{host}:{port}"
+                "{SFTP_SCHEME}://{host}:{port}"
             )));
         };
         let registration = Registration {

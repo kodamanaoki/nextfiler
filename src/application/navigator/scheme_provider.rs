@@ -856,8 +856,9 @@ impl SchemeProvider for CloudSchemeProvider {
 ///
 /// Looks up the [`FileSystem`] of the endpoint (host, port) from the holder. If not connected (the
 /// profile / credentials are not saved), it returns [`AppError::ConnectionNotRegistered`], and the
-/// UI layer (navigation) guides to the connection dialog. Establishing the russh connection,
-/// pooling, and TOFU are handled by the holder and the provider.
+/// UI layer (navigation) guides to the connection dialog. The user name of the address must match
+/// the saved connection's (an address without one uses the saved one, #3337). Establishing the
+/// russh connection, pooling, and TOFU are handled by the holder and the provider.
 struct SftpSchemeProvider {
     connections: Arc<SftpConnections>,
 }

@@ -74,9 +74,14 @@ source of the identity; `ConnectionProfile::same_endpoint`). Consequences:
 
 - One server holds one profile and one credential. Connecting to the same server as another user
   through the dialog overwrites the earlier one.
-- An address with another user name opens the saved connection as the saved user, without the
-  dialog: `SftpConnections::resolve` and `KeyboardHandler::endpoint_is_connected` look up
-  `(host, port)` only.
+- An address whose user name differs from the saved connection's is "not connected" (#3337): it is
+  not resolved to the saved connection, and the connect dialog opens filled in from the address.
+  An address without a user name uses the saved connection. The names are compared exactly, case
+  included, so `Alice@host` does not use a connection saved as `alice` even on a server that
+  ignores case. Several saved rows for one endpoint (only possible by editing the file by hand)
+  are refused as `ConnectionAmbiguous`. `KeyboardHandler::endpoint_is_connected` passes the
+  address's user to `SftpConnections::resolve`, which chooses the row with
+  `select_endpoint_profile` (`infrastructure::connection_filesystem`).
 - The credential key is `sftp_<host>_p<port>` (`ConnectionProfile::credential_key`, characters
   other than letters, digits and `-` become `_`). The same server on port 22 and port 2222 are two
   endpoints with two credentials and two host keys.

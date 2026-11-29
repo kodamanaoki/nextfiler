@@ -47,7 +47,9 @@ if that server is not registered yet, the same dialog opens with the values fill
   connection. Without "Save credentials", you connect through the dialog again after restarting the
   app.
 - One server (host and port) holds one connection: connecting to it as another user replaces the
-  earlier one. An address with a different user name opens the saved connection as the saved user.
+  earlier one. An address with a different user name (letter case included) is not opened with the
+  saved connection: the connection dialog opens with that user name filled in. An address without a
+  user name uses the saved connection.
 - "Edit" in "Manage Connections..." does not remember the authentication method or the password;
   enter them again.
 - Copying or moving within the same server downloads and uploads the data again (SFTP has no
