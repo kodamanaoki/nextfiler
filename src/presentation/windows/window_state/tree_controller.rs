@@ -1738,6 +1738,20 @@ impl TreeController {
         // permission error. For a lazy load from a state with no children it is equivalent to an
         // empty Vec, so the existing behavior is left as is.
         let dirs = match result {
+            // A device root that lists no storage is a locked phone (or one still waiting for
+            // "Allow access"), not an empty device — every device has at least one storage
+            // (#2766). Applying it would mark the node loaded and empty, and neither re-expanding
+            // nor F5 in the list (which re-lists only the list) would read it again (#3326). It is
+            // left unloaded, so collapsing and expanding it after unlocking lists it again.
+            Ok(items)
+                if items.is_empty()
+                    && matches!(
+                        state.ui.tree_view_state.item_map.get(&h_item),
+                        Some(VirtualPath::Wpd { path, .. }) if path.trim_end_matches('/').is_empty()
+                    ) =>
+            {
+                return;
+            }
             Ok(items) => items,
             Err(_) => {
                 let has_children = state
@@ -10364,6 +10378,38 @@ mod tests {
         assert!(
             !tv.is_node_loaded(node),
             "the node stays unloaded so that the next expansion lists it again"
+        );
+    }
+
+    /// A device root that lists no storage (a locked phone) leaves the node unloaded (#3326).
+    ///
+    /// **Fails when**: the empty listing is applied — the device node becomes loaded and empty,
+    /// and after unlocking neither re-expanding it nor F5 in the list (which does not touch the
+    /// tree) reads it again.
+    #[test]
+    fn an_empty_device_root_leaves_the_node_unloaded() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+        let job = crate::application::job_manager::JobId::from_raw(3326);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            node as isize,
+            job,
+            Ok(Vec::new()),
+        );
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            !tv.is_node_loaded(node),
+            "a device with no storage listed stays unloaded so that it is read again"
         );
     }
 
