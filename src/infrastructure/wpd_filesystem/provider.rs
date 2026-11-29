@@ -224,8 +224,9 @@ impl ConnectionProvider for WpdProvider {
         Ok(session)
     }
 
-    /// A read on a jammed device ([`AppError::DeviceUnresponsive`], #3331) also discards the
-    /// session and reopens once, like a disconnection.
+    /// A read on a jammed device, or one the driver gave up waiting for
+    /// ([`AppError::DeviceUnresponsive`], #3331 / #3330), also discards the session and reopens
+    /// once, like a disconnection.
     ///
     /// Reopening does not clear the jam itself (measured on a real device, wpd.md §7), so the
     /// error returned after the second round is still the guidance. But the dead session must not

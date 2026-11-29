@@ -1804,6 +1804,35 @@ impl TreeController {
         Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf(), load);
     }
 
+    /// Marks the expansion job just submitted for `node` as asked for by the user (▶ / →, #3330;
+    /// see `TreeViewState::user_expansions`). Nothing is marked when no job was submitted (already
+    /// loaded, or nothing to resolve).
+    pub fn note_user_expansion(state: &mut WindowState, node: NodeHandle) {
+        let tree = &mut state.ui.tree_view_state;
+        let Some(&job) = tree.in_flight_expansions.get(&node) else {
+            return;
+        };
+        tree.user_expansions.insert(job);
+        // A node on a device is also watched, so a long wait (a locked phone) is announced.
+        if let Some(path) = tree.item_map.get(&node).cloned() {
+            super::WpdDeviceController::note_wait(state, job, &path);
+        }
+    }
+
+    /// Whether a failed expansion of a connection-type node is announced to the user, not only
+    /// logged (#3330): the device guidance (locked or jammed, busy with a transfer, unplugged),
+    /// whose next step is on the user's side. Other failures (a server that is down, an expired
+    /// sign-in) stay in the log; selecting the node shows them in the list.
+    fn announces_tree_failure(error: &crate::domain::error::AppError) -> bool {
+        use crate::domain::error::AppError;
+        matches!(
+            error,
+            AppError::DeviceUnresponsive(_)
+                | AppError::DeviceBusy(_)
+                | AppError::DeviceNotConnected(_)
+        )
+    }
+
     /// Inserts the list of children delivered by `TreeExpansionJob` into the tree.
     /// Called from the `AppMessage::TreeExpandComplete` handler (addressed to
     /// `ExpansionTarget::TreeNode`).
@@ -1820,6 +1849,8 @@ impl TreeController {
         // The node carried by the job is an opaque isize value. Convert it back to the stable node
         // handle (usize).
         let h_item: NodeHandle = node as NodeHandle;
+        // Taken before the stale check, so a stale completion does not leave its mark behind.
+        let user_asked = state.ui.tree_view_state.user_expansions.remove(&job_id);
 
         // Apply only if it matches the JobId currently registered as in-flight.
         // On a mismatch (= canceled / overwritten / already consumed), discard the payload and
@@ -1870,10 +1901,10 @@ impl TreeController {
                 // A connection-type folder is left unloaded for the same reason (#3327): its
                 // failures are a server that is down, a dropped connection, a failed
                 // authentication or a changed host key — all of which can be fixed and retried.
-                // The reason reaches only the log; selecting the node shows it in the list. The
-                // node is also collapsed, so its arrow points right again: left expanded with no
-                // children, it looked like an empty folder that had been read (found on a real
-                // machine).
+                // The reason reaches only the log (except the device guidance below); selecting
+                // the node shows it in the list. The node is also collapsed, so its arrow points
+                // right again: left expanded with no children, it looked like an empty folder that
+                // had been read (found on a real machine).
                 if let Some(vp) = state
                     .ui
                     .tree_view_state
@@ -1887,6 +1918,19 @@ impl TreeController {
                         Self::scheme_for_log(&vp),
                         e.message_key()
                     );
+                    // A device that is locked, busy or gone gets its guidance as a toast when the
+                    // user expanded the node (▶ / →): that does not select it, so the list never
+                    // shows the reason, and a locked phone otherwise ends a two-minute wait with
+                    // nothing visible (#3330). A load that follows the list's location is left
+                    // out: it fails together with the list's own listing, which announces it, and
+                    // a second toast would repeat it.
+                    if user_asked && Self::announces_tree_failure(&e) {
+                        crate::presentation::error_notification::ErrorPresenter::post_notify(
+                            hwnd,
+                            &crate::fl!("error-title-default"),
+                            &e,
+                        );
+                    }
                     if !vp.is_wpd() {
                         Self::collapse_to_unloaded(state, h_item);
                     }
@@ -10093,8 +10137,16 @@ mod tests {
     fn devices_section_state(
         devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
     ) -> (WindowState, NodeHandle) {
+        let (state, _fs) = create_test_state();
+        devices_section_in(state, devices)
+    }
+
+    /// [`devices_section_state`] on a given state (one that observes its dialogs, for example).
+    fn devices_section_in(
+        mut state: WindowState,
+        devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
+    ) -> (WindowState, NodeHandle) {
         use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
-        let (mut state, _fs) = create_test_state();
         let view = Box::new(MockTreeView::new(vec![dir_item(DEVICES_ROOT_PATH)]));
         let section = view.root_nodes()[0];
         let items = devices
@@ -10537,6 +10589,98 @@ mod tests {
             !tv.is_node_loaded(node),
             "the node stays unloaded so that the next expansion lists it again"
         );
+    }
+
+    /// A device expansion the user asked for that fails with the device guidance tells the user,
+    /// and other failures stay in the log (#3330).
+    ///
+    /// **Fails when**: the failure only reaches the log — expanding a storage of a locked phone
+    /// with ▶ ends a two-minute wait with nothing visible (found on a real device) — when every
+    /// failure is announced (a server that is down would raise a notification on each expansion),
+    /// or when a load that follows the list's location is announced too (a second toast for the
+    /// list's own failure).
+    /// The test state has no toast manager, so the notification falls back to the observed
+    /// dialog (`ErrorPresenter::notify_parts`).
+    #[test]
+    fn a_device_failure_in_the_tree_is_announced() {
+        use crate::domain::error::AppError;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::modal_pump::with_modal_pump;
+
+        // (error, expanded by the user, announced)
+        let cases: [(AppError, bool, bool); 5] = [
+            (AppError::DeviceUnresponsive("Phone".into()), true, true),
+            (AppError::DeviceBusy("Phone".into()), true, true),
+            (AppError::DeviceNotConnected("Phone".into()), true, true),
+            (
+                AppError::Io(std::io::Error::other("server down")),
+                true,
+                false,
+            ),
+            // A load that follows the list's location: the list announces its own failure.
+            (AppError::DeviceUnresponsive("Phone".into()), false, false),
+        ];
+        for (error, by_user, announced) in cases {
+            let what = format!("{error:?}");
+            let (state, dialogs) =
+                create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+            let (mut state, section) = devices_section_in(state, &[device("usb#1", "Phone")]);
+            let node = device_children(&state, section)[0].0;
+            let job = crate::application::job_manager::JobId::from_raw(3330);
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .insert(node, job);
+            if by_user {
+                TreeController::note_user_expansion(&mut state, node);
+            }
+
+            with_modal_pump(&mut state, |state, window| {
+                TreeController::handle_tree_expansion_complete(
+                    state,
+                    window,
+                    node as isize,
+                    job,
+                    Err(error),
+                )
+            });
+
+            let shown = dialogs.error_calls.lock().unwrap().len();
+            assert_eq!(shown, usize::from(announced), "{what} (by user: {by_user})");
+            assert!(
+                state.ui.tree_view_state.user_expansions.is_empty(),
+                "the mark is consumed at completion"
+            );
+        }
+    }
+
+    /// An expansion the user asked for on a device is noted as a device wait, so a long wait is
+    /// announced (#3330).
+    ///
+    /// **Fails when**: the expansion is not noted — expanding a folder of a locked phone with ▶
+    /// shows nothing for two minutes.
+    #[test]
+    fn a_user_expansion_on_a_device_is_noted_as_a_wait() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let job = crate::application::job_manager::JobId::from_raw(3330);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::note_user_expansion(&mut state, node);
+
+        let noted: Vec<_> = state
+            .ui
+            .wpd_device_watch
+            .waits
+            .iter()
+            .map(|w| (w.job, w.device.clone()))
+            .collect();
+        assert_eq!(noted, vec![(job, "Phone".to_string())]);
     }
 
     /// A device root that enumerates no storage at all is reported as an error (#3326).

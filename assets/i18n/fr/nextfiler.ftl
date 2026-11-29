@@ -454,6 +454,7 @@ toast-nav-sync-needs-dual = La navigation synchronisée nécessite la vue à dou
 toast-nav-sync-unreachable = L'autre volet n'a pas suivi : aucun emplacement correspondant
 toast-nav-sync-missing = L'autre volet n'a pas suivi : dossier introuvable
 toast-nav-sync-locked = L'autre volet n'a pas suivi : son onglet est verrouillé
+toast-device-wait = En attente de {$name}. Un appareil verrouillé ne peut pas être lu. S'il est verrouillé, déverrouillez-le
 toast-tree-lock-on = Arborescence verrouillée (Enter ouvre le dossier)
 toast-tree-lock-off = Arborescence déverrouillée
 toast-pane-swap-needs-dual = L'échange des volets nécessite la vue à double volet

@@ -460,6 +460,7 @@ toast-nav-sync-needs-dual = A sincronização de navegação exige a exibição 
 toast-nav-sync-unreachable = O outro painel não acompanhou: nenhum local correspondente
 toast-nav-sync-missing = O outro painel não acompanhou: pasta não encontrada
 toast-nav-sync-locked = O outro painel não acompanhou: a guia está bloqueada
+toast-device-wait = Aguardando {$name}. Um dispositivo bloqueado não pode ser lido. Se estiver bloqueado, desbloqueie-o
 toast-tree-lock-on = Árvore bloqueada (Enter abre a pasta)
 toast-tree-lock-off = Árvore desbloqueada
 toast-pane-swap-needs-dual = Trocar os painéis exige a exibição de painel duplo

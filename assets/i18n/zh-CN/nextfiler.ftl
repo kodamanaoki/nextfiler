@@ -345,6 +345,7 @@ toast-nav-sync-needs-dual = 导航同步需要双窗格视图
 toast-nav-sync-unreachable = 另一个窗格未跟随：没有匹配的位置
 toast-nav-sync-missing = 另一个窗格未跟随：找不到文件夹
 toast-nav-sync-locked = 另一个窗格未跟随：其标签页已锁定
+toast-device-wait = 正在等待 {$name}。设备锁定时无法读取。请解锁设备
 toast-tree-lock-on = 树已锁定（按 Enter 打开文件夹）
 toast-tree-lock-off = 树已解锁
 toast-pane-swap-needs-dual = 交换窗格需要双窗格视图

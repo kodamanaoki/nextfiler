@@ -427,6 +427,7 @@ toast-nav-sync-needs-dual = Die Navigationssynchronisierung erfordert die Zweibe
 toast-nav-sync-unreachable = Der andere Bereich ist nicht gefolgt: kein passender Ort
 toast-nav-sync-missing = Der andere Bereich ist nicht gefolgt: Ordner nicht gefunden
 toast-nav-sync-locked = Der andere Bereich ist nicht gefolgt: Seine Registerkarte ist gesperrt
+toast-device-wait = Warten auf {$name}. Ein gesperrtes Gerät kann nicht gelesen werden. Wenn es gesperrt ist, entsperren Sie es
 toast-tree-lock-on = Baumansicht gesperrt (Enter öffnet den Ordner)
 toast-tree-lock-off = Baumansicht entsperrt
 toast-pane-swap-needs-dual = Das Tauschen der Bereiche erfordert die Zweibereichsansicht

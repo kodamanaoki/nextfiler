@@ -251,6 +251,7 @@ toast-nav-sync-needs-dual = ナビゲーション同期には 2 ペイン表示�
 toast-nav-sync-unreachable = 対応する場所が無く、反対側は追従しませんでした
 toast-nav-sync-missing = 対応するフォルダーが無く、反対側は追従しませんでした
 toast-nav-sync-locked = 反対側のタブがロック中のため、追従しませんでした
+toast-device-wait = {$name} の読み込みを待っています。端末がロックされていると読み込めません。ロックを解除してください
 toast-tree-lock-on = ツリーをロックしました（Enter で開きます）
 toast-tree-lock-off = ツリーのロックを解除しました
 toast-pane-swap-needs-dual = ペインの交換には 2 ペイン表示が必要です

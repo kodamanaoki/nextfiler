@@ -524,6 +524,11 @@ impl MainWindow {
                                     &mut *state_ptr,
                                     hwnd,
                                 );
+                                // The same tick tells the user why a device request is still
+                                // waiting (#3330).
+                                crate::presentation::windows::window_state::WpdDeviceController::on_wait_tick(
+                                    &mut *state_ptr,
+                                );
                             } else if timer_id
                                 == crate::presentation::constants::timer::SLIDESHOW_TIMER_ID
                             {

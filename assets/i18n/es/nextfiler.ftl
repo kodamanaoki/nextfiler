@@ -446,6 +446,7 @@ toast-nav-sync-needs-dual = La sincronización de navegación requiere la vista 
 toast-nav-sync-unreachable = El otro panel no siguió: no hay ubicación equivalente
 toast-nav-sync-missing = El otro panel no siguió: no se encontró la carpeta
 toast-nav-sync-locked = El otro panel no siguió: su pestaña está bloqueada
+toast-device-wait = Esperando a {$name}. Un dispositivo bloqueado no se puede leer. Si está bloqueado, desbloquéelo
 toast-tree-lock-on = Árbol bloqueado (Enter abre la carpeta)
 toast-tree-lock-off = Árbol desbloqueado
 toast-pane-swap-needs-dual = Intercambiar los paneles requiere la vista de panel doble

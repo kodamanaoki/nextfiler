@@ -30,11 +30,13 @@
 //! [`TreeController::refresh_devices_section`]: super::TreeController::refresh_devices_section
 
 use super::{FsInvalidationController, NavigationController, TreeController, WindowState};
+use crate::application::job_manager::JobId;
 use crate::application::roles_updater::ViewId;
 use crate::domain::virtual_path::{DEVICES_URL_PREFIX, VirtualPath};
 use crate::infrastructure::wpd_filesystem::{
     DeviceChanges, WpdDeviceEntry, diff_device_snapshots, try_connected_devices,
 };
+use std::time::{Duration, Instant};
 use windows::Win32::Devices::PortableDevices::GUID_DEVINTERFACE_WPD;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -59,10 +61,32 @@ pub struct WpdDeviceWatch {
     /// (#3324), with the PnP ID of that device. Flushed by
     /// [`WpdDeviceController::on_unplug_grace_timer`].
     pub pending_unplug: Vec<(ViewId, String)>,
+    /// Listings and tree expansions on a device that have not answered yet (#3330). Checked on
+    /// the main window's one-second tick by [`WpdDeviceController::on_wait_tick`].
+    pub waits: Vec<DeviceWait>,
     /// The handle of the registered notification (the value of `HDEVNOTIFY`). 0 when not
     /// registered.
     notify: isize,
 }
+
+/// A listing (a move in the list) or a tree expansion the user asked for on a device, waiting for
+/// its answer (#3330).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceWait {
+    /// The job of the listing or expansion.
+    pub job: JobId,
+    /// The device name, as in the `wpd://` URL.
+    pub device: String,
+    /// When it was submitted.
+    pub since: Instant,
+}
+
+/// How long a device request may wait before the user is told why it might be waiting (#3330). A
+/// locked Android phone holds a request for about 2 minutes before the driver gives up (measured
+/// on A208SH: 127 s), and nothing on screen says so meanwhile — the list keeps the previous
+/// folder's rows until the new listing arrives. An ordinary device listing answers in a few
+/// hundred ms to a few seconds.
+pub(crate) const DEVICE_WAIT_NOTICE_AFTER: Duration = Duration::from_secs(5);
 
 /// What to do with a tab that received a plug or unplug ([`tab_action`]).
 #[derive(Debug, PartialEq, Eq)]
@@ -238,6 +262,83 @@ pub(crate) unsafe fn is_wpd_interface_event(lparam: LPARAM) -> bool {
 pub struct WpdDeviceController;
 
 impl WpdDeviceController {
+    /// Notes that `job` (a listing or a tree expansion) went to the device of `path`, so that a
+    /// long wait is announced (#3330). Nothing is noted for a place that is not on a device.
+    pub fn note_wait(state: &mut WindowState, job: JobId, path: &VirtualPath) {
+        if let VirtualPath::Wpd { device, .. } = path {
+            state.ui.wpd_device_watch.waits.push(DeviceWait {
+                job,
+                device: device.clone(),
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// The one-second tick of the main window (#3330): for each noted device request still running
+    /// after [`DEVICE_WAIT_NOTICE_AFTER`], shows once that a locked device cannot be read. A
+    /// request that ended (answered, failed, cancelled or replaced) is dropped silently.
+    pub fn on_wait_tick(state: &mut WindowState) {
+        // While the main window is hidden or minimized a toast would be held and shown on restore
+        // without looking at the job again, so a request that finished meanwhile would be
+        // announced as still waiting. Due waits are kept instead and judged again once the window
+        // is back on screen (PR review).
+        let on_screen = state
+            .ui
+            .toast_manager
+            .as_ref()
+            .is_none_or(|toast| toast.can_present_now());
+        for device in Self::due_waits(state, Instant::now(), on_screen) {
+            let message = crate::fl!("toast-device-wait", name = device);
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(
+                    crate::presentation::components::toast_notification::ToastOptions::info(
+                        message,
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The devices to announce now (#3330). Consumes every due or finished wait and keeps the
+    /// rest; one device appears once even if several of its requests are due together. When the
+    /// notice cannot be shown now (`on_screen` is false), due waits are kept, not consumed.
+    pub(crate) fn due_waits(state: &mut WindowState, now: Instant, on_screen: bool) -> Vec<String> {
+        let waits = std::mem::take(&mut state.ui.wpd_device_watch.waits);
+        let mut due: Vec<String> = Vec::new();
+        for wait in waits {
+            if !Self::is_running(state, wait.job) {
+                continue;
+            }
+            if !on_screen || now.saturating_duration_since(wait.since) < DEVICE_WAIT_NOTICE_AFTER {
+                state.ui.wpd_device_watch.waits.push(wait);
+                continue;
+            }
+            if !due.contains(&wait.device) {
+                due.push(wait.device);
+            }
+        }
+        due
+    }
+
+    /// Whether `job` is still the running listing of a tab or expansion of a tree node. A node
+    /// removed from the tree (its device was unplugged, `refresh_devices_section`) leaves its
+    /// entry in `in_flight_expansions` until the job ends, so the node must still be in
+    /// `item_map` too (PR review).
+    fn is_running(state: &WindowState, job: JobId) -> bool {
+        let tree = &state.ui.tree_view_state;
+        state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .flat_map(|pane| pane.tabs.iter())
+            .any(|tab| tab.in_flight_listing == Some(job))
+            || tree
+                .in_flight_expansions
+                .iter()
+                .any(|(node, &j)| j == job && tree.item_map.contains_key(node))
+    }
+
     /// Registers to deliver WPD arrival and removal notifications to `hwnd` (`WM_CREATE`).
     /// A failure does not stop startup (plugging and unplugging is just not reflected
     /// automatically).
@@ -583,6 +684,156 @@ mod tests {
             device: device.to_string(),
             path: path.to_string(),
         }
+    }
+
+    /// A device request still running after [`DEVICE_WAIT_NOTICE_AFTER`] is announced once, one
+    /// not yet due is kept, and one that ended is dropped (#3330).
+    ///
+    /// **Fails when**: the notice comes at once (every device listing would raise it), never comes
+    /// (a locked phone's two-minute wait shows nothing — found on a real device), comes for a
+    /// request that already ended, or comes again on the next tick.
+    #[test]
+    fn a_device_wait_is_announced_once_after_the_delay() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut state = create_test_state();
+        let now = Instant::now();
+        let running = JobId::from_raw(1);
+        let young = JobId::from_raw(2);
+        let ended = JobId::from_raw(3);
+        let tree = JobId::from_raw(4);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(running);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(7, tree);
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(7, wpd("Phone", "/Music"));
+        let old = now - DEVICE_WAIT_NOTICE_AFTER - Duration::from_millis(1);
+        let wait = |job, device: &str, since| DeviceWait {
+            job,
+            device: device.to_string(),
+            since,
+        };
+        state.ui.wpd_device_watch.waits = vec![
+            wait(running, "Phone", old),
+            wait(tree, "Phone", old),
+            wait(ended, "Camera", old),
+        ];
+        // The young one is running too (as another pane's listing would be).
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(8, young);
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(8, wpd("Tablet", "/"));
+        state
+            .ui
+            .wpd_device_watch
+            .waits
+            .push(wait(young, "Tablet", now - Duration::from_secs(1)));
+
+        assert_eq!(
+            WpdDeviceController::due_waits(&mut state, now, true),
+            vec!["Phone".to_string()],
+            "the due ones, one notice per device; the ended one is not announced"
+        );
+        assert_eq!(
+            state.ui.wpd_device_watch.waits,
+            vec![wait(young, "Tablet", now - Duration::from_secs(1))],
+            "only the young one is kept"
+        );
+        assert!(
+            WpdDeviceController::due_waits(&mut state, now, true).is_empty(),
+            "a device is announced once"
+        );
+    }
+
+    /// A due wait is not announced while the notice cannot be shown, nor for a node removed from
+    /// the tree (PR review on #3330).
+    ///
+    /// **Fails when**: a due wait is consumed while the window is minimized — the toast is held
+    /// and shown on restore even if the listing finished meanwhile — or a removed node's job,
+    /// still in `in_flight_expansions`, is taken as a running expansion (an unplugged device
+    /// announced as waiting).
+    #[test]
+    fn a_device_wait_waits_for_the_screen_and_for_a_live_node() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut state = create_test_state();
+        let now = Instant::now();
+        let old = now - DEVICE_WAIT_NOTICE_AFTER - Duration::from_millis(1);
+        let listing = JobId::from_raw(1);
+        let removed = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(listing);
+        // The node of `removed` is no longer in `item_map` (its device left the tree).
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(9, removed);
+        let waits = vec![
+            DeviceWait {
+                job: listing,
+                device: "Phone".into(),
+                since: old,
+            },
+            DeviceWait {
+                job: removed,
+                device: "Camera".into(),
+                since: old,
+            },
+        ];
+        state.ui.wpd_device_watch.waits = waits.clone();
+
+        assert!(
+            WpdDeviceController::due_waits(&mut state, now, false).is_empty(),
+            "nothing is announced off screen"
+        );
+        assert_eq!(
+            state.ui.wpd_device_watch.waits,
+            waits[..1].to_vec(),
+            "the running one is kept for later; the removed node's one is dropped"
+        );
+
+        // The listing finished while the window was minimized: nothing on restore.
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = None;
+        assert!(WpdDeviceController::due_waits(&mut state, now, true).is_empty());
+        assert!(state.ui.wpd_device_watch.waits.is_empty());
+    }
+
+    /// Only a request to a device is noted (#3330).
+    #[test]
+    fn only_a_device_request_is_noted() {
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state;
+        let mut state = create_test_state();
+        WpdDeviceController::note_wait(
+            &mut state,
+            JobId::from_raw(1),
+            &VirtualPath::from_physical(PathBuf::from(r"C:\")),
+        );
+        assert!(state.ui.wpd_device_watch.waits.is_empty());
+        WpdDeviceController::note_wait(&mut state, JobId::from_raw(2), &wpd("Phone", "/DCIM"));
+        let noted: Vec<_> = state
+            .ui
+            .wpd_device_watch
+            .waits
+            .iter()
+            .map(|w| (w.job, w.device.as_str()))
+            .collect();
+        assert_eq!(noted, vec![(JobId::from_raw(2), "Phone")]);
     }
 
     fn dev(id: &str, name: &str) -> WpdDeviceEntry {

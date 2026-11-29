@@ -380,6 +380,7 @@ toast-nav-sync-needs-dual = 탐색 동기화에는 2분할 창 보기가 필요�
 toast-nav-sync-unreachable = 반대쪽 창이 따라가지 않았습니다: 일치하는 위치가 없습니다
 toast-nav-sync-missing = 반대쪽 창이 따라가지 않았습니다: 폴더를 찾을 수 없습니다
 toast-nav-sync-locked = 반대쪽 창이 따라가지 않았습니다: 해당 탭이 잠겨 있습니다
+toast-device-wait = {$name}을(를) 기다리는 중입니다. 장치가 잠겨 있으면 읽을 수 없습니다. 잠금을 해제하십시오
 toast-tree-lock-on = 트리 잠김(Enter로 폴더를 엽니다)
 toast-tree-lock-off = 트리 잠금 해제
 toast-pane-swap-needs-dual = 창 바꾸기에는 2분할 창 보기가 필요합니다
