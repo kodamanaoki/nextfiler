@@ -528,6 +528,13 @@ impl MainWindow {
                                 == crate::presentation::constants::timer::SLIDESHOW_TIMER_ID
                             {
                                 SlideshowController::on_tick(&mut *state_ptr);
+                            } else if timer_id
+                                == crate::presentation::constants::timer::WPD_UNPLUG_GRACE_TIMER_ID
+                            {
+                                crate::presentation::windows::window_state::WpdDeviceController::on_unplug_grace_timer(
+                                    &mut *state_ptr,
+                                    hwnd,
+                                );
                             }
                         }
                         LRESULT(0)
