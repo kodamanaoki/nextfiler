@@ -1636,6 +1636,22 @@ impl TreeController {
             }
             return;
         }
+        // A WPD device and the folders on it (#3326). The FS is the device's, looked up by name
+        // through the same holder as `WpdSchemeProvider`, and the path handed to it is the
+        // in-device path. Falling through to the local FS made the listing fail, so a device in
+        // "Devices" could never be expanded. When the device is not connected, nothing is
+        // submitted: the node stays unloaded and the next expansion after reconnecting tries again.
+        if let Some(VirtualPath::Wpd { device, path }) =
+            state.ui.tree_view_state.item_map.get(&h_item).cloned()
+        {
+            match state.services.wpd_devices.resolve(&device) {
+                Ok(fs) => {
+                    Self::spawn_tree_expansion_job(state, h_item, fs, PathBuf::from(path), load)
+                }
+                Err(e) => log::warn!("tree: cannot expand WPD device {device:?}: {e}"),
+            }
+            return;
+        }
         // Google Drive / Dropbox / Box: from_string() misjudges these as Physical from the path
         // (file_id / URL fragment) alone, so the node's own cloud VirtualPath in item_map is taken
         // as authoritative. The old 3 per-service copies (get the fs -> if not signed in, confirm
@@ -1753,6 +1769,16 @@ impl TreeController {
             .get(&h_item)
             .filter(|vp| vp.is_id_based())
             .cloned();
+        // A WPD device lists its children by their in-device paths (`/DCIM`), which
+        // `from_string` would read as a local path. They are joined onto the parent instead
+        // (#3326).
+        let parent_wpd_vpath: Option<VirtualPath> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .filter(|vp| vp.is_wpd())
+            .cloned();
 
         // While the tree selection is locked (#1898), note the path of the selected node before the
         // replacement. Replacing the children reassigns the handles below, so if the selection is
@@ -1795,6 +1821,7 @@ impl TreeController {
                 parent_cloud_vpath
                     .as_ref()
                     .and_then(|parent| parent.id_based_child(&path_cow, &dir.name))
+                    .or_else(|| parent_wpd_vpath.as_ref().and_then(|p| p.join(&dir.name)))
                     .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
             })
             .collect();
@@ -10214,5 +10241,78 @@ mod tests {
                 assert_eq!(tv.selected_node(), Some(child));
             }
         }
+    }
+
+    /// Expanding a device that is not connected submits no listing (#3326).
+    ///
+    /// **Fails when**: a `wpd://` node falls through to the local/shell fallback again — that
+    /// submits a listing of `wpd://…` against the local FS, whose failure is applied as "no
+    /// children", so a connected device could never be expanded either.
+    #[test]
+    fn expanding_a_device_that_is_not_connected_submits_no_local_listing() {
+        let name = "NoSuchDevice-3326";
+        let (mut state, section) = devices_section_state(&[device("usb#x", name)]);
+        // Without a job manager every submission is a no-op, and the assertion would hold even
+        // with the fallback in place.
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+
+        TreeController::populate_tree_children(
+            &mut state,
+            hwnd,
+            node,
+            &TreeController::device_root_vpath(name).to_path_buf(),
+        );
+
+        assert!(
+            state.ui.tree_view_state.in_flight_expansions.is_empty(),
+            "an unconnected device submits nothing (and never a local listing)"
+        );
+    }
+
+    /// The children of a device are registered as locations on that device (#3326).
+    ///
+    /// **Fails when**: the in-device path the WPD FS returns (`/DCIM`) is read with
+    /// `from_string` again — the child would point at the local `\DCIM`, so selecting it opens
+    /// the wrong place and following the current location never finds it.
+    #[test]
+    fn device_children_are_registered_as_device_locations() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+        let job = crate::application::job_manager::JobId::from_raw(3326);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            node as isize,
+            job,
+            Ok(vec![FileItem::new(
+                "DCIM".to_string(),
+                PathBuf::from("/DCIM"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )]),
+        );
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        let child = tv.node_children(node)[0];
+        assert_eq!(
+            state.ui.tree_view_state.item_map.get(&child),
+            Some(&VirtualPath::Wpd {
+                device: "Phone".to_string(),
+                path: "/DCIM".to_string(),
+            })
+        );
     }
 }
