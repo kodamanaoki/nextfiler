@@ -1438,7 +1438,7 @@ impl TreeController {
         // the directories that are out of scope for the tree by the same criteria as the list pane.
         let visibility = DirectoryListingController::resolve_visibility(
             state,
-            &VirtualPath::from_string(&path.to_string_lossy()),
+            &Self::visibility_location(state, node, &path),
         );
         Self::submit_tree_expansion(state, node, |jm, node| {
             jm.request_tree_expansion(
@@ -1448,6 +1448,24 @@ impl TreeController {
                 visibility,
             )
         });
+    }
+
+    /// The location whose listing filter (hidden files per folder, #835 / #1457) applies to the
+    /// expansion of `node` listing `path`.
+    ///
+    /// For a connection-type folder (#3327) `path` is the server-side boundary path
+    /// (`/home/alice`), which `from_string` reads as a local path, so a per-folder setting saved
+    /// for `sftp://…` would not be found and the tree would disagree with the list. The node's own
+    /// location is used instead. Other nodes keep reading `path` as before.
+    fn visibility_location(state: &WindowState, node: NodeHandle, path: &Path) -> VirtualPath {
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&node)
+            .filter(|vp| vp.is_connection() && !vp.is_wpd())
+            .cloned()
+            .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy()))
     }
 
     /// Whether `node`'s children should be fetched for `load`. Nothing is fetched when they are
@@ -1699,8 +1717,7 @@ impl TreeController {
         // The resolution does not communicate: with saved credentials it builds the FS lazily and
         // the connection is made by the listing job in the background. When the connection is not
         // registered (or its credentials were not saved), nothing is submitted and **no dialog is
-        // shown** — a mere expansion (also the one restored at startup) must not ask for a
-        // connection. The node stays unloaded, so expanding it again after connecting from the
+        // shown** — a mere expansion must not ask for a connection. The node stays unloaded, so expanding it again after connecting from the
         // Network menu lists it.
         if let Some(vp) = state
             .ui
@@ -1721,7 +1738,12 @@ impl TreeController {
                 Some(Ok(fs)) => {
                     Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path(), load)
                 }
-                Some(Err(e)) => log::warn!("tree: cannot expand {}: {e}", vp.to_canonical_url()),
+                Some(Err(e)) => {
+                    log::warn!("tree: cannot expand {}: {e}", vp.to_canonical_url());
+                    // Collapse it, so the arrow points right instead of showing an expanded node
+                    // with no children (found on a real machine).
+                    Self::collapse_to_unloaded(state, h_item);
+                }
                 None => {}
             }
             return;
@@ -1834,15 +1856,22 @@ impl TreeController {
                 // A connection-type folder is left unloaded for the same reason (#3327): its
                 // failures are a server that is down, a dropped connection, a failed
                 // authentication or a changed host key — all of which can be fixed and retried.
-                // The reason reaches only the log; selecting the node shows it in the list.
-                if state
+                // The reason reaches only the log; selecting the node shows it in the list. The
+                // node is also collapsed, so its arrow points right again: left expanded with no
+                // children, it looked like an empty folder that had been read (found on a real
+                // machine).
+                if let Some(vp) = state
                     .ui
                     .tree_view_state
                     .item_map
                     .get(&h_item)
-                    .is_some_and(|vp| vp.is_connection())
+                    .filter(|vp| vp.is_connection())
+                    .cloned()
                 {
-                    log::warn!("tree: listing of a connection folder failed: {e}");
+                    log::warn!("tree: listing of {} failed: {e}", vp.to_canonical_url());
+                    if !vp.is_wpd() {
+                        Self::collapse_to_unloaded(state, h_item);
+                    }
                     return;
                 }
                 Vec::new()
@@ -10708,6 +10737,14 @@ mod tests {
     fn expanding_an_unregistered_connection_submits_nothing() {
         let pin = sftp_pin("/home/alice");
         let (mut state, node) = pinned_connection_state(&pin);
+        // The view marks the node expanded before asking for its children.
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .expand_node(node);
 
         TreeController::populate_tree_children(
             &mut state,
@@ -10722,6 +10759,10 @@ mod tests {
         );
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         assert!(!tv.is_node_loaded(node), "the pin stays unloaded");
+        assert!(
+            !tv.is_node_expanded(node),
+            "the pin is collapsed, so its arrow points right again"
+        );
     }
 
     /// The children of a connection-type folder keep its scheme and are built from the row's
@@ -10793,6 +10834,30 @@ mod tests {
         }
     }
 
+    /// The listing filter of a connection-type expansion is the one saved for that folder (#3327).
+    ///
+    /// **Fails when**: the filter is looked up from the server path handed to the FS
+    /// (`/home/alice` read as a local path) — a per-folder "show hidden files" saved for the pin
+    /// then never applies in the tree, and the tree disagrees with the list of the same folder.
+    #[test]
+    fn connection_expansion_filters_with_the_folders_own_settings() {
+        let pin = sftp_pin("/home/alice");
+        let (mut state, node) = pinned_connection_state(&pin);
+        let mut config = crate::domain::config::AppConfig::default();
+        config.set_folder_show_hidden(pin.to_canonical_url(), true);
+        state.services.config_repository = Some(Arc::new(
+            crate::presentation::windows::window_state::pane_test_support::FixedConfigStore(config),
+        ));
+
+        let location = TreeController::visibility_location(&state, node, &pin.to_fs_path());
+
+        assert_eq!(location, pin);
+        assert!(
+            DirectoryListingController::resolve_visibility(&state, &location).show_hidden,
+            "the per-folder setting of the pin reaches the tree's listing"
+        );
+    }
+
     /// A failed listing of a connection-type folder leaves the node unloaded, so it can be read
     /// again (#3327, the owner's choice A).
     ///
@@ -10802,6 +10867,13 @@ mod tests {
     fn a_failed_connection_listing_leaves_the_node_unloaded() {
         let pin = sftp_pin("/home/alice");
         let (mut state, node) = pinned_connection_state(&pin);
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .expand_node(node);
         let job = crate::application::job_manager::JobId::from_raw(3327);
         state
             .ui
@@ -10824,6 +10896,10 @@ mod tests {
         assert!(
             !tv.is_node_loaded(node),
             "the node stays unloaded so that the next expansion lists it again"
+        );
+        assert!(
+            !tv.is_node_expanded(node),
+            "the node is collapsed, so its arrow points right again instead of an empty expanded node"
         );
     }
 }
