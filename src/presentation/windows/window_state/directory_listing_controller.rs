@@ -946,11 +946,11 @@ impl DirectoryListingController {
             // `request_navigation` shows "Loading…" only when "moving to a different place" (to
             // avoid the list vanishing on a re-listing of the same place). So this is the only
             // place that can raise it.
-            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
-            if let Some(lv) = &tab.list_view {
-                lv.set_placeholder(ViewPlaceholder::loading_for(
-                    tab.navigator.get_current_path(),
-                ));
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .list_view
+            {
+                lv.set_placeholder(ViewPlaceholder::Loading);
             }
         }
     }

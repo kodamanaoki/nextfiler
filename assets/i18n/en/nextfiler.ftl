@@ -256,6 +256,7 @@ toast-nav-sync-needs-dual = Navigation sync requires dual-pane view
 toast-nav-sync-unreachable = Other pane did not follow: no matching location
 toast-nav-sync-missing = Other pane did not follow: folder not found
 toast-nav-sync-locked = Other pane did not follow: its tab is locked
+toast-device-wait = Waiting for {$name}. A locked device cannot be read. If it is locked, unlock it
 toast-tree-lock-on = Tree locked (Enter opens the folder)
 toast-tree-lock-off = Tree unlocked
 toast-pane-swap-needs-dual = Swapping panes requires the dual-pane view
@@ -807,7 +808,6 @@ cmd-archive-password = Enter Archive Password
 cmd-view-reset-props = Reset View Settings for This Folder
 # Placeholders inside the view (#897)
 placeholder-loading = Loading…
-placeholder-loading-device-hint = If the device is locked, it cannot be read. Unlock the device
 placeholder-empty-folder = This folder is empty
 placeholder-no-filter-match = No items match the filter
 placeholder-filter-awaiting-metadata = Reading metadata…

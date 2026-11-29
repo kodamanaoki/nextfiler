@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-`ToastManager` shows the result of an operation (copy complete, an error, and so on) as a popup notification at the lower left of the window. Multiple toasts are displayed stacked and are removed automatically after a certain time. They can also be closed immediately by a click. A URI can also be opened on a click (used to guide the user to the release page in the update notification of #803).
+`ToastManager` shows the result of an operation (copy complete, an error, and so on) as a popup notification at the lower left of the window. Multiple toasts are displayed stacked and are removed automatically after a certain time. They can also be closed immediately by a click — a press and release on the toast itself: the release of a press made elsewhere does not close it (#3330; a toast can appear under the cursor between the press and the release, for example when expanding a tree node with ▶ fails within milliseconds). A URI can also be opened on a click (used to guide the user to the release page in the update notification of #803).
 
 - **Window class:** the custom `NextFilerToast` (class style `CS_DROPSHADOW`, class cursor `IDC_ARROW` [#1746, §9])
 - **Window style:** `WS_POPUP` / extended style `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`

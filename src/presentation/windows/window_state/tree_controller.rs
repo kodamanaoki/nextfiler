@@ -1809,8 +1809,13 @@ impl TreeController {
     /// loaded, or nothing to resolve).
     pub fn note_user_expansion(state: &mut WindowState, node: NodeHandle) {
         let tree = &mut state.ui.tree_view_state;
-        if let Some(&job) = tree.in_flight_expansions.get(&node) {
-            tree.user_expansions.insert(job);
+        let Some(&job) = tree.in_flight_expansions.get(&node) else {
+            return;
+        };
+        tree.user_expansions.insert(job);
+        // A node on a device is also watched, so a long wait (a locked phone) is announced.
+        if let Some(path) = tree.item_map.get(&node).cloned() {
+            super::WpdDeviceController::note_wait(state, job, &path);
         }
     }
 
@@ -10648,6 +10653,34 @@ mod tests {
                 "the mark is consumed at completion"
             );
         }
+    }
+
+    /// An expansion the user asked for on a device is noted as a device wait, so a long wait is
+    /// announced (#3330).
+    ///
+    /// **Fails when**: the expansion is not noted — expanding a folder of a locked phone with ▶
+    /// shows nothing for two minutes.
+    #[test]
+    fn a_user_expansion_on_a_device_is_noted_as_a_wait() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let job = crate::application::job_manager::JobId::from_raw(3330);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::note_user_expansion(&mut state, node);
+
+        let noted: Vec<_> = state
+            .ui
+            .wpd_device_watch
+            .waits
+            .iter()
+            .map(|w| (w.job, w.device.clone()))
+            .collect();
+        assert_eq!(noted, vec![(job, "Phone".to_string())]);
     }
 
     /// A device root that enumerates no storage at all is reported as an error (#3326).

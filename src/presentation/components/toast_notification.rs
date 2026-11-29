@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
     IsWindowVisible, KillTimer, LoadCursorW, RegisterClassW, SW_SHOWNA, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -372,6 +372,7 @@ impl ToastManager {
             colors: self.colors,
             text_height,
             click_uri: options.click_uri,
+            pressed: false,
         });
 
         let hwnd = unsafe {
@@ -465,6 +466,14 @@ struct ToastState {
     text_height: i32,
     /// The URI opened on click (#803). If `None`, a click only dismisses it.
     click_uri: Option<String>,
+    /// Whether the left button went down on this toast (#3330). Only a button-up that follows such
+    /// a press is a click: a toast appears without capturing the mouse, so the release of a press
+    /// made elsewhere can land on it. Expanding a tree node with ▶ starts the listing on the
+    /// button-down, a jammed device fails within milliseconds, and its toast appears under the
+    /// cursor before the button is released (toasts open at the lower left, over the tree). That
+    /// release closed the toast at once, before it could be read (seen on a real device, then
+    /// reproduced with a forced failure and a real mouse).
+    pressed: bool,
 }
 
 impl ToastKind {
@@ -565,7 +574,20 @@ unsafe extern "system" fn toast_wnd_proc(
                 }
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastState;
+                if !state_ptr.is_null() {
+                    (*state_ptr).pressed = true;
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
+                // Only the release of a press made on this toast is a click (`ToastState::pressed`,
+                // #3330): the release of a press made elsewhere (▶ in the tree) is ignored.
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ToastState;
+                if state_ptr.is_null() || !(*state_ptr).pressed {
+                    return LRESULT(0);
+                }
                 // If there is a click URI, open it and then close (#803). Closing before opening
                 // would invalidate the parent window of ShellExecuteW, so the order is "open →
                 // close".
@@ -574,12 +596,7 @@ unsafe extern "system" fn toast_wnd_proc(
                 // process messages internally, so a WM_TIMER or a second click can reenter in the
                 // meantime, and `DestroyWindow` → `WM_DESTROY` may free `ToastState`. Passing it
                 // on while still borrowed would leave it pointing at freed memory.
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ToastState;
-                let click_uri = if state_ptr.is_null() {
-                    None
-                } else {
-                    (*state_ptr).click_uri.clone()
-                };
+                let click_uri = (*state_ptr).click_uri.clone();
                 if let Some(uri) = click_uri
                     && let Err(e) =
                         crate::infrastructure::external_open::open_uri(&uri, Some(hwnd.0 as isize))
@@ -958,6 +975,38 @@ mod tests {
         ToastManager::new(parent.0, 0, light())
     }
 
+    /// Only a press and release on the toast itself closes it (#3330).
+    ///
+    /// **Fails when**: a button-up alone closes it — the release of a ▶ press in the tree, made
+    /// before the toast appeared under the cursor, closed a device toast at once (seen on a real
+    /// device and reproduced with a real mouse) — or when a real click no longer closes it.
+    #[test]
+    fn only_a_press_on_the_toast_closes_it() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+        let parent = OffscreenParent::hidden();
+        parent.show();
+        let mut manager = manager_for(&parent);
+        manager.show(ToastOptions::error("A208SH is not responding"));
+        let toast = *manager
+            .active_toasts
+            .last()
+            .expect("a toast window is built");
+
+        unsafe {
+            SendMessageW(toast, WM_LBUTTONUP, None, None);
+            assert!(
+                IsWindow(Some(toast)).as_bool(),
+                "the release of a press made elsewhere closed the toast"
+            );
+            SendMessageW(toast, WM_LBUTTONDOWN, None, None);
+            SendMessageW(toast, WM_LBUTTONUP, None, None);
+            assert!(
+                !IsWindow(Some(toast)).as_bool(),
+                "a click on the toast no longer closes it"
+            );
+        }
+    }
+
     /// If the main window is hidden, no window is built and the toast is held. It is still stacked
     /// into the history (the history dialog can be opened even while stored).
     #[test]
@@ -1328,6 +1377,12 @@ mod tests {
         .replace("{$name}", "A208SH")
     }
 
+    /// The notice shown while a device listing waits (#3330).
+    fn device_wait(locale: &str) -> String {
+        crate::presentation::dialogs::layout_constants::ftl_message(locale, "toast-device-wait")
+            .replace("{$name}", "A208SH")
+    }
+
     /// The window stays at the minimum height up to 2 lines, grows one line at a time from the 3rd
     /// line, and stops at the line limit (#2772).
     #[test]
@@ -1375,7 +1430,11 @@ mod tests {
     #[test]
     fn a_long_error_toast_holds_the_whole_text() {
         for locale in &crate::presentation::dialogs::layout_constants::catalog_locales() {
-            for text in [device_not_connected(locale), device_unresponsive(locale)] {
+            for text in [
+                device_not_connected(locale),
+                device_unresponsive(locale),
+                device_wait(locale),
+            ] {
                 for high_contrast in [false, true] {
                     let width = text_width_px(96, high_contrast);
                     let single_line = unsafe {
