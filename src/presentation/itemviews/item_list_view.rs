@@ -3203,10 +3203,26 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             // The unlock hint of a device listing is due (#3330). The paint decides from the
-            // elapsed time, so a repaint is all that is needed.
+            // elapsed time, so a repaint is all that is needed — unless the timer came a little
+            // early, when it waits the rest (otherwise the hint would never be drawn).
             WM_TIMER if wparam.0 == DEVICE_HINT_TIMER_ID => {
-                let _ = KillTimer(Some(hwnd), DEVICE_HINT_TIMER_ID);
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                let rest = state_mut(hwnd).and_then(|s| {
+                    placeholder::device_wait_hint_rest(
+                        &s.placeholder,
+                        s.placeholder_since,
+                        std::time::Instant::now(),
+                    )
+                });
+                match rest {
+                    Some(ms) => {
+                        SetTimer(Some(hwnd), DEVICE_HINT_TIMER_ID, ms, None);
+                    }
+                    None => {
+                        let _ = KillTimer(Some(hwnd), DEVICE_HINT_TIMER_ID);
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

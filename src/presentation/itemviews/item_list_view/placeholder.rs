@@ -79,11 +79,6 @@ impl ViewPlaceholder {
             Self::Loading
         }
     }
-
-    /// Whether this is one of the "Loading…" kinds.
-    pub fn is_loading(&self) -> bool {
-        matches!(self, Self::Loading | Self::LoadingDevice)
-    }
 }
 
 /// How long [`ViewPlaceholder::LoadingDevice`] waits before adding the unlock hint (#3330). Short
@@ -104,6 +99,31 @@ pub(super) fn shows_device_wait_hint(
             now.saturating_duration_since(t)
                 >= std::time::Duration::from_millis(u64::from(DEVICE_WAIT_HINT_MS))
         })
+}
+
+/// The milliseconds left until the unlock hint is due (#3330), or `None` when nothing is left to
+/// wait for (it is due, or the request is not [`ViewPlaceholder::LoadingDevice`]). The hint timer
+/// uses it to wait again when it fires early: a timer that fired a few ms before the deadline and
+/// stopped would leave the hint undrawn for the rest of the wait.
+pub(super) fn device_wait_hint_rest(
+    requested: &ViewPlaceholder,
+    since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<u32> {
+    if !matches!(requested, ViewPlaceholder::LoadingDevice) {
+        return None;
+    }
+    let since = since?;
+    if shows_device_wait_hint(requested, Some(since), now) {
+        return None;
+    }
+    let due = since + std::time::Duration::from_millis(u64::from(DEVICE_WAIT_HINT_MS));
+    // Rounded up, and at least 1 ms: a remainder below 1 ms must not read as "due".
+    let rest = due
+        .saturating_duration_since(now)
+        .as_micros()
+        .div_ceil(1000);
+    Some(u32::try_from(rest).unwrap_or(DEVICE_WAIT_HINT_MS).max(1))
 }
 
 /// The kind of placeholder actually drawn. The decision result of [`resolve`].
@@ -428,7 +448,6 @@ mod tests {
             ViewPlaceholder::loading_for(&VirtualPath::from_physical(PathBuf::from(r"C:\"))),
             ViewPlaceholder::Loading
         );
-        assert!(ViewPlaceholder::LoadingDevice.is_loading());
     }
 
     /// The device kind is drawn as "Loading…" (the same priority over the filter and an empty
@@ -471,6 +490,21 @@ mod tests {
             Some(start),
             due
         ));
+
+        // A timer that fires early waits the rest, rounded up (otherwise the hint is never drawn).
+        assert_eq!(
+            device_wait_hint_rest(&device, Some(start), due - Duration::from_millis(3)),
+            Some(3)
+        );
+        assert_eq!(
+            device_wait_hint_rest(&device, Some(start), due - Duration::from_micros(10)),
+            Some(1)
+        );
+        assert_eq!(device_wait_hint_rest(&device, Some(start), due), None);
+        assert_eq!(
+            device_wait_hint_rest(&ViewPlaceholder::Loading, Some(start), start),
+            None
+        );
 
         let plain = text_for(PlaceholderVisual::Loading, &device, false);
         let hinted = text_for(PlaceholderVisual::Loading, &device, true);

@@ -91,6 +91,11 @@ pub struct TreeViewState {
     ///   `completion.job_id == self[node]`, and on a mismatch (canceled / overwritten) discards the
     ///   payload.
     pub in_flight_expansions: HashMap<NodeHandle, JobId>,
+    /// The expansion jobs the user asked for (▶ / →, `ILVN_EXPAND_NEEDED`), as opposed to those
+    /// following the list's location (#3330). Only their failures are announced with the device
+    /// guidance: a following load fails together with the list's own listing, which already
+    /// announces it. Removed at the job's completion, current or stale.
+    pub user_expansions: HashSet<JobId>,
     /// The folder nodes scheduled to be reopened at startup (#1456). In **shallowest-first order**,
     /// consumed one at a time by
     /// [`TreeController::apply_pending_expansions`](super::TreeController::apply_pending_expansions).

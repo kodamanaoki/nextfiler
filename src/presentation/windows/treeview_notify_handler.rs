@@ -384,6 +384,8 @@ fn handle_expand_needed(state: &mut WindowState, window: windows::Win32::Foundat
     };
     let path_buf = vpath.to_path_buf();
     TreeController::populate_tree_children(state, window, node, &path_buf);
+    // Programmatic expansion does not come here, so this load is the user's (#3330).
+    TreeController::note_user_expansion(state, node);
 }
 
 /// The kind of target for a sign-in confirmation.

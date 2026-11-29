@@ -807,7 +807,7 @@ cmd-archive-password = Enter Archive Password
 cmd-view-reset-props = Reset View Settings for This Folder
 # Placeholders inside the view (#897)
 placeholder-loading = Loading…
-placeholder-loading-device-hint = A locked device cannot be read. Unlock the device
+placeholder-loading-device-hint = If the device is locked, it cannot be read. Unlock the device
 placeholder-empty-folder = This folder is empty
 placeholder-no-filter-match = No items match the filter
 placeholder-filter-awaiting-metadata = Reading metadata…
