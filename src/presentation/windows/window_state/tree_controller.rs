@@ -1431,16 +1431,7 @@ impl TreeController {
         path: PathBuf,
         load: ChildLoad,
     ) {
-        // Do nothing if the children are already loaded (a replacement for the native TreeView's
-        // "has a dummy child" check). `Reload` removes this guard — it is a request that assumes
-        // the contents may have changed externally, so "already loaded" is not a reason not to
-        // fetch (#1306).
-        let needs_load = if let Some(tv) = &state.ui.tree_view_state.view {
-            !tv.is_node_loaded(node)
-        } else {
-            return;
-        };
-        if !needs_load && load == ChildLoad::IfMissing {
+        if !Self::needs_child_load(state, node, load) {
             return;
         }
         // #835 / #1457: resolve the enumeration filter of the parent folder to expand, and exclude
@@ -1455,6 +1446,49 @@ impl TreeController {
                 path,
                 ExpansionTarget::TreeNode(node as isize),
                 visibility,
+            )
+        });
+    }
+
+    /// Whether `node`'s children should be fetched for `load`. Nothing is fetched when they are
+    /// already loaded (a replacement for the native TreeView's "has a dummy child" check).
+    /// `Reload` removes this guard — it is a request that assumes the contents may have changed
+    /// externally, so "already loaded" is not a reason not to fetch (#1306).
+    fn needs_child_load(state: &WindowState, node: NodeHandle, load: ChildLoad) -> bool {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return false;
+        };
+        load == ChildLoad::Reload || !tv.is_node_loaded(node)
+    }
+
+    /// Submits the expansion of a WPD device root (`wpd://<device>/`, #3326).
+    ///
+    /// It differs from [`spawn_tree_expansion_job`](Self::spawn_tree_expansion_job) only in what
+    /// an empty enumeration means. A device root that enumerates **no storage at all** is a locked
+    /// phone (or one still waiting for "Allow access", or a camera with no card) — a real device
+    /// always has a storage once it answers (#2766). That is reported as an error, so the
+    /// completion takes the failure route: a node with no children stays unloaded (collapsing
+    /// and expanding it after unlocking lists it again), and one with children keeps them. Storages
+    /// that exist but are all hidden by the visibility filter are an ordinary empty result and
+    /// are applied, so the stale nodes go away.
+    fn spawn_device_root_expansion(
+        state: &mut WindowState,
+        node: NodeHandle,
+        fs: Arc<dyn FileSystem>,
+        device: String,
+        load: ChildLoad,
+    ) {
+        if !Self::needs_child_load(state, node, load) {
+            return;
+        }
+        let visibility = DirectoryListingController::resolve_visibility(
+            state,
+            &Self::device_root_vpath(&device),
+        );
+        Self::submit_tree_expansion(state, node, |jm, node| {
+            jm.request_tree_expansion_custom(
+                ExpansionTarget::TreeNode(node as isize),
+                Box::new(move |_token| device_root_children(fs.as_ref(), &device, &visibility)),
             )
         });
     }
@@ -1645,6 +1679,9 @@ impl TreeController {
             state.ui.tree_view_state.item_map.get(&h_item).cloned()
         {
             match state.services.wpd_devices.resolve(&device) {
+                Ok(fs) if path.trim_end_matches('/').is_empty() => {
+                    Self::spawn_device_root_expansion(state, h_item, fs, device, load)
+                }
                 Ok(fs) => {
                     Self::spawn_tree_expansion_job(state, h_item, fs, PathBuf::from(path), load)
                 }
@@ -1738,20 +1775,6 @@ impl TreeController {
         // permission error. For a lazy load from a state with no children it is equivalent to an
         // empty Vec, so the existing behavior is left as is.
         let dirs = match result {
-            // A device root that lists no storage is a locked phone (or one still waiting for
-            // "Allow access"), not an empty device — every device has at least one storage
-            // (#2766). Applying it would mark the node loaded and empty, and neither re-expanding
-            // nor F5 in the list (which re-lists only the list) would read it again (#3326). It is
-            // left unloaded, so collapsing and expanding it after unlocking lists it again.
-            Ok(items)
-                if items.is_empty()
-                    && matches!(
-                        state.ui.tree_view_state.item_map.get(&h_item),
-                        Some(VirtualPath::Wpd { path, .. }) if path.trim_end_matches('/').is_empty()
-                    ) =>
-            {
-                return;
-            }
             Ok(items) => items,
             Err(_) => {
                 let has_children = state
@@ -1764,10 +1787,12 @@ impl TreeController {
                     return;
                 }
                 // A WPD device fails transiently far more often than it is truly empty: busy
-                // (`ERROR_BUSY`), still waiting for the "Allow access" prompt, or unplugged
-                // between the resolution and the listing. Fixing "no children" here would leave
-                // the node loaded and empty, and re-expanding would never read it again (#3326).
-                // It is left unloaded, so collapsing and expanding it lists it again.
+                // (`ERROR_BUSY`), unplugged between the resolution and the listing, or a device
+                // root that enumerated no storage at all (`device_root_children` reports that as
+                // an error — a locked phone, for example). Fixing "no children" here would leave
+                // the node loaded and empty, and neither re-expanding nor F5 in the list (which
+                // re-lists only the list) would read it again (#3326). It is left unloaded, so
+                // collapsing and expanding it lists it again.
                 if state
                     .ui
                     .tree_view_state
@@ -4275,6 +4300,32 @@ pub(crate) fn is_pseudo_root_vpath(vpath: &VirtualPath) -> bool {
         VirtualPath::Physical(p) => crate::domain::virtual_path::is_pseudo_root_path(p),
         _ => false,
     }
+}
+
+/// The tree children of a WPD device root: its storages, filtered and ordered as any expansion
+/// (`TreeExpansionJob::new_for_directory`). Runs on the expansion job's thread (#3326).
+///
+/// **An enumeration with no storage at all is an error** (`DeviceUnresponsive`), not an empty
+/// result — see [`TreeController::spawn_device_root_expansion`]. The check is on the raw
+/// enumeration, before the visibility filter: storages hidden by a pattern are an ordinary empty
+/// result.
+fn device_root_children(
+    fs: &dyn FileSystem,
+    device: &str,
+    visibility: &crate::application::visibility_filter::VisibilityFilter,
+) -> Result<Vec<FileItem>, crate::domain::error::AppError> {
+    let items = crate::domain::file_system::collect_directory(fs, Path::new("/"))?;
+    if items.is_empty() {
+        return Err(crate::domain::error::AppError::DeviceUnresponsive(
+            device.to_string(),
+        ));
+    }
+    let mut dirs: Vec<FileItem> = items
+        .into_iter()
+        .filter(|i| i.file_type.is_dir() && visibility.admits(i))
+        .collect();
+    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(dirs)
 }
 
 #[cfg(test)]
@@ -10381,15 +10432,69 @@ mod tests {
         );
     }
 
-    /// A device root that lists no storage (a locked phone) leaves the node unloaded (#3326).
+    /// A device root that enumerates no storage at all is reported as an error (#3326).
     ///
-    /// **Fails when**: the empty listing is applied — the device node becomes loaded and empty,
-    /// and after unlocking neither re-expanding it nor F5 in the list (which does not touch the
-    /// tree) reads it again.
+    /// **Fails when**: the empty enumeration is returned as an empty result — the completion
+    /// would mark the device node loaded and empty, and after unlocking neither re-expanding it
+    /// nor F5 in the list (which does not touch the tree) reads it again. (That an error leaves
+    /// the node unloaded is pinned by `a_failed_device_listing_leaves_the_node_unloaded`.)
     #[test]
-    fn an_empty_device_root_leaves_the_node_unloaded() {
+    fn a_device_root_with_no_storage_is_an_error() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(PathBuf::from("/"), Vec::new());
+
+        let result = super::device_root_children(&fs, "Phone", &Default::default());
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::domain::error::AppError::DeviceUnresponsive(ref d)) if d == "Phone"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Storages that exist but are all hidden by a pattern are an ordinary empty result (#3326).
+    ///
+    /// **Fails when**: the "no storage" check looks at the filtered result — the reload of an
+    /// expanded device would then keep the storages the list no longer shows.
+    #[test]
+    fn storages_hidden_by_a_pattern_are_an_empty_result() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from("/"),
+            vec![FileItem::new(
+                "内部共有ストレージ".to_string(),
+                PathBuf::from("/内部共有ストレージ"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )],
+        );
+        let visibility = crate::application::visibility_filter::VisibilityFilter {
+            show_hidden: false,
+            hide: crate::domain::name_matcher::NameMatcher::parse("内部共有ストレージ")
+                .map(Arc::new),
+        };
+
+        let result = super::device_root_children(&fs, "Phone", &visibility);
+
+        assert!(
+            matches!(result, Ok(ref dirs) if dirs.is_empty()),
+            "{result:?}"
+        );
+    }
+
+    /// An empty result on a device root that already shows storages removes them (#3326).
+    ///
+    /// **Fails when**: an empty result on a device root is discarded — storages the list hides
+    /// now (an always-hidden pattern) stay in the tree.
+    #[test]
+    fn an_empty_result_removes_the_stale_storages_of_a_device() {
         let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
         let node = device_children(&state, section)[0].0;
+        expand_and_load(&mut state, node, vec![dir_item("/内部共有ストレージ")]);
         let hwnd = HWND(std::ptr::null_mut());
         let job = crate::application::job_manager::JobId::from_raw(3326);
         state
@@ -10406,11 +10511,7 @@ mod tests {
             Ok(Vec::new()),
         );
 
-        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
-        assert!(
-            !tv.is_node_loaded(node),
-            "a device with no storage listed stays unloaded so that it is read again"
-        );
+        assert!(child_names(&state, node).is_empty());
     }
 
     /// The children of a device are registered as locations on that device (#3326).
