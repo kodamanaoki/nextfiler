@@ -1431,16 +1431,7 @@ impl TreeController {
         path: PathBuf,
         load: ChildLoad,
     ) {
-        // Do nothing if the children are already loaded (a replacement for the native TreeView's
-        // "has a dummy child" check). `Reload` removes this guard — it is a request that assumes
-        // the contents may have changed externally, so "already loaded" is not a reason not to
-        // fetch (#1306).
-        let needs_load = if let Some(tv) = &state.ui.tree_view_state.view {
-            !tv.is_node_loaded(node)
-        } else {
-            return;
-        };
-        if !needs_load && load == ChildLoad::IfMissing {
+        if !Self::needs_child_load(state, node, load) {
             return;
         }
         // #835 / #1457: resolve the enumeration filter of the parent folder to expand, and exclude
@@ -1455,6 +1446,50 @@ impl TreeController {
                 path,
                 ExpansionTarget::TreeNode(node as isize),
                 visibility,
+            )
+        });
+    }
+
+    /// Whether `node`'s children should be fetched for `load`. Nothing is fetched when they are
+    /// already loaded (a replacement for the native TreeView's "has a dummy child" check).
+    /// `Reload` removes this guard — it is a request that assumes the contents may have changed
+    /// externally, so "already loaded" is not a reason not to fetch (#1306).
+    fn needs_child_load(state: &WindowState, node: NodeHandle, load: ChildLoad) -> bool {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return false;
+        };
+        load == ChildLoad::Reload || !tv.is_node_loaded(node)
+    }
+
+    /// Submits the expansion of a WPD device root (`wpd://<device>/`, #3326).
+    ///
+    /// It differs from [`spawn_tree_expansion_job`](Self::spawn_tree_expansion_job) only in what
+    /// an empty enumeration means. A device root can answer normally and still enumerate **no
+    /// storage at all** while its storage is not available — a locked phone (or one still waiting
+    /// for "Allow access"), or a camera with no card (wpd.md §7, #2766). That state is temporary
+    /// from the tree's point of view, so it is reported as an error, and the
+    /// completion takes the failure route: a node with no children stays unloaded (collapsing
+    /// and expanding it after unlocking lists it again), and one with children keeps them. Storages
+    /// that exist but are all hidden by the visibility filter are an ordinary empty result and
+    /// are applied, so the stale nodes go away.
+    fn spawn_device_root_expansion(
+        state: &mut WindowState,
+        node: NodeHandle,
+        fs: Arc<dyn FileSystem>,
+        device: String,
+        load: ChildLoad,
+    ) {
+        if !Self::needs_child_load(state, node, load) {
+            return;
+        }
+        let visibility = DirectoryListingController::resolve_visibility(
+            state,
+            &Self::device_root_vpath(&device),
+        );
+        Self::submit_tree_expansion(state, node, |jm, node| {
+            jm.request_tree_expansion_custom(
+                ExpansionTarget::TreeNode(node as isize),
+                Box::new(move |_token| device_root_children(fs.as_ref(), &device, &visibility)),
             )
         });
     }
@@ -1636,6 +1671,25 @@ impl TreeController {
             }
             return;
         }
+        // A WPD device and the folders on it (#3326). The FS is the device's, looked up by name
+        // through the same holder as `WpdSchemeProvider`, and the path handed to it is the
+        // in-device path. Falling through to the local FS made the listing fail, so a device in
+        // "Devices" could never be expanded. When the device is not connected, nothing is
+        // submitted: the node stays unloaded and the next expansion after reconnecting tries again.
+        if let Some(VirtualPath::Wpd { device, path }) =
+            state.ui.tree_view_state.item_map.get(&h_item).cloned()
+        {
+            match state.services.wpd_devices.resolve(&device) {
+                Ok(fs) if path.trim_end_matches('/').is_empty() => {
+                    Self::spawn_device_root_expansion(state, h_item, fs, device, load)
+                }
+                Ok(fs) => {
+                    Self::spawn_tree_expansion_job(state, h_item, fs, PathBuf::from(path), load)
+                }
+                Err(e) => log::warn!("tree: cannot expand WPD device {device:?}: {e}"),
+            }
+            return;
+        }
         // Google Drive / Dropbox / Box: from_string() misjudges these as Physical from the path
         // (file_id / URL fragment) alone, so the node's own cloud VirtualPath in item_map is taken
         // as authoritative. The old 3 per-service copies (get the fs -> if not signed in, confirm
@@ -1733,6 +1787,22 @@ impl TreeController {
                 if has_children {
                     return;
                 }
+                // A WPD device fails transiently far more often than it is truly empty: busy
+                // (`ERROR_BUSY`), unplugged between the resolution and the listing, or a device
+                // root that enumerated no storage at all (`device_root_children` reports that as
+                // an error — a locked phone, for example). Fixing "no children" here would leave
+                // the node loaded and empty, and neither re-expanding nor F5 in the list (which
+                // re-lists only the list) would read it again (#3326). It is left unloaded, so
+                // collapsing and expanding it lists it again.
+                if state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .get(&h_item)
+                    .is_some_and(|vp| vp.is_wpd())
+                {
+                    return;
+                }
                 Vec::new()
             }
         };
@@ -1752,6 +1822,16 @@ impl TreeController {
             .item_map
             .get(&h_item)
             .filter(|vp| vp.is_id_based())
+            .cloned();
+        // A WPD device lists its children by their in-device paths (`/DCIM`), which
+        // `from_string` would read as a local path. They are joined onto the parent instead
+        // (#3326).
+        let parent_wpd_vpath: Option<VirtualPath> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .filter(|vp| vp.is_wpd())
             .cloned();
 
         // While the tree selection is locked (#1898), note the path of the selected node before the
@@ -1795,6 +1875,7 @@ impl TreeController {
                 parent_cloud_vpath
                     .as_ref()
                     .and_then(|parent| parent.id_based_child(&path_cow, &dir.name))
+                    .or_else(|| parent_wpd_vpath.as_ref().and_then(|p| p.join(&dir.name)))
                     .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
             })
             .collect();
@@ -4220,6 +4301,32 @@ pub(crate) fn is_pseudo_root_vpath(vpath: &VirtualPath) -> bool {
         VirtualPath::Physical(p) => crate::domain::virtual_path::is_pseudo_root_path(p),
         _ => false,
     }
+}
+
+/// The tree children of a WPD device root: its storages, filtered and ordered as any expansion
+/// (`TreeExpansionJob::new_for_directory`). Runs on the expansion job's thread (#3326).
+///
+/// **An enumeration with no storage at all is an error** (`DeviceUnresponsive`), not an empty
+/// result — see [`TreeController::spawn_device_root_expansion`]. The check is on the raw
+/// enumeration, before the visibility filter: storages hidden by a pattern are an ordinary empty
+/// result.
+fn device_root_children(
+    fs: &dyn FileSystem,
+    device: &str,
+    visibility: &crate::application::visibility_filter::VisibilityFilter,
+) -> Result<Vec<FileItem>, crate::domain::error::AppError> {
+    let items = crate::domain::file_system::collect_directory(fs, Path::new("/"))?;
+    if items.is_empty() {
+        return Err(crate::domain::error::AppError::DeviceUnresponsive(
+            device.to_string(),
+        ));
+    }
+    let mut dirs: Vec<FileItem> = items
+        .into_iter()
+        .filter(|i| i.file_type.is_dir() && visibility.admits(i))
+        .collect();
+    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(dirs)
 }
 
 #[cfg(test)]
@@ -10214,5 +10321,240 @@ mod tests {
                 assert_eq!(tv.selected_node(), Some(child));
             }
         }
+    }
+
+    /// Expanding a device that is not connected submits no listing (#3326).
+    ///
+    /// **Fails when**: a `wpd://` node falls through to the local/shell fallback again — that
+    /// submits a listing of `wpd://…` against the local FS, whose failure is applied as "no
+    /// children", so a connected device could never be expanded either.
+    #[test]
+    fn expanding_a_device_that_is_not_connected_submits_no_local_listing() {
+        let name = "NoSuchDevice-3326";
+        let (mut state, section) = devices_section_state(&[device("usb#x", name)]);
+        // Without a job manager every submission is a no-op, and the assertion would hold even
+        // with the fallback in place.
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+
+        TreeController::populate_tree_children(
+            &mut state,
+            hwnd,
+            node,
+            &TreeController::device_root_vpath(name).to_path_buf(),
+        );
+
+        assert!(
+            state.ui.tree_view_state.in_flight_expansions.is_empty(),
+            "an unconnected device submits nothing (and never a local listing)"
+        );
+    }
+
+    /// Expanding a connected device lists the device root `/` on that device's FS (#3326).
+    ///
+    /// **Fails when**: the listing goes to another FS (the local fallback), or the path handed to
+    /// it is the URL (`wpd://Phone/`) instead of the in-device path the WPD FS expects.
+    #[test]
+    fn expanding_a_connected_device_lists_its_root_on_the_device_fs() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let device_fs = Arc::new(MockFileSystem::new(vec![]));
+        let devices = crate::infrastructure::wpd_filesystem::WpdDevices::for_test();
+        devices.set_connected_for_test(&[("usb#1", "Phone")]);
+        devices.insert_for_test("usb#1", "Phone", device_fs.clone());
+        state.services.wpd_devices = devices;
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+
+        TreeController::populate_tree_children(
+            &mut state,
+            hwnd,
+            node,
+            &TreeController::device_root_vpath("Phone").to_path_buf(),
+        );
+
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&node),
+            "the listing of the device is submitted"
+        );
+        // The job runs on the job manager's thread.
+        let listed = |fs: &MockFileSystem| {
+            fs.get_calls().into_iter().any(|c| {
+                matches!(c, crate::tests::mocks::file_system_mock::CallLog::ListDirectory(p)
+                    if p == Path::new("/"))
+            })
+        };
+        crate::tests::wait::until(
+            || listed(&device_fs),
+            "the device FS to list the device root `/`",
+        );
+    }
+
+    /// A failed listing of a device leaves the node unloaded, so it can be read again (#3326).
+    ///
+    /// **Fails when**: the failure is applied as "no children" — the node becomes loaded and
+    /// empty, and re-expanding it after the device answers (busy, "Allow access" not yet given)
+    /// never lists it again.
+    #[test]
+    fn a_failed_device_listing_leaves_the_node_unloaded() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+        let job = crate::application::job_manager::JobId::from_raw(3326);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            node as isize,
+            job,
+            Err(crate::domain::error::AppError::Io(std::io::Error::other(
+                "device busy",
+            ))),
+        );
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            !tv.is_node_loaded(node),
+            "the node stays unloaded so that the next expansion lists it again"
+        );
+    }
+
+    /// A device root that enumerates no storage at all is reported as an error (#3326).
+    ///
+    /// **Fails when**: the empty enumeration is returned as an empty result — the completion
+    /// would mark the device node loaded and empty, and after unlocking neither re-expanding it
+    /// nor F5 in the list (which does not touch the tree) reads it again. (That an error leaves
+    /// the node unloaded is pinned by `a_failed_device_listing_leaves_the_node_unloaded`.)
+    #[test]
+    fn a_device_root_with_no_storage_is_an_error() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(PathBuf::from("/"), Vec::new());
+
+        let result = super::device_root_children(&fs, "Phone", &Default::default());
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::domain::error::AppError::DeviceUnresponsive(ref d)) if d == "Phone"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Storages that exist but are all hidden by a pattern are an ordinary empty result (#3326).
+    ///
+    /// **Fails when**: the "no storage" check looks at the filtered result — the reload of an
+    /// expanded device would then keep the storages the list no longer shows.
+    #[test]
+    fn storages_hidden_by_a_pattern_are_an_empty_result() {
+        let fs = MockFileSystem::new(vec![]);
+        fs.set_directory_listing(
+            PathBuf::from("/"),
+            vec![FileItem::new(
+                "内部共有ストレージ".to_string(),
+                PathBuf::from("/内部共有ストレージ"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )],
+        );
+        let visibility = crate::application::visibility_filter::VisibilityFilter {
+            show_hidden: false,
+            hide: crate::domain::name_matcher::NameMatcher::parse("内部共有ストレージ")
+                .map(Arc::new),
+        };
+
+        let result = super::device_root_children(&fs, "Phone", &visibility);
+
+        assert!(
+            matches!(result, Ok(ref dirs) if dirs.is_empty()),
+            "{result:?}"
+        );
+    }
+
+    /// An empty result on a device root that already shows storages removes them (#3326).
+    ///
+    /// **Fails when**: an empty result on a device root is discarded — storages the list hides
+    /// now (an always-hidden pattern) stay in the tree.
+    #[test]
+    fn an_empty_result_removes_the_stale_storages_of_a_device() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        expand_and_load(&mut state, node, vec![dir_item("/内部共有ストレージ")]);
+        let hwnd = HWND(std::ptr::null_mut());
+        let job = crate::application::job_manager::JobId::from_raw(3326);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            node as isize,
+            job,
+            Ok(Vec::new()),
+        );
+
+        assert!(child_names(&state, node).is_empty());
+    }
+
+    /// The children of a device are registered as locations on that device (#3326).
+    ///
+    /// **Fails when**: the in-device path the WPD FS returns (`/DCIM`) is read with
+    /// `from_string` again — the child would point at the local `\DCIM`, so selecting it opens
+    /// the wrong place and following the current location never finds it.
+    #[test]
+    fn device_children_are_registered_as_device_locations() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+        let job = crate::application::job_manager::JobId::from_raw(3326);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            node as isize,
+            job,
+            Ok(vec![FileItem::new(
+                "DCIM".to_string(),
+                PathBuf::from("/DCIM"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )]),
+        );
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        let child = tv.node_children(node)[0];
+        assert_eq!(
+            state.ui.tree_view_state.item_map.get(&child),
+            Some(&VirtualPath::Wpd {
+                device: "Phone".to_string(),
+                path: "/DCIM".to_string(),
+            })
+        );
     }
 }

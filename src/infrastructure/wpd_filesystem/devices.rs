@@ -173,6 +173,10 @@ pub struct WpdDevices {
     /// PnP ID → (the name at the time it was built, the built [`FileSystem`]). The session pool is
     /// reused for the same device. It is rebuilt when the name changes (module doc).
     cache: RwLock<BuiltByDevice>,
+    /// For tests: the enumeration [`resolve`](Self::resolve) sees instead of the OS's PnP list
+    /// (`None` = the real list).
+    #[cfg(test)]
+    connected_for_test: RwLock<Option<Vec<DeviceInfo>>>,
 }
 
 impl Default for WpdDevices {
@@ -185,7 +189,33 @@ impl WpdDevices {
     pub fn new() -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            connected_for_test: RwLock::new(None),
         }
+    }
+
+    /// For tests: makes [`resolve`](Self::resolve) see `(pnp_id, friendly_name)` as the connected
+    /// devices instead of the OS's PnP list.
+    #[cfg(test)]
+    pub fn set_connected_for_test(&self, devices: &[(&str, &str)]) {
+        *self.connected_for_test.write().unwrap() = Some(
+            devices
+                .iter()
+                .map(|(pnp_id, name)| DeviceInfo {
+                    pnp_id: pnp_id.to_string(),
+                    friendly_name: name.to_string(),
+                })
+                .collect(),
+        );
+    }
+
+    /// The connected devices: the OS's PnP list (or, in tests, the list set in its place).
+    fn enumerate(&self) -> Result<Vec<DeviceInfo>, AppError> {
+        #[cfg(test)]
+        if let Some(devices) = self.connected_for_test.read().unwrap().clone() {
+            return Ok(devices);
+        }
+        enumerate_devices()
     }
 
     /// Which device's file system `fs` is, among those this holder built (the PnP ID). `None` for a
@@ -223,7 +253,7 @@ impl WpdDevices {
     ///
     /// The device is not opened at this point (the pool connects lazily).
     pub fn resolve(&self, name: &str) -> Result<Arc<dyn FileSystem>, AppError> {
-        let named = assign_names(enumerate_devices()?);
+        let named = assign_names(self.enumerate()?);
         let Some((device, name)) = named
             .into_iter()
             .find(|(_, n)| n.eq_ignore_ascii_case(name) || n == name)
