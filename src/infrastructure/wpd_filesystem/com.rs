@@ -989,14 +989,18 @@ fn retry_busy_with<T>(
 ///   `E_WPD_DEVICE_IS_HUNG` has not been seen in a read on a real device; it is grouped here
 ///   because it is the driver's own "the device stopped responding", the same group as in
 ///   [`open_error`].
-/// - `ERROR_SEM_TIMEOUT` (a request that waited about 2 minutes) stays a disconnect: how long a
-///   read may wait while the device is locked is #3330.
+/// - The driver gave up waiting (`ERROR_SEM_TIMEOUT`) → also `DeviceUnresponsive` (#3330).
+///   Measured on a real device (A208SH) while its screen was locked: a listing waited 127 s and
+///   then failed with it, and the device was jammed from then on. As `Io(NotConnected)` it was the
+///   raw HRESULT in a modal after a two-minute wait; the guidance "unlock the device and reconnect
+///   the cable" is what the user has to do next. The pool still discards the session and reopens
+///   once, as for a jam.
 /// - Everything else, including a pulled cable, as [`map_hresult`] gives it.
 fn read_error_of(e: windows::core::Error, name: &str) -> AppError {
     if is_busy(&e) {
         return AppError::DeviceBusy(name.to_string());
     }
-    if is_jammed(e.code()) {
+    if is_jammed(e.code()) || e.code() == win32(ERROR_SEM_TIMEOUT) {
         return AppError::DeviceUnresponsive(name.to_string());
     }
     map_hresult(e)
@@ -1288,14 +1292,36 @@ mod tests {
         }
     }
 
-    /// A read that fails because the cable was pulled, or that timed out waiting (#3330), stays a
-    /// disconnect, so the pool still reopens once.
+    /// A read the driver gave up waiting for (`ERROR_SEM_TIMEOUT`, about 2 minutes on a locked
+    /// phone) gives the same guidance as a jam (#3330). As a disconnect it was the raw HRESULT in a
+    /// modal. It still cuts off the rest of searches and jobs, and the pool still reopens once
+    /// (`provider::tests::jammed_device_discards_the_session`).
+    #[test]
+    fn timed_out_read_maps_to_unresponsive() {
+        let err = read_error_of(
+            windows::core::Error::from_hresult(win32(ERROR_SEM_TIMEOUT)),
+            "Pixel 8",
+        );
+        assert!(
+            matches!(&err, AppError::DeviceUnresponsive(n) if n == "Pixel 8"),
+            "{err:?}"
+        );
+        assert!(
+            crate::domain::connection_provider::is_connection_lost(&err),
+            "{err:?}"
+        );
+        // A write or the middle of a transfer keeps it a disconnect.
+        let err = map_hresult(windows::core::Error::from_hresult(win32(ERROR_SEM_TIMEOUT)));
+        assert!(is_disconnect_io_error(&err), "{err:?}");
+    }
+
+    /// A read that fails because the cable was pulled stays a disconnect, so the pool still
+    /// reopens once.
     #[test]
     fn unplugged_read_stays_a_disconnect() {
         for code in [
             win32(ERROR_DEVICE_NOT_CONNECTED),
             win32(ERROR_DEV_NOT_EXIST),
-            win32(ERROR_SEM_TIMEOUT),
             E_WPD_DEVICE_NOT_OPEN,
         ] {
             let err = read_error_of(windows::core::Error::from_hresult(code), "Pixel 8");
