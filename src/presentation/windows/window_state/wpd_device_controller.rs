@@ -52,7 +52,9 @@ pub struct WpdDeviceWatch {
     /// Tabs (`Tab::view_id`) whose re-read was deferred because a plug or unplug arrived in the
     /// middle of an enumeration. [`WpdDeviceController::resume_deferred`] flushes them each time
     /// an enumeration completes.
-    pub deferred_refresh: Vec<ViewId>,
+    /// The second value is the unplugged device a deferred re-read is conditional on (#3324),
+    /// `None` for an unconditional one (see `refresh_active_tab`).
+    pub deferred_refresh: Vec<(ViewId, Option<String>)>,
     /// Active tabs whose device went away, waiting out [`UNPLUG_GRACE_MS`] before they are re-read
     /// (#3324), with the PnP ID of that device. Flushed by
     /// [`WpdDeviceController::on_unplug_grace_timer`].
@@ -326,7 +328,13 @@ impl WpdDeviceController {
     /// with a disconnection error, `seen` already says "connected", so later notifications have
     /// no difference and the tab does not recover until F5 (PR#2771 review P2). The enumeration
     /// in progress is not replaced because it may also be the user's navigation.
-    fn refresh_active_tab(state: &mut WindowState, pane_index: usize) {
+    ///
+    /// `unplugged` is the device whose absence this re-read is for (from the grace timer,
+    /// #3324). A deferred re-read with it is made only if the tab still shows that device and it
+    /// is still away when the enumeration finishes — the enumeration in progress may be the user
+    /// leaving for another place (PR#3329 review P3). An unconditional re-read (`None`) wins over
+    /// a conditional one for the same tab.
+    fn refresh_active_tab(state: &mut WindowState, pane_index: usize, unplugged: Option<String>) {
         let tab = state.ui.pane_manager.panes[pane_index].active_tab();
         if tab.in_flight_listing.is_none() {
             NavigationController::navigate_refresh(state, pane_index, None);
@@ -334,9 +342,35 @@ impl WpdDeviceController {
         }
         let view = tab.view_id;
         let deferred = &mut state.ui.wpd_device_watch.deferred_refresh;
-        if !deferred.contains(&view) {
-            deferred.push(view);
+        match deferred.iter_mut().find(|(v, _)| *v == view) {
+            Some((_, existing)) => {
+                if unplugged.is_none() {
+                    *existing = None;
+                }
+            }
+            None => deferred.push((view, unplugged)),
         }
+    }
+
+    /// Whether the active tab of `pane_index` still shows the device `id` and that device is
+    /// still away (#3324). A tab whose held device cannot be told counts as showing it.
+    fn still_shows_unplugged(state: &WindowState, pane_index: usize, id: &str) -> bool {
+        if state
+            .ui
+            .wpd_device_watch
+            .seen
+            .iter()
+            .any(|d| d.pnp_id == id)
+        {
+            return false;
+        }
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        tab.navigator.get_current_path().is_wpd()
+            && state
+                .services
+                .wpd_devices
+                .device_id_of(&tab.navigator.get_current_fs())
+                .is_none_or(|held| held == id)
     }
 
     /// Flushes the deferred re-reads ([`refresh_active_tab`](Self::refresh_active_tab)). The
@@ -349,9 +383,11 @@ impl WpdDeviceController {
     /// - If it is active, re-read it.
     /// - If it moved to the background or was closed, discard it (a background tab is
     ///   re-enumerated when it is switched to).
+    /// - If it was deferred for an unplugged device, discard it unless the tab still shows that
+    ///   device and it is still away (#3324, PR#3329 review P3).
     pub fn resume_deferred(state: &mut WindowState) {
         let deferred = std::mem::take(&mut state.ui.wpd_device_watch.deferred_refresh);
-        for view in deferred {
+        for (view, unplugged) in deferred {
             let place = state
                 .ui
                 .pane_manager
@@ -371,8 +407,16 @@ impl WpdDeviceController {
                 .in_flight_listing
                 .is_some()
             {
-                state.ui.wpd_device_watch.deferred_refresh.push(view);
-            } else if active {
+                state
+                    .ui
+                    .wpd_device_watch
+                    .deferred_refresh
+                    .push((view, unplugged));
+            } else if active
+                && unplugged
+                    .as_deref()
+                    .is_none_or(|id| Self::still_shows_unplugged(state, pane_index, id))
+            {
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
         }
@@ -421,29 +465,14 @@ impl WpdDeviceController {
         }
         let pending = std::mem::take(&mut state.ui.wpd_device_watch.pending_unplug);
         for (view, id) in pending {
-            if state
-                .ui
-                .wpd_device_watch
-                .seen
-                .iter()
-                .any(|d| d.pnp_id == id)
-            {
-                continue;
-            }
-            let Some(pane_index) = state.ui.pane_manager.panes.iter().position(|pane| {
-                let tab = pane.active_tab();
-                tab.view_id == view
-                    && tab.navigator.get_current_path().is_wpd()
-                    && state
-                        .services
-                        .wpd_devices
-                        .device_id_of(&tab.navigator.get_current_fs())
-                        .is_none_or(|held| held == id)
+            let Some(pane_index) = (0..state.ui.pane_manager.panes.len()).find(|&pi| {
+                state.ui.pane_manager.panes[pi].active_tab().view_id == view
+                    && Self::still_shows_unplugged(state, pi, &id)
             }) else {
                 continue;
             };
             log::info!("pane {pane_index}: WPD device {id} did not return; re-reading");
-            Self::refresh_active_tab(state, pane_index);
+            Self::refresh_active_tab(state, pane_index, Some(id));
         }
     }
 
@@ -509,13 +538,22 @@ impl WpdDeviceController {
                             "pane {pane_index}: WPD device {id} went away; re-read after {UNPLUG_GRACE_MS} ms unless it returns"
                         );
                         pending.push((view, id));
+                        // A re-read deferred earlier for this tab (its device returned while
+                        // it was enumerating) would run as soon as that enumeration ends and
+                        // show the error inside the grace period: the timer decides now
+                        // (PR#3329 review P2).
+                        state
+                            .ui
+                            .wpd_device_watch
+                            .deferred_refresh
+                            .retain(|(v, _)| *v != view);
                     } else {
                         // Without the timer the pending re-read would never run: re-read now.
-                        Self::refresh_active_tab(state, pane_index);
+                        Self::refresh_active_tab(state, pane_index, None);
                     }
                 }
                 (TabAction::Refresh, None) => {
-                    Self::refresh_active_tab(state, pane_index);
+                    Self::refresh_active_tab(state, pane_index, None);
                     // The re-read keeps the URL, so the tree's URL-driven following does not run.
                     if follow_tree {
                         TreeController::follow_pane_after_device_change(state, hwnd);
@@ -830,7 +868,10 @@ mod tests {
         };
 
         WpdDeviceController::apply(&mut state, HWND::default(), vec![dev("a", "Pixel")]);
-        assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
+        assert_eq!(
+            state.ui.wpd_device_watch.deferred_refresh,
+            vec![(view, None)]
+        );
         assert_eq!(
             in_flight(&state),
             Some(busy),
@@ -840,7 +881,10 @@ mod tests {
         // Even when called on the completion of another enumeration, it stays deferred if this
         // tab is still enumerating.
         WpdDeviceController::resume_deferred(&mut state);
-        assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
+        assert_eq!(
+            state.ui.wpd_device_watch.deferred_refresh,
+            vec![(view, None)]
+        );
         assert_eq!(in_flight(&state), Some(busy));
 
         // When the earlier enumeration finishes (whether it succeeded or not), re-read.
@@ -1052,7 +1096,93 @@ mod tests {
             .in_flight_listing = Some(busy);
         WpdDeviceController::on_unplug_grace_timer(&mut state, HWND::default());
         assert_eq!(active_listing(&state), Some(busy));
-        assert_eq!(state.ui.wpd_device_watch.deferred_refresh, vec![view]);
+        assert_eq!(
+            state.ui.wpd_device_watch.deferred_refresh,
+            vec![(view, Some("usb#1".to_string()))]
+        );
+        // When that enumeration ends with the tab still on the unplugged device, re-read.
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = None;
+        WpdDeviceController::resume_deferred(&mut state);
+        assert!(
+            matches!(active_listing(&state), Some(job) if job != busy),
+            "the deferred re-read is submitted"
+        );
+    }
+
+    /// A re-read the grace timer deferred is dropped when the enumeration in progress took the
+    /// tab to an unrelated place (#3324, PR#3329 review P3).
+    ///
+    /// **Fails when**: the deferred re-read lists the new place again although the tab no longer
+    /// shows the unplugged device.
+    #[test]
+    fn deferred_unplug_refresh_is_dropped_when_the_tab_left_the_device() {
+        use crate::application::job_manager::JobId;
+        use crate::domain::FileSystem;
+        use crate::tests::mocks::MockFileSystem;
+        use std::sync::Arc;
+
+        let (mut state, _) = state_on_connected_pixel();
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![]);
+        // The user starts leaving for C:\ before the period ends.
+        let busy = JobId::from_raw(9_999);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(busy);
+        WpdDeviceController::on_unplug_grace_timer(&mut state, HWND::default());
+        // That navigation completes.
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.navigator
+                .set_current_path_for_test(VirtualPath::Physical(PathBuf::from("C:\\")));
+            let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+            tab.navigator.set_current_fs_for_test(local);
+            tab.in_flight_listing = None;
+        }
+        WpdDeviceController::resume_deferred(&mut state);
+        assert_eq!(active_listing(&state), None, "C:\\ is not listed again");
+        assert!(state.ui.wpd_device_watch.deferred_refresh.is_empty());
+    }
+
+    /// When the device leaves again, a re-read deferred by its return waits for the grace timer
+    /// instead of running when the enumeration ends (#3324, PR#3329 review P2).
+    ///
+    /// **Fails when**: unplug -> return during an enumeration -> unplug again lets the deferred
+    /// re-read run at the end of that enumeration, inside the grace period (the error flashes
+    /// although the device may come back).
+    #[test]
+    fn second_unplug_moves_the_deferred_refresh_under_the_grace() {
+        use crate::application::job_manager::JobId;
+
+        let (mut state, view) = state_on_connected_pixel();
+        let busy = JobId::from_raw(9_999);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(busy);
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![]);
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![dev("usb#1", "Pixel")]);
+        assert_eq!(
+            state.ui.wpd_device_watch.deferred_refresh,
+            vec![(view, None)],
+            "the return is deferred behind the enumeration"
+        );
+
+        WpdDeviceController::apply(&mut state, HWND::default(), vec![]);
+        assert!(state.ui.wpd_device_watch.deferred_refresh.is_empty());
+        assert_eq!(
+            state.ui.wpd_device_watch.pending_unplug,
+            vec![(view, "usb#1".to_string())]
+        );
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = None;
+        WpdDeviceController::resume_deferred(&mut state);
+        assert_eq!(
+            active_listing(&state),
+            None,
+            "not re-read inside the period"
+        );
     }
 
     fn interface_event(guid: windows::core::GUID) -> DEV_BROADCAST_DEVICEINTERFACE_W {
