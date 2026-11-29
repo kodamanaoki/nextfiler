@@ -856,8 +856,9 @@ impl SchemeProvider for CloudSchemeProvider {
 ///
 /// Looks up the [`FileSystem`] of the endpoint (host, port) from the holder. If not connected (the
 /// profile / credentials are not saved), it returns [`AppError::ConnectionNotRegistered`], and the
-/// UI layer (navigation) guides to the connection dialog. Establishing the russh connection,
-/// pooling, and TOFU are handled by the holder and the provider.
+/// UI layer (navigation) guides to the connection dialog. The user name of the address must match
+/// the saved connection's (an address without one uses the saved one, #3337). Establishing the
+/// russh connection, pooling, and TOFU are handled by the holder and the provider.
 struct SftpSchemeProvider {
     connections: Arc<SftpConnections>,
 }
@@ -873,7 +874,9 @@ impl SchemeProvider for SftpSchemeProvider {
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
-            VirtualPath::Sftp { host, port, .. } => self.connections.resolve(host, *port),
+            VirtualPath::Sftp {
+                host, port, user, ..
+            } => self.connections.resolve(host, *port, user),
             other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
                 "error-detail-location-mismatch",
                 format!("not an sftp path: {}", other.to_string_lossy()),
@@ -887,8 +890,9 @@ impl SchemeProvider for SftpSchemeProvider {
 /// Looks up the [`FileSystem`] of the endpoint (secure, host, port) from the holder. If not
 /// connected (the profile / credentials are not saved), it returns
 /// [`AppError::ConnectionNotRegistered`], and the UI layer (navigation) guides to the connection
-/// dialog. Establishing the suppaftp connection, pooling, and certificate TOFU are handled by the
-/// holder and the provider.
+/// dialog. The user name of the address must match the saved connection's (an address without one
+/// uses the saved one, #3337). Establishing the suppaftp connection, pooling, and certificate TOFU
+/// are handled by the holder and the provider.
 struct FtpSchemeProvider {
     connections: Arc<FtpConnections>,
 }
@@ -905,8 +909,12 @@ impl SchemeProvider for FtpSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::Ftp {
-                host, port, secure, ..
-            } => self.connections.resolve(host, *port, *secure),
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => self.connections.resolve(host, *port, user, *secure),
             other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
                 "error-detail-location-mismatch",
                 format!("not an ftp path: {}", other.to_string_lossy()),
@@ -919,8 +927,9 @@ impl SchemeProvider for FtpSchemeProvider {
 ///
 /// Looks up the [`FileSystem`] of the endpoint (secure, host, port) from the holder. If not
 /// connected (the profile is not saved), it returns [`AppError::ConnectionNotRegistered`], and the
-/// UI layer (navigation) guides to the connection dialog. Reuse of the HTTP connection and
-/// certificate TOFU are handled by the holder and the client.
+/// UI layer (navigation) guides to the connection dialog. The user name of the address must match
+/// the saved connection's (an address without one uses the saved one, #3337). Reuse of the HTTP
+/// connection and certificate TOFU are handled by the holder and the client.
 struct WebDavSchemeProvider {
     connections: Arc<WebDavConnections>,
 }
@@ -937,8 +946,12 @@ impl SchemeProvider for WebDavSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::WebDav {
-                host, port, secure, ..
-            } => self.connections.resolve(host, *port, *secure),
+                host,
+                port,
+                user,
+                secure,
+                ..
+            } => self.connections.resolve(host, *port, user, *secure),
             other => Err(AppError::InvalidPath(ErrorDetail::with_diagnostic(
                 "error-detail-location-mismatch",
                 format!("not a webdav path: {}", other.to_string_lossy()),

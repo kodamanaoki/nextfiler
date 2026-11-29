@@ -21,6 +21,7 @@ pub(crate) mod mock;
 
 pub use pool::ConnectionPool;
 
+use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
@@ -95,6 +96,47 @@ impl<P: ConnectionProvider> ConnectionFileSystem<P> {
                 byte_scope: ByteProgressScope::Item,
             });
         }
+    }
+}
+
+/// Whether the user name of an address (`scheme://user@host/`) selects a saved connection whose
+/// user name is `saved` (#3337).
+///
+/// An address without a user name (`address_user` empty) accepts the saved connection whatever its
+/// user; otherwise the names must be equal (exact, case-sensitive). An anonymous saved connection
+/// (`None`) is therefore only used by an address without a user name.
+pub(crate) fn user_matches(address_user: &str, saved: Option<&str>) -> bool {
+    address_user.is_empty() || saved == Some(address_user)
+}
+
+/// Picks the saved profile of `endpoint` for an address whose user name is `user` (see
+/// [`user_matches`]). Shared by the SFTP / FTP / WebDAV holders (#3337).
+///
+/// `endpoint` is the holder's `endpoint_profile` without a user, and its rows are those that
+/// [`ConnectionProfile::same_endpoint`] matches — the same definition `upsert_profile` uses to
+/// replace rows, so whatever is counted here is collapsed by re-registering.
+///
+/// These holders keep **one credential per endpoint** (the user name is not in
+/// [`ConnectionProfile::credential_key`]), so several rows for one endpoint — only possible by
+/// editing the file by hand — are refused **before** the user name is looked at: narrowing to the
+/// row of the address's user would still read the one credential, which may belong to another
+/// user. They are refused as **not connected** ([`AppError::ConnectionNotRegistered`]), not as
+/// `ConnectionAmbiguous`: that error tells the user to put the user name in the address, which
+/// cannot choose a row here, while connecting again (the not-connected guidance, and the dialog
+/// that the address bar opens for it) collapses the rows into one. A single row whose user does
+/// not match is not connected either.
+pub(crate) fn select_endpoint_profile(
+    profiles: Vec<ConnectionProfile>,
+    endpoint: &ConnectionProfile,
+    user: &str,
+) -> Result<ConnectionProfile, AppError> {
+    let mut rows: Vec<ConnectionProfile> = profiles
+        .into_iter()
+        .filter(|p| p.same_endpoint(endpoint))
+        .collect();
+    match (rows.pop(), rows.is_empty()) {
+        (Some(profile), true) if user_matches(user, profile.username.as_deref()) => Ok(profile),
+        _ => Err(AppError::ConnectionNotRegistered(endpoint.endpoint_url())),
     }
 }
 
@@ -1335,5 +1377,89 @@ mod tests {
             remote.read_file("/upload/sub/a.txt").as_deref(),
             Some(&b"lower"[..])
         );
+    }
+
+    fn endpoint(scheme: &str, port: u16, user: Option<&str>) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: scheme.to_string(),
+            host: "host".to_string(),
+            port: Some(port),
+            path: None,
+            username: user.map(str::to_string),
+            domain: None,
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    /// #3337: One saved row is used by an address of its own user or without a user name, and not
+    /// by another user's address.
+    #[test]
+    fn test_select_endpoint_profile_matches_the_user() {
+        let profiles = || {
+            vec![
+                endpoint("sftp", 22, Some("alice")),
+                endpoint("sftp", 2222, Some("carol")),
+                // Another scheme on the same host and port is another endpoint.
+                endpoint("ftp", 22, Some("dave")),
+            ]
+        };
+        for user in ["alice", ""] {
+            let alice =
+                select_endpoint_profile(profiles(), &endpoint("sftp", 22, None), user).unwrap();
+            assert_eq!(alice.username.as_deref(), Some("alice"), "user {user:?}");
+        }
+        assert!(matches!(
+            select_endpoint_profile(profiles(), &endpoint("sftp", 22, None), "carol"),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+        let single =
+            select_endpoint_profile(profiles(), &endpoint("sftp", 2222, None), "").unwrap();
+        assert_eq!(single.username.as_deref(), Some("carol"));
+        assert!(matches!(
+            select_endpoint_profile(profiles(), &endpoint("sftp", 21, None), ""),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+        // An anonymous saved connection is only used by an address without a user name.
+        assert!(!user_matches("bob", None));
+        assert!(user_matches("", None));
+    }
+
+    /// #3337 (review): Several rows for one endpoint share its single credential, so they are
+    /// refused whatever the address's user — narrowing to bob's row would read a credential that
+    /// may be alice's. They are "not connected", whose guidance (connect again) collapses the rows,
+    /// and not `ConnectionAmbiguous`, whose guidance (add the user name) cannot help here. Fails
+    /// if the user name is matched before the rows are counted, or if the ambiguity error returns.
+    #[test]
+    fn test_select_endpoint_profile_refuses_several_rows_for_one_endpoint() {
+        let profiles = || {
+            vec![
+                endpoint("sftp", 22, Some("alice")),
+                endpoint("sftp", 22, Some("bob")),
+            ]
+        };
+        for user in ["bob", "alice", "", "carol"] {
+            assert!(
+                matches!(
+                    select_endpoint_profile(profiles(), &endpoint("sftp", 22, None), user),
+                    Err(AppError::ConnectionNotRegistered(_))
+                ),
+                "user {user:?}"
+            );
+        }
+    }
+
+    /// #3337 (review): The rows are counted with `same_endpoint`, the definition `upsert_profile`
+    /// replaces rows by, so a hand-edited row with a `path` — which re-registering would not
+    /// remove — neither makes the endpoint ambiguous forever nor is used for it. Fails if the rows
+    /// are counted by scheme, host and port alone.
+    #[test]
+    fn test_select_endpoint_profile_counts_rows_as_upsert_replaces_them() {
+        let mut with_path = endpoint("sftp", 22, Some("bob"));
+        with_path.path = Some("home".to_string());
+        let profiles = vec![endpoint("sftp", 22, Some("alice")), with_path];
+        let chosen = select_endpoint_profile(profiles, &endpoint("sftp", 22, None), "").unwrap();
+        assert_eq!(chosen.username.as_deref(), Some("alice"));
+        assert_eq!(chosen.path, None);
     }
 }

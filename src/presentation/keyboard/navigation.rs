@@ -898,20 +898,28 @@ impl KeyboardHandler {
         path: &VirtualPath,
     ) -> bool {
         match path {
-            VirtualPath::Sftp { host, port, .. } => {
-                services.sftp_connections.resolve(host, *port).is_ok()
-            }
+            VirtualPath::Sftp {
+                host, port, user, ..
+            } => services.sftp_connections.resolve(host, *port, user).is_ok(),
             VirtualPath::Ftp {
-                host, port, secure, ..
+                host,
+                port,
+                user,
+                secure,
+                ..
             } => services
                 .ftp_connections
-                .resolve(host, *port, *secure)
+                .resolve(host, *port, user, *secure)
                 .is_ok(),
             VirtualPath::WebDav {
-                host, port, secure, ..
+                host,
+                port,
+                user,
+                secure,
+                ..
             } => services
                 .webdav_connections
-                .resolve(host, *port, *secure)
+                .resolve(host, *port, user, *secure)
                 .is_ok(),
             VirtualPath::S3 {
                 host,

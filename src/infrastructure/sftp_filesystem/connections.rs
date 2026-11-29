@@ -12,15 +12,18 @@
 //! SFTP endpoint is identified by **(host, port)** (the user name is not part of the identifier).
 //! One set of profile / credentials is therefore kept per server (connecting to the same server
 //! as a different user overwrites it). In most uses a server is connected to as a single user, so
-//! this limitation is accepted.
+//! this limitation is accepted. A location whose user name differs from the saved connection's is
+//! however not resolved to it (#3337): it is "not connected", so the connect dialog opens. An
+//! address without a user name uses the saved one.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
-use crate::domain::credential::{Credential, CredentialKind};
+use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileSystem;
 use crate::infrastructure::connection_filesystem::{
-    CachedFileSystem, ConnectionFileSystem, ConnectionPool, Registration,
+    CachedFileSystem, ConnectionFileSystem, ConnectionPool, Registration, select_endpoint_profile,
+    user_matches,
 };
 use crate::infrastructure::sftp_filesystem::blocking::SftpRuntime;
 use crate::infrastructure::sftp_filesystem::host_key::{CapturedHostKey, KnownHostsStore};
@@ -262,35 +265,46 @@ impl SftpConnections {
 
     /// Resolves the [`FileSystem`] of the endpoint (host, port) (called from [`SchemeProvider`]).
     ///
+    /// `user` is the user name of the address. If it is not empty and differs from the saved
+    /// connection's user, the result is [`AppError::ConnectionNotRegistered`] (#3337); an empty
+    /// one uses the saved connection.
+    ///
     /// On a cache hit it returns that. If not cached, it creates one lazily from the saved
     /// credentials (so it can reconnect with the saved credentials even after the app restarts).
     /// If the profile / credentials are not saved, it returns [`AppError::ConnectionNotRegistered`]
     /// and the caller (navigation) guides the user to the connect dialog.
     ///
     /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
-    pub fn resolve(&self, host: &str, port: u16) -> Result<Arc<dyn FileSystem>, AppError> {
+    pub fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        user: &str,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "").credential_key();
         #[cfg(test)]
         if let Some(fs) = self.test_overrides.read().unwrap().get(&key) {
             return Ok(fs.clone());
         }
-        if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
-            return Ok(fs.clone());
-        }
-        // Look up the saved profile by (host, port).
-        let profile = self
-            .repository
-            .load_all()
-            .into_iter()
-            .find(|p| p.host == host && p.port == Some(port));
-        let Some(profile) = profile else {
+        if let Some((fs, registration)) = self.cache.read().unwrap().get(&key) {
+            // The repository holds the same single user per (host, port), so a mismatch does not
+            // fall through to it.
+            if user_matches(user, registration.username.as_deref()) {
+                return Ok(fs.clone());
+            }
             return Err(AppError::ConnectionNotRegistered(format!(
-                "sftp://{host}:{port}"
+                "{SFTP_SCHEME}://{host}:{port}"
             )));
-        };
+        }
+        // Look up the saved profile by (host, port, user).
+        let profile = select_endpoint_profile(
+            self.repository.load_all(),
+            &endpoint_profile(host, port, ""),
+            user,
+        )?;
         let Some(credential) = self.repository.load_credential(&profile) else {
             return Err(AppError::ConnectionNotRegistered(format!(
-                "sftp://{host}:{port}"
+                "{SFTP_SCHEME}://{host}:{port}"
             )));
         };
         let registration = Registration {
@@ -303,15 +317,6 @@ impl SftpConnections {
             .unwrap()
             .insert(key, (fs.clone(), registration));
         Ok(fs)
-    }
-
-    /// The credential kind (a helper for display and the reconnect UI). `None` if not saved.
-    pub fn credential_kind(&self, host: &str, port: u16) -> Option<CredentialKind> {
-        self.repository
-            .load_all()
-            .into_iter()
-            .find(|p| p.host == host && p.port == Some(port))
-            .and_then(|p| p.credential_kind)
     }
 }
 
@@ -382,7 +387,7 @@ mod tests {
     fn test_resolve_unknown_endpoint_errors() {
         let (_d, h) = temp_holder();
         assert!(matches!(
-            h.resolve("host.example", 22),
+            h.resolve("host.example", 22, ""),
             Err(AppError::ConnectionNotRegistered(_))
         ));
     }
@@ -501,7 +506,7 @@ mod tests {
         );
         // Do not call get_item on current (it would try a real connection). Only check that it is
         // the current one in the cache.
-        let resolved = h.resolve(TEST_HOST, 22).unwrap();
+        let resolved = h.resolve(TEST_HOST, 22, "").unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
@@ -553,7 +558,7 @@ mod tests {
             ),
             "re-registering the same content returns the instance already handed out"
         );
-        let resolved = h.resolve(TEST_HOST, 22).unwrap();
+        let resolved = h.resolve(TEST_HOST, 22, "").unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
@@ -653,7 +658,7 @@ mod tests {
         assert!(names.contains("日本語.txt"), "UTF-8 name; got {names:?}");
 
         // resolve returns the cached file system (the same instance).
-        let resolved = h.resolve("127.0.0.1", 2222).unwrap();
+        let resolved = h.resolve("127.0.0.1", 2222, "").unwrap();
         assert!(
             Arc::ptr_eq(&fs, &resolved),
             "resolve should return the cached FS registered above"
@@ -676,5 +681,44 @@ mod tests {
             "register should create the runtime"
         );
         drop(h);
+    }
+
+    /// #3337: An address whose user name differs from the saved connection's is not resolved to it
+    /// (it would silently sign in with the other user's credentials).
+    #[test]
+    fn test_resolve_refuses_a_saved_connection_of_another_user() {
+        let (_d, h) = temp_holder();
+        h.register(TEST_HOST, 22, "alice", test_credential(), false)
+            .unwrap();
+        assert!(matches!(
+            h.resolve(TEST_HOST, 22, "bob"),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+        // Also when the cache is gone and the saved profile is looked up.
+        h.cache.write().unwrap().clear();
+        assert!(matches!(
+            h.resolve(TEST_HOST, 22, "bob"),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+    }
+
+    /// #3337: An address without a user name uses the saved connection (and so does the same
+    /// user name).
+    #[test]
+    fn test_resolve_without_user_uses_the_saved_connection() {
+        let (_d, h) = temp_holder();
+        let registered = h
+            .register(TEST_HOST, 22, "alice", test_credential(), false)
+            .unwrap();
+        for user in ["", "alice"] {
+            let resolved = h.resolve(TEST_HOST, 22, user).unwrap();
+            assert!(
+                std::ptr::eq(
+                    Arc::as_ptr(&resolved) as *const (),
+                    Arc::as_ptr(&registered) as *const ()
+                ),
+                "user {user:?} must resolve to the registered instance"
+            );
+        }
     }
 }
