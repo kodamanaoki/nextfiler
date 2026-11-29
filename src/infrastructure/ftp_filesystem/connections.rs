@@ -22,7 +22,8 @@ use crate::infrastructure::cert_tofu::{
     CapturedCert, TrustedCertsStore, trust_record_is_shared_with_other_profile,
 };
 use crate::infrastructure::connection_filesystem::{
-    CachedFileSystem, ConnectionFileSystem, ConnectionPool, Registration,
+    CachedFileSystem, ConnectionFileSystem, ConnectionPool, Registration, select_endpoint_profile,
+    user_matches,
 };
 use crate::infrastructure::ftp_filesystem::provider::FtpProvider;
 use crate::infrastructure::ftp_filesystem::repository::FtpConnectionRepository;
@@ -246,24 +247,24 @@ impl FtpConnections {
         &self,
         host: &str,
         port: u16,
+        user: &str,
         secure: bool,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "", secure).credential_key();
-        if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
-            return Ok(fs.clone());
-        }
         let scheme = scheme_str(secure);
-        // Look up the saved profile by (scheme, host, port).
-        let profile = self
-            .repository
-            .load_all()
-            .into_iter()
-            .find(|p| p.scheme == scheme && p.host == host && p.port == Some(port));
-        let Some(profile) = profile else {
+        if let Some((fs, registration)) = self.cache.read().unwrap().get(&key) {
+            // The repository holds the same single user per endpoint, so a mismatch does not
+            // fall through to it (#3337).
+            if user_matches(user, registration.username.as_deref()) {
+                return Ok(fs.clone());
+            }
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{scheme}://{host}:{port}"
             )));
-        };
+        }
+        // Look up the saved profile by (scheme, host, port, user).
+        let profile =
+            select_endpoint_profile(self.repository.load_all(), scheme, host, port, user)?;
         let Some(credential) = self.repository.load_credential(&profile) else {
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{scheme}://{host}:{port}"
@@ -349,7 +350,7 @@ mod tests {
     fn test_resolve_unknown_endpoint_errors() {
         let (_d, h) = temp_holder();
         assert!(matches!(
-            h.resolve("host.example", 21, false),
+            h.resolve("host.example", 21, "", false),
             Err(AppError::ConnectionNotRegistered(_))
         ));
     }
@@ -456,7 +457,7 @@ mod tests {
         );
         // Do not call get_item on current (it would try a real connection). Only check that it is
         // the current one in the cache.
-        let resolved = h.resolve(TEST_HOST, 21, false).unwrap();
+        let resolved = h.resolve(TEST_HOST, 21, "", false).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
@@ -509,7 +510,7 @@ mod tests {
             ),
             "re-registering the same content returns the instance already handed out"
         );
-        let resolved = h.resolve(TEST_HOST, 21, false).unwrap();
+        let resolved = h.resolve(TEST_HOST, 21, "", false).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
@@ -641,5 +642,44 @@ mod tests {
             h.trusted_certs().get("host", 21).as_deref(),
             Some("SHA256:ABC")
         );
+    }
+
+    /// #3337: An address whose user name differs from the saved connection's is not resolved to it
+    /// (it would silently sign in with the other user's credentials).
+    #[test]
+    fn test_resolve_refuses_a_saved_connection_of_another_user() {
+        let (_d, h) = temp_holder();
+        h.register(TEST_HOST, 21, "alice", false, test_credential(), false)
+            .unwrap();
+        assert!(matches!(
+            h.resolve(TEST_HOST, 21, "bob", false),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+        // Also when the cache is gone and the saved profile is looked up.
+        h.cache.write().unwrap().clear();
+        assert!(matches!(
+            h.resolve(TEST_HOST, 21, "bob", false),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+    }
+
+    /// #3337: An address without a user name uses the saved connection (and so does the same
+    /// user name).
+    #[test]
+    fn test_resolve_without_user_uses_the_saved_connection() {
+        let (_d, h) = temp_holder();
+        let registered = h
+            .register(TEST_HOST, 21, "alice", false, test_credential(), false)
+            .unwrap();
+        for user in ["", "alice"] {
+            let resolved = h.resolve(TEST_HOST, 21, user, false).unwrap();
+            assert!(
+                std::ptr::eq(
+                    Arc::as_ptr(&resolved) as *const (),
+                    Arc::as_ptr(&registered) as *const ()
+                ),
+                "user {user:?} must resolve to the registered instance"
+            );
+        }
     }
 }

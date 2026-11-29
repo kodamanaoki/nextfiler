@@ -22,7 +22,9 @@ use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cert_tofu::{
     CapturedCert, CertMode, TrustedCertsStore, trust_record_is_shared_with_other_profile,
 };
-use crate::infrastructure::connection_filesystem::{CachedFileSystem, Registration};
+use crate::infrastructure::connection_filesystem::{
+    CachedFileSystem, Registration, select_endpoint_profile, user_matches,
+};
 use crate::infrastructure::webdav_filesystem::client::{
     WEBDAV_DEFAULT_PORT_HTTP, WEBDAV_DEFAULT_PORT_HTTPS, WebDavClient,
 };
@@ -313,23 +315,24 @@ impl WebDavConnections {
         &self,
         host: &str,
         port: u16,
+        user: &str,
         secure: bool,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let key = endpoint_profile(host, port, "", secure).credential_key();
-        if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
-            return Ok(fs.clone());
-        }
         let scheme = scheme_str(secure);
-        let profile = self
-            .repository
-            .load_all()
-            .into_iter()
-            .find(|p| p.scheme == scheme && p.host == host && p.port == Some(port));
-        let Some(profile) = profile else {
+        if let Some((fs, registration)) = self.cache.read().unwrap().get(&key) {
+            // The repository holds the same single user per endpoint, so a mismatch does not
+            // fall through to it (#3337).
+            if user_matches(user, registration.username.as_deref()) {
+                return Ok(fs.clone());
+            }
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{scheme}://{host}:{port}"
             )));
-        };
+        }
+        // Look up the saved profile by (scheme, host, port, user).
+        let profile =
+            select_endpoint_profile(self.repository.load_all(), scheme, host, port, user)?;
         let credential = self.repository.load_credential(&profile);
         // If a connection registered with credentials cannot be read, it is treated as "not
         // connected" and led to the connection dialog, instead of connecting anonymously and
@@ -450,7 +453,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conns = connections(dir.path());
         // `dyn FileSystem` does not implement Debug, so check with match rather than expect_err.
-        match conns.resolve("cloud.example.com", 443, true) {
+        match conns.resolve("cloud.example.com", 443, "", true) {
             Err(AppError::ConnectionNotRegistered(_)) => {}
             Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
             Ok(_) => panic!("an unregistered endpoint should not resolve"),
@@ -473,7 +476,7 @@ mod tests {
             )
             .expect("register builds lazily, so no network is needed");
         let resolved = conns
-            .resolve("cloud.example.com", 443, true)
+            .resolve("cloud.example.com", 443, "", true)
             .expect("it resolves from the cache");
         assert!(Arc::ptr_eq(&fs, &resolved), "the same instance is returned");
     }
@@ -590,7 +593,7 @@ mod tests {
         );
         // get_item is not called on current (it would try a real connection). Only check that it
         // is the current one in the cache.
-        let resolved = conns.resolve(host, 443, true).unwrap();
+        let resolved = conns.resolve(host, 443, "", true).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
@@ -648,7 +651,7 @@ mod tests {
             ),
             "re-registering the same registration returns the instance already handed out"
         );
-        let resolved = conns.resolve(host, 443, true).unwrap();
+        let resolved = conns.resolve(host, 443, "", true).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
@@ -698,7 +701,7 @@ mod tests {
             .register("host", 443, "u", true, Some(credential()), false)
             .unwrap();
         // The plain-text side is a different endpoint, so it stays unregistered.
-        assert!(conns.resolve("host", 443, false).is_err());
+        assert!(conns.resolve("host", 443, "", false).is_err());
         assert_eq!(conns.list().len(), 1);
     }
 
@@ -713,7 +716,7 @@ mod tests {
             .unwrap();
         // Go through the rebuild route from the saved profile, without the cache.
         conns.cache.write().unwrap().clear();
-        assert!(conns.resolve("public.example.com", 80, false).is_ok());
+        assert!(conns.resolve("public.example.com", 80, "", false).is_ok());
     }
 
     #[test]
@@ -736,7 +739,7 @@ mod tests {
         // Go through the rebuild route from the saved profile (equivalent to a restart), without
         // the cache.
         conns.cache.write().unwrap().clear();
-        match conns.resolve("cloud.example.com", 443, true) {
+        match conns.resolve("cloud.example.com", 443, "", true) {
             Err(AppError::ConnectionNotRegistered(_)) => {}
             Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
             Ok(_) => panic!(
@@ -761,5 +764,47 @@ mod tests {
             user_password(Some(&key)),
             Err(AppError::AuthenticationError(_))
         ));
+    }
+
+    /// #3337: An address whose user name differs from the saved connection's is not resolved to it
+    /// (it would silently sign in with the other user's credentials).
+    #[test]
+    fn test_resolve_refuses_a_saved_connection_of_another_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        conns
+            .register("host", 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        assert!(matches!(
+            conns.resolve("host", 443, "bob", true),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+        // Also when the cache is gone and the saved profile is looked up.
+        conns.cache.write().unwrap().clear();
+        assert!(matches!(
+            conns.resolve("host", 443, "bob", true),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+    }
+
+    /// #3337: An address without a user name uses the saved connection (and so does the same
+    /// user name).
+    #[test]
+    fn test_resolve_without_user_uses_the_saved_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let conns = connections(dir.path());
+        let registered = conns
+            .register("host", 443, "alice", true, Some(credential()), false)
+            .unwrap();
+        for user in ["", "alice"] {
+            let resolved = conns.resolve("host", 443, user, true).unwrap();
+            assert!(
+                std::ptr::eq(
+                    Arc::as_ptr(&resolved) as *const (),
+                    Arc::as_ptr(&registered) as *const ()
+                ),
+                "user {user:?} must resolve to the registered instance"
+            );
+        }
     }
 }

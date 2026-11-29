@@ -21,6 +21,7 @@ pub(crate) mod mock;
 
 pub use pool::ConnectionPool;
 
+use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::ConnectionProvider;
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
@@ -95,6 +96,47 @@ impl<P: ConnectionProvider> ConnectionFileSystem<P> {
                 byte_scope: ByteProgressScope::Item,
             });
         }
+    }
+}
+
+/// Whether the user name of an address (`scheme://user@host/`) selects a saved connection whose
+/// user name is `saved` (#3337).
+///
+/// An address without a user name (`address_user` empty) accepts the saved connection whatever its
+/// user; otherwise the names must be equal (exact, case-sensitive). An anonymous saved connection
+/// (`None`) is therefore only used by an address without a user name.
+pub(crate) fn user_matches(address_user: &str, saved: Option<&str>) -> bool {
+    address_user.is_empty() || saved == Some(address_user)
+}
+
+/// Narrows the saved profiles of `scheme://host:port` that match the address's `user` (see
+/// [`user_matches`]) down to one. Zero is unregistered, several is ambiguous (the first is not
+/// silently chosen). Shared by the SFTP / FTP / WebDAV holders (#3337).
+pub(crate) fn select_endpoint_profile(
+    profiles: Vec<ConnectionProfile>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+) -> Result<ConnectionProfile, AppError> {
+    let mut matches: Vec<ConnectionProfile> = profiles
+        .into_iter()
+        .filter(|p| {
+            p.scheme == scheme
+                && p.host == host
+                && p.port == Some(port)
+                && user_matches(user, p.username.as_deref())
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(AppError::ConnectionNotRegistered(format!(
+            "{scheme}://{host}:{port}"
+        ))),
+        n => Err(AppError::ConnectionAmbiguous {
+            endpoint: format!("{scheme}://{host}:{port}"),
+            count: n,
+        }),
     }
 }
 
@@ -1335,5 +1377,47 @@ mod tests {
             remote.read_file("/upload/sub/a.txt").as_deref(),
             Some(&b"lower"[..])
         );
+    }
+
+    fn endpoint(scheme: &str, port: u16, user: Option<&str>) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: scheme.to_string(),
+            host: "host".to_string(),
+            port: Some(port),
+            path: None,
+            username: user.map(str::to_string),
+            domain: None,
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    /// #3337: The user name of the address selects among the saved connections of one endpoint,
+    /// and an address without one is ambiguous when several users are saved (the first match is
+    /// not chosen silently).
+    #[test]
+    fn test_select_endpoint_profile_matches_the_user_and_refuses_ambiguity() {
+        let profiles = || {
+            vec![
+                endpoint("sftp", 22, Some("alice")),
+                endpoint("sftp", 22, Some("bob")),
+                endpoint("sftp", 2222, Some("carol")),
+            ]
+        };
+        let bob = select_endpoint_profile(profiles(), "sftp", "host", 22, "bob").unwrap();
+        assert_eq!(bob.username.as_deref(), Some("bob"));
+        assert!(matches!(
+            select_endpoint_profile(profiles(), "sftp", "host", 22, ""),
+            Err(AppError::ConnectionAmbiguous { count: 2, .. })
+        ));
+        assert!(matches!(
+            select_endpoint_profile(profiles(), "sftp", "host", 22, "carol"),
+            Err(AppError::ConnectionNotRegistered(_))
+        ));
+        let single = select_endpoint_profile(profiles(), "sftp", "host", 2222, "").unwrap();
+        assert_eq!(single.username.as_deref(), Some("carol"));
+        // An anonymous saved connection is only used by an address without a user name.
+        assert!(!user_matches("bob", None));
+        assert!(user_matches("", None));
     }
 }
