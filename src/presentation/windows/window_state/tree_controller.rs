@@ -1464,9 +1464,10 @@ impl TreeController {
     /// Submits the expansion of a WPD device root (`wpd://<device>/`, #3326).
     ///
     /// It differs from [`spawn_tree_expansion_job`](Self::spawn_tree_expansion_job) only in what
-    /// an empty enumeration means. A device root that enumerates **no storage at all** is a locked
-    /// phone (or one still waiting for "Allow access", or a camera with no card) — a real device
-    /// always has a storage once it answers (#2766). That is reported as an error, so the
+    /// an empty enumeration means. A device root can answer normally and still enumerate **no
+    /// storage at all** while its storage is not available — a locked phone (or one still waiting
+    /// for "Allow access"), or a camera with no card (wpd.md §7, #2766). That state is temporary
+    /// from the tree's point of view, so it is reported as an error, and the
     /// completion takes the failure route: a node with no children stays unloaded (collapsing
     /// and expanding it after unlocking lists it again), and one with children keeps them. Storages
     /// that exist but are all hidden by the visibility filter are an ordinary empty result and
