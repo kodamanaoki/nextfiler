@@ -1749,6 +1749,20 @@ impl TreeController {
                 if has_children {
                     return;
                 }
+                // A WPD device fails transiently far more often than it is truly empty: busy
+                // (`ERROR_BUSY`), still waiting for the "Allow access" prompt, or unplugged
+                // between the resolution and the listing. Fixing "no children" here would leave
+                // the node loaded and empty, and re-expanding would never read it again (#3326).
+                // It is left unloaded, so collapsing and expanding it lists it again.
+                if state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .get(&h_item)
+                    .is_some_and(|vp| vp.is_wpd())
+                {
+                    return;
+                }
                 Vec::new()
             }
         };
@@ -10270,6 +10284,86 @@ mod tests {
         assert!(
             state.ui.tree_view_state.in_flight_expansions.is_empty(),
             "an unconnected device submits nothing (and never a local listing)"
+        );
+    }
+
+    /// Expanding a connected device lists the device root `/` on that device's FS (#3326).
+    ///
+    /// **Fails when**: the listing goes to another FS (the local fallback), or the path handed to
+    /// it is the URL (`wpd://Phone/`) instead of the in-device path the WPD FS expects.
+    #[test]
+    fn expanding_a_connected_device_lists_its_root_on_the_device_fs() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+        let device_fs = Arc::new(MockFileSystem::new(vec![]));
+        let devices = crate::infrastructure::wpd_filesystem::WpdDevices::for_test();
+        devices.set_connected_for_test(&[("usb#1", "Phone")]);
+        devices.insert_for_test("usb#1", "Phone", device_fs.clone());
+        state.services.wpd_devices = devices;
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+
+        TreeController::populate_tree_children(
+            &mut state,
+            hwnd,
+            node,
+            &TreeController::device_root_vpath("Phone").to_path_buf(),
+        );
+
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .contains_key(&node),
+            "the listing of the device is submitted"
+        );
+        // The job runs on the job manager's thread.
+        let listed = |fs: &MockFileSystem| {
+            fs.get_calls().into_iter().any(|c| {
+                matches!(c, crate::tests::mocks::file_system_mock::CallLog::ListDirectory(p)
+                    if p == Path::new("/"))
+            })
+        };
+        crate::tests::wait::until(
+            || listed(&device_fs),
+            "the device FS to list the device root `/`",
+        );
+    }
+
+    /// A failed listing of a device leaves the node unloaded, so it can be read again (#3326).
+    ///
+    /// **Fails when**: the failure is applied as "no children" — the node becomes loaded and
+    /// empty, and re-expanding it after the device answers (busy, "Allow access" not yet given)
+    /// never lists it again.
+    #[test]
+    fn a_failed_device_listing_leaves_the_node_unloaded() {
+        let (mut state, section) = devices_section_state(&[device("usb#1", "Phone")]);
+        let node = device_children(&state, section)[0].0;
+        let hwnd = HWND(std::ptr::null_mut());
+        let job = crate::application::job_manager::JobId::from_raw(3326);
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .insert(node, job);
+
+        TreeController::handle_tree_expansion_complete(
+            &mut state,
+            hwnd,
+            node as isize,
+            job,
+            Err(crate::domain::error::AppError::Io(std::io::Error::other(
+                "device busy",
+            ))),
+        );
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(
+            !tv.is_node_loaded(node),
+            "the node stays unloaded so that the next expansion lists it again"
         );
     }
 
