@@ -331,8 +331,11 @@ impl WebDavConnections {
             )));
         }
         // Look up the saved profile by (scheme, host, port, user).
-        let profile =
-            select_endpoint_profile(self.repository.load_all(), scheme, host, port, user)?;
+        let profile = select_endpoint_profile(
+            self.repository.load_all(),
+            &endpoint_profile(host, port, "", secure),
+            user,
+        )?;
         let credential = self.repository.load_credential(&profile);
         // If a connection registered with credentials cannot be read, it is treated as "not
         // connected" and led to the connection dialog, instead of connecting anonymously and

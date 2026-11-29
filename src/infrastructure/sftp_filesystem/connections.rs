@@ -297,8 +297,11 @@ impl SftpConnections {
             )));
         }
         // Look up the saved profile by (host, port, user).
-        let profile =
-            select_endpoint_profile(self.repository.load_all(), SFTP_SCHEME, host, port, user)?;
+        let profile = select_endpoint_profile(
+            self.repository.load_all(),
+            &endpoint_profile(host, port, ""),
+            user,
+        )?;
         let Some(credential) = self.repository.load_credential(&profile) else {
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{SFTP_SCHEME}://{host}:{port}"

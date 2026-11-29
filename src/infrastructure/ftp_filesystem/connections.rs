@@ -263,8 +263,11 @@ impl FtpConnections {
             )));
         }
         // Look up the saved profile by (scheme, host, port, user).
-        let profile =
-            select_endpoint_profile(self.repository.load_all(), scheme, host, port, user)?;
+        let profile = select_endpoint_profile(
+            self.repository.load_all(),
+            &endpoint_profile(host, port, "", secure),
+            user,
+        )?;
         let Some(credential) = self.repository.load_credential(&profile) else {
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{scheme}://{host}:{port}"
