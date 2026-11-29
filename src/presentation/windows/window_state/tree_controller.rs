@@ -1150,6 +1150,7 @@ impl TreeController {
         let Some(devices_node) = Self::find_tree_item_by_virtual_path(state, &section) else {
             if !devices.is_empty() {
                 Self::insert_devices_section(state, devices);
+                Self::follow_pane_to_arrived_device(state, hwnd, changes);
             }
             return;
         };
@@ -1216,6 +1217,43 @@ impl TreeController {
         // Adding or removing a device moves the rows below (Network, Recycle Bin, etc.) up or down
         // (the same reason as `refresh_drives_section`, #1104).
         Self::submit_role_resolves_for_visible_tree_nodes(state);
+        Self::follow_pane_to_arrived_device(state, hwnd, changes);
+    }
+
+    /// Re-selects the active pane's location in the tree when that location is on a device that
+    /// just arrived (or is `devices://` itself), unless the tree is locked (#1898).
+    ///
+    /// When the device of the pane goes away, its node goes too and the tree selection is left on
+    /// no node (or on the heading). The pane keeps its URL and is re-read when the device comes
+    /// back (`WpdDeviceController::apply_to_tabs`), but a re-read does not change the URL, so the
+    /// tree's usual following (`TreeViewPanel::on_url_changed`) does not run, and the tree would
+    /// show no selection while the pane is inside the device (found on a real machine, #3323).
+    ///
+    /// Only an arrival triggers it: a name shift moves the tab to a new URL, and that navigation
+    /// already makes the tree follow. Names are compared ignoring ASCII case, as `tab_action`
+    /// does.
+    fn follow_pane_to_arrived_device(
+        state: &mut WindowState,
+        hwnd: HWND,
+        changes: &crate::infrastructure::wpd_filesystem::DeviceChanges,
+    ) {
+        if Self::is_locked(state) || changes.arrived.is_empty() {
+            return;
+        }
+        let current = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
+            .active_tab()
+            .navigator
+            .get_current_path();
+        let on_arrived = match current {
+            VirtualPath::Wpd { device, .. } => changes
+                .arrived
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(device)),
+            other => *other == Self::devices_section_vpath(),
+        };
+        if on_arrived {
+            Self::sync_tree_with_current_path(state, hwnd);
+        }
     }
 
     /// The destination of one device child of the "Devices" section (`wpd://<name>/`).
@@ -10154,5 +10192,45 @@ mod tests {
                 .iter()
                 .any(|c| c == DEVICES_ROOT_PATH)
         );
+    }
+
+    /// When the device the active pane is on comes back, the tree selects it again (#3323, found
+    /// on a real machine): the pane is only re-read, so the URL-driven following does not run.
+    /// While the tree is locked (#1898) the selection is left alone.
+    ///
+    /// **Fails when**: the arrival leaves the tree with no selection while the pane is inside the
+    /// returned device, or the re-selection overrides a locked tree.
+    #[test]
+    fn returning_device_of_the_pane_is_selected_in_the_tree() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        for locked in [false, true] {
+            let (mut state, _roots) = tree_without_devices_section();
+            let pane = state.ui.pane_manager.active_pane_index();
+            state.ui.pane_manager.panes[pane]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(TreeController::device_root_vpath("Cam"));
+            state.ui.tree_view_state.locked = locked;
+            let new = vec![device("a", "Cam")];
+            let changes = diff_device_snapshots(&[], &new);
+            TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+
+            let section = TreeController::find_tree_item_by_virtual_path(
+                &state,
+                &TreeController::devices_section_vpath(),
+            )
+            .expect("the heading is inserted");
+            let child = device_children(&state, section)[0].0;
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            if locked {
+                assert_ne!(
+                    tv.selected_node(),
+                    Some(child),
+                    "a locked tree must not move"
+                );
+            } else {
+                assert_eq!(tv.selected_node(), Some(child));
+            }
+        }
     }
 }
