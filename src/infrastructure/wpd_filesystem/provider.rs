@@ -132,6 +132,24 @@ impl WpdProvider {
     }
 }
 
+/// Passes `result` through; on an error for which the provider's
+/// [`is_fatal_disconnect`](ConnectionProvider::is_fatal_disconnect) holds, poisons `lease` first so
+/// that the broken session is discarded instead of going back to the pool (#3331). A transfer's
+/// start does not go through the pool's read retry, so this is the only place its session can be
+/// let go.
+fn discard_if_fatal<P: ConnectionProvider, S: Send, T>(
+    provider: &P,
+    lease: &mut SessionLease<S>,
+    result: Result<T, AppError>,
+) -> Result<T, AppError> {
+    if let Err(e) = &result
+        && provider.is_fatal_disconnect(e)
+    {
+        lease.poison();
+    }
+    result
+}
+
 /// Whether the object may be replaced by writing a file (a folder or storage may not).
 fn ensure_replaceable(existing: &WpdObject, path: &Path) -> Result<(), AppError> {
     if existing.kind.is_container() {
@@ -370,21 +388,25 @@ impl ConnectionProvider for WpdProvider {
         Ok(EmptyDirRemoval::Removed)
     }
 
+    /// A failed start does not retry (a transfer's lease has no second round); a session that
+    /// failed with a disconnection or a jam is discarded instead of going back to the pool
+    /// ([`discard_if_fatal`]), so the next transfer opens a new one (#3331).
     fn open_read(
         &self,
-        lease: SessionLease<Self::Session>,
+        mut lease: SessionLease<Self::Session>,
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError> {
         let download = {
             let session = lease.get();
-            self.with_object(session, path, |id| session.open_download(id))?
+            self.with_object(session, path, |id| session.open_download(id))
         };
+        let download = discard_if_fatal(self, &mut lease, download)?;
         Ok(Box::new(WpdReader::new(download, lease)))
     }
 
     fn open_write(
         &self,
-        lease: SessionLease<Self::Session>,
+        mut lease: SessionLease<Self::Session>,
         path: &Path,
         size_hint: Option<u64>,
         progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -392,11 +414,14 @@ impl ConnectionProvider for WpdProvider {
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let (parent, name) = Self::split(path)?;
         Self::ensure_inside_storage(&parent)?;
-        let (parent_id, replaces) = {
+        // The lookups before the write are reads: a jammed or lost session is not returned to
+        // the pool (#3331).
+        let looked_up = {
             let session = lease.get();
-            let parent_id = self.with_object(session, &parent, |id| Ok(id.to_string()))?;
-            (parent_id, self.existing_file(session, path)?)
+            self.with_object(session, &parent, |id| Ok(id.to_string()))
+                .and_then(|parent_id| Ok((parent_id, self.existing_file(session, path)?)))
         };
+        let (parent_id, replaces) = discard_if_fatal(self, &mut lease, looked_up)?;
         let target = UploadTarget {
             path: path.to_path_buf(),
             parent_id,
@@ -452,6 +477,40 @@ mod tests {
         );
         assert!(!provider.is_fatal_disconnect(&AppError::DeviceBusy("Pixel 8".into())));
         assert!(!provider.is_fatal_disconnect(&AppError::PathNotFound("x".into())));
+    }
+
+    /// A transfer that fails to start on a jammed or lost device does not return its session to
+    /// the pool; any other failure (busy, absent) does (#3331, PR review).
+    #[test]
+    fn failed_transfer_start_discards_only_a_broken_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let provider = WpdProvider::new("pnp".into(), "Pixel 8".into());
+        let cases = [
+            (AppError::DeviceUnresponsive("Pixel 8".into()), 0),
+            (
+                AppError::Io(io::Error::from(io::ErrorKind::NotConnected)),
+                0,
+            ),
+            (AppError::DeviceBusy("Pixel 8".into()), 1),
+            (AppError::PathNotFound("x".into()), 1),
+        ];
+        for (error, returned) in cases {
+            let released = Arc::new(AtomicUsize::new(0));
+            let counter = released.clone();
+            let mut lease = SessionLease::new(
+                (),
+                Box::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let label = format!("{error:?}");
+            let result: Result<(), AppError> = discard_if_fatal(&provider, &mut lease, Err(error));
+            assert!(result.is_err());
+            drop(lease);
+            assert_eq!(released.load(Ordering::SeqCst), returned, "{label}");
+        }
+        let mut lease = SessionLease::new((), Box::new(|_| {}));
+        assert_eq!(discard_if_fatal(&provider, &mut lease, Ok(7)).unwrap(), 7);
     }
 
     /// If the same name is a folder (or storage), it is not replaced by a file. Replacement
