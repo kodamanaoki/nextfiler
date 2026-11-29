@@ -714,7 +714,11 @@ mod tests {
         });
         assert!(result.is_ok(), "the retry runs on a new connection");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "one dead round, one good");
-        assert_eq!(connects.load(Ordering::SeqCst), 3, "exactly one new connection");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            3,
+            "exactly one new connection"
+        );
         assert_eq!(pool.idle_count(), 1, "only the new session is kept");
     }
 
@@ -733,7 +737,11 @@ mod tests {
         });
         assert!(result.is_err(), "the disconnection is reported");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "a write is not re-run");
-        assert_eq!(pool.idle_count(), 0, "the other dead idle session is dropped");
+        assert_eq!(
+            pool.idle_count(),
+            0,
+            "the other dead idle session is dropped"
+        );
 
         pool.with_session_write(|s| pool.provider().create_dir(s, Path::new("/x")))
             .expect("the next write connects anew");
