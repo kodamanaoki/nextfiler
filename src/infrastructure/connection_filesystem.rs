@@ -118,10 +118,13 @@ pub(crate) fn user_matches(address_user: &str, saved: Option<&str>) -> bool {
 ///
 /// These holders keep **one credential per endpoint** (the user name is not in
 /// [`ConnectionProfile::credential_key`]), so several rows for one endpoint — only possible by
-/// editing the file by hand — are refused as ambiguous **before** the user name is looked at:
-/// narrowing to the row of the address's user would still read the one credential, which may
-/// belong to another user. Re-registering through the connect dialog collapses the rows into one.
-/// A single row whose user does not match is unregistered.
+/// editing the file by hand — are refused **before** the user name is looked at: narrowing to the
+/// row of the address's user would still read the one credential, which may belong to another
+/// user. They are refused as **not connected** ([`AppError::ConnectionNotRegistered`]), not as
+/// `ConnectionAmbiguous`: that error tells the user to put the user name in the address, which
+/// cannot choose a row here, while connecting again (the not-connected guidance, and the dialog
+/// that the address bar opens for it) collapses the rows into one. A single row whose user does
+/// not match is not connected either.
 pub(crate) fn select_endpoint_profile(
     profiles: Vec<ConnectionProfile>,
     endpoint: &ConnectionProfile,
@@ -131,14 +134,8 @@ pub(crate) fn select_endpoint_profile(
         .into_iter()
         .filter(|p| p.same_endpoint(endpoint))
         .collect();
-    if rows.len() > 1 {
-        return Err(AppError::ConnectionAmbiguous {
-            endpoint: endpoint.endpoint_url(),
-            count: rows.len(),
-        });
-    }
-    match rows.pop() {
-        Some(profile) if user_matches(user, profile.username.as_deref()) => Ok(profile),
+    match (rows.pop(), rows.is_empty()) {
+        (Some(profile), true) if user_matches(user, profile.username.as_deref()) => Ok(profile),
         _ => Err(AppError::ConnectionNotRegistered(endpoint.endpoint_url())),
     }
 }
@@ -1430,7 +1427,9 @@ mod tests {
 
     /// #3337 (review): Several rows for one endpoint share its single credential, so they are
     /// refused whatever the address's user — narrowing to bob's row would read a credential that
-    /// may be alice's. Fails if the user name is matched before the rows are counted.
+    /// may be alice's. They are "not connected", whose guidance (connect again) collapses the rows,
+    /// and not `ConnectionAmbiguous`, whose guidance (add the user name) cannot help here. Fails
+    /// if the user name is matched before the rows are counted, or if the ambiguity error returns.
     #[test]
     fn test_select_endpoint_profile_refuses_several_rows_for_one_endpoint() {
         let profiles = || {
@@ -1443,7 +1442,7 @@ mod tests {
             assert!(
                 matches!(
                     select_endpoint_profile(profiles(), &endpoint("sftp", 22, None), user),
-                    Err(AppError::ConnectionAmbiguous { count: 2, .. })
+                    Err(AppError::ConnectionNotRegistered(_))
                 ),
                 "user {user:?}"
             );
