@@ -453,6 +453,7 @@ mod tests {
     /// appears, or appears under the plain "Loading…".
     #[test]
     fn device_wait_hint_appears_after_the_threshold() {
+        crate::tests::i18n::init_i18n();
         use std::time::{Duration, Instant};
         let start = Instant::now();
         let due = start + Duration::from_millis(u64::from(DEVICE_WAIT_HINT_MS));
