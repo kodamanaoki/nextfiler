@@ -226,7 +226,10 @@ pub enum AppError {
     /// The `wpd://` device is connected but cannot be opened (#2760). It is occupied
     /// (`ERROR_BUSY`) or not responding (`ERROR_DEVICE_UNREACHABLE`, `E_WPD_DEVICE_IS_HUNG`,
     /// `ERROR_SEM_TIMEOUT`). `0` is the device name. A screen lock does not cause this (the open
-    /// succeeds; measured on a real device).
+    /// succeeds; measured on a real device). A read (listing, metadata, starting a download) on an
+    /// opened device that fails with `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` also
+    /// gives this (#3331): after a jam during a screen lock, a fresh session, unlocking and the WPD
+    /// reset command did not recover it, and only a replug did (measured on a real device).
     ///
     /// It is separate from [`AppError::DeviceNotConnected`] because **the user's next step
     /// differs**. The cable is connected. Close other apps; if that does not help, unlock the
