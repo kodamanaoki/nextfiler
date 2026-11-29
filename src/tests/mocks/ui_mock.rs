@@ -1645,6 +1645,12 @@ impl TreeViewOperation for MockTreeView {
     fn remove_child(&self, parent: usize, child: usize) -> bool {
         self.model.borrow_mut().remove_child(parent, child)
     }
+    fn insert_root(&self, slot: usize, item: FileItem) -> Option<usize> {
+        Some(self.model.borrow_mut().insert_root(slot, item))
+    }
+    fn remove_root(&self, node: usize) -> bool {
+        self.model.borrow_mut().remove_root(node)
+    }
     fn move_child(&self, parent: usize, child: usize, slot: usize) -> bool {
         self.model.borrow_mut().move_child(parent, child, slot)
     }

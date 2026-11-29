@@ -108,14 +108,7 @@ pub(crate) fn tab_action(
         VirtualPath::Wpd { device, path } => (device, path),
         _ => return TabAction::Keep,
     };
-    let id = held.map(str::to_string).or_else(|| {
-        snapshots
-            .before
-            .iter()
-            .find(|d| d.name.eq_ignore_ascii_case(device))
-            .map(|d| d.pnp_id.clone())
-    });
-    let Some(id) = id else {
+    let Some(id) = tab_device_id(device, held, snapshots.before) else {
         return if snapshots
             .changes
             .arrived
@@ -137,6 +130,46 @@ pub(crate) fn tab_action(
         }),
         Some(_) if was_there => TabAction::Keep,
         Some(_) => TabAction::Refresh,
+    }
+}
+
+/// The device a tab on `wpd://<device>/…` shows (PnP ID): the one of the FS it holds (`held`), or,
+/// when that is unknown, the device that had the name `device` in the previous enumeration.
+/// `None` when neither is known.
+fn tab_device_id(device: &str, held: Option<&str>, before: &[WpdDeviceEntry]) -> Option<String> {
+    held.map(str::to_string).or_else(|| {
+        before
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(device))
+            .map(|d| d.pnp_id.clone())
+    })
+}
+
+/// Whether the tree should re-select the location of the tab `path` after this plug or unplug
+/// (#3323): the tab is re-read ([`tab_action`] is `Refresh`) and what it shows is there now —
+/// `devices://`, or a device that came back.
+///
+/// The device is identified exactly as [`tab_action`] does, by the device the tab holds. Matching
+/// by name would select another device that took over the name while the tab still shows the
+/// unplugged one (the tab's action is then `Keep`). Only when the tab's device cannot be told
+/// (`tab_device_id` is `None`) does a device that arrived under that name count, as in
+/// [`tab_action`].
+pub(crate) fn tree_follows_tab(
+    path: &VirtualPath,
+    held: Option<&str>,
+    snapshots: &DeviceSnapshots<'_>,
+) -> bool {
+    if tab_action(path, held, snapshots) != TabAction::Refresh {
+        return false;
+    }
+    let VirtualPath::Wpd { device, .. } = path else {
+        // `devices://` — the only other location `tab_action` re-reads.
+        return true;
+    };
+    match tab_device_id(device, held, snapshots.before) {
+        Some(id) => snapshots.now.iter().any(|d| d.pnp_id == id),
+        // Re-read because a device arrived under that name.
+        None => true,
     }
 }
 
@@ -233,7 +266,7 @@ impl WpdDeviceController {
             return;
         }
         log::info!("WPD devices changed: {changes:?}");
-        TreeController::refresh_devices_section(state, &changes, &devices);
+        TreeController::refresh_devices_section(state, hwnd, &changes, &devices);
         let before = std::mem::replace(&mut state.ui.wpd_device_watch.seen, devices.clone());
         Self::apply_to_tabs(
             state,
@@ -317,6 +350,9 @@ impl WpdDeviceController {
             let pane = &state.ui.pane_manager.panes[pane_index];
             let active_index = pane.active_tab_index();
             let devices = &state.services.wpd_devices;
+            // The tree follows only the active tab of the active pane (#3323).
+            let tree_pane = pane_index == state.ui.pane_manager.active_pane_index();
+            let mut follow_tree = false;
             let actions: Vec<(usize, TabAction)> = pane
                 .tabs
                 .iter()
@@ -327,6 +363,9 @@ impl WpdDeviceController {
                         .is_wpd()
                         .then(|| devices.device_id_of(&tab.navigator.get_current_fs()))
                         .flatten();
+                    if tree_pane && i == active_index {
+                        follow_tree = tree_follows_tab(path, held.as_deref(), snapshots);
+                    }
                     (i, tab_action(path, held.as_deref(), snapshots))
                 })
                 .filter(|(_, action)| *action != TabAction::Keep)
@@ -347,7 +386,13 @@ impl WpdDeviceController {
             }
             match active_action {
                 TabAction::Keep => {}
-                TabAction::Refresh => Self::refresh_active_tab(state, pane_index),
+                TabAction::Refresh => {
+                    Self::refresh_active_tab(state, pane_index);
+                    // The re-read keeps the URL, so the tree's URL-driven following does not run.
+                    if follow_tree {
+                        TreeController::follow_pane_after_device_change(state, hwnd);
+                    }
+                }
                 TabAction::Relocate(dest) => {
                     log::info!(
                         "pane {pane_index} follows its WPD device to {}",
@@ -479,6 +524,48 @@ mod tests {
             ),
             TabAction::Keep
         );
+    }
+
+    /// Whether the tree re-selects the tab's location after the plug or unplug `before` -> `now`.
+    fn follows(
+        path: &VirtualPath,
+        held: Option<&str>,
+        before: &[WpdDeviceEntry],
+        now: &[WpdDeviceEntry],
+    ) -> bool {
+        let changes = diff_device_snapshots(before, now);
+        tree_follows_tab(
+            path,
+            held,
+            &DeviceSnapshots {
+                before,
+                now,
+                changes: &changes,
+            },
+        )
+    }
+
+    /// The tree re-selects the tab's location only when the tab's own device came back (or the tab
+    /// is on `devices://`), identified by the device the tab holds as `tab_action` does (#3323,
+    /// PR#3325 review P2).
+    ///
+    /// **Fails when**: another device that took over the name of the unplugged one makes the tree
+    /// select it while the tab still shows the unplugged device, or the tab's returning device is
+    /// not followed, or the unplug itself (the tab is re-read into an error) is followed.
+    #[test]
+    fn tree_follows_only_the_tabs_own_returning_device() {
+        let tab = wpd("Pixel", "/DCIM");
+        // The tab's device came back.
+        assert!(follows(&tab, Some("usb#1"), &[], &[dev("usb#1", "Pixel")]));
+        // Another device connects under the same name while the tab's device is away.
+        assert!(!follows(&tab, Some("usb#1"), &[], &[dev("usb#2", "Pixel")]));
+        // The tab's device was unplugged.
+        assert!(!follows(&tab, Some("usb#1"), &[dev("usb#1", "Pixel")], &[]));
+        // A tab whose device cannot be told falls back to the name, as `tab_action` does.
+        assert!(follows(&tab, None, &[], &[dev("usb#2", "Pixel")]));
+        // `devices://` is re-read on any change.
+        let section = VirtualPath::Physical(PathBuf::from(DEVICES_URL_PREFIX));
+        assert!(follows(&section, None, &[], &[dev("usb#1", "Pixel")]));
     }
 
     /// A tab whose held device is unknown (it could not be resolved at startup) is re-read when a

@@ -65,7 +65,8 @@ The host part of the URL uses a name meant for the user (the **friendly name** t
 The tree heading "Devices" (displayed right after WSL). The implementation is one section descriptor (`scheme_registry`), and `SectionRootFileSystem` uses `build_devices_children` as the supplier of its children.
 
 - The children are the connected devices, and the destination is the canonical URL `wpd://<device name>/` (`FileItem::path` is the complete location as it is).
-- **The heading is shown even with 0 devices** (unlike WSL and synced folders, which do not appear when nothing applies). Devices are plugged and unplugged after startup, and the heading is the entry point.
+- **The heading exists only while a device is connected** (#3323), like WSL and synced folders, which do not appear when nothing applies. Plugging the first device in inserts it and unplugging the last one removes it (§3.1). `devices://` itself still opens with 0 devices (typed in the address bar or reached from the history); the listing is just empty.
+- A section hidden in settings (#2999) never appears, but the enumeration still runs at startup as the origin of the plug/unplug diff.
 - Enumeration (`connected_devices`) only reads the OS's PnP list and does not communicate with the device, so it can be called from the UI thread. A failure is logged and an empty result is returned.
 - **The tree's children** start from the enumeration at startup (`build_tree_roots`) and are attached and detached by diff at every plug and unplug (§3.1). **The listing (opening `devices://`) enumerates every time.**
 - The ancestor chain connects as `devices://` -> `wpd://dev/` -> … just by following `parent()`.
@@ -76,6 +77,8 @@ The tree heading "Devices" (displayed right after WSL). The implementation is on
   Of `DBT_DEVICEARRIVAL` / `DBT_DEVICEREMOVECOMPLETE` in `WM_DEVICECHANGE`, only the WPD interface notifications are picked up (`wpd_device_controller.rs`).
 - On a notification, the previous enumeration and the current one are matched **by PnP ID** (`diff_device_snapshots`). The differences are of three kinds: "gone", "name shifted" (the ` (2)` is reassigned when devices of the same name are added or removed), and "added". It does not communicate with the device; it only reads the OS's PnP list.
 - The children of "Devices" in the tree are attached and detached by the diff (`TreeController::refresh_devices_section`). The nodes of devices that did not change are not rebuilt, so expansion is not collapsed. The order is by PnP ID.
+- **0 -> N** inserts the heading just before Network, with the devices under it; **N -> 0** removes the heading. The rest of the tree is not rebuilt (`TreeViewOperation::insert_root` / `remove_root`), so other sections keep their expansion. A selection on or under the removed heading is cleared (the nearest-visible-ancestor rule; a heading has none).
+- The heading comes back in its previous collapsed state: the state is recorded when it is removed (`TreeViewState::devices_collapsed`, seeded at startup from `window.collapsed_tree_sections`), and saving while it is absent keeps the collapsed entry.
 - How tabs are handled:
 
 | Situation | Active tab | Background tab |

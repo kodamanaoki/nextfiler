@@ -559,6 +559,10 @@ impl TreeController {
     /// A hidden section has no node, so [`collect_collapsed_sections`](Self::collect_collapsed_sections)
     /// cannot see it. Without this, merely saving while a section is hidden would forget that it
     /// was collapsed, and showing it again would bring it back expanded.
+    ///
+    /// The Devices section is also absent while no device is connected (#3323). Its collapsed state
+    /// is then kept in `devices_collapsed` and saved from there (a hidden section is already
+    /// covered by the saved entries above).
     pub fn collapsed_sections_to_save(
         state: &WindowState,
         previous: Option<&[String]>,
@@ -569,6 +573,14 @@ impl TreeController {
             if hidden.contains(&root.as_str()) && !collapsed.contains(root) {
                 collapsed.push(root.clone());
             }
+        }
+        let devices_root = crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        if state.ui.tree_view_state.devices_collapsed
+            && !hidden.contains(&devices_root)
+            && Self::find_tree_item_by_virtual_path(state, &Self::devices_section_vpath()).is_none()
+            && !collapsed.iter().any(|c| c == devices_root)
+        {
+            collapsed.push(devices_root.to_string());
         }
         collapsed
     }
@@ -1094,8 +1106,18 @@ impl TreeController {
         }
     }
 
-    /// Differentially updates the children of the "Devices" section (`devices://`, #1401) to match
-    /// plugging and unplugging (#2758).
+    /// Keeps the "Devices" section (`devices://`, #1401) in step with plugging and unplugging
+    /// (#2758). The section exists only while a device is connected (#3323), so there are three
+    /// cases.
+    ///
+    /// - **0 -> N**: the heading is inserted just before Network (or at the end if there is none)
+    ///   with the devices under it, expanded unless `devices_collapsed` says the user had
+    ///   collapsed it.
+    /// - **N -> 0**: the node's expansion is recorded into `devices_collapsed`, and the heading
+    ///   is removed with its bookkeeping (a selection on or under it is cleared).
+    /// - **N -> M**: a differential update of the children, described below.
+    ///
+    /// A section hidden in settings (#2999) is never created here.
     ///
     /// `changes` is the difference from the previous enumeration (already matched by PnP ID), and
     /// `devices` is the current enumeration (in PnP ID order). **Do not match by name**: when a
@@ -1108,18 +1130,56 @@ impl TreeController {
     /// current enumeration (no name sorting, as in `build_tree_roots`).
     pub fn refresh_devices_section(
         state: &mut WindowState,
+        hwnd: HWND,
         changes: &crate::infrastructure::wpd_filesystem::DeviceChanges,
         devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
     ) {
         if changes.is_empty() {
             return;
         }
-        let section = VirtualPath::Physical(PathBuf::from(
-            crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH,
-        ));
+        let devices_root = crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        if state
+            .ui
+            .tree_view_state
+            .hidden_sections
+            .contains(&devices_root)
+        {
+            return;
+        }
+        let section = Self::devices_section_vpath();
         let Some(devices_node) = Self::find_tree_item_by_virtual_path(state, &section) else {
+            if !devices.is_empty() {
+                Self::insert_devices_section(state, devices);
+            }
             return;
         };
+        if devices.is_empty() {
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                state.ui.tree_view_state.devices_collapsed = !tv.is_node_expanded(devices_node);
+            }
+            // Decide before the removal whether the selection (and so the #1898 lock target) is on
+            // or under the heading: `remove_root` clears it, and the lock must not outlive it.
+            let selection_goes = state.ui.tree_view_state.view.as_ref().is_some_and(|tv| {
+                let mut cur = tv.selected_node();
+                while let Some(node) = cur {
+                    if node == devices_node {
+                        return true;
+                    }
+                    cur = tv.node_parent(node);
+                }
+                false
+            });
+            Self::clear_tree_subtree_state(state, devices_node);
+            Self::clear_tree_node_state(state, devices_node);
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                tv.remove_root(devices_node);
+            }
+            if selection_goes && Self::set_locked(state, hwnd, false) {
+                super::StatusUiController::update_status_info(state);
+            }
+            Self::submit_role_resolves_for_visible_tree_nodes(state);
+            return;
+        }
         let child_of = |state: &WindowState, name: &str| {
             let tv = state.ui.tree_view_state.view.as_ref()?;
             let vpath = Self::device_root_vpath(name);
@@ -1158,6 +1218,25 @@ impl TreeController {
         Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
+    /// Re-selects the active pane's location in the tree after a plug or unplug re-read it,
+    /// unless the tree is locked (#1898).
+    ///
+    /// When the device of the pane goes away, its node goes too and the tree selection is left on
+    /// no node (or on the heading). The pane keeps its URL and is re-read when the device comes
+    /// back, but a re-read does not change the URL, so the tree's usual following
+    /// (`TreeViewPanel::on_url_changed`) does not run, and the tree would show no selection while
+    /// the pane is inside the device (found on a real machine, #3323).
+    ///
+    /// **Which device the pane is on is not decided here.** The caller
+    /// (`WpdDeviceController::apply_to_tabs`) decides it by the device the tab holds (PnP ID),
+    /// like the re-read itself: matching by name would select another device that took over the
+    /// name while the pane still shows the unplugged one.
+    pub(crate) fn follow_pane_after_device_change(state: &mut WindowState, hwnd: HWND) {
+        if !Self::is_locked(state) {
+            Self::sync_tree_with_current_path(state, hwnd);
+        }
+    }
+
     /// The destination of one device child of the "Devices" section (`wpd://<name>/`).
     pub(crate) fn device_root_vpath(name: &str) -> VirtualPath {
         VirtualPath::Wpd {
@@ -1192,6 +1271,97 @@ impl TreeController {
                 )
             }),
         )
+    }
+
+    /// The destination of the "Devices" section heading.
+    fn devices_section_vpath() -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH,
+        ))
+    }
+
+    /// The item of the "Devices" section heading. The single source for `build_tree_roots` and
+    /// the runtime insertion (#3323).
+    pub(crate) fn devices_section_item() -> FileItem {
+        FileItem::new(
+            crate::fl!("tree-section-devices"),
+            PathBuf::from(crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// The icon of the "Devices" section heading: the stock branch of `section_header_icon`
+    /// (Devices has no dedicated SVG), held as an index into the system image list.
+    pub(crate) fn devices_header_icon() -> crate::application::item_model::IconRef {
+        use crate::presentation::icon_helper::SectionHeaderIcon;
+        let fallback = || {
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(
+                &FileType::Directory,
+                "",
+            )
+        };
+        let index = match crate::presentation::icon_helper::section_header_icon(
+            crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH,
+        ) {
+            Some(SectionHeaderIcon::Stock(siid)) => {
+                crate::presentation::icon_helper::stock_icon_system_index(siid)
+                    .unwrap_or_else(fallback)
+            }
+            _ => fallback(),
+        };
+        crate::application::item_model::IconRef::plain(index)
+    }
+
+    /// Inserts the "Devices" heading with `devices` under it on the 0 -> N transition (#3323):
+    /// just before Network, or at the end when there is no Network node.
+    fn insert_devices_section(
+        state: &mut WindowState,
+        devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
+    ) {
+        let collapsed = state.ui.tree_view_state.devices_collapsed;
+        let network =
+            VirtualPath::Shell(crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME.to_string());
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let roots = tv.root_nodes();
+        let slot = roots
+            .iter()
+            .position(|n| state.ui.tree_view_state.item_map.get(n) == Some(&network))
+            .unwrap_or(roots.len());
+        let Some(node) = tv.insert_root(slot, Self::devices_section_item()) else {
+            return;
+        };
+        let icon = Self::devices_header_icon();
+        if icon.index >= 0 {
+            tv.apply_resolved_icon_for_node(node, icon);
+        }
+        let items = devices
+            .iter()
+            .map(|d| Self::device_root_item(&d.name))
+            .collect();
+        let handles = tv.set_children_ordered(node, items);
+        let child_icon = Self::device_icon();
+        for child in &handles {
+            if child_icon.index >= 0 {
+                tv.apply_resolved_icon_for_node(*child, child_icon);
+            }
+        }
+        if !collapsed {
+            tv.expand_node(node);
+        }
+        let tvs = &mut state.ui.tree_view_state;
+        tvs.item_map.insert(node, Self::devices_section_vpath());
+        tvs.resolved_role_handles.insert(node);
+        for (child, d) in handles.iter().zip(devices) {
+            tvs.item_map
+                .insert(*child, Self::device_root_vpath(&d.name));
+            tvs.resolved_role_handles.insert(*child);
+        }
+        Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
     /// Appends the device `name` at the end directly under the "Devices" section (the caller
@@ -2745,20 +2915,20 @@ impl TreeController {
     fn remove_tree_child(state: &mut WindowState, parent: NodeHandle, child: NodeHandle) {
         // Clean the descendants' item_map / resolved / in-flight jobs first.
         Self::clear_tree_subtree_state(state, child);
-        // Clean the child's own bookkeeping.
-        state.ui.tree_view_state.item_map.remove(&child);
-        state
-            .ui
-            .tree_view_state
-            .resolved_role_handles
-            .remove(&child);
-        if let Some(id) = state.ui.tree_view_state.in_flight_role_jobs.remove(&child)
+        Self::clear_tree_node_state(state, child);
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            tv.remove_child(parent, child);
+        }
+    }
+
+    /// Cleans the bookkeeping of the single node `node` (item_map / resolved / in-flight role job).
+    fn clear_tree_node_state(state: &mut WindowState, node: NodeHandle) {
+        state.ui.tree_view_state.item_map.remove(&node);
+        state.ui.tree_view_state.resolved_role_handles.remove(&node);
+        if let Some(id) = state.ui.tree_view_state.in_flight_role_jobs.remove(&node)
             && let Some(jm) = state.services.job_manager.as_ref()
         {
             jm.request_cancel(id);
-        }
-        if let Some(tv) = &state.ui.tree_view_state.view {
-            tv.remove_child(parent, child);
         }
     }
 
@@ -9760,7 +9930,7 @@ mod tests {
 
         let new = vec![device("usb#1", "Pixel"), device("usb#2", "Pixel (2)")];
         let changes = diff_device_snapshots(&old, &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         let after = device_children(&state, section);
         let names: Vec<&str> = after.iter().map(|(_, n)| n.as_str()).collect();
@@ -9789,11 +9959,260 @@ mod tests {
 
         let new = vec![device("b", "Phone")];
         let changes = diff_device_snapshots(&old, &new);
-        TreeController::refresh_devices_section(&mut state, &changes, &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
 
         assert_eq!(
             device_children(&state, section),
             vec![(phone, "Phone".to_string())]
         );
+    }
+
+    /// A tree of `[Drives, Network, Recycle Bin]` without the Devices section (0 devices).
+    fn tree_without_devices_section() -> (WindowState, Vec<NodeHandle>) {
+        use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+        let (mut state, _fs) = create_test_state();
+        let view = Box::new(MockTreeView::new(vec![
+            dir_item(DRIVES_ROOT_PATH),
+            dir_item("Network"),
+            dir_item("Recycle"),
+        ]));
+        let roots = view.root_nodes();
+        let map = &mut state.ui.tree_view_state.item_map;
+        map.insert(
+            roots[0],
+            VirtualPath::Physical(PathBuf::from(DRIVES_ROOT_PATH)),
+        );
+        map.insert(
+            roots[1],
+            VirtualPath::Shell(crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME.to_string()),
+        );
+        map.insert(roots[2], VirtualPath::Shell("Recycle".to_string()));
+        state.ui.tree_view_state.view = Some(view);
+        (state, roots)
+    }
+
+    /// 0 -> 1: the heading is inserted immediately before Network with the device under it.
+    ///
+    /// **Fails when**: no heading is inserted, it lands elsewhere than before Network, the child
+    /// is missing, the bookkeeping is not registered, or the heading is not expanded.
+    #[test]
+    fn devices_section_appears_on_first_device() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let (mut state, roots) = tree_without_devices_section();
+        let new = vec![device("a", "Cam")];
+        let changes = diff_device_snapshots(&[], &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        let now = tv.root_nodes();
+        assert_eq!(now.len(), 4);
+        assert_eq!(now[0], roots[0]);
+        assert_eq!(now[2], roots[1], "Network must follow the heading");
+        let section = now[1];
+        assert_eq!(
+            state.ui.tree_view_state.item_map.get(&section),
+            Some(&TreeController::devices_section_vpath())
+        );
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .resolved_role_handles
+                .contains(&section)
+        );
+        assert!(tv.is_node_expanded(section));
+        let kids = device_children(&state, section);
+        assert_eq!(kids.len(), 1);
+        assert_eq!(kids[0].1, "Cam");
+        assert_eq!(
+            state.ui.tree_view_state.item_map.get(&kids[0].0),
+            Some(&TreeController::device_root_vpath("Cam"))
+        );
+        assert!(
+            state
+                .ui
+                .tree_view_state
+                .resolved_role_handles
+                .contains(&kids[0].0)
+        );
+    }
+
+    /// The section comes back collapsed when the user had collapsed it.
+    #[test]
+    fn devices_section_returns_collapsed_if_it_was_collapsed() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let (mut state, _roots) = tree_without_devices_section();
+        state.ui.tree_view_state.devices_collapsed = true;
+        let new = vec![device("a", "Cam")];
+        let changes = diff_device_snapshots(&[], &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+
+        let section = TreeController::find_tree_item_by_virtual_path(
+            &state,
+            &TreeController::devices_section_vpath(),
+        )
+        .expect("the heading is inserted");
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert!(!tv.is_node_expanded(section));
+    }
+
+    /// N -> 0: the heading and its bookkeeping go away, and the node's expansion is recorded.
+    /// (The selection re-landing is `remove_root`'s own contract; `MockTreeView` does not model
+    /// it, so it is not asserted here.)
+    ///
+    /// **Fails when**: the heading or an `item_map` entry remains, or `devices_collapsed` does
+    /// not follow the node.
+    #[test]
+    fn devices_section_is_removed_with_last_device() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        for collapse in [false, true] {
+            let old = vec![device("a", "Cam")];
+            let (mut state, section) = devices_section_state(&old);
+            let child = device_children(&state, section)[0].0;
+            {
+                let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+                if collapse {
+                    tv.collapse_node(section);
+                } else {
+                    tv.expand_node(section);
+                }
+            }
+            let changes = diff_device_snapshots(&old, &[]);
+            TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &[]);
+
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            assert!(tv.root_nodes().is_empty());
+            assert!(state.ui.tree_view_state.item_map.is_empty());
+            assert!(!state.ui.tree_view_state.item_map.contains_key(&child));
+            assert_eq!(state.ui.tree_view_state.devices_collapsed, collapse);
+        }
+    }
+
+    /// N -> 0 while the selection is on the heading's child: the tree lock (#1898) is released
+    /// because its target is gone. A selection on another root keeps the lock.
+    ///
+    /// **Fails when**: the lock stays on after its target was removed, or it is released although
+    /// the selection was elsewhere.
+    #[test]
+    fn removing_devices_section_releases_a_lock_on_it() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let old = vec![device("a", "Cam")];
+        let (mut state, section) = devices_section_state(&old);
+        let child = device_children(&state, section)[0].0;
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(child);
+        state.ui.tree_view_state.locked = true;
+        let changes = diff_device_snapshots(&old, &[]);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &[]);
+        assert!(!state.ui.tree_view_state.locked);
+    }
+
+    /// N -> 0 with the selection on another root: the lock stays.
+    #[test]
+    fn removing_devices_section_keeps_a_lock_elsewhere() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let (mut state, roots) = tree_without_devices_section();
+        let new = vec![device("a", "Cam")];
+        let changes = diff_device_snapshots(&[], &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+        state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .unwrap()
+            .select_node(roots[0]);
+        state.ui.tree_view_state.locked = true;
+        let changes = diff_device_snapshots(&new, &[]);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &[]);
+        assert!(state.ui.tree_view_state.locked);
+    }
+
+    /// A section hidden in settings is not created when a device is connected (#2999 wins).
+    #[test]
+    fn hidden_devices_section_stays_absent_on_connect() {
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        let (mut state, roots) = tree_without_devices_section();
+        state.ui.tree_view_state.hidden_sections = vec![DEVICES_ROOT_PATH];
+        let new = vec![device("a", "Cam")];
+        let changes = diff_device_snapshots(&[], &new);
+        TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        assert_eq!(tv.root_nodes(), roots);
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .item_map
+                .values()
+                .any(|v| *v == TreeController::devices_section_vpath())
+        );
+    }
+
+    /// While the section has no node, its collapsed state is saved from `devices_collapsed`.
+    #[test]
+    fn collapsed_sections_to_save_keeps_devices_while_absent() {
+        use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
+        let (mut state, _roots) = tree_without_devices_section();
+        state.ui.tree_view_state.devices_collapsed = true;
+        assert!(
+            TreeController::collapsed_sections_to_save(&state, None)
+                .iter()
+                .any(|c| c == DEVICES_ROOT_PATH)
+        );
+        state.ui.tree_view_state.devices_collapsed = false;
+        assert!(
+            !TreeController::collapsed_sections_to_save(&state, None)
+                .iter()
+                .any(|c| c == DEVICES_ROOT_PATH)
+        );
+    }
+
+    /// When the device the active pane is on comes back, the tree selects it again (#3323, found
+    /// on a real machine): the pane is only re-read, so the URL-driven following does not run.
+    /// While the tree is locked (#1898) the selection is left alone.
+    ///
+    /// **Fails when**: the arrival leaves the tree with no selection while the pane is inside the
+    /// returned device, or the re-selection overrides a locked tree.
+    #[test]
+    fn returning_device_of_the_pane_is_selected_in_the_tree() {
+        use crate::infrastructure::wpd_filesystem::diff_device_snapshots;
+        for locked in [false, true] {
+            let (mut state, _roots) = tree_without_devices_section();
+            let pane = state.ui.pane_manager.active_pane_index();
+            state.ui.pane_manager.panes[pane]
+                .active_tab_mut()
+                .navigator
+                .set_current_path_for_test(TreeController::device_root_vpath("Cam"));
+            state.ui.tree_view_state.locked = locked;
+            let new = vec![device("a", "Cam")];
+            let changes = diff_device_snapshots(&[], &new);
+            TreeController::refresh_devices_section(&mut state, HWND::default(), &changes, &new);
+            TreeController::follow_pane_after_device_change(&mut state, HWND::default());
+
+            let section = TreeController::find_tree_item_by_virtual_path(
+                &state,
+                &TreeController::devices_section_vpath(),
+            )
+            .expect("the heading is inserted");
+            let child = device_children(&state, section)[0].0;
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            if locked {
+                assert_ne!(
+                    tv.selected_node(),
+                    Some(child),
+                    "a locked tree must not move"
+                );
+            } else {
+                assert_eq!(tv.selected_node(), Some(child));
+            }
+        }
     }
 }

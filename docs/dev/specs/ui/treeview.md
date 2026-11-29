@@ -27,6 +27,8 @@ In place of the native TreeView's `HTREEITEM`, nodes are identified by a **stabl
 | --- | --- |
 | `set_model(model)` | Replaces the tree model that contains the roots (the view owns it) |
 | `root_nodes()` | The handles of the root nodes (in display order). Right after `set_model`, root→`VirtualPath` is registered |
+| `insert_root(slot, item)` | Inserts one root at `slot` without rebuilding the tree; the other nodes keep their expansion state (used by the Devices section, #3323) |
+| `remove_root(node)` | Removes one root with its descendants without rebuilding the tree; the other nodes keep their expansion state. A selection on or under it has no landing and is cleared (used by the Devices section, #3323) |
 
 ### Lazy fetching and incremental update of children
 

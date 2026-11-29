@@ -305,6 +305,9 @@ registration are needed. When you open it, storages such as "Internal shared sto
 - You cannot change dates and times. The modified time of a file copied from the computer to the
   device is the time it was copied.
 - When you plug or unplug a device, *Devices* in the tree and the list are updated automatically.
+  *Devices* appears in the tree only while a device is connected: it shows up when you connect the
+  first one and disappears when you unplug the last one. If you collapsed it, it comes back
+  collapsed.
   On Android, the device counts as connected from the moment you choose "File transfer" as the USB
   use.
 - If you try to open the location of a device that is not connected, "The device … is not connected"
