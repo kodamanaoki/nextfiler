@@ -1804,6 +1804,20 @@ impl TreeController {
         Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf(), load);
     }
 
+    /// Whether a failed expansion of a connection-type node is announced to the user, not only
+    /// logged (#3330): the device guidance (locked or jammed, busy with a transfer, unplugged),
+    /// whose next step is on the user's side. Other failures (a server that is down, an expired
+    /// sign-in) stay in the log; selecting the node shows them in the list.
+    fn announces_tree_failure(error: &crate::domain::error::AppError) -> bool {
+        use crate::domain::error::AppError;
+        matches!(
+            error,
+            AppError::DeviceUnresponsive(_)
+                | AppError::DeviceBusy(_)
+                | AppError::DeviceNotConnected(_)
+        )
+    }
+
     /// Inserts the list of children delivered by `TreeExpansionJob` into the tree.
     /// Called from the `AppMessage::TreeExpandComplete` handler (addressed to
     /// `ExpansionTarget::TreeNode`).
@@ -1887,6 +1901,17 @@ impl TreeController {
                         Self::scheme_for_log(&vp),
                         e.message_key()
                     );
+                    // A device that is locked, busy or gone gets its guidance as a toast: the
+                    // node is expanded with ▶ without selecting it, so the list never shows the
+                    // reason, and a locked phone otherwise ends a two-minute wait with nothing
+                    // visible (#3330).
+                    if Self::announces_tree_failure(&e) {
+                        crate::presentation::error_notification::ErrorPresenter::post_notify(
+                            hwnd,
+                            &crate::fl!("error-title-default"),
+                            &e,
+                        );
+                    }
                     if !vp.is_wpd() {
                         Self::collapse_to_unloaded(state, h_item);
                     }
@@ -10093,8 +10118,16 @@ mod tests {
     fn devices_section_state(
         devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
     ) -> (WindowState, NodeHandle) {
+        let (state, _fs) = create_test_state();
+        devices_section_in(state, devices)
+    }
+
+    /// [`devices_section_state`] on a given state (one that observes its dialogs, for example).
+    fn devices_section_in(
+        mut state: WindowState,
+        devices: &[crate::infrastructure::wpd_filesystem::WpdDeviceEntry],
+    ) -> (WindowState, NodeHandle) {
         use crate::infrastructure::devices_root_filesystem::DEVICES_ROOT_PATH;
-        let (mut state, _fs) = create_test_state();
         let view = Box::new(MockTreeView::new(vec![dir_item(DEVICES_ROOT_PATH)]));
         let section = view.root_nodes()[0];
         let items = devices
@@ -10537,6 +10570,54 @@ mod tests {
             !tv.is_node_loaded(node),
             "the node stays unloaded so that the next expansion lists it again"
         );
+    }
+
+    /// A device expansion that fails with the device guidance tells the user, and other failures
+    /// stay in the log (#3330).
+    ///
+    /// **Fails when**: the failure only reaches the log — expanding a storage of a locked phone
+    /// with ▶ ends a two-minute wait with nothing visible (found on a real device) — or when every
+    /// failure is announced (a server that is down would raise a notification on each expansion).
+    /// The test state has no toast manager, so the notification falls back to the observed
+    /// dialog (`ErrorPresenter::notify_parts`).
+    #[test]
+    fn a_device_failure_in_the_tree_is_announced() {
+        use crate::domain::error::AppError;
+        use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
+        use crate::tests::modal_pump::with_modal_pump;
+
+        let cases: [(AppError, bool); 4] = [
+            (AppError::DeviceUnresponsive("Phone".into()), true),
+            (AppError::DeviceBusy("Phone".into()), true),
+            (AppError::DeviceNotConnected("Phone".into()), true),
+            (AppError::Io(std::io::Error::other("server down")), false),
+        ];
+        for (error, announced) in cases {
+            let what = format!("{error:?}");
+            let (state, dialogs) =
+                create_test_state_observing_dialogs(Arc::new(MockFileSystem::new(vec![])));
+            let (mut state, section) = devices_section_in(state, &[device("usb#1", "Phone")]);
+            let node = device_children(&state, section)[0].0;
+            let job = crate::application::job_manager::JobId::from_raw(3330);
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .insert(node, job);
+
+            with_modal_pump(&mut state, |state, window| {
+                TreeController::handle_tree_expansion_complete(
+                    state,
+                    window,
+                    node as isize,
+                    job,
+                    Err(error),
+                )
+            });
+
+            let shown = dialogs.error_calls.lock().unwrap().len();
+            assert_eq!(shown, usize::from(announced), "{what}");
+        }
     }
 
     /// A device root that enumerates no storage at all is reported as an error (#3326).
