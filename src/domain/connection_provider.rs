@@ -215,7 +215,8 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// Whether this error indicates a session break (recoverable by reconnecting).
     ///
     /// When `true`, the [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool)
-    /// discards that session, reconnects once, and retries the operation. Many providers can use
+    /// discards that session together with every idle one (they share the endpoint, #3335),
+    /// reconnects once, and retries the operation (reads only). Many providers can use
     /// [`is_disconnect_io_error`] as is.
     fn is_fatal_disconnect(&self, error: &AppError) -> bool {
         is_disconnect_io_error(error)

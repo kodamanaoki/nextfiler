@@ -12,7 +12,10 @@
 //! - **Disconnect detection + reconnection (reads only)**: only when an idempotent **read
 //!   operation** returns an error for which [`ConnectionProvider::is_fatal_disconnect`] holds,
 //!   that session is discarded and the operation reconnects once and retries
-//!   ([`with_session_read`](ConnectionPool::with_session_read)). **Write operations that have side
+//!   ([`with_session_read`](ConnectionPool::with_session_read)). A fatal disconnection on a read or
+//!   a write also closes **every idle session** (they share the endpoint and died with it), so the
+//!   retry and the next operation connect anew instead of picking another dead one (#3335).
+//!   Sessions on loan are left alone. **Write operations that have side
 //!   effects are not automatically re-run**
 //!   ([`with_session_write`](ConnectionPool::with_session_write)). This is so that a disconnect
 //!   right after the server has committed the work does not cause double execution (a double copy,
@@ -65,10 +68,19 @@ impl<P: ConnectionProvider> Shared<P> {
     /// here), so blocking it makes even a running job that still holds this pool fail from its
     /// next operation (#1593).
     fn checkout(&self) -> Result<P::Session, AppError> {
+        self.checkout_with(true)
+    }
+
+    /// [`checkout`](Self::checkout), but with `reuse_idle == false` it always connects anew and
+    /// leaves the idle sessions alone. The read retry uses that (#3335): a session on loan that a
+    /// parallel operation returns between the drop of the idle sessions and the retry may have
+    /// died in the same disconnection (a WPD `stat` of the device root succeeds without talking
+    /// to the device), and the retry must not pick it.
+    fn checkout_with(&self, reuse_idle: bool) -> Result<P::Session, AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(self.profile.endpoint_url()));
         }
-        if let Some(session) = self.idle.lock().ok().and_then(|mut g| g.pop()) {
+        if reuse_idle && let Some(session) = self.idle.lock().ok().and_then(|mut g| g.pop()) {
             return Ok(session);
         }
         self.connect_one()
@@ -95,6 +107,23 @@ impl<P: ConnectionProvider> Shared<P> {
             guard.push(session);
         }
         // On a lock failure or when over the limit, drop the session (closes the connection).
+    }
+
+    /// Closes every idle session. Sessions on loan are not touched.
+    ///
+    /// Called by [`ConnectionPool::retire`] and on a fatal disconnection (#3335): the idle
+    /// sessions share the endpoint of the one that broke, and after a replug or a server restart
+    /// they are dead too. Keeping them would make the read retry pick one of them instead of
+    /// connecting anew, and the next write would fail on another.
+    fn drop_idle(&self) {
+        // Dropping while holding the lock would block other threads' checkout for the whole time
+        // the session is being cleaned up (socket close). Take them out and then drop outside the
+        // lock.
+        let sessions = match self.idle.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        drop(sessions);
     }
 }
 
@@ -150,8 +179,9 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
     /// reconnects once and retries.
     ///
     /// On success the healthy session is returned to the pool. If `op` returns an error for which
-    /// [`is_fatal_disconnect`](ConnectionProvider::is_fatal_disconnect) holds, that session is
-    /// discarded, it reconnects once and retries `op` (automatic recovery from a disconnect). A
+    /// [`is_fatal_disconnect`](ConnectionProvider::is_fatal_disconnect) holds, that session and
+    /// all the idle ones are discarded, it reconnects once and retries `op` (automatic recovery
+    /// from a disconnect). A
     /// non-disconnect error is propagated as is after the session is returned.
     ///
     /// **`op` must be idempotent (no side effects / safe to re-run)**. For operations with side
@@ -161,17 +191,21 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         F: Fn(&P::Session) -> Result<R, AppError>,
     {
         // Two rounds: if a disconnect is detected in the first round, reconnect and retry in the
-        // second.
+        // second. The second round always opens a new connection, not an idle session
+        // (`checkout_with`).
         for attempt in 0..2 {
-            let session = self.shared.checkout()?;
+            let session = self.shared.checkout_with(attempt == 0)?;
             match op(&session) {
                 Ok(value) => {
                     self.shared.checkin(session);
                     return Ok(value);
                 }
                 Err(err) if self.shared.provider.is_fatal_disconnect(&err) => {
-                    // Discard the disconnected session (do not return it to the pool).
+                    // Discard the disconnected session (do not return it to the pool), and the
+                    // idle ones with it: they died in the same disconnection, and the retry must
+                    // connect anew rather than take one of them (#3335).
                     drop(session);
+                    self.shared.drop_idle();
                     if attempt == 1 {
                         return Err(err);
                     }
@@ -191,7 +225,8 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
     /// automatic re-run).
     ///
     /// Runs `op` only once, and on success returns the healthy session to the pool. On a
-    /// disconnect error it discards the session and propagates the error (**does not re-run**).
+    /// disconnect error it discards the session and all the idle ones and propagates the error
+    /// (**does not re-run**).
     /// This is to avoid re-running the same operation on a fresh session and causing a double copy
     /// or the like when only the reply is cut off right after the server has committed the work.
     /// The caller (the job) retries explicitly when needed. A non-disconnect error is propagated
@@ -207,9 +242,11 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
                 Ok(value)
             }
             Err(err) if self.shared.provider.is_fatal_disconnect(&err) => {
-                // Discard the disconnected session. Do not re-run (prevents double application of
-                // side effects).
+                // Discard the disconnected session and the idle ones (#3335, see
+                // `Shared::drop_idle`), so the next operation connects anew. Do not re-run
+                // (prevents double application of side effects).
                 drop(session);
+                self.shared.drop_idle();
                 Err(err)
             }
             Err(err) => {
@@ -231,14 +268,7 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
     /// operations would still go through on an FS that a tab or a running job holds (#1593). Keep
     /// the entry for releasing a pool to the single one, `retire`.
     fn close_idle(&self) {
-        // Dropping while holding the lock would block other threads' checkout for the whole time
-        // the session is being cleaned up (socket close). Take them out and then drop outside the
-        // lock.
-        let sessions = match self.shared.idle.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(_) => return,
-        };
-        drop(sessions);
+        self.shared.drop_idle();
     }
 
     /// **Permanently invalidates this pool** ("Disconnect" and "Delete" of the connection
@@ -658,6 +688,136 @@ mod tests {
             2,
             "it was closed, so it reconnects"
         );
+    }
+
+    // ─── stale idle sessions after a disconnection (#3335) ───────────────
+
+    /// Puts two sessions in the idle list, both killed as a replug would kill them.
+    fn pool_with_two_dead_idle_sessions(
+        remote: &MockRemote,
+    ) -> ConnectionPool<MockConnectionProvider> {
+        let pool =
+            ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
+        {
+            let a = pool.acquire_lease().unwrap();
+            let b = pool.acquire_lease().unwrap();
+            remote.kill_session(a.get());
+            remote.kill_session(b.get());
+        } // both leases return them (a dead session is still reusable to the pool's eyes)
+        assert_eq!(pool.idle_count(), 2);
+        pool
+    }
+
+    /// Fails when: the read retry takes the other dead idle session instead of connecting anew
+    /// (the first read after a replug failed with an error, #3335).
+    #[test]
+    fn test_read_retry_does_not_reuse_another_dead_idle_session() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = pool_with_two_dead_idle_sessions(&remote);
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicUsize::new(0);
+        let result = pool.with_session_read(|s| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            pool.provider().stat(s, Path::new("/"))
+        });
+        assert!(result.is_ok(), "the retry runs on a new connection");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one dead round, one good");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            3,
+            "exactly one new connection"
+        );
+        assert_eq!(pool.idle_count(), 1, "only the new session is kept");
+    }
+
+    /// Fails when: a disconnection on a write leaves the other dead idle sessions in the pool, so
+    /// the next operation fails on one of them.
+    #[test]
+    fn test_write_disconnect_drops_idle_sessions_without_rerunning() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = pool_with_two_dead_idle_sessions(&remote);
+
+        let calls = AtomicUsize::new(0);
+        let result = pool.with_session_write(|s| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            pool.provider().create_dir(s, Path::new("/x"))
+        });
+        assert!(result.is_err(), "the disconnection is reported");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a write is not re-run");
+        assert_eq!(
+            pool.idle_count(),
+            0,
+            "the other dead idle session is dropped"
+        );
+
+        pool.with_session_write(|s| pool.provider().create_dir(s, Path::new("/x")))
+            .expect("the next write connects anew");
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+    }
+
+    /// Fails when: the retry's checkout takes an idle session (one that a parallel operation
+    /// returned after the drop, PR#3340 review P2) instead of connecting anew, or skips the
+    /// retired check.
+    #[test]
+    fn test_retry_checkout_connects_anew_even_with_an_idle_session() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _returned_meanwhile = pool.acquire_lease().unwrap();
+        }
+        assert_eq!(pool.idle_count(), 1);
+        let fresh = pool.shared.checkout_with(false).unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "a new connection is opened"
+        );
+        assert_eq!(pool.idle_count(), 1, "the idle session is not taken");
+        drop(fresh);
+
+        pool.retire();
+        assert!(matches!(
+            pool.shared.checkout_with(false).err(),
+            Some(AppError::FileSystemRetired(_))
+        ));
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    /// Fails when: a poisoned transfer lease also drops the idle sessions. A lease is poisoned on
+    /// any I/O failure, not only a disconnection, so it lets go of its own session only.
+    #[test]
+    fn test_poisoned_lease_keeps_the_other_idle_sessions() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _a = pool.acquire_lease().unwrap();
+            let _b = pool.acquire_lease().unwrap();
+        }
+        assert_eq!(pool.idle_count(), 2);
+        {
+            let mut lease = pool.acquire_lease().unwrap();
+            lease.poison();
+        }
+        assert_eq!(pool.idle_count(), 1, "only the poisoned session is gone");
+    }
+
+    /// Fails when: idle sessions are dropped on any error, not only on a disconnection (contrast).
+    #[test]
+    fn test_non_disconnect_error_keeps_idle_sessions() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _a = pool.acquire_lease().unwrap();
+            let _b = pool.acquire_lease().unwrap();
+        }
+        assert_eq!(pool.idle_count(), 2);
+        let result = pool.with_session_read(|s| pool.provider().stat(s, Path::new("/nope")));
+        assert!(matches!(result, Err(AppError::PathNotFound(_))));
+        assert_eq!(pool.idle_count(), 2, "a healthy pool keeps its sessions");
     }
 
     /// Fails when: the `checkin` on the success path does not look at `is_reusable`.

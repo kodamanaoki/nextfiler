@@ -344,8 +344,9 @@ reply can mislead it (`nonexistent.dat not found` contains `exist`, but the not-
 checked first).
 
 `is_fatal_disconnect` is the default `is_disconnect_io_error` (`ConnectionReset`,
-`ConnectionAborted`, `BrokenPipe`, `UnexpectedEof`, `TimedOut`, `NotConnected`). Reads retry once on
-another session, writes and transfers do not; the rules are the same as for SFTP, see
+`ConnectionAborted`, `BrokenPipe`, `UnexpectedEof`, `TimedOut`, `NotConnected`). Reads and writes
+drop the session and every idle one; reads then retry once on a new connection, writes and
+transfers do not; the rules are the same as for SFTP, see
 [SFTP §8.3](sftp.md#83-errors-and-reconnection).
 
 **A session left out of sync is not reused** (#2908). A failure that stops `suppaftp` partway
