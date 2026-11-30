@@ -1453,7 +1453,8 @@ impl TreeController {
     /// The location whose listing filter (hidden files per folder, #835 / #1457) applies to the
     /// expansion of `node` listing `path`.
     ///
-    /// For a cloud, connection-type or WPD folder `path` is what that FS takes, not an address:
+    /// For a cloud or connection-type folder (WPD included) `path` is what that FS takes, not an
+    /// address:
     /// the server-side boundary path (`/home/alice`, #3327), the in-device path
     /// (`/Internal/DCIM`), or a bare file ID for Google Drive / Box / pCloud (`id1`, #3336).
     /// `from_string` reads those as local paths, so a per-folder setting saved for the folder's
@@ -10813,9 +10814,10 @@ mod tests {
         );
     }
 
-    /// A tree with the "Pinned" section holding one pin at `pin` (#3327). Returns the state, the
-    /// pin's node, and a job manager is installed so that a submission is observable.
-    fn pinned_connection_state(pin: &VirtualPath) -> (WindowState, NodeHandle) {
+    /// A tree with the "Pinned" section holding one pin at `pin`, of any scheme (#3327 / #3336).
+    /// Returns the state, the pin's node, and a job manager is installed so that a submission is
+    /// observable.
+    fn pinned_folder_state(pin: &VirtualPath) -> (WindowState, NodeHandle) {
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
         let (mut state, _fs) = create_test_state();
         // Without a job manager every submission is a no-op, and "nothing was submitted" would
@@ -10861,7 +10863,7 @@ mod tests {
     #[test]
     fn expanding_a_pinned_connection_folder_lists_it_on_the_connection_fs() {
         let pin = sftp_pin("/home/alice");
-        let (mut state, node) = pinned_connection_state(&pin);
+        let (mut state, node) = pinned_folder_state(&pin);
         let sftp_fs = Arc::new(MockFileSystem::new(vec![]));
         let pane = state.ui.pane_manager.active_pane_index();
         state.ui.pane_manager.panes[pane]
@@ -10903,7 +10905,7 @@ mod tests {
     #[test]
     fn expanding_an_unregistered_connection_submits_nothing() {
         let pin = sftp_pin("/home/alice");
-        let (mut state, node) = pinned_connection_state(&pin);
+        let (mut state, node) = pinned_folder_state(&pin);
         // The view marks the node expanded before asking for its children.
         state
             .ui
@@ -10958,7 +10960,7 @@ mod tests {
             (mega_root, "Photos", "/h0/h1"),
         ];
         for (parent, name, row_path) in cases {
-            let (mut state, node) = pinned_connection_state(&parent);
+            let (mut state, node) = pinned_folder_state(&parent);
             let job = crate::application::job_manager::JobId::from_raw(3327);
             state
                 .ui
@@ -11062,7 +11064,7 @@ mod tests {
             },
         ];
         for folder in folders {
-            let (mut state, node) = pinned_connection_state(&folder);
+            let (mut state, node) = pinned_folder_state(&folder);
             let mut config = crate::domain::config::AppConfig::default();
             config.set_folder_show_hidden(folder.to_canonical_url(), true);
             state.services.config_repository = Some(Arc::new(
@@ -11082,14 +11084,16 @@ mod tests {
         }
     }
 
-    /// A local node keeps reading the path handed to the FS (#3336).
+    /// A local node keeps reading the path handed to the FS (#3336): the widened lookup is scoped
+    /// to cloud and connection-type nodes and leaves local and shell nodes as they were.
     ///
-    /// **Fails when**: the node's own location is used for every node — a section pseudo root's
-    /// entry would then stand in for the folder being listed.
+    /// **Fails when**: the node's own location is used for every node — a change of behavior for
+    /// local and shell nodes that #3336 did not ask for (the node and the path are made to differ
+    /// here only so the two sources can be told apart).
     #[test]
     fn a_local_expansion_reads_the_listed_path() {
         let section = VirtualPath::Physical(PathBuf::from(r"C:\Section"));
-        let (state, node) = pinned_connection_state(&section);
+        let (state, node) = pinned_folder_state(&section);
 
         let location = TreeController::visibility_location(&state, node, Path::new(r"C:\Data"));
 
@@ -11104,7 +11108,7 @@ mod tests {
     #[test]
     fn a_failed_connection_listing_leaves_the_node_unloaded() {
         let pin = sftp_pin("/home/alice");
-        let (mut state, node) = pinned_connection_state(&pin);
+        let (mut state, node) = pinned_folder_state(&pin);
         state
             .ui
             .tree_view_state
