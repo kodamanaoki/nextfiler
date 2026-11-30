@@ -691,6 +691,7 @@ mod tests {
             AppError::DropboxError("timed out".into()),
             AppError::Io(std::io::Error::other("connection reset")),
             AppError::PermissionDenied("gdrive://id3".into()),
+            AppError::DeviceStorageUnavailable("Phone".into()),
         ];
         for e in &errors {
             assert_eq!(presence_from_app_error(e), PathPresence::Unknown, "{e:?}");

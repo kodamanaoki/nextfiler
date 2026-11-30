@@ -1418,6 +1418,7 @@ error-device-not-connected = L'appareil {$name} n'est pas connecté. Connectez-l
 error-no-media-in-drive = Il n'y a pas de disque dans le lecteur {$name}. Insérez un disque et réessayez.
 error-device-busy = L'appareil {$name} est occupé par un autre transfert et ne peut pas être lu pour le moment. Réessayez une fois le transfert terminé.
 error-device-unresponsive = L'appareil {$name} ne répond pas. Si une autre application l'a ouvert, fermez-la et réessayez. S'il reste impossible à ouvrir, déverrouillez l'appareil et, s'il permet de choisir l'utilisation de l'USB, passez de « Transfert de fichiers » à une autre option, puis revenez à « Transfert de fichiers ». Sinon, ou si cela ne suffit pas, rebranchez le câble USB.
+error-device-storage-unavailable = Le stockage de l'appareil {$name} n'est pas visible. Déverrouillez l'appareil et, s'il demande à quoi sert l'USB, choisissez « Transfert de fichiers ».
 error-connection-not-registered = Vous n'êtes pas encore connecté à {$endpoint} (la connexion ou ses informations d'identification ne sont peut-être pas enregistrées). Connectez-vous depuis le menu Réseau.
 error-connection-ambiguous = Connexions enregistrées pour {$endpoint} : {$count}. Indiquez le nom d'utilisateur (l'ID de clé d'accès pour S3) dans l'adresse pour en choisir une.
 cloud-google-drive-credentials-title = Informations d'identification Google Drive

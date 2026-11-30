@@ -1500,8 +1500,9 @@ impl TreeController {
     /// It differs from [`spawn_tree_expansion_job`](Self::spawn_tree_expansion_job) only in what
     /// an empty enumeration means. A device root can answer normally and still enumerate **no
     /// storage at all** while its storage is not available — a locked phone (or one still waiting
-    /// for "Allow access"), or a camera with no card (wpd.md §7, #2766). That state is temporary
-    /// from the tree's point of view, so it is reported as an error, and the
+    /// for "Allow access"), a phone whose USB use is "Charge only" (#3341), or a camera with no
+    /// card (wpd.md §7, #2766). That state is temporary from the tree's point of view, so it is
+    /// reported as an error (`DeviceStorageUnavailable`), and the
     /// completion takes the failure route: a node with no children stays unloaded (collapsing
     /// and expanding it after unlocking lists it again), and one with children keeps them. Storages
     /// that exist but are all hidden by the visibility filter are an ordinary empty result and
@@ -1835,6 +1836,7 @@ impl TreeController {
             error,
             AppError::DeviceUnresponsive(_)
                 | AppError::DeviceBusy(_)
+                | AppError::DeviceStorageUnavailable(_)
                 | AppError::DeviceNotConnected(_)
         )
     }
@@ -4462,8 +4464,10 @@ pub(crate) fn is_pseudo_root_vpath(vpath: &VirtualPath) -> bool {
 /// The tree children of a WPD device root: its storages, filtered and ordered as any expansion
 /// (`TreeExpansionJob::new_for_directory`). Runs on the expansion job's thread (#3326).
 ///
-/// **An enumeration with no storage at all is an error** (`DeviceUnresponsive`), not an empty
-/// result — see [`TreeController::spawn_device_root_expansion`]. The check is on the raw
+/// **An enumeration with no storage at all is an error** (`DeviceStorageUnavailable`, #3341;
+/// `DeviceUnresponsive` before), not an empty result — see
+/// [`TreeController::spawn_device_root_expansion`]. It is the same error a folder below such a
+/// root gets in the list, so the tree and the list give the same guidance. The check is on the raw
 /// enumeration, before the visibility filter: storages hidden by a pattern are an ordinary empty
 /// result.
 fn device_root_children(
@@ -4473,7 +4477,7 @@ fn device_root_children(
 ) -> Result<Vec<FileItem>, crate::domain::error::AppError> {
     let items = crate::domain::file_system::collect_directory(fs, Path::new("/"))?;
     if items.is_empty() {
-        return Err(crate::domain::error::AppError::DeviceUnresponsive(
+        return Err(crate::domain::error::AppError::DeviceStorageUnavailable(
             device.to_string(),
         ));
     }
@@ -10614,9 +10618,14 @@ mod tests {
         use crate::tests::modal_pump::with_modal_pump;
 
         // (error, expanded by the user, announced)
-        let cases: [(AppError, bool, bool); 5] = [
+        let cases: [(AppError, bool, bool); 6] = [
             (AppError::DeviceUnresponsive("Phone".into()), true, true),
             (AppError::DeviceBusy("Phone".into()), true, true),
+            (
+                AppError::DeviceStorageUnavailable("Phone".into()),
+                true,
+                true,
+            ),
             (AppError::DeviceNotConnected("Phone".into()), true, true),
             (
                 AppError::Io(std::io::Error::other("server down")),
@@ -10689,9 +10698,12 @@ mod tests {
         assert_eq!(noted, vec![(job, "Phone".to_string())]);
     }
 
-    /// A device root that enumerates no storage at all is reported as an error (#3326).
+    /// A device root that enumerates no storage at all is reported as an error (#3326), the same
+    /// "storage not visible" error the list gives a folder below it (#3341).
     ///
-    /// **Fails when**: the empty enumeration is returned as an empty result — the completion
+    /// **Fails when**: the error is another device error (the tree's toast would give different
+    /// guidance from the list for the same state, e.g. "not responding" on "Charge only"), or the
+    /// empty enumeration is returned as an empty result — the completion
     /// would mark the device node loaded and empty, and after unlocking neither re-expanding it
     /// nor F5 in the list (which does not touch the tree) reads it again. (That an error leaves
     /// the node unloaded is pinned by `a_failed_device_listing_leaves_the_node_unloaded`.)
@@ -10705,7 +10717,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(crate::domain::error::AppError::DeviceUnresponsive(ref d)) if d == "Phone"
+                Err(crate::domain::error::AppError::DeviceStorageUnavailable(ref d)) if d == "Phone"
             ),
             "{result:?}"
         );

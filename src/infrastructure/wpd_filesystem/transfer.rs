@@ -537,6 +537,10 @@ mod tests {
     struct NoSource;
 
     impl ObjectSource for NoSource {
+        fn device_name(&self) -> String {
+            "NoSource".to_string()
+        }
+
         fn children(&self, _: &str) -> Result<Vec<WpdObject>, AppError> {
             panic!("must not enumerate");
         }
