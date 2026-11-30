@@ -68,10 +68,19 @@ impl<P: ConnectionProvider> Shared<P> {
     /// here), so blocking it makes even a running job that still holds this pool fail from its
     /// next operation (#1593).
     fn checkout(&self) -> Result<P::Session, AppError> {
+        self.checkout_with(true)
+    }
+
+    /// [`checkout`](Self::checkout), but with `reuse_idle == false` it always connects anew and
+    /// leaves the idle sessions alone. The read retry uses that (#3335): a session on loan that a
+    /// parallel operation returns between the drop of the idle sessions and the retry may have
+    /// died in the same disconnection (a WPD `stat` of the device root succeeds without talking
+    /// to the device), and the retry must not pick it.
+    fn checkout_with(&self, reuse_idle: bool) -> Result<P::Session, AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(self.profile.endpoint_url()));
         }
-        if let Some(session) = self.idle.lock().ok().and_then(|mut g| g.pop()) {
+        if reuse_idle && let Some(session) = self.idle.lock().ok().and_then(|mut g| g.pop()) {
             return Ok(session);
         }
         self.connect_one()
@@ -182,9 +191,10 @@ impl<P: ConnectionProvider> ConnectionPool<P> {
         F: Fn(&P::Session) -> Result<R, AppError>,
     {
         // Two rounds: if a disconnect is detected in the first round, reconnect and retry in the
-        // second.
+        // second. The second round always opens a new connection, not an idle session
+        // (`checkout_with`).
         for attempt in 0..2 {
-            let session = self.shared.checkout()?;
+            let session = self.shared.checkout_with(attempt == 0)?;
             match op(&session) {
                 Ok(value) => {
                     self.shared.checkin(session);
@@ -746,6 +756,35 @@ mod tests {
         pool.with_session_write(|s| pool.provider().create_dir(s, Path::new("/x")))
             .expect("the next write connects anew");
         assert_eq!(connects.load(Ordering::SeqCst), 3);
+    }
+
+    /// Fails when: the retry's checkout takes an idle session (one that a parallel operation
+    /// returned after the drop, PR#3340 review P2) instead of connecting anew, or skips the
+    /// retired check.
+    #[test]
+    fn test_retry_checkout_connects_anew_even_with_an_idle_session() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool = ConnectionPool::new(MockConnectionProvider::new(remote), profile(), None);
+        {
+            let _returned_meanwhile = pool.acquire_lease().unwrap();
+        }
+        assert_eq!(pool.idle_count(), 1);
+        let fresh = pool.shared.checkout_with(false).unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            2,
+            "a new connection is opened"
+        );
+        assert_eq!(pool.idle_count(), 1, "the idle session is not taken");
+        drop(fresh);
+
+        pool.retire();
+        assert!(matches!(
+            pool.shared.checkout_with(false).err(),
+            Some(AppError::FileSystemRetired(_))
+        ));
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
     }
 
     /// Fails when: a poisoned transfer lease also drops the idle sessions. A lease is poisoned on

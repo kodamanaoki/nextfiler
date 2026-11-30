@@ -561,7 +561,7 @@ The key points of `ConnectionProvider` (`src/domain/connection_provider.rs`):
   This is to avoid a double copy or a false `AlreadyExists` /
   `PathNotFound` when "only the response was disconnected right after the server committed". When a retry of a write is needed, the caller (the job) does it explicitly.
   On a disconnect (read or write) the pool also closes **every idle session**, since they share the endpoint, so the retry and the next
-  operation connect anew rather than take another dead session (#3335). A poisoned transfer lease drops only its own session.
+  operation connect anew rather than take another dead session (#3335); the read retry itself always opens a new connection. A poisoned transfer lease drops only its own session.
 - **A transfer session returns to the pool.** `open_read` / `open_write` receive a `SessionLease`, and the
   reader/writer they return holds it. When the transfer finishes healthily and the lease is dropped, the session returns to the
   pool and is reused by the next transfer (a multi-file transfer does not reconnect and reauthenticate SSH/FTP every time).
