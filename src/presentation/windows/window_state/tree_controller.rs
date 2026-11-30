@@ -1453,17 +1453,22 @@ impl TreeController {
     /// The location whose listing filter (hidden files per folder, #835 / #1457) applies to the
     /// expansion of `node` listing `path`.
     ///
-    /// For a connection-type folder (#3327) `path` is the server-side boundary path
-    /// (`/home/alice`), which `from_string` reads as a local path, so a per-folder setting saved
-    /// for `sftp://…` would not be found and the tree would disagree with the list. The node's own
-    /// location is used instead. Other nodes keep reading `path` as before.
+    /// For a cloud, connection-type or WPD folder `path` is what that FS takes, not an address:
+    /// the server-side boundary path (`/home/alice`, #3327), the in-device path
+    /// (`/Internal/DCIM`), or a bare file ID for Google Drive / Box / pCloud (`id1`, #3336).
+    /// `from_string` reads those as local paths, so a per-folder setting saved for the folder's
+    /// own location would not be found and the tree would disagree with the list. The node's own
+    /// location is used instead. Local and shell nodes keep reading `path` as before.
+    ///
+    /// Today none of these file systems marks an item hidden (they return attributes 0), so the
+    /// mismatch had no visible effect; it would surface as soon as one of them did.
     fn visibility_location(state: &WindowState, node: NodeHandle, path: &Path) -> VirtualPath {
         state
             .ui
             .tree_view_state
             .item_map
             .get(&node)
-            .filter(|vp| vp.is_connection() && !vp.is_wpd())
+            .filter(|vp| vp.is_cloud() || vp.is_connection())
             .cloned()
             .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy()))
     }
@@ -11015,28 +11020,80 @@ mod tests {
         }
     }
 
-    /// The listing filter of a connection-type expansion is the one saved for that folder (#3327).
+    /// The listing filter of an expansion is the one saved for that folder, for every scheme
+    /// family the tree expands through a path that is not an address (#3327 / #3336).
     ///
-    /// **Fails when**: the filter is looked up from the server path handed to the FS
-    /// (`/home/alice` read as a local path) — a per-folder "show hidden files" saved for the pin
-    /// then never applies in the tree, and the tree disagrees with the list of the same folder.
+    /// **Fails when**: the filter is looked up from the path handed to the FS — the server path
+    /// (`/home/alice`), the in-device path (`/Internal/DCIM`) or a bare file ID (`id1`), each read
+    /// as a local path — so a per-folder "show hidden files" saved for the folder never applies in
+    /// the tree, and the tree disagrees with the list of the same folder.
     #[test]
-    fn connection_expansion_filters_with_the_folders_own_settings() {
-        let pin = sftp_pin("/home/alice");
-        let (mut state, node) = pinned_connection_state(&pin);
-        let mut config = crate::domain::config::AppConfig::default();
-        config.set_folder_show_hidden(pin.to_canonical_url(), true);
-        state.services.config_repository = Some(Arc::new(
-            crate::presentation::windows::window_state::pane_test_support::FixedConfigStore(config),
-        ));
+    fn expansion_filters_with_the_folders_own_settings_for_every_scheme() {
+        let segments = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let folders = [
+            sftp_pin("/home/alice"),
+            VirtualPath::GoogleDrive {
+                segments: segments(&[("root", "Google Drive"), ("id1", "Folder1")]),
+            },
+            VirtualPath::Box {
+                segments: segments(&[("0", "Box"), ("123", "Folder1")]),
+            },
+            VirtualPath::PCloud {
+                segments: segments(&[("d0", "pCloud"), ("d123", "Folder1")]),
+            },
+            VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home/Work".to_string(),
+            },
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents/Work".to_string(),
+            },
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Work"
+                    .to_string(),
+            },
+            VirtualPath::Wpd {
+                device: "Pixel 8".to_string(),
+                path: "/Internal/DCIM".to_string(),
+            },
+        ];
+        for folder in folders {
+            let (mut state, node) = pinned_connection_state(&folder);
+            let mut config = crate::domain::config::AppConfig::default();
+            config.set_folder_show_hidden(folder.to_canonical_url(), true);
+            state.services.config_repository = Some(Arc::new(
+                crate::presentation::windows::window_state::pane_test_support::FixedConfigStore(
+                    config,
+                ),
+            ));
 
-        let location = TreeController::visibility_location(&state, node, &pin.to_fs_path());
+            // The path `load_tree_children` hands to the FS for these families.
+            let location = TreeController::visibility_location(&state, node, &folder.to_fs_path());
 
-        assert_eq!(location, pin);
-        assert!(
-            DirectoryListingController::resolve_visibility(&state, &location).show_hidden,
-            "the per-folder setting of the pin reaches the tree's listing"
-        );
+            assert_eq!(location, folder);
+            assert!(
+                DirectoryListingController::resolve_visibility(&state, &location).show_hidden,
+                "the per-folder setting reaches the tree's listing: {folder:?}"
+            );
+        }
+    }
+
+    /// A local node keeps reading the path handed to the FS (#3336).
+    ///
+    /// **Fails when**: the node's own location is used for every node — a section pseudo root's
+    /// entry would then stand in for the folder being listed.
+    #[test]
+    fn a_local_expansion_reads_the_listed_path() {
+        let section = VirtualPath::Physical(PathBuf::from(r"C:\Section"));
+        let (state, node) = pinned_connection_state(&section);
+
+        let location = TreeController::visibility_location(&state, node, Path::new(r"C:\Data"));
+
+        assert_eq!(location, VirtualPath::Physical(PathBuf::from(r"C:\Data")));
     }
 
     /// A failed listing of a connection-type folder leaves the node unloaded, so it can be read
