@@ -525,14 +525,22 @@ mod tests {
         let w_b = fs_b.as_writable().unwrap();
         let storages = collect_directory(fs_a.as_ref(), Path::new("/")).unwrap();
         let storage = format!("/{}", storages[0].name);
-        let dir = format!("{storage}/nextfiler-3345-test");
-        // Delete what an earlier failed run left behind, then create it again.
-        if fs_a.try_exists(Path::new(&dir)).unwrap() {
-            w_a.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
-                .unwrap();
-        }
-        w_a.create_dir(Path::new(&storage), "nextfiler-3345-test", None)
-            .unwrap();
+        // A name unique to this run: the test deletes the folder recursively, so it must only
+        // ever delete one it created itself. If the name is taken anyway, stop without deleting.
+        let name = format!(
+            "nextfiler-3345-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let dir = format!("{storage}/{name}");
+        assert!(
+            !fs_a.try_exists(Path::new(&dir)).unwrap(),
+            "{dir} already exists on the device; not touching it"
+        );
+        w_a.create_dir(Path::new(&storage), &name, None).unwrap();
         // Let `a` cache the folder's ID.
         collect_directory(fs_a.as_ref(), Path::new(&dir)).unwrap();
         // `b` deletes it behind `a`'s back.
