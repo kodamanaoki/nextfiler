@@ -100,14 +100,18 @@ pub(crate) enum Replacement {
 /// The first stage of an overwrite: renames the old object `old_id` to the set-aside name. On a
 /// device that does not accept renaming, returns [`Replacement::Alongside`] (any other failure is
 /// returned as it is, and nothing is changed).
+///
+/// `None` = the old object is already gone (deleted on the phone in the moment after it was
+/// looked up, #3347): there is nothing to replace, and the file is written as a new one.
 pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     device: &S,
     old_id: &str,
     name: &str,
-) -> Result<Replacement, AppError> {
+) -> Result<Option<Replacement>, AppError> {
     match device.rename(old_id, &aside_name(name)) {
-        Ok(()) => Ok(Replacement::Aside(old_id.to_string())),
-        Err(AppError::Unsupported) => Ok(Replacement::Alongside(old_id.to_string())),
+        Ok(()) => Ok(Some(Replacement::Aside(old_id.to_string()))),
+        Err(AppError::Unsupported) => Ok(Some(Replacement::Alongside(old_id.to_string()))),
+        Err(AppError::PathNotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -240,12 +244,12 @@ impl<S: UploadDevice> WpdWriter<S> {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, AppError> {
         let replacement = match &target.replaces {
-            Some(old) => Some(set_aside(lease.get(), old, &target.name)?),
+            Some(old) => set_aside(lease.get(), old, &target.name)?,
             None => None,
         };
         // Do not leave a record under the name the old one was set aside from (looking that name up
-        // afterwards would find something else).
-        if replacement.is_some()
+        // afterwards would find something else), nor the ID of an old one that is already gone.
+        if target.replaces.is_some()
             && let Ok(mut cache) = cache.lock()
         {
             cache.invalidate(&target.path);
@@ -473,6 +477,8 @@ mod tests {
         delete_old: bool,
         /// A device that does not accept renaming (`Unsupported`).
         no_rename: bool,
+        /// The old object was deleted on the phone after it was looked up (`PathNotFound`).
+        old_gone: bool,
     }
 
     struct FakeDevice {
@@ -505,6 +511,10 @@ mod tests {
             if self.faults.no_rename {
                 self.log.push(format!("rename refused {object_id}"));
                 return Err(AppError::Unsupported);
+            }
+            if self.faults.old_gone {
+                self.log.push(format!("rename gone {object_id}"));
+                return Err(AppError::PathNotFound(object_id.to_string()));
             }
             self.log.push(format!("rename {object_id} {new_name}"));
             Ok(())
@@ -685,6 +695,34 @@ mod tests {
             !events.iter().any(|e| e.starts_with("delete")),
             "{events:?}"
         );
+    }
+
+    /// An old object that is already gone when it is set aside (deleted on the phone in the moment
+    /// after the lookup, #3347) leaves nothing to replace: the file is written as a new one, and
+    /// nothing is deleted or renamed back.
+    ///
+    /// **Fails when**: the `PathNotFound` of the rename fails the overwrite, or the dead ID is
+    /// still carried as a replacement (a delete or a rename back of it would follow).
+    #[test]
+    fn vanished_old_object_is_written_as_new() {
+        let faults = Faults {
+            old_gone: true,
+            ..Faults::default()
+        };
+        let (mut w, log, cache) = writer(faults, Some(3), Some("old-id"));
+        w.write_all(b"abc").unwrap();
+        w.flush().unwrap();
+        drop(w);
+        assert_eq!(
+            log.events(),
+            vec!["rename gone old-id", "begin a.jpg 3", "write 3", "commit"]
+        );
+        let got = cache
+            .lock()
+            .unwrap()
+            .resolve(&NoSource, Path::new("/S/a.jpg"))
+            .unwrap();
+        assert_eq!(got.id, "new-id");
     }
 
     /// Even if the set-aside copy cannot be deleted, the new contents are committed, so success is

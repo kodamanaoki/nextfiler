@@ -118,18 +118,49 @@ impl WpdProvider {
     }
 
     /// The ID of an existing object that may be replaced by a file (`None` if there is none).
-    ///
-    /// Replacement is "commit the new file, then delete the old one", and the deletion is
-    /// recursive. If the same name is a folder, the folder would be deleted **together with its
-    /// contents** after the file is written (SFTP and local fail and stop at the point where a
-    /// directory is opened for writing). The kind is checked before writing, and it stops.
     fn existing_file(&self, session: &WpdSession, path: &Path) -> Result<Option<String>, AppError> {
-        let Some(id) = self.existing(session, path)? else {
-            return Ok(None);
-        };
-        ensure_replaceable(&session.object(&id)?, path)?;
-        Ok(Some(id))
+        replaceable_existing(&self.cache, session, |id| session.object(id), path)
     }
+}
+
+/// The ID of the object a file write to `path` replaces (`None` if the name is free).
+///
+/// Replacement is "commit the new file, then delete the old one", and the deletion is recursive.
+/// If the same name is a folder, the folder would be deleted **together with its contents** after
+/// the file is written (SFTP and local fail and stop at the point where a directory is opened for
+/// writing). The kind is checked before writing, and it stops.
+///
+/// A cached ID whose object was deleted on the phone after the listing answers `PathNotFound`
+/// (#3347). As in `with_object`, the name is then looked up again once: gone means the name is
+/// free (a new file is written), and an object made again under the name (the phone replaced the
+/// file) is the one replaced. Passing the dead ID on would fail the overwrite with "not found".
+fn replaceable_existing(
+    cache: &Mutex<ObjectIdCache>,
+    source: &dyn ObjectSource,
+    object: impl Fn(&str) -> Result<WpdObject, AppError>,
+    path: &Path,
+) -> Result<Option<String>, AppError> {
+    let lock = || cache.lock().unwrap_or_else(|p| p.into_inner());
+    let absent_is_none = |r: Result<Resolved, AppError>| match r {
+        Ok(r) => Ok(Some(r)),
+        Err(AppError::PathNotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some(resolved) = absent_is_none(lock().resolve(source, path))? else {
+        return Ok(None);
+    };
+    let (id, found) = match object(&resolved.id) {
+        Err(AppError::PathNotFound(_)) if resolved.from_cache => {
+            let Some(fresh) = absent_is_none(lock().resolve_fresh(source, path))? else {
+                return Ok(None);
+            };
+            let found = object(&fresh.id)?;
+            (fresh.id, found)
+        }
+        other => (resolved.id, other?),
+    };
+    ensure_replaceable(&found, path)?;
+    Ok(Some(id))
 }
 
 /// Passes `result` through; on an error for which the provider's
@@ -301,7 +332,7 @@ impl ConnectionProvider for WpdProvider {
             Some(old) => {
                 let r = set_aside(session, old, base_name)?;
                 self.cache().invalidate(&path);
-                Some(r)
+                r
             }
             None => None,
         };
@@ -514,6 +545,120 @@ mod tests {
         }
         let mut lease = SessionLease::new((), Box::new(|_| {}));
         assert_eq!(discard_if_fatal(&provider, &mut lease, Ok(7)).unwrap(), 7);
+    }
+
+    /// A device tree the tests change "on the phone": parent ID → children. An ID no longer in
+    /// any listing answers `PathNotFound`, as a deleted MTP object handle does (#3345).
+    struct Phone(std::cell::RefCell<std::collections::HashMap<String, Vec<WpdObject>>>);
+
+    impl Phone {
+        /// `/S/d/a.txt` is the file `old`.
+        fn new() -> Self {
+            let mut nodes = std::collections::HashMap::new();
+            nodes.insert(
+                super::super::object_tree::ROOT_ID.to_string(),
+                vec![named("s", "S", WpdObjectKind::Storage)],
+            );
+            nodes.insert("s".into(), vec![named("d", "d", WpdObjectKind::Folder)]);
+            nodes.insert("d".into(), vec![named("old", "a.txt", WpdObjectKind::File)]);
+            Self(std::cell::RefCell::new(nodes))
+        }
+
+        /// The phone replaces the contents of `d`.
+        fn set_folder(&self, children: Vec<WpdObject>) {
+            self.0.borrow_mut().insert("d".into(), children);
+        }
+
+        fn object(&self, id: &str) -> Result<WpdObject, AppError> {
+            self.0
+                .borrow()
+                .values()
+                .flatten()
+                .find(|o| o.id == id)
+                .cloned()
+                .ok_or_else(|| AppError::PathNotFound(id.to_string()))
+        }
+    }
+
+    impl ObjectSource for Phone {
+        fn device_name(&self) -> String {
+            "Phone".into()
+        }
+        fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
+            self.0
+                .borrow()
+                .get(parent_id)
+                .cloned()
+                .ok_or_else(|| AppError::PathNotFound(parent_id.to_string()))
+        }
+    }
+
+    fn named(id: &str, name: &str, kind: WpdObjectKind) -> WpdObject {
+        WpdObject {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            size: 0,
+            modified: None,
+        }
+    }
+
+    const FILE: &str = "/S/d/a.txt";
+
+    /// The listing cached `a.txt` as `old` (the folder is recorded as enumerated).
+    fn listed(phone: &Phone) -> Mutex<ObjectIdCache> {
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(phone, Path::new(FILE)).unwrap();
+        Mutex::new(cache)
+    }
+
+    fn lookup(cache: &Mutex<ObjectIdCache>, phone: &Phone) -> Result<Option<String>, AppError> {
+        replaceable_existing(cache, phone, |id| phone.object(id), Path::new(FILE))
+    }
+
+    /// A file the phone replaced after the listing (the cached ID is dead, the name is back under
+    /// a new ID) is looked up again, and the current object is the one replaced (#3347).
+    ///
+    /// **Fails when**: the dead cached ID is returned, or its `PathNotFound` fails the overwrite.
+    #[test]
+    fn existing_file_looks_up_a_stale_id_again() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.set_folder(vec![named("new", "a.txt", WpdObjectKind::File)]);
+        assert_eq!(lookup(&cache, &phone).unwrap().as_deref(), Some("new"));
+        // The fresh ID is recorded: the next lookup answers from the record.
+        let again = cache
+            .lock()
+            .unwrap()
+            .resolve(&phone, Path::new(FILE))
+            .unwrap();
+        assert_eq!(again.id, "new");
+    }
+
+    /// A file the phone deleted after the listing leaves the name free: the write creates a new
+    /// file (#3347).
+    ///
+    /// **Fails when**: the `PathNotFound` of the dead cached ID, or of the fresh lookup, is
+    /// returned instead of `None`.
+    #[test]
+    fn existing_file_treats_a_name_deleted_elsewhere_as_free() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.set_folder(Vec::new());
+        assert_eq!(lookup(&cache, &phone).unwrap(), None);
+    }
+
+    /// The kind is checked on the object found by the fresh lookup: a folder the phone made under
+    /// the name is not replaced by a file (its contents would be deleted with it).
+    ///
+    /// **Fails when**: the check is skipped on the fresh object, or made on the dead cached one.
+    #[test]
+    fn existing_file_checks_the_kind_of_the_current_object() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.set_folder(vec![named("dir", "a.txt", WpdObjectKind::Folder)]);
+        let err = lookup(&cache, &phone).unwrap_err();
+        assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
     }
 
     /// If the same name is a folder (or storage), it is not replaced by a file. Replacement
