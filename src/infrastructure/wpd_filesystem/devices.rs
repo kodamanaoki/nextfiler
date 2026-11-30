@@ -503,6 +503,55 @@ mod tests {
         assert!(!fs.try_exists(Path::new(&dir)).unwrap());
     }
 
+    /// Real machine (`#[ignore]`): a folder deleted elsewhere (here through another
+    /// `WpdDevices`, which has its own ID cache, as the phone itself would) answers its cached ID
+    /// with `0x80042009`; it must end in `PathNotFound` and `try_exists` must say `false` (#3345).
+    /// Run it by hand with `--test-threads=1`.
+    #[test]
+    #[ignore]
+    fn live_folder_deleted_elsewhere_is_not_found() {
+        use crate::domain::file_system::collect_directory;
+        use std::path::{Path, PathBuf};
+
+        let Some(entry) = connected_devices().into_iter().next() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let a = WpdDevices::new();
+        let b = WpdDevices::new();
+        let fs_a = a.resolve(&entry.name).unwrap();
+        let fs_b = b.resolve(&entry.name).unwrap();
+        let w_a = fs_a.as_writable().unwrap();
+        let w_b = fs_b.as_writable().unwrap();
+        let storages = collect_directory(fs_a.as_ref(), Path::new("/")).unwrap();
+        let storage = format!("/{}", storages[0].name);
+        // A name unique to this run: the test deletes the folder recursively, so it must only
+        // ever delete one it created itself. If the name is taken anyway, stop without deleting.
+        let name = format!(
+            "nextfiler-3345-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let dir = format!("{storage}/{name}");
+        assert!(
+            !fs_a.try_exists(Path::new(&dir)).unwrap(),
+            "{dir} already exists on the device; not touching it"
+        );
+        w_a.create_dir(Path::new(&storage), &name, None).unwrap();
+        // Let `a` cache the folder's ID.
+        collect_directory(fs_a.as_ref(), Path::new(&dir)).unwrap();
+        // `b` deletes it behind `a`'s back.
+        w_b.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+            .unwrap();
+        let err = collect_directory(fs_a.as_ref(), Path::new(&dir)).unwrap_err();
+        eprintln!("{err:?}");
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        assert!(!fs_a.try_exists(Path::new(&dir)).unwrap());
+    }
+
     /// Real machine (`#[ignore]`): runs a copy within the same device (#2796) twice, as new and as
     /// overwrite, through the same streaming route as a job (`cross_fs_copy_items`). If it is run
     /// without reading the source through, the `begin_upload` made while the download is still open

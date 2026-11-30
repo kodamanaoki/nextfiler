@@ -910,6 +910,11 @@ unsafe fn take_pwstr(p: PWSTR) -> String {
     }
 }
 
+/// MTP response code 0x2009 (`Invalid_ObjectHandle`) wrapped by the WPD MTP driver in
+/// `FACILITY_ITF`. It is what a cached object ID gives once the object was deleted elsewhere
+/// (measured on A208SH, #3345).
+const MTP_INVALID_OBJECT_HANDLE: HRESULT = HRESULT(0x8004_2009_u32 as i32);
+
 const fn win32(code: WIN32_ERROR) -> HRESULT {
     HRESULT((code.0 & 0xFFFF) as i32 | 0x8007_0000_u32 as i32)
 }
@@ -1052,7 +1057,8 @@ fn io_error_of(e: windows::core::Error) -> io::Error {
 
 /// Maps a WPD HRESULT to [`AppError`].
 ///
-/// - Absence (`ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`) →
+/// - Absence (`ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`, and
+///   `0x80042009` MTP `Invalid_ObjectHandle`, #3345) →
 ///   `PathNotFound`. It is also what a stale cached ID gives, and it is the caller's signal to look
 ///   up again.
 /// - Disconnection → `Io(NotConnected)`. It is picked up by the connection pool's "reconnect
@@ -1062,9 +1068,10 @@ fn io_error_of(e: windows::core::Error) -> io::Error {
 /// - Same name exists → `AlreadyExists`, refusal → `PermissionDenied`.
 pub(crate) fn map_hresult(e: windows::core::Error) -> AppError {
     let code = e.code();
-    if [ERROR_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
-        .into_iter()
-        .any(|w| code == win32(w))
+    if code == MTP_INVALID_OBJECT_HANDLE
+        || [ERROR_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
+            .into_iter()
+            .any(|w| code == win32(w))
     {
         return AppError::PathNotFound(e.message());
     }
@@ -1353,6 +1360,32 @@ mod tests {
     #[test]
     fn not_found_maps_to_path_not_found() {
         let err = map_hresult(windows::core::Error::from_hresult(win32(ERROR_NOT_FOUND)));
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// A cached ID of an object deleted elsewhere answers `0x80042009` (MTP `Invalid_ObjectHandle`),
+    /// and it is `PathNotFound` so that the lookup is redone (#3345).
+    ///
+    /// **Fails when** the mapping is dropped and it falls back to a raw `Io`, which no layer above
+    /// takes as absence (F5 on a folder deleted on the phone stayed on the error).
+    #[test]
+    fn mtp_invalid_object_handle_is_path_not_found() {
+        assert_eq!(MTP_INVALID_OBJECT_HANDLE.0 as u32, 0x8004_2009);
+        let err = map_hresult(windows::core::Error::from_hresult(
+            MTP_INVALID_OBJECT_HANDLE,
+        ));
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// A read with a vanished handle is not taken ahead by the busy / jammed guidance (#3345).
+    ///
+    /// **Fails when** `read_error_of` maps `0x80042009` to `DeviceBusy` / `DeviceUnresponsive`.
+    #[test]
+    fn read_of_a_vanished_handle_is_path_not_found() {
+        let err = read_error_of(
+            windows::core::Error::from_hresult(MTP_INVALID_OBJECT_HANDLE),
+            "Pixel 8",
+        );
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
