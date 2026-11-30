@@ -582,6 +582,10 @@ impl WpdSession {
 }
 
 impl ObjectSource for WpdSession {
+    fn device_name(&self) -> String {
+        self.name.clone()
+    }
+
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
         let _com = mta_scope();
         let ids = self.child_ids(parent_id)?;

@@ -1339,6 +1339,7 @@ error-device-not-connected = The device {$name} is not connected. Connect it wit
 error-no-media-in-drive = There is no disk in drive {$name}. Insert a disk and try again.
 error-device-busy = The device {$name} is busy with another transfer and cannot be read right now. Try again after the transfer finishes.
 error-device-unresponsive = The device {$name} is not responding. If another app has it open, close that app and try again. If it still cannot be opened, unlock the device and, if it has a USB use setting, switch it from "File transfer" to another option and back. If it has none or that does not help, reconnect the USB cable.
+error-device-storage-unavailable = The storage of the device {$name} is not visible. Unlock the device and, if it asks what to use USB for, choose "File transfer".
 error-connection-not-registered = You are not connected to {$endpoint} yet (the connection or its credentials may not be saved). Connect to it from the Network menu.
 error-connection-ambiguous = {$count} connections are saved for {$endpoint}. Include the user name (the access key ID for S3) in the address to choose one.
 cloud-google-drive-credentials-title = Google Drive Credentials

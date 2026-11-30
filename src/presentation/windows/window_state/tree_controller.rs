@@ -1835,6 +1835,7 @@ impl TreeController {
             error,
             AppError::DeviceUnresponsive(_)
                 | AppError::DeviceBusy(_)
+                | AppError::DeviceStorageUnavailable(_)
                 | AppError::DeviceNotConnected(_)
         )
     }
@@ -10614,9 +10615,14 @@ mod tests {
         use crate::tests::modal_pump::with_modal_pump;
 
         // (error, expanded by the user, announced)
-        let cases: [(AppError, bool, bool); 5] = [
+        let cases: [(AppError, bool, bool); 6] = [
             (AppError::DeviceUnresponsive("Phone".into()), true, true),
             (AppError::DeviceBusy("Phone".into()), true, true),
+            (
+                AppError::DeviceStorageUnavailable("Phone".into()),
+                true,
+                true,
+            ),
             (AppError::DeviceNotConnected("Phone".into()), true, true),
             (
                 AppError::Io(std::io::Error::other("server down")),

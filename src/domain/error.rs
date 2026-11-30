@@ -249,6 +249,19 @@ pub enum AppError {
     /// [`is_connection_lost`](crate::domain::connection_provider::is_connection_lost).
     #[error("Device busy: {0}")]
     DeviceBusy(String),
+    /// The `wpd://` device is connected and its session is healthy, but its root shows no storage
+    /// at all, so a path below it cannot be looked up (#3341). `0` is the device name. On a real
+    /// phone this is the USB use "Charge only" (or a locked screen at plug-in): the device stays
+    /// enumerated with the same PnP ID and lists 0 storages without an error.
+    ///
+    /// It is separate from [`AppError::PathNotFound`] because **the folder is not known to be
+    /// gone** (the existence check of #1310 would move the tab away, and it would stay at the root
+    /// when the storage comes back), and from [`AppError::DeviceUnresponsive`] because **the
+    /// user's next step differs**: unlock the device and choose "File transfer" (no replugging).
+    /// It is a toast (`Recoverable`). It is not a disconnection, so it is not put under
+    /// [`is_connection_lost`](crate::domain::connection_provider::is_connection_lost).
+    #[error("Device storage not visible: {0}")]
+    DeviceStorageUnavailable(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
     /// This file system has already been invalidated by a disconnect or removal (#1593). `0` is
@@ -1297,6 +1310,7 @@ impl AppError {
             AppError::NoMediaInDrive(_) => "error-no-media-in-drive",
             AppError::DeviceUnresponsive(_) => "error-device-unresponsive",
             AppError::DeviceBusy(_) => "error-device-busy",
+            AppError::DeviceStorageUnavailable(_) => "error-device-storage-unavailable",
             AppError::Unauthorized => "error-unauthorized",
             AppError::FileSystemRetired(_) => "error-filesystem-retired",
             AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
@@ -1493,6 +1507,7 @@ impl AppError {
             AppError::NoMediaInDrive(name) => vec![("name", name.clone().into())],
             AppError::DeviceUnresponsive(name) => vec![("name", name.clone().into())],
             AppError::DeviceBusy(name) => vec![("name", name.clone().into())],
+            AppError::DeviceStorageUnavailable(name) => vec![("name", name.clone().into())],
             // It has the dedicated key `error-unauthorized`, so there are no arguments to
             // substitute (#1652). Formerly the fixed text "Unauthorized" was substituted into
             // `error-authentication`, and English leaked even in ja as
@@ -1717,6 +1732,9 @@ impl AppError {
             // A device in the middle of another transfer works on retry once the transfer ends
             // (#2759).
             | AppError::DeviceBusy(_)
+            // A device whose storage is not visible works on retry once it is unlocked and "File
+            // transfer" is chosen (#3341).
+            | AppError::DeviceStorageUnavailable(_)
             | AppError::SplitPartsAmbiguous(_) => ErrorSeverity::Recoverable,
             _ => ErrorSeverity::Blocking,
         }
@@ -2620,6 +2638,26 @@ mod tests {
         assert_eq!(err.severity(), ErrorSeverity::Recoverable);
         for (locale, ftl) in LOCALES {
             let line = ftl_line(ftl, "error-device-busy");
+            assert!(line.contains("{$name}"), "{locale}: {line}");
+        }
+    }
+
+    /// A device that shows no storage (USB use "Charge only") gets its own wording with the name
+    /// substituted in, shown as a toast (#3341).
+    ///
+    /// **Fails when**: the variant shares another device key, loses the `name` argument, is not
+    /// `Recoverable`, or a catalog lacks the `{$name}` placeholder.
+    #[test]
+    fn device_storage_unavailable_has_its_own_key_and_name_arg() {
+        let err = AppError::DeviceStorageUnavailable("Pixel 8".into());
+        assert_eq!(err.message_key(), "error-device-storage-unavailable");
+        assert_eq!(
+            err.message_args(),
+            vec![("name", ErrorDetail::Raw("Pixel 8".to_string()))]
+        );
+        assert_eq!(err.severity(), ErrorSeverity::Recoverable);
+        for (locale, ftl) in LOCALES {
+            let line = ftl_line(ftl, "error-device-storage-unavailable");
             assert!(line.contains("{$name}"), "{locale}: {line}");
         }
     }

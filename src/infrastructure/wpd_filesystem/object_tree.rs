@@ -24,6 +24,16 @@
 //! listing is reloaded (`list_dir` always enumerates without using the cache and replaces the
 //! record). The same visibility as the other connection file systems, which have no file watching.
 //!
+//! # A root with no storage
+//!
+//! When the device root lists **no storage at all** (a phone whose USB use is "Charge only" stays
+//! enumerated with the same PnP ID and shows 0 storages, without an error), a path below it is not
+//! "absent" but "storage not visible": [`AppError::DeviceStorageUnavailable`] (#3341). Answering
+//! `PathNotFound` would make the existence check (#1310) move the tab to the device root, where it
+//! stays when "File transfer" comes back. An empty root is therefore never recorded as
+//! "enumerated" (it is enumerated again every time). A name that is absent while a storage is
+//! visible stays `PathNotFound`.
+//!
 //! It does not touch COM (enumeration goes through [`ObjectSource`]). Tests run on a fake tree.
 
 use crate::domain::error::{AppError, ErrorDetail};
@@ -67,6 +77,8 @@ pub(crate) struct WpdObject {
 
 /// The enumeration source of child objects (implemented by a COM session; tests use a fake tree).
 pub(crate) trait ObjectSource {
+    /// The device name, for [`AppError::DeviceStorageUnavailable`].
+    fn device_name(&self) -> String;
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError>;
 }
 
@@ -136,7 +148,9 @@ impl ObjectIdCache {
         for key in vanished {
             self.invalidate(Path::new(&key));
         }
-        if readable.len() == children.len() {
+        // An empty root (no storage visible) is not "all children known": the storage may come
+        // back (#3341), so it is enumerated again instead of answering absence from the record.
+        if readable.len() == children.len() && !(parent_key == "/" && children.is_empty()) {
             self.listed.insert(parent_key);
         } else {
             self.listed.remove(&parent_key);
@@ -183,7 +197,8 @@ impl ObjectIdCache {
     ///
     /// When the children of a cache-derived ID could not be looked up (a stale ID was hit),
     /// everything under that prefix is discarded and it is looked up again from the root exactly
-    /// once. When the name does not exist, [`AppError::PathNotFound`].
+    /// once. When the name does not exist, [`AppError::PathNotFound`]; when the device root shows
+    /// no storage at all, [`AppError::DeviceStorageUnavailable`] instead (#3341).
     pub(crate) fn resolve(
         &mut self,
         source: &dyn ObjectSource,
@@ -256,6 +271,12 @@ impl ObjectIdCache {
             };
             let parent_key = key_of(&segs[..depth]);
             self.record_children(Path::new(&parent_key), &children);
+            // No storage at all below the device root: not "absent" but "not visible" (#3341).
+            if depth == 0 && children.is_empty() {
+                return Err(WalkError::App(AppError::DeviceStorageUnavailable(
+                    source.device_name(),
+                )));
+            }
             let Some(next) = children
                 .iter()
                 .find(|c| c.kind != WpdObjectKind::Unreadable && c.name == segs[depth])
@@ -356,6 +377,10 @@ mod tests {
     }
 
     impl ObjectSource for FakeTree {
+        fn device_name(&self) -> String {
+            "Phone".to_string()
+        }
+
         fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
             self.calls.borrow_mut().push(parent_id.to_string());
             self.nodes
@@ -448,6 +473,69 @@ mod tests {
         let err = cache
             .resolve(&tree, Path::new("/内部共有ストレージ/Music"))
             .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// A root with no storage (USB use "Charge only") is "storage not visible", not "absent".
+    ///
+    /// **Fails when**: the walk answers `PathNotFound` (the existence check would then move the
+    /// tab to the device root) or loses the device name.
+    #[test]
+    fn root_without_storage_is_unavailable_not_missing() {
+        let tree = FakeTree::sample();
+        tree.nodes.borrow_mut().insert(ROOT_ID.into(), Vec::new());
+        let mut cache = ObjectIdCache::default();
+        let err = cache.resolve(&tree, Path::new("/S/Pictures")).unwrap_err();
+        assert!(
+            matches!(&err, AppError::DeviceStorageUnavailable(n) if n == "Phone"),
+            "{err:?}"
+        );
+    }
+
+    /// A root recorded as empty is not trusted: it is enumerated again, so the storage that comes
+    /// back with "File transfer" is found with the same cache.
+    ///
+    /// **Fails when**: the listed-record shortcut answers `PathNotFound`, or the stale empty record
+    /// is trusted after the storage returned.
+    #[test]
+    fn recorded_empty_root_is_enumerated_again() {
+        let tree = FakeTree::sample();
+        tree.nodes.borrow_mut().insert(ROOT_ID.into(), Vec::new());
+        let mut cache = ObjectIdCache::default();
+        cache.record_children(Path::new("/"), &[]);
+        let err = cache.resolve(&tree, Path::new("/S/Pictures")).unwrap_err();
+        assert!(
+            matches!(err, AppError::DeviceStorageUnavailable(_)),
+            "{err:?}"
+        );
+
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            nodes.insert(ROOT_ID.into(), vec![obj("s9", "S", WpdObjectKind::Storage)]);
+            nodes.insert(
+                "s9".into(),
+                vec![obj("p9", "Pictures", WpdObjectKind::Folder)],
+            );
+        }
+        let got = cache.resolve(&tree, Path::new("/S/Pictures")).unwrap();
+        assert_eq!(got.id, "p9");
+    }
+
+    /// With a storage visible, an absent name stays `PathNotFound` (the folder is really gone).
+    ///
+    /// **Fails when**: "absent" is dropped wholesale in favour of the new error.
+    #[test]
+    fn missing_name_under_a_visible_storage_is_still_not_found() {
+        let tree = FakeTree::sample();
+        tree.nodes
+            .borrow_mut()
+            .insert(ROOT_ID.into(), vec![obj("s1", "S", WpdObjectKind::Storage)]);
+        tree.nodes.borrow_mut().insert("s1".into(), Vec::new());
+        let mut cache = ObjectIdCache::default();
+        let err = cache.resolve(&tree, Path::new("/S/Pictures")).unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        // The storage name itself is absent while another storage is visible.
+        let err = cache.resolve(&tree, Path::new("/T/x")).unwrap_err();
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 

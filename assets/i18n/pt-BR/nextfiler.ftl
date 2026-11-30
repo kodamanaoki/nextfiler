@@ -1446,6 +1446,7 @@ error-device-not-connected = O dispositivo {$name} não está conectado. Conecte
 error-no-media-in-drive = Não há disco na unidade {$name}. Insira um disco e tente novamente.
 error-device-busy = O dispositivo {$name} está ocupado com outra transferência e não pode ser lido agora. Tente novamente depois que a transferência terminar.
 error-device-unresponsive = O dispositivo {$name} não está respondendo. Se outro app o estiver mantendo aberto, feche esse app e tente novamente. Se ainda não for possível abri-lo, desbloqueie o dispositivo e, se ele permitir escolher o uso do USB, mude de "Transferência de arquivos" para outra opção e depois volte para "Transferência de arquivos". Se não permitir ou isso não resolver, reconecte o cabo USB.
+error-device-storage-unavailable = O armazenamento do dispositivo {$name} não está visível. Desbloqueie o dispositivo e, se ele perguntar para que usar o USB, escolha "Transferência de arquivos".
 error-connection-not-registered = Você ainda não está conectado a {$endpoint} (a conexão ou as credenciais podem não estar salvas). Conecte-se a ele pelo menu Rede.
 error-connection-ambiguous = Conexões salvas para {$endpoint}: {$count}. Inclua o nome de usuário (o ID da chave de acesso no S3) no endereço para escolher uma.
 cloud-google-drive-credentials-title = Credenciais do Google Drive
