@@ -521,6 +521,44 @@ mod tests {
         assert_eq!(got.id, "p9");
     }
 
+    /// The measured case starts from a cache that already holds the open folder: when the root
+    /// then shows no storage, both ways back to the device — a fresh lookup (`with_object` after a
+    /// stale final ID) and the re-walk after a stale prefix (`StaleCache`) — end in "storage not
+    /// visible", while the cached ID itself is still returned from the record.
+    ///
+    /// **Fails when**: `resolve_fresh` or the `StaleCache` re-walk answers `PathNotFound` (for
+    /// example through `WalkError::into_app`), which would bring back the move to the device root.
+    #[test]
+    fn cached_folder_reaches_unavailable_through_fresh_and_stale_lookups() {
+        let tree = FakeTree::sample();
+        let mut cache = ObjectIdCache::default();
+        let path = Path::new("/内部共有ストレージ/DCIM");
+        assert_eq!(cache.resolve(&tree, path).unwrap().id, "f1");
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            nodes.insert(ROOT_ID.into(), Vec::new());
+            nodes.remove("s1");
+            nodes.remove("f1");
+        }
+        // The full path is still answered from the record (no device round trip).
+        let cached = cache.resolve(&tree, path).unwrap();
+        assert!(cached.from_cache, "{cached:?}");
+        // Below it, the cached prefix `f1` cannot be enumerated: the `StaleCache` re-walk.
+        let err = cache
+            .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/x"))
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::DeviceStorageUnavailable(_)),
+            "{err:?}"
+        );
+        // The lookup again after the cached final ID failed (`with_object`).
+        let err = cache.resolve_fresh(&tree, path).unwrap_err();
+        assert!(
+            matches!(err, AppError::DeviceStorageUnavailable(_)),
+            "{err:?}"
+        );
+    }
+
     /// With a storage visible, an absent name stays `PathNotFound` (the folder is really gone).
     ///
     /// **Fails when**: "absent" is dropped wholesale in favour of the new error.
