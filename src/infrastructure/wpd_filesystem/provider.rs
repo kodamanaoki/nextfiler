@@ -24,12 +24,11 @@ use super::object_tree::{
     ObjectIdCache, ObjectSource, Resolved, WpdObject, WpdObjectKind, segments,
 };
 use super::transfer::{
-    UploadTarget, WpdReader, WpdWriter, finish_replacement, set_aside, undo_replacement,
+    UploadTarget, WpdReader, WpdWriter, finish_replacement, is_fatal_device_error, set_aside,
+    undo_replacement,
 };
 use crate::domain::connection_profile::ConnectionProfile;
-use crate::domain::connection_provider::{
-    ConnectionProvider, SessionLease, is_disconnect_io_error,
-};
+use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
 use crate::domain::credential::Credential;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{EmptyDirRemoval, FileItem, FileType};
@@ -140,27 +139,48 @@ fn replaceable_existing(
     object: impl Fn(&str) -> Result<WpdObject, AppError>,
     path: &Path,
 ) -> Result<Option<String>, AppError> {
-    let lock = || cache.lock().unwrap_or_else(|p| p.into_inner());
-    let absent_is_none = |r: Result<Resolved, AppError>| match r {
+    let resolved = absent_is_none(lock(cache).resolve(source, path))?;
+    let Some(resolved) = resolved else {
+        return Ok(None);
+    };
+    match object(&resolved.id) {
+        Err(AppError::PathNotFound(_)) if resolved.from_cache => {
+            fresh_replaceable(cache, source, object, path)
+        }
+        found => {
+            ensure_replaceable(&found?, path)?;
+            Ok(Some(resolved.id))
+        }
+    }
+}
+
+/// [`replaceable_existing`] looked up on the device without the record (the lookup again after a
+/// dead ID). It also records the IDs met on the way, the parent's included.
+pub(super) fn fresh_replaceable(
+    cache: &Mutex<ObjectIdCache>,
+    source: &dyn ObjectSource,
+    object: impl Fn(&str) -> Result<WpdObject, AppError>,
+    path: &Path,
+) -> Result<Option<String>, AppError> {
+    let fresh = absent_is_none(lock(cache).resolve_fresh(source, path))?;
+    let Some(fresh) = fresh else {
+        return Ok(None);
+    };
+    ensure_replaceable(&object(&fresh.id)?, path)?;
+    Ok(Some(fresh.id))
+}
+
+fn lock(cache: &Mutex<ObjectIdCache>) -> std::sync::MutexGuard<'_, ObjectIdCache> {
+    cache.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Absence as `None`, for a lookup that asks whether a name is taken.
+fn absent_is_none(result: Result<Resolved, AppError>) -> Result<Option<Resolved>, AppError> {
+    match result {
         Ok(r) => Ok(Some(r)),
         Err(AppError::PathNotFound(_)) => Ok(None),
         Err(e) => Err(e),
-    };
-    let Some(resolved) = absent_is_none(lock().resolve(source, path))? else {
-        return Ok(None);
-    };
-    let (id, found) = match object(&resolved.id) {
-        Err(AppError::PathNotFound(_)) if resolved.from_cache => {
-            let Some(fresh) = absent_is_none(lock().resolve_fresh(source, path))? else {
-                return Ok(None);
-            };
-            let found = object(&fresh.id)?;
-            (fresh.id, found)
-        }
-        other => (resolved.id, other?),
-    };
-    ensure_replaceable(&found, path)?;
-    Ok(Some(id))
+    }
 }
 
 /// Passes `result` through; on an error for which the provider's
@@ -266,7 +286,7 @@ impl ConnectionProvider for WpdProvider {
     /// ID record, see [`Self::connect`]). If the cable was pulled, the reopening fails and
     /// [`AppError::DeviceNotConnected`] wins over this guidance (wpd.md §3.1).
     fn is_fatal_disconnect(&self, error: &AppError) -> bool {
-        is_disconnect_io_error(error) || matches!(error, AppError::DeviceUnresponsive(_))
+        is_fatal_device_error(error)
     }
 
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
@@ -330,7 +350,7 @@ impl ConnectionProvider for WpdProvider {
         // the set-aside copy is returned to its original name.
         let replacement = match &replaces {
             Some(old) => {
-                let r = set_aside(session, old, base_name)?;
+                let r = set_aside(session, &self.cache, &path, old, base_name)?;
                 self.cache().invalidate(&path);
                 r
             }
@@ -450,10 +470,16 @@ impl ConnectionProvider for WpdProvider {
         Self::ensure_inside_storage(&parent)?;
         // The lookups before the write are reads: a jammed or lost session is not returned to
         // the pool (#3331).
+        //
+        // The file is looked up before the parent's ID is taken: a fresh lookup after a dead ID
+        // (#3347) also records the parent again, so a folder the phone made again under the same
+        // name is written into through its current ID, not the dead one (PR #3349 review).
         let looked_up = {
             let session = lease.get();
-            self.with_object(session, &parent, |id| Ok(id.to_string()))
-                .and_then(|parent_id| Ok((parent_id, self.existing_file(session, path)?)))
+            self.existing_file(session, path).and_then(|replaces| {
+                let parent_id = self.with_object(session, &parent, |id| Ok(id.to_string()))?;
+                Ok((parent_id, replaces))
+            })
         };
         let (parent_id, replaces) = discard_if_fatal(self, &mut lease, looked_up)?;
         let target = UploadTarget {
@@ -633,6 +659,34 @@ mod tests {
             .resolve(&phone, Path::new(FILE))
             .unwrap();
         assert_eq!(again.id, "new");
+    }
+
+    /// The phone made the folder again under its name, with the file in it: the fresh lookup
+    /// finds the new file and records the new folder's ID, which `open_write` takes as the parent
+    /// after the file lookup (PR #3349 review).
+    ///
+    /// **Fails when**: the fresh lookup leaves the dead folder ID in the record — the upload would
+    /// then go to a folder that no longer exists.
+    #[test]
+    fn fresh_lookup_records_the_parent_made_again() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        {
+            let mut nodes = phone.0.borrow_mut();
+            nodes.remove("d");
+            nodes.insert("s".into(), vec![named("d2", "d", WpdObjectKind::Folder)]);
+            nodes.insert(
+                "d2".into(),
+                vec![named("new", "a.txt", WpdObjectKind::File)],
+            );
+        }
+        assert_eq!(lookup(&cache, &phone).unwrap().as_deref(), Some("new"));
+        let parent = cache
+            .lock()
+            .unwrap()
+            .resolve(&phone, Path::new("/S/d"))
+            .unwrap();
+        assert_eq!(parent.id, "d2");
     }
 
     /// A file the phone deleted after the listing leaves the name free: the write creates a new

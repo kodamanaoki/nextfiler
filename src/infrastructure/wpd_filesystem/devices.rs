@@ -553,7 +553,8 @@ mod tests {
     }
 
     /// Real machine (`#[ignore]`): writing over a file that was deleted, or deleted and created
-    /// again, elsewhere after this instance cached its ID (#3347). The write is opened without a
+    /// again (also inside a folder made again), elsewhere after this instance cached its ID
+    /// (#3347). The write is opened without a
     /// `try_exists` first (as the edit write-back does, or a copy whose overwrite prompt stayed
     /// open while the phone changed the file). A deleted file must be created again, and a
     /// replaced one must end as a single file with the new contents. Run it by hand with
@@ -626,6 +627,28 @@ mod tests {
                 eprintln!("{case}: listed sizes {same:?}");
                 outcome.push((case, result.is_ok(), same.len(), same.first().copied()));
             }
+            // The phone makes the folder itself again under its name, with the file in it: the
+            // write must go into the new folder (PR #3349 review).
+            let sub = format!("{dir}/sub");
+            let file = format!("{sub}/f.txt");
+            w_a.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_a, &file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&sub))?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.delete_items_permanently(&[PathBuf::from(&sub)], None, None, None, None)?;
+            w_b.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_b, &file, b"from the phone")?;
+            let result = write(w_a, &file, b"new contents");
+            eprintln!("folder made again: {result:?}");
+            let listed = collect_directory(fs_b.as_ref(), Path::new(&sub))?;
+            let same: Vec<_> = listed.iter().map(|i| (i.name.clone(), i.size)).collect();
+            eprintln!("folder made again: listed {same:?}");
+            outcome.push((
+                "folder made again",
+                result.is_ok(),
+                same.len(),
+                same.first().map(|(_, size)| *size),
+            ));
             Ok(outcome)
         };
         let outcome = run();
