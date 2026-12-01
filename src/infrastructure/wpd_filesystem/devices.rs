@@ -553,8 +553,8 @@ mod tests {
     }
 
     /// Real machine (`#[ignore]`): writing over a file that was deleted, or deleted and created
-    /// again (also inside a folder made again), elsewhere after this instance cached its ID
-    /// (#3347). The write is opened without a
+    /// again (also inside a folder made again, or one renamed with a new one made under its name),
+    /// elsewhere after this instance cached its ID (#3347). The write is opened without a
     /// `try_exists` first (as the edit write-back does, or a copy whose overwrite prompt stayed
     /// open while the phone changed the file). A deleted file must be created again, and a
     /// replaced one must end as a single file with the new contents. Run it by hand with
@@ -648,6 +648,42 @@ mod tests {
                 result.is_ok(),
                 same.len(),
                 same.first().map(|(_, size)| *size),
+            ));
+            // The phone renames the folder and makes a new one under the name; only the level
+            // above is listed again. The old folder's file must not be paired with the new
+            // folder: it stays untouched in the renamed folder, with the 12 bytes the case above
+            // left in it (PR #3349 review).
+            let moved = format!("{dir}/moved");
+            w_b.rename(Path::new(&sub), "moved", None)?;
+            w_b.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_b, &file, b"from the phone")?;
+            collect_directory(fs_a.as_ref(), Path::new(&dir))?;
+            let result = write(w_a, &file, b"new contents");
+            eprintln!("folder renamed and made again: {result:?}");
+            let in_new = collect_directory(fs_b.as_ref(), Path::new(&sub))?;
+            let in_moved = collect_directory(fs_b.as_ref(), Path::new(&moved))?;
+            let sizes = |items: &[crate::domain::file_system::FileItem]| {
+                items
+                    .iter()
+                    .map(|i| (i.name.clone(), i.size))
+                    .collect::<Vec<_>>()
+            };
+            eprintln!(
+                "folder renamed and made again: new {:?}, renamed {:?}",
+                sizes(&in_new),
+                sizes(&in_moved)
+            );
+            outcome.push((
+                "folder renamed and made again",
+                result.is_ok(),
+                in_new.len(),
+                in_new.first().map(|i| i.size),
+            ));
+            outcome.push((
+                "renamed folder keeps its file",
+                true,
+                in_moved.len(),
+                in_moved.first().map(|i| i.size),
             ));
             Ok(outcome)
         };

@@ -24,8 +24,7 @@ use super::object_tree::{
     ObjectIdCache, ObjectSource, Resolved, WpdObject, WpdObjectKind, segments,
 };
 use super::transfer::{
-    Destination, UploadTarget, WpdReader, WpdWriter, finish_replacement, is_fatal_device_error,
-    set_aside, undo_replacement,
+    Destination, UploadTarget, WpdReader, WpdWriter, create_replacing, is_fatal_device_error,
 };
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
@@ -377,39 +376,17 @@ impl ConnectionProvider for WpdProvider {
         let mut segs = segments(parent);
         segs.push(base_name.to_string());
         let path = PathBuf::from(device_path(&segs));
-        // The parent's ID is taken by `with_object` below, which looks a dead one up again by
-        // itself.
-        let replaces = self.existing_file(session, &path)?.replaces;
-        // Replacement follows the same order as an overwrite (the module doc of `transfer`): set
-        // the old one aside, then create, and delete the set-aside copy once committed. On failure,
-        // the set-aside copy is returned to its original name.
-        let replacement = match &replaces {
-            Some(old) => {
-                // The parent's ID is taken by `with_object` below, which looks a dead one up
-                // again by itself, so the one `set_aside` may refresh is not needed here.
-                let mut parent_id = String::new();
-                let r = set_aside(session, &self.cache, &path, old, base_name, &mut parent_id)?;
-                self.cache().invalidate(&path);
-                r
-            }
-            None => None,
-        };
-        let created = self.with_object(session, parent, |pid| {
-            session.begin_upload(pid, base_name, 0)?.commit()
-        });
-        let new_id = match created {
-            Ok(id) => {
-                if let Some(r) = replacement {
-                    finish_replacement(session, r);
-                }
-                id
-            }
-            Err(e) => {
-                if let Some(r) = replacement {
-                    undo_replacement(session, r, base_name, &self.cache, &path);
-                }
-                return Err(e);
-            }
+        let new_id = match self.existing_file(session, &path)? {
+            // A replacement creates in the folder its lookup paired with the old object (the
+            // deletion after the commit must hit the same folder, PR #3349 review).
+            Destination {
+                parent_id,
+                replaces: Some(old),
+            } => create_replacing(session, &self.cache, &path, base_name, &old, parent_id)?,
+            // Nothing is deleted: the parent may be looked up again if its recorded ID is dead.
+            Destination { replaces: None, .. } => self.with_object(session, parent, |pid| {
+                session.begin_upload(pid, base_name, 0)?.commit()
+            })?,
         };
         self.cache().insert(&path, new_id);
         Ok(path)

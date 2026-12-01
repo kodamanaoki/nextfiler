@@ -161,6 +161,42 @@ pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     }
 }
 
+/// `create_file` over an existing file: an empty file replaces `old_id` in the same order as an
+/// overwrite (module doc) — set the old one aside, create, and delete the set-aside copy once
+/// committed; on failure the set-aside copy is returned to its original name. The file is created
+/// in `parent_id`, the folder the lookup paired with `old_id` (or the one `set_aside` found again),
+/// so the creation and the deletion never land in two different folders (PR #3349 review).
+pub(crate) fn create_replacing<S: UploadDevice + ?Sized>(
+    device: &S,
+    cache: &Mutex<ObjectIdCache>,
+    path: &Path,
+    name: &str,
+    old_id: &str,
+    mut parent_id: String,
+) -> Result<String, AppError> {
+    let replacement = set_aside(device, cache, path, old_id, name, &mut parent_id)?;
+    if let Ok(mut cache) = cache.lock() {
+        cache.invalidate(path);
+    }
+    match device
+        .begin_upload(&parent_id, name, 0)
+        .and_then(UploadStream::commit)
+    {
+        Ok(id) => {
+            if let Some(r) = replacement {
+                finish_replacement(device, r);
+            }
+            Ok(id)
+        }
+        Err(e) => {
+            if let Some(r) = replacement {
+                undo_replacement(device, r, name, cache, path);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Renames `id` to the set-aside name ([`Replacement::Alongside`] on a device that cannot rename).
 fn rename_aside<S: UploadDevice + ?Sized>(
     device: &S,
@@ -937,6 +973,39 @@ mod tests {
             );
             assert_eq!(events.last().unwrap(), "delete other-id", "{size_hint:?}");
         }
+    }
+
+    /// `create_file` over a file whose folder the phone made again: the empty file is created in
+    /// the folder the lookup paired with the object it replaces, and that object is the one
+    /// deleted (PR #3349 review).
+    ///
+    /// **Fails when**: the creation takes its parent from anywhere but the lookup that found the
+    /// replaced object (the creation and the deletion could then hit two different folders).
+    #[test]
+    fn create_replacing_creates_in_the_paired_folder() {
+        let (log, device) = device(Relookup::OtherInNewFolder);
+        let cache = Mutex::new(ObjectIdCache::default());
+        let id = create_replacing(
+            &device,
+            &cache,
+            Path::new("/S/a.jpg"),
+            "a.jpg",
+            "old-id",
+            "parent".into(),
+        )
+        .unwrap();
+        assert_eq!(id, "new-id");
+        assert_eq!(
+            log.events(),
+            vec![
+                "rename not found old-id".to_string(),
+                "look up /S/a.jpg".into(),
+                format!("rename other-id {}", aside_name("a.jpg")),
+                "begin a.jpg 0 in parent2".into(),
+                "commit".into(),
+                "delete other-id".into(),
+            ]
+        );
     }
 
     /// A device that stops answering while the name is looked up again ends the write with that
