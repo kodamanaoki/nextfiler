@@ -36,7 +36,7 @@
 
 use super::com::{WpdDownload, WpdSession, WpdUpload};
 use super::object_tree::ObjectIdCache;
-use super::provider::{fresh_replaceable, recorded_parent_id};
+use super::provider::fresh_replaceable;
 use crate::domain::connection_provider::{SessionLease, is_disconnect_io_error};
 use crate::domain::error::{AppError, ErrorDetail};
 use std::fs::File;
@@ -85,17 +85,18 @@ pub(crate) trait UploadDevice: Send + 'static {
         &self,
         cache: &Mutex<ObjectIdCache>,
         path: &Path,
-    ) -> Result<LookedUpAgain, AppError>;
+    ) -> Result<Destination, AppError>;
 }
 
-/// What [`UploadDevice::look_up_again`] found.
+/// Where a file write goes, as one lookup found it. The pair never mixes two states of the record:
+/// the upload and the replaced object must be in the same folder (PR #3349 review).
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct LookedUpAgain {
+pub(crate) struct Destination {
+    /// The parent folder's current ID. The phone may have made the folder itself again under its
+    /// name, and the upload must go there, not to a dead ID taken before.
+    pub parent_id: String,
     /// `None` if the name is free, the ID of the object under it otherwise (a folder is refused).
     pub replaces: Option<String>,
-    /// The parent folder's current ID. The phone may have made the folder itself again under its
-    /// name, and the upload must go there, not to the dead ID taken before (PR #3349 review).
-    pub parent_id: String,
 }
 
 /// Whether a device error means the session itself is broken (disconnected, or jammed so that the
@@ -243,14 +244,8 @@ impl UploadDevice for WpdSession {
         &self,
         cache: &Mutex<ObjectIdCache>,
         path: &Path,
-    ) -> Result<LookedUpAgain, AppError> {
-        let replaces = fresh_replaceable(cache, self, |id| self.object(id), path)?;
-        // The fresh walk recorded the parent on its way, so this answers from the record.
-        let parent_id = recorded_parent_id(cache, self, path)?;
-        Ok(LookedUpAgain {
-            replaces,
-            parent_id,
-        })
+    ) -> Result<Destination, AppError> {
+        fresh_replaceable(cache, self, |id| self.object(id), path)
     }
 }
 
@@ -637,7 +632,7 @@ mod tests {
             &self,
             _cache: &Mutex<ObjectIdCache>,
             path: &Path,
-        ) -> Result<LookedUpAgain, AppError> {
+        ) -> Result<Destination, AppError> {
             self.log.push(format!("look up {}", path.display()));
             let (replaces, parent_id) = match self.faults.relookup {
                 Relookup::Free => (None, "parent"),
@@ -646,7 +641,7 @@ mod tests {
                 Relookup::OtherInNewFolder => (Some("other-id"), "parent2"),
                 Relookup::Fails => return Err(AppError::DeviceUnresponsive("Phone".into())),
             };
-            Ok(LookedUpAgain {
+            Ok(Destination {
                 replaces: replaces.map(String::from),
                 parent_id: parent_id.into(),
             })
