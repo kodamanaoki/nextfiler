@@ -552,6 +552,151 @@ mod tests {
         assert!(!fs_a.try_exists(Path::new(&dir)).unwrap());
     }
 
+    /// Real machine (`#[ignore]`): writing over a file that was deleted, or deleted and created
+    /// again (also inside a folder made again, or one renamed with a new one made under its name),
+    /// elsewhere after this instance cached its ID (#3347). The write is opened without a
+    /// `try_exists` first (as the edit write-back does, or a copy whose overwrite prompt stayed
+    /// open while the phone changed the file). A deleted file must be created again, and a
+    /// replaced one must end as a single file with the new contents. Run it by hand with
+    /// `--test-threads=1`.
+    #[test]
+    #[ignore]
+    fn live_overwrite_of_a_file_changed_elsewhere() {
+        use crate::domain::file_system::collect_directory;
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+
+        let Some(entry) = connected_devices().into_iter().next() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let a = WpdDevices::new();
+        let b = WpdDevices::new();
+        let fs_a = a.resolve(&entry.name).unwrap();
+        let fs_b = b.resolve(&entry.name).unwrap();
+        let w_a = fs_a.as_writable().unwrap();
+        let w_b = fs_b.as_writable().unwrap();
+        let storages = collect_directory(fs_a.as_ref(), Path::new("/")).unwrap();
+        let storage = format!("/{}", storages[0].name);
+        // A name unique to this run (the folder is deleted recursively at the end).
+        let name = format!(
+            "nextfiler-3347-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let dir = format!("{storage}/{name}");
+        assert!(
+            !fs_a.try_exists(Path::new(&dir)).unwrap(),
+            "{dir} already exists on the device; not touching it"
+        );
+        w_a.create_dir(Path::new(&storage), &name, None).unwrap();
+        let write = |w: &dyn crate::domain::file_system::WritableFileSystem,
+                     path: &str,
+                     body: &[u8]|
+         -> Result<(), AppError> {
+            let mut writer = w.open_write(Path::new(path), Some(body.len() as u64), None, None)?;
+            writer.write_all(body).map_err(AppError::Io)?;
+            writer.flush().map_err(AppError::Io)?;
+            Ok(())
+        };
+        let run = || -> Result<Vec<_>, AppError> {
+            let mut outcome = Vec::new();
+            for (case, replace) in [("deleted", false), ("replaced", true)] {
+                let file = format!("{dir}/{case}.txt");
+                write(w_a, &file, b"original")?;
+                // Let `a` cache the folder's listing and the file's ID.
+                collect_directory(fs_a.as_ref(), Path::new(&dir))?;
+                // `b` (the phone) sees the folder as it is now, then deletes the file — and, for
+                // "replaced", creates it again — behind `a`'s back.
+                collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+                w_b.delete_items_permanently(&[PathBuf::from(&file)], None, None, None, None)?;
+                if replace {
+                    write(w_b, &file, b"from the phone")?;
+                }
+                let result = write(w_a, &file, b"new contents");
+                eprintln!("{case}: {result:?}");
+                let listed = collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+                let same: Vec<_> = listed
+                    .iter()
+                    .filter(|i| i.path == Path::new(&file))
+                    .map(|i| i.size)
+                    .collect();
+                eprintln!("{case}: listed sizes {same:?}");
+                outcome.push((case, result.is_ok(), same.len(), same.first().copied()));
+            }
+            // The phone makes the folder itself again under its name, with the file in it: the
+            // write must go into the new folder (PR #3349 review).
+            let sub = format!("{dir}/sub");
+            let file = format!("{sub}/f.txt");
+            w_a.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_a, &file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&sub))?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.delete_items_permanently(&[PathBuf::from(&sub)], None, None, None, None)?;
+            w_b.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_b, &file, b"from the phone")?;
+            let result = write(w_a, &file, b"new contents");
+            eprintln!("folder made again: {result:?}");
+            let listed = collect_directory(fs_b.as_ref(), Path::new(&sub))?;
+            let same: Vec<_> = listed.iter().map(|i| (i.name.clone(), i.size)).collect();
+            eprintln!("folder made again: listed {same:?}");
+            outcome.push((
+                "folder made again",
+                result.is_ok(),
+                same.len(),
+                same.first().map(|(_, size)| *size),
+            ));
+            // The phone renames the folder and makes a new one under the name; only the level
+            // above is listed again. The old folder's file must not be paired with the new
+            // folder: it stays untouched in the renamed folder, with the 12 bytes the case above
+            // left in it (PR #3349 review).
+            let moved = format!("{dir}/moved");
+            w_b.rename(Path::new(&sub), "moved", None)?;
+            w_b.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_b, &file, b"from the phone")?;
+            collect_directory(fs_a.as_ref(), Path::new(&dir))?;
+            let result = write(w_a, &file, b"new contents");
+            eprintln!("folder renamed and made again: {result:?}");
+            let in_new = collect_directory(fs_b.as_ref(), Path::new(&sub))?;
+            let in_moved = collect_directory(fs_b.as_ref(), Path::new(&moved))?;
+            let sizes = |items: &[crate::domain::file_system::FileItem]| {
+                items
+                    .iter()
+                    .map(|i| (i.name.clone(), i.size))
+                    .collect::<Vec<_>>()
+            };
+            eprintln!(
+                "folder renamed and made again: new {:?}, renamed {:?}",
+                sizes(&in_new),
+                sizes(&in_moved)
+            );
+            outcome.push((
+                "folder renamed and made again",
+                result.is_ok(),
+                in_new.len(),
+                in_new.first().map(|i| i.size),
+            ));
+            outcome.push((
+                "renamed folder keeps its file",
+                true,
+                in_moved.len(),
+                in_moved.first().map(|i| i.size),
+            ));
+            Ok(outcome)
+        };
+        let outcome = run();
+        // Delete only the folder this run created, whatever happened above.
+        w_a.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+            .unwrap();
+        for (case, ok, count, size) in outcome.unwrap() {
+            assert!(ok, "{case}: the overwrite failed");
+            assert_eq!((count, size), (1, Some(12)), "{case}");
+        }
+    }
+
     /// Real machine (`#[ignore]`): runs a copy within the same device (#2796) twice, as new and as
     /// overwrite, through the same streaming route as a job (`cross_fs_copy_items`). If it is run
     /// without reading the source through, the `begin_upload` made while the download is still open

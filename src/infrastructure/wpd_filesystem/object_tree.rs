@@ -157,9 +157,21 @@ impl ObjectIdCache {
         }
         for child in readable {
             segs.push(child.name.clone());
-            self.map.insert(key_of(&segs), child.id.clone());
+            self.set(key_of(&segs), child.id.clone());
             segs.pop();
         }
+    }
+
+    /// The one place a path's ID is recorded. When the path already holds **another** ID (the
+    /// phone renamed the folder and made a new one under the name), the records under it belonged
+    /// to the old object and are dropped first: kept, they would pair the old folder's children
+    /// with the new folder, and an overwrite would upload into one and delete in the other
+    /// (PR #3349 review). The same ID keeps them (a plain re-listing costs nothing below).
+    fn set(&mut self, key: String, id: String) {
+        if self.map.get(&key).is_some_and(|old| *old != id) {
+            self.invalidate(Path::new(&key));
+        }
+        self.map.insert(key, id);
     }
 
     /// Discards all records (when the device is reopened. IDs are not kept across sessions).
@@ -170,7 +182,7 @@ impl ObjectIdCache {
 
     /// Records one entry (right after a creation or rename).
     pub(crate) fn insert(&mut self, path: &Path, id: String) {
-        self.map.insert(key_of(&segments(path)), id);
+        self.set(key_of(&segments(path)), id);
     }
 
     /// Makes the parent of `path` no longer "enumerated" (so that the next resolution enumerates
@@ -647,6 +659,78 @@ mod tests {
         );
         assert!(!cache.listed.contains("/内部共有ストレージ/DCIM/Camera"));
         assert!(cache.map.contains_key("/内部共有ストレージ/memo.txt"));
+    }
+
+    /// A folder whose ID changed under the same name (renamed on the phone, a new one made under
+    /// the name) loses the records under it, the "all children known" mark included; a re-listing
+    /// that keeps the ID keeps them (PR #3349 review).
+    ///
+    /// **Fails when**: the old folder's children stay recorded under the new folder's path (an
+    /// overwrite would pair them with the new folder), or every re-listing drops the subtree.
+    #[test]
+    fn changed_id_drops_the_old_subtree() {
+        let tree = FakeTree::sample();
+        let mut cache = ObjectIdCache::default();
+        let photo = Path::new("/内部共有ストレージ/DCIM/Camera/a.jpg");
+        cache.resolve(&tree, photo).unwrap();
+        let storage = Path::new("/内部共有ストレージ");
+        // The same IDs again: everything below stays.
+        cache.record_children(
+            storage,
+            &[
+                obj("f1", "DCIM", WpdObjectKind::Folder),
+                obj("x1", "memo.txt", WpdObjectKind::File),
+            ],
+        );
+        assert!(
+            cache
+                .map
+                .contains_key("/内部共有ストレージ/DCIM/Camera/a.jpg")
+        );
+        assert!(cache.listed.contains("/内部共有ストレージ/DCIM"));
+        // DCIM is now another folder.
+        cache.record_children(
+            storage,
+            &[
+                obj("f9", "DCIM", WpdObjectKind::Folder),
+                obj("x1", "memo.txt", WpdObjectKind::File),
+            ],
+        );
+        assert_eq!(cache.map["/内部共有ストレージ/DCIM"], "f9");
+        assert!(!cache.map.contains_key("/内部共有ストレージ/DCIM/Camera"));
+        assert!(
+            !cache
+                .map
+                .contains_key("/内部共有ストレージ/DCIM/Camera/a.jpg")
+        );
+        assert!(!cache.listed.contains("/内部共有ストレージ/DCIM"));
+        assert_eq!(cache.map["/内部共有ストレージ/memo.txt"], "x1");
+    }
+
+    /// `insert` (after a creation or a rename) follows the same rule: a new ID for the path drops
+    /// the records under it.
+    ///
+    /// **Fails when**: `insert` writes the map directly, bypassing the rule.
+    #[test]
+    fn insert_with_a_new_id_drops_the_old_subtree() {
+        let tree = FakeTree::sample();
+        let mut cache = ObjectIdCache::default();
+        cache
+            .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/Camera/a.jpg"))
+            .unwrap();
+        cache.insert(Path::new("/内部共有ストレージ/DCIM/Camera"), "f2".into());
+        assert!(
+            cache
+                .map
+                .contains_key("/内部共有ストレージ/DCIM/Camera/a.jpg")
+        );
+        cache.insert(Path::new("/内部共有ストレージ/DCIM/Camera"), "f7".into());
+        assert_eq!(cache.map["/内部共有ストレージ/DCIM/Camera"], "f7");
+        assert!(
+            !cache
+                .map
+                .contains_key("/内部共有ストレージ/DCIM/Camera/a.jpg")
+        );
     }
 
     /// In an enumeration with unreadable children mixed in, the parent is not marked "enumerated"
