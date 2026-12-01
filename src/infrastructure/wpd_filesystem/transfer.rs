@@ -78,6 +78,9 @@ pub(crate) trait UploadDevice: Send + 'static {
     ) -> Result<Self::Upload, AppError>;
     fn delete(&self, object_id: &str) -> Result<(), AppError>;
     fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError>;
+    /// Whether `object_id` answers as absent (a handle deleted on the phone). Any other answer,
+    /// including a failure to read it, is "not known to be gone".
+    fn is_gone(&self, object_id: &str) -> bool;
 }
 
 /// The name to which the old one is temporarily set aside during an overwrite. So as not to
@@ -102,7 +105,11 @@ pub(crate) enum Replacement {
 /// returned as it is, and nothing is changed).
 ///
 /// `None` = the old object is already gone (deleted on the phone in the moment after it was
-/// looked up, #3347): there is nothing to replace, and the file is written as a new one.
+/// looked up, #3347): there is nothing to replace, and the file is written as a new one. A rename
+/// that answers `PathNotFound` is not enough for that: the per-property result of the rename goes
+/// through the same mapping, so a device refusing the name property with `ERROR_NOT_FOUND` would
+/// look the same while the old object is still there (writing beside it would leave two of the
+/// same name). Only when the object itself also answers as absent is it taken as gone.
 pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     device: &S,
     old_id: &str,
@@ -111,7 +118,13 @@ pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     match device.rename(old_id, &aside_name(name)) {
         Ok(()) => Ok(Some(Replacement::Aside(old_id.to_string()))),
         Err(AppError::Unsupported) => Ok(Some(Replacement::Alongside(old_id.to_string()))),
-        Err(AppError::PathNotFound(_)) => Ok(None),
+        Err(e @ AppError::PathNotFound(_)) => {
+            if device.is_gone(old_id) {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
         Err(e) => Err(e),
     }
 }
@@ -181,6 +194,12 @@ impl UploadDevice for WpdSession {
     }
     fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
         WpdSession::rename(self, object_id, new_name)
+    }
+    fn is_gone(&self, object_id: &str) -> bool {
+        matches!(
+            WpdSession::object(self, object_id),
+            Err(AppError::PathNotFound(_))
+        )
     }
 }
 
@@ -479,6 +498,9 @@ mod tests {
         no_rename: bool,
         /// The old object was deleted on the phone after it was looked up (`PathNotFound`).
         old_gone: bool,
+        /// The rename answers `PathNotFound` although the old object is still there (a device that
+        /// refuses the name property with `ERROR_NOT_FOUND`).
+        rename_not_found: bool,
     }
 
     struct FakeDevice {
@@ -512,12 +534,16 @@ mod tests {
                 self.log.push(format!("rename refused {object_id}"));
                 return Err(AppError::Unsupported);
             }
-            if self.faults.old_gone {
-                self.log.push(format!("rename gone {object_id}"));
+            if self.faults.old_gone || self.faults.rename_not_found {
+                self.log.push(format!("rename not found {object_id}"));
                 return Err(AppError::PathNotFound(object_id.to_string()));
             }
             self.log.push(format!("rename {object_id} {new_name}"));
             Ok(())
+        }
+        fn is_gone(&self, object_id: &str) -> bool {
+            self.log.push(format!("check {object_id}"));
+            self.faults.old_gone
         }
     }
 
@@ -715,7 +741,13 @@ mod tests {
         drop(w);
         assert_eq!(
             log.events(),
-            vec!["rename gone old-id", "begin a.jpg 3", "write 3", "commit"]
+            vec![
+                "rename not found old-id",
+                "check old-id",
+                "begin a.jpg 3",
+                "write 3",
+                "commit"
+            ]
         );
         let got = cache
             .lock()
@@ -723,6 +755,29 @@ mod tests {
             .resolve(&NoSource, Path::new("/S/a.jpg"))
             .unwrap();
         assert_eq!(got.id, "new-id");
+    }
+
+    /// A rename that answers `PathNotFound` while the old object is still there is not taken as
+    /// "gone": the overwrite fails before anything is written (self-review of #3347).
+    ///
+    /// **Fails when**: every `PathNotFound` of the rename is read as a vanished object — the new
+    /// file would be written beside the old one, leaving two of the same name.
+    #[test]
+    fn rename_not_found_on_a_live_object_is_an_error() {
+        let log = Arc::new(Log::default());
+        let device = FakeDevice {
+            log: log.clone(),
+            faults: Faults {
+                rename_not_found: true,
+                ..Faults::default()
+            },
+        };
+        let err = set_aside(&device, "old-id", "a.jpg").unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        assert_eq!(
+            log.events(),
+            vec!["rename not found old-id", "check old-id"]
+        );
     }
 
     /// Even if the set-aside copy cannot be deleted, the new contents are committed, so success is
