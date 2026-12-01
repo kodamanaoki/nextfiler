@@ -170,6 +170,16 @@ pub(super) fn fresh_replaceable(
     Ok(Some(fresh.id))
 }
 
+/// The ID of the parent of `path`, from the record when it holds it.
+pub(super) fn recorded_parent_id(
+    cache: &Mutex<ObjectIdCache>,
+    source: &dyn ObjectSource,
+    path: &Path,
+) -> Result<String, AppError> {
+    let (parent, _) = WpdProvider::split(path)?;
+    Ok(lock(cache).resolve(source, &parent)?.id)
+}
+
 fn lock(cache: &Mutex<ObjectIdCache>) -> std::sync::MutexGuard<'_, ObjectIdCache> {
     cache.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -350,7 +360,10 @@ impl ConnectionProvider for WpdProvider {
         // the set-aside copy is returned to its original name.
         let replacement = match &replaces {
             Some(old) => {
-                let r = set_aside(session, &self.cache, &path, old, base_name)?;
+                // The parent's ID is taken by `with_object` below, which looks a dead one up
+                // again by itself, so the one `set_aside` may refresh is not needed here.
+                let mut parent_id = String::new();
+                let r = set_aside(session, &self.cache, &path, old, base_name, &mut parent_id)?;
                 self.cache().invalidate(&path);
                 r
             }

@@ -36,7 +36,7 @@
 
 use super::com::{WpdDownload, WpdSession, WpdUpload};
 use super::object_tree::ObjectIdCache;
-use super::provider::fresh_replaceable;
+use super::provider::{fresh_replaceable, recorded_parent_id};
 use crate::domain::connection_provider::{SessionLease, is_disconnect_io_error};
 use crate::domain::error::{AppError, ErrorDetail};
 use std::fs::File;
@@ -79,14 +79,23 @@ pub(crate) trait UploadDevice: Send + 'static {
     ) -> Result<Self::Upload, AppError>;
     fn delete(&self, object_id: &str) -> Result<(), AppError>;
     fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError>;
-    /// Looks `path` up again on the device, without the record, as a target a file may replace:
-    /// `None` if the name is free, the ID of the object under it otherwise (a folder is refused).
+    /// Looks `path` up again on the device, without the record, as a target a file may replace.
     /// Used when the old object's ID turned out to be dead while setting it aside (#3347).
     fn look_up_again(
         &self,
         cache: &Mutex<ObjectIdCache>,
         path: &Path,
-    ) -> Result<Option<String>, AppError>;
+    ) -> Result<LookedUpAgain, AppError>;
+}
+
+/// What [`UploadDevice::look_up_again`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LookedUpAgain {
+    /// `None` if the name is free, the ID of the object under it otherwise (a folder is refused).
+    pub replaces: Option<String>,
+    /// The parent folder's current ID. The phone may have made the folder itself again under its
+    /// name, and the upload must go there, not to the dead ID taken before (PR #3349 review).
+    pub parent_id: String,
 }
 
 /// Whether a device error means the session itself is broken (disconnected, or jammed so that the
@@ -127,20 +136,26 @@ pub(crate) enum Replacement {
 /// - another object (the phone made the file again meanwhile) → that one is set aside instead,
 ///   once (PR #3349 review: writing as new would duplicate the name, or be refused).
 ///
-/// A failure of the lookup itself (a disconnection) is returned as it is.
+/// After a lookup, `parent_id` is set to the parent's current ID (the upload that follows writes
+/// there). A failure of the lookup itself (a disconnection) is returned as it is.
 pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     device: &S,
     cache: &Mutex<ObjectIdCache>,
     path: &Path,
     old_id: &str,
     name: &str,
+    parent_id: &mut String,
 ) -> Result<Option<Replacement>, AppError> {
     match rename_aside(device, old_id, name) {
-        Err(e @ AppError::PathNotFound(_)) => match device.look_up_again(cache, path)? {
-            None => Ok(None),
-            Some(id) if id == old_id => Err(e),
-            Some(id) => rename_aside(device, &id, name).map(Some),
-        },
+        Err(e @ AppError::PathNotFound(_)) => {
+            let again = device.look_up_again(cache, path)?;
+            *parent_id = again.parent_id;
+            match again.replaces {
+                None => Ok(None),
+                Some(id) if id == old_id => Err(e),
+                Some(id) => rename_aside(device, &id, name).map(Some),
+            }
+        }
         other => other.map(Some),
     }
 }
@@ -228,8 +243,14 @@ impl UploadDevice for WpdSession {
         &self,
         cache: &Mutex<ObjectIdCache>,
         path: &Path,
-    ) -> Result<Option<String>, AppError> {
-        fresh_replaceable(cache, self, |id| self.object(id), path)
+    ) -> Result<LookedUpAgain, AppError> {
+        let replaces = fresh_replaceable(cache, self, |id| self.object(id), path)?;
+        // The fresh walk recorded the parent on its way, so this answers from the record.
+        let parent_id = recorded_parent_id(cache, self, path)?;
+        Ok(LookedUpAgain {
+            replaces,
+            parent_id,
+        })
     }
 }
 
@@ -286,14 +307,21 @@ impl<S: UploadDevice> WpdWriter<S> {
     /// temporary file.
     pub(crate) fn new(
         mut lease: SessionLease<S>,
-        target: UploadTarget,
+        mut target: UploadTarget,
         size_hint: Option<u64>,
         cache: Arc<Mutex<ObjectIdCache>>,
         progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, AppError> {
         let replacement = match &target.replaces {
-            Some(old) => match set_aside(lease.get(), &cache, &target.path, old, &target.name) {
+            Some(old) => match set_aside(
+                lease.get(),
+                &cache,
+                &target.path,
+                old,
+                &target.name,
+                &mut target.parent_id,
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     // A transfer's lease has no retry of its own: a broken session is let go here
@@ -552,6 +580,8 @@ mod tests {
         Same,
         /// `other-id` (the phone made the file again under the name).
         Other,
+        /// `other-id` in `parent2` (the phone made the folder again, with the file in it).
+        OtherInNewFolder,
         /// The device stopped answering.
         Fails,
     }
@@ -568,8 +598,17 @@ mod tests {
 
     impl UploadDevice for FakeDevice {
         type Upload = FakeUpload;
-        fn begin_upload(&self, _p: &str, name: &str, size: u64) -> Result<FakeUpload, AppError> {
-            self.log.push(format!("begin {name} {size}"));
+        fn begin_upload(
+            &self,
+            parent: &str,
+            name: &str,
+            size: u64,
+        ) -> Result<FakeUpload, AppError> {
+            // The usual parent is left out of the record to keep it short.
+            match parent {
+                "parent" => self.log.push(format!("begin {name} {size}")),
+                other => self.log.push(format!("begin {name} {size} in {other}")),
+            }
             Ok(FakeUpload {
                 log: self.log.clone(),
                 faults: self.faults,
@@ -598,14 +637,19 @@ mod tests {
             &self,
             _cache: &Mutex<ObjectIdCache>,
             path: &Path,
-        ) -> Result<Option<String>, AppError> {
+        ) -> Result<LookedUpAgain, AppError> {
             self.log.push(format!("look up {}", path.display()));
-            match self.faults.relookup {
-                Relookup::Free => Ok(None),
-                Relookup::Same => Ok(Some("old-id".into())),
-                Relookup::Other => Ok(Some("other-id".into())),
-                Relookup::Fails => Err(AppError::DeviceUnresponsive("Phone".into())),
-            }
+            let (replaces, parent_id) = match self.faults.relookup {
+                Relookup::Free => (None, "parent"),
+                Relookup::Same => (Some("old-id"), "parent"),
+                Relookup::Other => (Some("other-id"), "parent"),
+                Relookup::OtherInNewFolder => (Some("other-id"), "parent2"),
+                Relookup::Fails => return Err(AppError::DeviceUnresponsive("Phone".into())),
+            };
+            Ok(LookedUpAgain {
+                replaces: replaces.map(String::from),
+                parent_id: parent_id.into(),
+            })
         }
     }
 
@@ -828,7 +872,16 @@ mod tests {
     fn rename_not_found_on_a_live_object_is_an_error() {
         let (log, device) = device(Relookup::Same);
         let cache = Mutex::new(ObjectIdCache::default());
-        let err = set_aside(&device, &cache, Path::new("/S/a.jpg"), "old-id", "a.jpg").unwrap_err();
+        let mut parent = "parent".to_string();
+        let err = set_aside(
+            &device,
+            &cache,
+            Path::new("/S/a.jpg"),
+            "old-id",
+            "a.jpg",
+            &mut parent,
+        )
+        .unwrap_err();
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
         assert_eq!(
             log.events(),
@@ -863,6 +916,32 @@ mod tests {
                 "delete other-id".into(),
             ]
         );
+    }
+
+    /// The phone made the destination folder itself again, with the file in it, in the moment
+    /// before the set-aside: the file in the new folder is set aside, and the upload goes to the
+    /// new folder — directly and through the spool alike (PR #3349 re-review).
+    ///
+    /// **Fails when**: the parent ID found by the lookup again is not handed to the upload, which
+    /// would then go to the dead folder and fail.
+    #[test]
+    fn upload_goes_to_the_folder_made_again() {
+        let faults = Faults {
+            old_rename_not_found: true,
+            relookup: Relookup::OtherInNewFolder,
+            ..Faults::default()
+        };
+        for size_hint in [Some(3), None] {
+            let (mut w, log, _) = writer(faults, size_hint, Some("old-id"));
+            w.write_all(b"abc").unwrap();
+            w.flush().unwrap();
+            let events = log.events();
+            assert!(
+                events.contains(&"begin a.jpg 3 in parent2".to_string()),
+                "{size_hint:?}: {events:?}"
+            );
+            assert_eq!(events.last().unwrap(), "delete other-id", "{size_hint:?}");
+        }
     }
 
     /// A device that stops answering while the name is looked up again ends the write with that
