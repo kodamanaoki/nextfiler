@@ -779,7 +779,9 @@ mod tests {
         };
         let found = replaceable_existing(&cache, &watching, Path::new(FILE)).unwrap();
         assert_eq!(found, at("d", Some("new")));
-        assert!(watching.asked.get() >= 2, "{}", watching.asked.get());
+        // Reads of the storage, of `d` and of the dead `old`, then the enumeration of `d`; the
+        // parent then comes from the record without another question.
+        assert_eq!(watching.asked.get(), 4);
     }
 
     /// The phone renamed the destination folder and made a new one under the name (the ID

@@ -18,7 +18,7 @@
 //! A **rename** keeps the ID (an MTP object handle does not change), so no lookup fails and the
 //! record above cannot notice it: when another PC-side client renames `x` to `x-old` and makes a
 //! new `x`, `/S/x` still maps to the old folder and a write would go into `x-old` (#3350). So a
-//! write confirms each recorded level below the storage with one property read
+//! write confirms each recorded level, the storage included, with one property read
 //! ([`ObjectIdCache::resolve_current`]): the object's name must equal the path segment and its
 //! parent must be the recorded ID of the level above. From the first mismatch (or `PathNotFound`)
 //! the level and everything below it is dropped and looked up again by enumeration; any other read
@@ -244,8 +244,8 @@ impl ObjectIdCache {
         }
     }
 
-    /// [`Self::resolve`] for a write: first confirms each recorded level of `path` below the
-    /// storage with one property read (the name equals the segment, and the parent is the recorded
+    /// [`Self::resolve`] for a write: first confirms each recorded level of `path`, the storage
+    /// included, with one property read (the name equals the segment, and the parent is the recorded
     /// ID of the level above), because an ID survives a rename and a recorded one can point to the
     /// folder the phone renamed away (#3350).
     ///
@@ -260,8 +260,11 @@ impl ObjectIdCache {
     ) -> Result<Resolved, AppError> {
         let segs = segments(path);
         let mut confirmed_kind = None;
-        // Index 0 is the storage, which is not renamed.
-        for i in 1..segs.len() {
+        // The storage (index 0) is read too: it is not renamed, but its ID can change within a
+        // session (a card taken out and put back), and a write with no other lookup on the way
+        // would then create under a dead ID. Its parent (the device) is not recorded, so its
+        // name alone is compared.
+        for i in 0..segs.len() {
             let key = key_of(&segs[..=i]);
             let Some(id) = self.map.get(&key).cloned() else {
                 break;
@@ -1027,7 +1030,7 @@ mod tests {
         assert_eq!(cache.map["/内部共有ストレージ/x"], "x9");
     }
 
-    /// An intact record costs one read per level below the storage and no enumeration.
+    /// An intact record costs one read per level (the storage included) and no enumeration.
     ///
     /// **Fails when**: a level is read twice (the final one included), skipped, or enumerated.
     #[test]
@@ -1040,8 +1043,40 @@ mod tests {
         let got = cache.resolve_current(&tree, path).unwrap();
         assert_eq!(got.id, "p1");
         assert_eq!(got.kind, Some(WpdObjectKind::File));
-        assert_eq!(*tree.reads.borrow(), vec!["f1", "f2", "p1"]);
+        assert_eq!(*tree.reads.borrow(), vec!["s1", "f1", "f2", "p1"]);
         assert!(tree.calls.borrow().is_empty(), "{:?}", tree.calls.borrow());
+    }
+
+    /// A storage whose ID changed within the session (a card taken out and put back) is looked
+    /// up again: a write has no other lookup that would notice the dead ID.
+    ///
+    /// A new name right under the storage has no recorded level below it whose parent ID would
+    /// show the change, so the storage itself must be read.
+    ///
+    /// **Fails when**: the storage level is not confirmed (the dead `s1` stays the recorded
+    /// parent a new file would be created in).
+    #[test]
+    fn storage_with_a_new_id_is_looked_up_again() {
+        let tree = FakeTree::sample();
+        let mut cache = ObjectIdCache::default();
+        cache
+            .resolve(&tree, Path::new("/内部共有ストレージ/DCIM"))
+            .unwrap();
+        let path = Path::new("/内部共有ストレージ/new.txt");
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            let children = nodes.remove("s1").unwrap();
+            nodes.insert(
+                ROOT_ID.into(),
+                vec![obj("s2", "内部共有ストレージ", WpdObjectKind::Storage)],
+            );
+            nodes.insert("s2".into(), children);
+        }
+        assert!(matches!(
+            cache.resolve_current(&tree, path),
+            Err(AppError::PathNotFound(_))
+        ));
+        assert_eq!(cache.map["/内部共有ストレージ"], "s2");
     }
 
     /// A device that does not report the parent ID is checked by name only.

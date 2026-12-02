@@ -784,7 +784,7 @@ mod tests {
             let left: Vec<_> = contents(&dir)?.into_iter().map(|(n, _)| (n, 0)).collect();
             outcome.push((
                 "renamed only",
-                result.is_err(),
+                matches!(result, Err(AppError::PathNotFound(_))),
                 left,
                 contents(&format!("{dir}/gone"))?,
             ));
