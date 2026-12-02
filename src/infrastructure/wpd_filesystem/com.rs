@@ -611,6 +611,10 @@ impl ObjectSource for WpdSession {
         }
         Ok(out)
     }
+
+    fn object(&self, id: &str) -> Result<WpdObject, AppError> {
+        WpdSession::object(self, id)
+    }
 }
 
 /// A stream during an upload. Committed by [`commit`](Self::commit), and discarded if only
@@ -728,6 +732,7 @@ unsafe fn metadata_keys() -> windows::core::Result<IPortableDeviceKeyCollection>
             &WPD_OBJECT_CONTENT_TYPE,
             &WPD_OBJECT_SIZE,
             &WPD_OBJECT_DATE_MODIFIED,
+            &WPD_OBJECT_PARENT_ID,
         ] {
             keys.Add(key)?;
         }
@@ -821,12 +826,15 @@ unsafe fn to_object(id: &str, values: &IPortableDeviceValues) -> WpdObject {
             .GetValue(&WPD_OBJECT_DATE_MODIFIED)
             .ok()
             .and_then(|v| system_time_of(&v));
+        // `None` when the device does not report it (the path check then compares the name only).
+        let parent_id = string_value(values, &WPD_OBJECT_PARENT_ID).filter(|s| !s.is_empty());
         WpdObject {
             id: id.to_string(),
             name,
             kind,
             size,
             modified,
+            parent_id,
         }
     }
 }

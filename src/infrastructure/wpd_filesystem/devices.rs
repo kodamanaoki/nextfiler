@@ -697,6 +697,202 @@ mod tests {
         }
     }
 
+    /// Real machine (`#[ignore]`): another client (a second `WpdDevices`, as Explorer or another
+    /// NextFiler process would) renames a folder this instance has recorded, and nothing makes
+    /// this instance list the level above again (#3350). An MTP ID survives the rename, so the
+    /// recorded ID still works; the write must go to the folder now under the path, or fail
+    /// without writing when none is there, and a new folder must be made in the folder now under
+    /// the path. A rename made on the phone itself is not visible over MTP until the cable is
+    /// replugged (measured on A208SH), so the second connection stands in for it. Run it by hand
+    /// with `--test-threads=1`.
+    #[test]
+    #[ignore]
+    fn live_write_into_folder_renamed_elsewhere() {
+        use crate::domain::file_system::{FileItem, collect_directory};
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+
+        let Some(entry) = connected_devices().into_iter().next() else {
+            eprintln!("WPD device not connected; skipped");
+            return;
+        };
+        let a = WpdDevices::new();
+        let b = WpdDevices::new();
+        let fs_a = a.resolve(&entry.name).unwrap();
+        let fs_b = b.resolve(&entry.name).unwrap();
+        let w_a = fs_a.as_writable().unwrap();
+        let w_b = fs_b.as_writable().unwrap();
+        let storages = collect_directory(fs_a.as_ref(), Path::new("/")).unwrap();
+        let storage = format!("/{}", storages[0].name);
+        // A name unique to this run (the folder is deleted recursively at the end).
+        let name = format!(
+            "nextfiler-3350-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let dir = format!("{storage}/{name}");
+        assert!(
+            !fs_a.try_exists(Path::new(&dir)).unwrap(),
+            "{dir} already exists on the device; not touching it"
+        );
+        w_a.create_dir(Path::new(&storage), &name, None).unwrap();
+        let write = |w: &dyn crate::domain::file_system::WritableFileSystem,
+                     path: &str,
+                     body: &[u8]|
+         -> Result<(), AppError> {
+            let mut writer = w.open_write(Path::new(path), Some(body.len() as u64), None, None)?;
+            writer.write_all(body).map_err(AppError::Io)?;
+            writer.flush().map_err(AppError::Io)?;
+            Ok(())
+        };
+        let contents = |path: &str| -> Result<Vec<(String, u64)>, AppError> {
+            let items: Vec<FileItem> = collect_directory(fs_b.as_ref(), Path::new(path))?;
+            let listed: Vec<_> = items.into_iter().map(|i| (i.name, i.size)).collect();
+            eprintln!("  {path}: {listed:?}");
+            Ok(listed)
+        };
+        let sub = format!("{dir}/sub");
+        let file = format!("{sub}/f.txt");
+        type Outcome = (&'static str, bool, Vec<(String, u64)>, Vec<(String, u64)>);
+        let run = || -> Result<Vec<Outcome>, AppError> {
+            let mut outcome = Vec::new();
+            w_a.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_a, &file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&sub))?;
+            // Renamed, and a new folder made under the name with its own file.
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&sub), "moved", None)?;
+            w_b.create_dir(Path::new(&dir), "sub", None)?;
+            write(w_b, &file, b"from the phone")?;
+            let result = write(w_a, &file, b"new contents");
+            eprintln!("renamed and made again: {result:?}");
+            outcome.push((
+                "renamed and made again",
+                result.is_ok(),
+                contents(&sub)?,
+                contents(&format!("{dir}/moved"))?,
+            ));
+            // Renamed only: nothing is under the path any more.
+            collect_directory(fs_a.as_ref(), Path::new(&sub))?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&sub), "gone", None)?;
+            let result = write(w_a, &file, b"new contents");
+            eprintln!("renamed only: {result:?}");
+            let left: Vec<_> = contents(&dir)?.into_iter().map(|(n, _)| (n, 0)).collect();
+            outcome.push((
+                "renamed only",
+                matches!(result, Err(AppError::PathNotFound(_))),
+                left,
+                contents(&format!("{dir}/gone"))?,
+            ));
+            // A new folder in a renamed parent goes to the folder now under the path.
+            let gone = format!("{dir}/gone");
+            collect_directory(fs_a.as_ref(), Path::new(&gone))?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&gone), "gone2", None)?;
+            w_b.create_dir(Path::new(&dir), "gone", None)?;
+            let result = w_a.create_dir(Path::new(&gone), "inner", None);
+            eprintln!("new folder in a renamed parent: {result:?}");
+            outcome.push((
+                "new folder in a renamed parent",
+                result.is_ok(),
+                contents(&gone)?,
+                contents(&format!("{dir}/gone2"))?,
+            ));
+            // A write of unknown size looks its destination up when the data is sent: the folder
+            // renamed (and made again) while the data was collected is not written into
+            // (PR #3351 review).
+            let sp = format!("{dir}/sp");
+            let sp_file = format!("{sp}/f.txt");
+            w_a.create_dir(Path::new(&dir), "sp", None)?;
+            write(w_a, &sp_file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&sp))?;
+            let mut writer = w_a.open_write(Path::new(&sp_file), None, None, None)?;
+            writer.write_all(b"new contents").map_err(AppError::Io)?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&sp), "sp-old", None)?;
+            w_b.create_dir(Path::new(&dir), "sp", None)?;
+            write(w_b, &sp_file, b"from the phone")?;
+            let result = writer.flush().map_err(AppError::Io);
+            drop(writer);
+            eprintln!("unknown size, renamed while collecting: {result:?}");
+            outcome.push((
+                "unknown size, renamed while collecting",
+                result.is_ok(),
+                contents(&sp)?,
+                contents(&format!("{dir}/sp-old"))?,
+            ));
+            // A folder renamed away (recorded absent by a failed write) and back is found again
+            // (PR #3351 review).
+            let rb = format!("{dir}/rb");
+            let rb_file = format!("{rb}/f.txt");
+            w_a.create_dir(Path::new(&dir), "rb", None)?;
+            write(w_a, &rb_file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&rb))?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&rb), "rb-away", None)?;
+            let away = write(w_a, &rb_file, b"new contents");
+            eprintln!("renamed away: {away:?}");
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&format!("{dir}/rb-away")), "rb", None)?;
+            let result = write(w_a, &rb_file, b"new contents");
+            eprintln!("renamed back: {result:?}");
+            outcome.push((
+                "renamed away and back",
+                matches!(away, Err(AppError::PathNotFound(_))) && result.is_ok(),
+                contents(&rb)?,
+                Vec::new(),
+            ));
+            Ok(outcome)
+        };
+        let outcome = run();
+        // Delete only the folder this run created, whatever happened above.
+        w_a.delete_items_permanently(&[PathBuf::from(&dir)], None, None, None, None)
+            .unwrap();
+        let named = |items: &[(&str, u64)]| -> Vec<(String, u64)> {
+            items.iter().map(|(n, s)| (n.to_string(), *s)).collect()
+        };
+        let expected = [
+            (
+                "renamed and made again",
+                named(&[("f.txt", 12)]),
+                named(&[("f.txt", 8)]),
+            ),
+            (
+                "renamed only",
+                named(&[("gone", 0), ("moved", 0)]),
+                named(&[("f.txt", 12)]),
+            ),
+            (
+                "new folder in a renamed parent",
+                named(&[("inner", 0)]),
+                named(&[("f.txt", 12)]),
+            ),
+            (
+                "unknown size, renamed while collecting",
+                named(&[("f.txt", 12)]),
+                named(&[("f.txt", 8)]),
+            ),
+            ("renamed away and back", named(&[("f.txt", 12)]), named(&[])),
+        ];
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.len(), expected.len());
+        for ((case, ok, under_path, renamed), (want_case, want_under, want_renamed)) in
+            outcome.into_iter().zip(expected)
+        {
+            assert_eq!(case, want_case);
+            eprintln!("{case}: under the path {under_path:?}, renamed {renamed:?}");
+            assert!(ok, "{case}: unexpected result");
+            let mut under_path = under_path;
+            under_path.sort();
+            assert_eq!(under_path, want_under, "{case}: under the path");
+            assert_eq!(renamed, want_renamed, "{case}: renamed folder");
+        }
+    }
+
     /// Real machine (`#[ignore]`): runs a copy within the same device (#2796) twice, as new and as
     /// overwrite, through the same streaming route as a job (`cross_fs_copy_items`). If it is run
     /// without reading the source through, the `begin_upload` made while the download is still open

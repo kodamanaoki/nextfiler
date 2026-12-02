@@ -15,6 +15,20 @@
 //! itself stale, the caller looks at [`Resolved::from_cache`] and looks it up again by the same
 //! rule.
 //!
+//! A **rename** keeps the ID (an MTP object handle does not change), so no lookup fails and the
+//! record above cannot notice it: when another PC-side client renames `x` to `x-old` and makes a
+//! new `x`, `/S/x` still maps to the old folder and a write would go into `x-old` (#3350). So a
+//! write confirms each recorded level, the storage included, with one property read
+//! ([`ObjectIdCache::resolve_current`]): the object's name must equal the path segment and its
+//! parent must be the recorded ID of the level above. From the first mismatch (or `PathNotFound`)
+//! the level and everything below it is dropped and looked up again by enumeration; any other read
+//! error is returned, so nothing is written on a device that cannot answer. An absence answered
+//! from the record is rechecked once (the folder may have been renamed back): the recorded prefix
+//! is enumerated again when the absent name is an intermediate folder, or the final name of a
+//! folder creation (not of a file write, see below). A rename made on the
+//! phone itself is not visible over MTP until the cable is replugged (measured on A208SH), and
+//! after a replug the IDs are reassigned and the record is cleared in `WpdProvider::connect`.
+//!
 //! # Absence in an enumerated folder
 //!
 //! An enumerated folder knows all its children's names, so a name that is not there returns
@@ -73,6 +87,8 @@ pub(crate) struct WpdObject {
     pub kind: WpdObjectKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// The ID of the object above it (`None` when the device does not report it).
+    pub parent_id: Option<String>,
 }
 
 /// The enumeration source of child objects (implemented by a COM session; tests use a fake tree).
@@ -80,6 +96,8 @@ pub(crate) trait ObjectSource {
     /// The device name, for [`AppError::DeviceStorageUnavailable`].
     fn device_name(&self) -> String;
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError>;
+    /// The metadata of the one object `id` (`PathNotFound` when it is gone).
+    fn object(&self, id: &str) -> Result<WpdObject, AppError>;
 }
 
 /// A sequence of names obtained by splitting an in-device path at separators. Both `/` and `\` are
@@ -101,11 +119,14 @@ fn key_of(segs: &[String]) -> String {
 }
 
 /// The result of a resolution. `from_cache` says whether the final ID was taken from the cache
-/// (i.e. whether it may be stale).
+/// (i.e. whether it may be stale). `kind` is the final object's kind when the resolution knows it
+/// (it enumerated the object, or [`ObjectIdCache::resolve_current`] read it); `None` for an ID
+/// taken from the record without a read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
     pub id: String,
     pub from_cache: bool,
+    pub kind: Option<WpdObjectKind>,
 }
 
 /// The path → object ID cache. One is held per device.
@@ -226,6 +247,81 @@ impl ObjectIdCache {
         }
     }
 
+    /// [`Self::resolve`] for a write: first confirms each recorded level of `path`, the storage
+    /// included, with one property read (the name equals the segment, and the parent is the recorded
+    /// ID of the level above), because an ID survives a rename and a recorded one can point to the
+    /// folder the phone renamed away (#3350).
+    ///
+    /// From the first mismatch or `PathNotFound` that level and below are dropped (and the
+    /// parent's "enumerated" mark with them, since its children changed) and the rest is looked up
+    /// by enumeration. Any other read error is returned. The final level is not read twice: its
+    /// kind comes from the confirming read or from the enumeration.
+    ///
+    /// An absence answered from the record is not trusted either: the folder may have been renamed
+    /// back since it was recorded absent. When the result is `PathNotFound` and the longest
+    /// recorded prefix is an enumerated folder, that folder's mark is dropped and the lookup is
+    /// made once more (one enumeration of it) when the absent segment is an intermediate one, or
+    /// the final one with `recheck_final`. File writes pass `false` for the final name (copying
+    /// many new names into a large folder must not enumerate it per file, see the module doc);
+    /// a folder creation passes `true` (rare, and MTP can hold two objects of one name).
+    pub(crate) fn resolve_current(
+        &mut self,
+        source: &dyn ObjectSource,
+        path: &Path,
+        recheck_final: bool,
+    ) -> Result<Resolved, AppError> {
+        let segs = segments(path);
+        let mut confirmed_kind = None;
+        // The storage (index 0) is read too: it is not renamed, but its ID can change within a
+        // session (a card taken out and put back), and a write with no other lookup on the way
+        // would then create under a dead ID. Its parent (the device) is not recorded, so its
+        // name alone is compared.
+        for i in 0..segs.len() {
+            let key = key_of(&segs[..=i]);
+            let Some(id) = self.map.get(&key).cloned() else {
+                break;
+            };
+            let above = self.map.get(&key_of(&segs[..i])).cloned();
+            let confirmed = match source.object(&id) {
+                Ok(o) => {
+                    let same_parent = match (&o.parent_id, &above) {
+                        (Some(actual), Some(recorded)) => actual == recorded,
+                        _ => true,
+                    };
+                    (o.name == segs[i] && same_parent).then_some(o.kind)
+                }
+                Err(AppError::PathNotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
+            let Some(kind) = confirmed else {
+                self.invalidate(Path::new(&key));
+                self.forget_listing_of_parent(Path::new(&key));
+                break;
+            };
+            confirmed_kind = (i + 1 == segs.len()).then_some(kind);
+        }
+        let mut resolved = match self.resolve(source, path) {
+            Err(AppError::PathNotFound(missing)) => {
+                let k = (1..segs.len())
+                    .rev()
+                    .find(|&len| self.map.contains_key(&key_of(&segs[..len])))
+                    .unwrap_or(0);
+                let recheck = k < segs.len() && (k + 1 < segs.len() || recheck_final);
+                if recheck && self.listed.remove(&key_of(&segs[..k])) {
+                    self.resolve(source, path)?
+                } else {
+                    return Err(AppError::PathNotFound(missing));
+                }
+            }
+            other => other?,
+        };
+        if confirmed_kind.is_some() {
+            resolved.kind = confirmed_kind;
+            resolved.from_cache = false;
+        }
+        Ok(resolved)
+    }
+
     /// Resolves again without using the cache (for looking up again when the final ID was stale).
     pub(crate) fn resolve_fresh(
         &mut self,
@@ -247,6 +343,7 @@ impl ObjectIdCache {
             return Ok(Resolved {
                 id: ROOT_ID.to_string(),
                 from_cache: false,
+                kind: None,
             });
         }
         // Look for the longest prefix in the cache (if the whole path hits, return it as it is).
@@ -259,6 +356,7 @@ impl ObjectIdCache {
                         return Ok(Resolved {
                             id: id.clone(),
                             from_cache: true,
+                            kind: None,
                         });
                     }
                     start = len;
@@ -271,6 +369,7 @@ impl ObjectIdCache {
         if use_cache && self.listed.contains(&key_of(&segs[..start])) {
             return Err(WalkError::App(AppError::PathNotFound(key_of(segs))));
         }
+        let mut kind = None;
         for depth in start..segs.len() {
             let children = match source.children(&current) {
                 Ok(children) => children,
@@ -312,10 +411,12 @@ impl ObjectIdCache {
                 return Err(WalkError::App(AppError::PathNotFound(key_of(segs))));
             }
             current = next.id.clone();
+            kind = Some(next.kind);
         }
         Ok(Resolved {
             id: current,
             from_cache: false,
+            kind,
         })
     }
 }
@@ -342,10 +443,16 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// A fake object tree. It counts the calls of `children`.
+    /// A fake object tree. It counts the calls of `children` and `object`.
     struct FakeTree {
         nodes: RefCell<HashMap<String, Vec<WpdObject>>>,
         calls: RefCell<Vec<String>>,
+        /// The IDs asked of `object`.
+        reads: RefCell<Vec<String>>,
+        /// IDs whose `object` read fails with an I/O error (a locked screen).
+        unreadable: RefCell<HashSet<String>>,
+        /// A device that does not report the parent ID.
+        hide_parent: std::cell::Cell<bool>,
     }
 
     fn obj(id: &str, name: &str, kind: WpdObjectKind) -> WpdObject {
@@ -355,6 +462,7 @@ mod tests {
             kind,
             size: 0,
             modified: None,
+            parent_id: None,
         }
     }
 
@@ -384,6 +492,9 @@ mod tests {
             Self {
                 nodes: RefCell::new(nodes),
                 calls: RefCell::new(Vec::new()),
+                reads: RefCell::new(Vec::new()),
+                unreadable: RefCell::new(HashSet::new()),
+                hide_parent: std::cell::Cell::new(false),
             }
         }
     }
@@ -401,6 +512,24 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| AppError::PathNotFound(parent_id.to_string()))
         }
+
+        /// The object with its parent ID = the ID whose child list holds it.
+        fn object(&self, id: &str) -> Result<WpdObject, AppError> {
+            self.reads.borrow_mut().push(id.to_string());
+            if self.unreadable.borrow().contains(id) {
+                return Err(AppError::Io(std::io::Error::other("locked")));
+            }
+            self.nodes
+                .borrow()
+                .iter()
+                .find_map(|(parent, list)| {
+                    list.iter().find(|o| o.id == id).map(|o| WpdObject {
+                        parent_id: (!self.hide_parent.get()).then(|| parent.clone()),
+                        ..o.clone()
+                    })
+                })
+                .ok_or_else(|| AppError::PathNotFound(id.to_string()))
+        }
     }
 
     /// Names are checked one level at a time to reach the ID. Japanese names are compared as they
@@ -416,7 +545,8 @@ mod tests {
             got,
             Resolved {
                 id: "p1".into(),
-                from_cache: false
+                from_cache: false,
+                kind: Some(WpdObjectKind::File)
             }
         );
     }
@@ -784,6 +914,236 @@ mod tests {
         );
     }
 
+    /// `/S/x/a.txt` where `x` (ID `x9`) holds `a.txt` (`a9`); the sample's storage is `s1`.
+    fn with_x() -> FakeTree {
+        let tree = FakeTree::sample();
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            nodes
+                .get_mut("s1")
+                .unwrap()
+                .push(obj("x9", "x", WpdObjectKind::Folder));
+            nodes.insert("x9".into(), vec![obj("a9", "a.txt", WpdObjectKind::File)]);
+        }
+        tree
+    }
+
+    const A_TXT: &str = "/内部共有ストレージ/x/a.txt";
+
+    /// Another client renames `x` to `x-old` and makes a new `x` (new ID, as the device assigns).
+    fn rename_x_and_make_new(tree: &FakeTree, new_children: Vec<WpdObject>) {
+        let mut nodes = tree.nodes.borrow_mut();
+        for o in nodes.get_mut("s1").unwrap().iter_mut() {
+            if o.id == "x9" {
+                o.name = "x-old".into();
+            }
+        }
+        nodes
+            .get_mut("s1")
+            .unwrap()
+            .push(obj("y9", "x", WpdObjectKind::Folder));
+        nodes.insert("y9".into(), new_children);
+    }
+
+    /// A folder renamed away by another client and made again under the name is not the one
+    /// written into (#3350): the ID survives a rename, so only a read of the object shows it.
+    ///
+    /// **Fails when**: the recorded ID of `x` is used without confirming its name (the old
+    /// folder's `a.txt` is returned).
+    #[test]
+    fn renamed_folder_is_looked_up_again() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        assert_eq!(cache.resolve(&tree, Path::new(A_TXT)).unwrap().id, "a9");
+        rename_x_and_make_new(&tree, vec![obj("b9", "a.txt", WpdObjectKind::File)]);
+        let got = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap();
+        assert_eq!(got.id, "b9");
+        assert_eq!(got.kind, Some(WpdObjectKind::File));
+        assert_eq!(cache.map["/内部共有ストレージ/x"], "y9");
+        // The new folder is empty: the name is absent (not the old folder's file).
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        rename_x_and_make_new(&tree, Vec::new());
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// Only an ancestor of the destination was renamed.
+    ///
+    /// **Fails when**: only the last folder (`y`) is confirmed: its name and parent ID are still
+    /// right while the folder above it is another one.
+    #[test]
+    fn renamed_ancestor_is_detected() {
+        let tree = with_x();
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            nodes.insert("x9".into(), vec![obj("yy", "y", WpdObjectKind::Folder)]);
+            nodes.insert("yy".into(), vec![obj("a9", "a.txt", WpdObjectKind::File)]);
+        }
+        let path = Path::new("/内部共有ストレージ/x/y/a.txt");
+        let mut cache = ObjectIdCache::default();
+        assert_eq!(cache.resolve(&tree, path).unwrap().id, "a9");
+        rename_x_and_make_new(&tree, vec![obj("y2", "y", WpdObjectKind::Folder)]);
+        tree.nodes
+            .borrow_mut()
+            .insert("y2".into(), vec![obj("a2", "a.txt", WpdObjectKind::File)]);
+        let got = cache.resolve_current(&tree, path, false).unwrap();
+        assert_eq!(got.id, "a2");
+        assert_eq!(cache.map["/内部共有ストレージ/x/y"], "y2");
+    }
+
+    /// A folder moved under another parent keeps its name.
+    ///
+    /// **Fails when**: the name alone is compared.
+    #[test]
+    fn folder_moved_under_another_parent_is_detected() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            // `x9` (still named `x`) now lives under DCIM; a new `x` is under the storage.
+            nodes.get_mut("s1").unwrap().retain(|o| o.id != "x9");
+            nodes
+                .get_mut("f1")
+                .unwrap()
+                .push(obj("x9", "x", WpdObjectKind::Folder));
+            nodes
+                .get_mut("s1")
+                .unwrap()
+                .push(obj("y9", "x", WpdObjectKind::Folder));
+            nodes.insert("y9".into(), Vec::new());
+        }
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        assert_eq!(cache.map["/内部共有ストレージ/x"], "y9");
+    }
+
+    /// Renamed with no new folder under the name.
+    ///
+    /// **Fails when**: the old folder's contents are answered, or the name is reported found.
+    #[test]
+    fn renamed_folder_without_a_new_one_is_not_found() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        for o in tree.nodes.borrow_mut().get_mut("s1").unwrap() {
+            if o.id == "x9" {
+                o.name = "x-old".into();
+            }
+        }
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        assert!(!cache.map.contains_key("/内部共有ストレージ/x"));
+        assert!(!cache.map.contains_key(A_TXT));
+    }
+
+    /// A level that cannot be read (locked screen) fails the lookup instead of passing on the
+    /// recorded ID.
+    ///
+    /// **Fails when**: a read error is treated as "unchanged" (the write would go on unchecked)
+    /// or as absence.
+    #[test]
+    fn unreadable_level_is_an_error() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        tree.unreadable.borrow_mut().insert("x9".into());
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+        // Nothing was dropped on the way: the record is as it was.
+        assert_eq!(cache.map["/内部共有ストレージ/x"], "x9");
+    }
+
+    /// An intact record costs one read per level (the storage included) and no enumeration.
+    ///
+    /// **Fails when**: a level is read twice (the final one included), skipped, or enumerated.
+    #[test]
+    fn each_recorded_level_is_read_once() {
+        let tree = FakeTree::sample();
+        let path = Path::new("/内部共有ストレージ/DCIM/Camera/a.jpg");
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, path).unwrap();
+        tree.calls.borrow_mut().clear();
+        let got = cache.resolve_current(&tree, path, false).unwrap();
+        assert_eq!(got.id, "p1");
+        assert_eq!(got.kind, Some(WpdObjectKind::File));
+        assert_eq!(*tree.reads.borrow(), vec!["s1", "f1", "f2", "p1"]);
+        assert!(tree.calls.borrow().is_empty(), "{:?}", tree.calls.borrow());
+    }
+
+    /// A storage whose ID changed within the session (a card taken out and put back) is looked
+    /// up again: a write has no other lookup that would notice the dead ID.
+    ///
+    /// A new name right under the storage has no recorded level below it whose parent ID would
+    /// show the change, so the storage itself must be read.
+    ///
+    /// **Fails when**: the storage level is not confirmed (the dead `s1` stays the recorded
+    /// parent a new file would be created in).
+    #[test]
+    fn storage_with_a_new_id_is_looked_up_again() {
+        let tree = FakeTree::sample();
+        let mut cache = ObjectIdCache::default();
+        cache
+            .resolve(&tree, Path::new("/内部共有ストレージ/DCIM"))
+            .unwrap();
+        let path = Path::new("/内部共有ストレージ/new.txt");
+        {
+            let mut nodes = tree.nodes.borrow_mut();
+            let children = nodes.remove("s1").unwrap();
+            nodes.insert(
+                ROOT_ID.into(),
+                vec![obj("s2", "内部共有ストレージ", WpdObjectKind::Storage)],
+            );
+            nodes.insert("s2".into(), children);
+        }
+        assert!(matches!(
+            cache.resolve_current(&tree, path, false),
+            Err(AppError::PathNotFound(_))
+        ));
+        assert_eq!(cache.map["/内部共有ストレージ"], "s2");
+    }
+
+    /// A device that does not report the parent ID is checked by name only.
+    ///
+    /// **Fails when**: a missing parent ID counts as a mismatch (every write would enumerate), or
+    /// the name check is dropped with it.
+    #[test]
+    fn missing_parent_id_checks_the_name_only() {
+        let tree = with_x();
+        tree.hide_parent.set(true);
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        tree.calls.borrow_mut().clear();
+        assert_eq!(
+            cache
+                .resolve_current(&tree, Path::new(A_TXT), false)
+                .unwrap()
+                .id,
+            "a9"
+        );
+        assert!(tree.calls.borrow().is_empty());
+        rename_x_and_make_new(&tree, vec![obj("b9", "a.txt", WpdObjectKind::File)]);
+        assert_eq!(
+            cache
+                .resolve_current(&tree, Path::new(A_TXT), false)
+                .unwrap()
+                .id,
+            "b9"
+        );
+    }
+
     /// Either notation, `/` or `\`, hits the same key.
     #[test]
     fn separators_are_interchangeable() {
@@ -791,5 +1151,59 @@ mod tests {
             segments(Path::new("\\内部共有ストレージ\\DCIM")),
             segments(Path::new("/内部共有ストレージ/DCIM/"))
         );
+    }
+
+    /// A folder renamed away and back is found again: the record's absence of an intermediate
+    /// folder is not trusted for a write.
+    ///
+    /// **Fails when**: the absence recorded while the folder was away answers the later lookup.
+    #[test]
+    fn folder_renamed_back_is_found_again() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        for o in tree.nodes.borrow_mut().get_mut("s1").unwrap().iter_mut() {
+            if o.id == "x9" {
+                o.name = "x-old".into();
+            }
+        }
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        for o in tree.nodes.borrow_mut().get_mut("s1").unwrap().iter_mut() {
+            if o.id == "x9" {
+                o.name = "x".into();
+            }
+        }
+        let got = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap();
+        assert_eq!(got.id, "a9");
+    }
+
+    /// The final name absent in an enumerated folder is answered from the record for a file write
+    /// and looked up again only when asked (a folder creation).
+    ///
+    /// **Fails when**: file writes enumerate per name, or `recheck_final` does not enumerate.
+    #[test]
+    fn final_name_absent_in_the_record_is_rechecked_only_when_asked() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        let path = Path::new("/内部共有ストレージ/x/new.txt");
+        // Enumerates `x`, so it is recorded as listed with the name absent.
+        assert!(cache.resolve(&tree, path).is_err());
+        tree.nodes.borrow_mut().get_mut("x9").unwrap().push(obj(
+            "n9",
+            "new.txt",
+            WpdObjectKind::File,
+        ));
+        tree.calls.borrow_mut().clear();
+        let err = cache.resolve_current(&tree, path, false).unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        assert!(tree.calls.borrow().is_empty(), "{:?}", tree.calls.borrow());
+        let got = cache.resolve_current(&tree, path, true).unwrap();
+        assert_eq!(got.id, "n9");
+        assert_eq!(tree.calls.borrow().len(), 1, "{:?}", tree.calls.borrow());
     }
 }
