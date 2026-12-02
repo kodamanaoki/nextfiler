@@ -281,7 +281,7 @@ impl UploadDevice for WpdSession {
         cache: &Mutex<ObjectIdCache>,
         path: &Path,
     ) -> Result<Destination, AppError> {
-        fresh_replaceable(cache, self, |id| self.object(id), path)
+        fresh_replaceable(cache, self, path)
     }
 }
 
@@ -716,6 +716,10 @@ mod tests {
 
         fn children(&self, _: &str) -> Result<Vec<WpdObject>, AppError> {
             panic!("must not enumerate");
+        }
+
+        fn object(&self, _: &str) -> Result<WpdObject, AppError> {
+            panic!("must not read");
         }
     }
 

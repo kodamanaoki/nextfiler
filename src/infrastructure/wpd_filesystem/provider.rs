@@ -117,7 +117,7 @@ impl WpdProvider {
 
     /// Where a file write to `path` goes: the parent's ID and the object it replaces.
     fn existing_file(&self, session: &WpdSession, path: &Path) -> Result<Destination, AppError> {
-        replaceable_existing(&self.cache, session, |id| session.object(id), path)
+        replaceable_existing(&self.cache, session, path)
     }
 }
 
@@ -139,24 +139,31 @@ impl WpdProvider {
 /// between (a folder renamed and made again under its name) could pair the old folder's file with
 /// the new folder; the upload would land in one and the deletion after the commit hit the other
 /// (PR #3349 review).
+///
+/// Every recorded level of `path` is confirmed on the device first
+/// ([`ObjectIdCache::resolve_current`], #3350): an ID survives a rename, so a folder renamed away
+/// by another client would otherwise still be written into. That lookup also reads the final
+/// object, so its kind needs no second read, and a dead ID (#3347) is dropped by it and the name
+/// is looked up again.
 fn replaceable_existing(
     cache: &Mutex<ObjectIdCache>,
     source: &dyn ObjectSource,
-    object: impl Fn(&str) -> Result<WpdObject, AppError>,
     path: &Path,
 ) -> Result<Destination, AppError> {
     let mut record = lock(cache);
-    let Some(resolved) = absent_is_none(record.resolve(source, path))? else {
+    let Some(resolved) = absent_is_none(record.resolve_current(source, path))? else {
         return destination(&mut record, source, path, None);
     };
-    match object(&resolved.id) {
-        Err(AppError::PathNotFound(_)) if resolved.from_cache => {
-            fresh_destination(&mut record, source, object, path)
-        }
-        found => {
-            ensure_replaceable(&found?, path)?;
-            destination(&mut record, source, path, Some(resolved.id))
-        }
+    ensure_replaceable(kind_of(source, &resolved)?, path)?;
+    destination(&mut record, source, path, Some(resolved.id))
+}
+
+/// The kind of a resolved object: from the lookup when it has it (it always does for a path below
+/// a storage), else one read.
+fn kind_of(source: &dyn ObjectSource, resolved: &Resolved) -> Result<WpdObjectKind, AppError> {
+    match resolved.kind {
+        Some(kind) => Ok(kind),
+        None => Ok(source.object(&resolved.id)?.kind),
     }
 }
 
@@ -165,26 +172,33 @@ fn replaceable_existing(
 pub(super) fn fresh_replaceable(
     cache: &Mutex<ObjectIdCache>,
     source: &dyn ObjectSource,
-    object: impl Fn(&str) -> Result<WpdObject, AppError>,
     path: &Path,
 ) -> Result<Destination, AppError> {
-    fresh_destination(&mut lock(cache), source, object, path)
-}
-
-fn fresh_destination(
-    record: &mut ObjectIdCache,
-    source: &dyn ObjectSource,
-    object: impl Fn(&str) -> Result<WpdObject, AppError>,
-    path: &Path,
-) -> Result<Destination, AppError> {
+    let mut record = lock(cache);
     let replaces = match absent_is_none(record.resolve_fresh(source, path))? {
         Some(fresh) => {
-            ensure_replaceable(&object(&fresh.id)?, path)?;
+            ensure_replaceable(kind_of(source, &fresh)?, path)?;
             Some(fresh.id)
         }
         None => None,
     };
-    destination(record, source, path, replaces)
+    destination(&mut record, source, path, replaces)
+}
+
+/// The ID of the folder a new folder `path` is made in, or `AlreadyExists` when the name is taken.
+/// The recorded levels are confirmed on the device first ([`ObjectIdCache::resolve_current`],
+/// #3350), under one hold of the record, so the folder is the one now under the parent path.
+fn new_dir_parent(
+    cache: &Mutex<ObjectIdCache>,
+    source: &dyn ObjectSource,
+    path: &Path,
+) -> Result<String, AppError> {
+    let (parent, _) = WpdProvider::split(path)?;
+    let mut record = lock(cache);
+    if absent_is_none(record.resolve_current(source, path))?.is_some() {
+        return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
+    }
+    Ok(record.resolve(source, &parent)?.id)
 }
 
 /// Pairs `replaces` with the parent's ID from the same record (after a fresh walk, which has just
@@ -234,8 +248,8 @@ fn discard_if_fatal<P: ConnectionProvider, S: Send, T>(
 }
 
 /// Whether the object may be replaced by writing a file (a folder or storage may not).
-fn ensure_replaceable(existing: &WpdObject, path: &Path) -> Result<(), AppError> {
-    if existing.kind.is_container() {
+fn ensure_replaceable(kind: WpdObjectKind, path: &Path) -> Result<(), AppError> {
+    if kind.is_container() {
         return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
     }
     Ok(())
@@ -356,10 +370,8 @@ impl ConnectionProvider for WpdProvider {
     fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
         let (parent, name) = Self::split(path)?;
         Self::ensure_inside_storage(&parent)?;
-        if self.existing(session, path)?.is_some() {
-            return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
-        }
-        let id = self.with_object(session, &parent, |pid| session.create_folder(pid, &name))?;
+        let parent_id = new_dir_parent(&self.cache, session, path)?;
+        let id = session.create_folder(&parent_id, &name)?;
         self.cache().insert(path, id);
         Ok(path.to_path_buf())
     }
@@ -383,10 +395,11 @@ impl ConnectionProvider for WpdProvider {
                 parent_id,
                 replaces: Some(old),
             } => create_replacing(session, &self.cache, &path, base_name, &old, parent_id)?,
-            // Nothing is deleted: the parent may be looked up again if its recorded ID is dead.
-            Destination { replaces: None, .. } => self.with_object(session, parent, |pid| {
-                session.begin_upload(pid, base_name, 0)?.commit()
-            })?,
+            // Nothing is deleted: create in the parent the lookup just confirmed.
+            Destination {
+                parent_id,
+                replaces: None,
+            } => session.begin_upload(&parent_id, base_name, 0)?.commit()?,
         };
         self.cache().insert(&path, new_id);
         Ok(path)
@@ -527,16 +540,6 @@ mod tests {
     use super::*;
     use crate::infrastructure::wpd_filesystem::object_tree::WpdObjectKind;
 
-    fn object(kind: WpdObjectKind) -> WpdObject {
-        WpdObject {
-            id: "o1".into(),
-            name: "Camera".into(),
-            kind,
-            size: 0,
-            modified: None,
-        }
-    }
-
     /// A jammed read discards the session and reopens once, like a disconnection (#3331): a kept
     /// dead session would answer the same after the user replugs. Busy is not a disconnection.
     #[test]
@@ -602,19 +605,18 @@ mod tests {
             Self(std::cell::RefCell::new(nodes))
         }
 
+        /// The phone renames `d` to `d-old` and makes a new `d` (ID `d2`) holding `children`.
+        fn rename_folder_and_make_new(&self, children: Vec<WpdObject>) {
+            let mut nodes = self.0.borrow_mut();
+            let storage = nodes.get_mut("s").unwrap();
+            storage[0].name = "d-old".into();
+            storage.push(named("d2", "d", WpdObjectKind::Folder));
+            nodes.insert("d2".into(), children);
+        }
+
         /// The phone replaces the contents of `d`.
         fn set_folder(&self, children: Vec<WpdObject>) {
             self.0.borrow_mut().insert("d".into(), children);
-        }
-
-        fn object(&self, id: &str) -> Result<WpdObject, AppError> {
-            self.0
-                .borrow()
-                .values()
-                .flatten()
-                .find(|o| o.id == id)
-                .cloned()
-                .ok_or_else(|| AppError::PathNotFound(id.to_string()))
         }
     }
 
@@ -629,6 +631,19 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| AppError::PathNotFound(parent_id.to_string()))
         }
+        /// The object with its parent ID = the ID whose child list holds it.
+        fn object(&self, id: &str) -> Result<WpdObject, AppError> {
+            self.0
+                .borrow()
+                .iter()
+                .find_map(|(parent, list)| {
+                    list.iter().find(|o| o.id == id).map(|o| WpdObject {
+                        parent_id: Some(parent.clone()),
+                        ..o.clone()
+                    })
+                })
+                .ok_or_else(|| AppError::PathNotFound(id.to_string()))
+        }
     }
 
     fn named(id: &str, name: &str, kind: WpdObjectKind) -> WpdObject {
@@ -638,6 +653,7 @@ mod tests {
             kind,
             size: 0,
             modified: None,
+            parent_id: None,
         }
     }
 
@@ -651,7 +667,7 @@ mod tests {
     }
 
     fn lookup(cache: &Mutex<ObjectIdCache>, phone: &Phone) -> Result<Destination, AppError> {
-        replaceable_existing(cache, phone, |id| phone.object(id), Path::new(FILE))
+        replaceable_existing(cache, phone, Path::new(FILE))
     }
 
     fn at(parent: &str, replaces: Option<&str>) -> Destination {
@@ -720,6 +736,29 @@ mod tests {
         assert_eq!(lookup(&cache, &phone).unwrap(), at("d", None));
     }
 
+    /// A source that asserts the shared record is held at every device question.
+    struct Watching<'a> {
+        phone: &'a Phone,
+        cache: &'a Mutex<ObjectIdCache>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl ObjectSource for Watching<'_> {
+        fn device_name(&self) -> String {
+            self.phone.device_name()
+        }
+        fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
+            self.asked.set(self.asked.get() + 1);
+            assert!(self.cache.try_lock().is_err(), "the record was released");
+            self.phone.children(parent_id)
+        }
+        fn object(&self, id: &str) -> Result<WpdObject, AppError> {
+            self.asked.set(self.asked.get() + 1);
+            assert!(self.cache.try_lock().is_err(), "the record was released");
+            self.phone.object(id)
+        }
+    }
+
     /// The parent and the replaced object are taken under one hold of the shared record: no other
     /// session can update it between the two (a folder renamed and made again in between would
     /// pair the old folder's file with the new folder, and the deletion after the commit would hit
@@ -731,22 +770,57 @@ mod tests {
     fn existing_file_holds_the_record_through_the_lookup() {
         let phone = Phone::new();
         let cache = listed(&phone);
-        // Dead cached ID, so both the cached and the fresh object are asked about.
+        // Dead cached ID, so the confirming read fails and the name is enumerated again.
         phone.set_folder(vec![named("new", "a.txt", WpdObjectKind::File)]);
-        let asked = std::cell::Cell::new(0);
-        let found = replaceable_existing(
-            &cache,
-            &phone,
-            |id| {
-                asked.set(asked.get() + 1);
-                assert!(cache.try_lock().is_err(), "the record was released");
-                phone.object(id)
-            },
-            Path::new(FILE),
-        )
-        .unwrap();
+        let watching = Watching {
+            phone: &phone,
+            cache: &cache,
+            asked: std::cell::Cell::new(0),
+        };
+        let found = replaceable_existing(&cache, &watching, Path::new(FILE)).unwrap();
         assert_eq!(found, at("d", Some("new")));
-        assert_eq!(asked.get(), 2);
+        assert!(watching.asked.get() >= 2, "{}", watching.asked.get());
+    }
+
+    /// The phone renamed the destination folder and made a new one under the name (the ID
+    /// survives a rename, so no lookup of the recorded one fails, #3350). The write goes to the
+    /// folder now under the path, never the renamed one.
+    ///
+    /// **Fails when**: the recorded folder is used unconfirmed (`parent_id` stays `d`, and the
+    /// renamed folder's file is the one replaced).
+    #[test]
+    fn existing_file_goes_to_the_folder_now_under_the_path() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.rename_folder_and_make_new(vec![named("new", "a.txt", WpdObjectKind::File)]);
+        assert_eq!(lookup(&cache, &phone).unwrap(), at("d2", Some("new")));
+        // The new folder has no such file: a new one is made in it.
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.rename_folder_and_make_new(Vec::new());
+        assert_eq!(lookup(&cache, &phone).unwrap(), at("d2", None));
+    }
+
+    /// A folder made by `create_dir` goes into the folder now under the parent path, and the
+    /// taken-name check looks at that folder.
+    ///
+    /// **Fails when**: the renamed folder's ID is returned as the parent, or a name taken only in
+    /// the renamed folder answers `AlreadyExists`.
+    #[test]
+    fn create_dir_goes_to_the_folder_now_under_the_path() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        let sub = Path::new("/S/d/sub");
+        assert_eq!(new_dir_parent(&cache, &phone, sub).unwrap(), "d");
+        // `d` is renamed away and a new `d` is made, which already holds a `sub`.
+        phone.rename_folder_and_make_new(vec![named("sub1", "sub", WpdObjectKind::Folder)]);
+        let err = new_dir_parent(&cache, &phone, sub).unwrap_err();
+        assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
+        // The new `d` is empty: the folder is made in it, not in the renamed one.
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.rename_folder_and_make_new(Vec::new());
+        assert_eq!(new_dir_parent(&cache, &phone, sub).unwrap(), "d2");
     }
 
     /// The kind is checked on the object found by the fresh lookup: a folder the phone made under
@@ -769,12 +843,12 @@ mod tests {
     fn folder_is_not_replaceable_by_file() {
         let path = Path::new("/S/DCIM/Camera");
         for kind in [WpdObjectKind::Folder, WpdObjectKind::Storage] {
-            let err = ensure_replaceable(&object(kind), path).unwrap_err();
+            let err = ensure_replaceable(kind, path).unwrap_err();
             assert!(
                 matches!(err, AppError::AlreadyExists(_)),
                 "{kind:?}: {err:?}"
             );
         }
-        assert!(ensure_replaceable(&object(WpdObjectKind::File), path).is_ok());
+        assert!(ensure_replaceable(WpdObjectKind::File, path).is_ok());
     }
 }
