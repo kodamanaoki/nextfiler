@@ -1063,6 +1063,19 @@ fn io_error_of(e: windows::core::Error) -> io::Error {
     ErrorDetail::with_diagnostic("error-detail-device-failed", format!("WPD: {e}")).into_io(kind)
 }
 
+/// The system message of `e`, or the HRESULT itself (`0x80042009`) when Windows has no text for
+/// the code — MTP's own codes have none, and an empty message would show to the user as
+/// `Path not found: ` with nothing after it (#3348). The code is language-neutral, so it does not
+/// mix English into a translated sentence.
+fn message_or_code(e: &windows::core::Error) -> String {
+    let message = e.message();
+    if message.is_empty() {
+        e.code().to_string()
+    } else {
+        message
+    }
+}
+
 /// Maps a WPD HRESULT to [`AppError`].
 ///
 /// - Absence (`ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`, and
@@ -1081,7 +1094,7 @@ pub(crate) fn map_hresult(e: windows::core::Error) -> AppError {
             .into_iter()
             .any(|w| code == win32(w))
     {
-        return AppError::PathNotFound(e.message());
+        return AppError::PathNotFound(message_or_code(&e));
     }
     if code == E_NOTIMPL || code == win32(ERROR_NOT_SUPPORTED) {
         return AppError::Unsupported;
@@ -1387,7 +1400,9 @@ mod tests {
 
     /// A read with a vanished handle is not taken ahead by the busy / jammed guidance (#3345).
     ///
-    /// **Fails when** `read_error_of` maps `0x80042009` to `DeviceBusy` / `DeviceUnresponsive`.
+    /// **Fails when** `read_error_of` maps `0x80042009` to anything other than `PathNotFound` —
+    /// `DeviceBusy` / `DeviceUnresponsive` taking it ahead, or a raw `Io` once the mapping is
+    /// dropped.
     #[test]
     fn read_of_a_vanished_handle_is_path_not_found() {
         let err = read_error_of(
@@ -1395,6 +1410,21 @@ mod tests {
             "Pixel 8",
         );
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+    }
+
+    /// Windows has no message text for `0x80042009`, so the code itself stands in, and the error
+    /// shown to the user never reads `Path not found: ` with nothing after it (#3348).
+    ///
+    /// **Fails when** the fallback is dropped and the empty system message is passed on as it is.
+    #[test]
+    fn vanished_handle_message_is_not_empty() {
+        let err = map_hresult(windows::core::Error::from_hresult(
+            MTP_INVALID_OBJECT_HANDLE,
+        ));
+        assert!(
+            matches!(&err, AppError::PathNotFound(m) if m.contains("0x80042009")),
+            "{err:?}"
+        );
     }
 
     /// The message is split by the reason it could not be opened (#2760). Occupied or not
