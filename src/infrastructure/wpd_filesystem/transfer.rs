@@ -516,6 +516,11 @@ impl<S: UploadDevice> WpdWriter<S> {
     /// For a spooled write (unknown size), where the data goes is decided only now: the folder may
     /// have been renamed by another client while the data was being collected (#3350). Looks the
     /// destination up again, then sets the current object aside as `new` does for a known size.
+    ///
+    /// A write opened onto a free name was never confirmed as an overwrite: an object that appeared
+    /// under the name meanwhile is a new conflict, and the write stops with `AlreadyExists` instead
+    /// of replacing (and then deleting) it (PR #3351 review). A write opened as an overwrite
+    /// replaces whatever is under the name now, as `set_aside` does for a replaced file (#3347).
     fn look_up_destination_now(&mut self) -> io::Result<()> {
         let result = self.set_aside_current();
         if let Err(e) = &result
@@ -531,6 +536,11 @@ impl<S: UploadDevice> WpdWriter<S> {
             .lease
             .get()
             .look_up_current(&self.cache, &self.target.path)?;
+        if self.target.replaces.is_none() && dest.replaces.is_some() {
+            // Kept as `AlreadyExists` through the writer's `io::Error`.
+            let taken = AppError::AlreadyExists(self.target.path.to_string_lossy().into_owned());
+            return Err(AppError::Io(taken.to_io_error(ErrorKind::AlreadyExists)));
+        }
         self.target.parent_id = dest.parent_id;
         self.target.replaces = dest.replaces;
         if let Some(old) = self.target.replaces.clone() {
@@ -1247,8 +1257,8 @@ mod tests {
         );
     }
 
-    /// The object found at send time is the one set aside (and deleted after the commit, restored
-    /// when the commit fails).
+    /// For a write opened as an overwrite, the object found at send time is the one set aside (and
+    /// deleted after the commit, restored when the commit fails).
     ///
     /// **Fails when**: the set-aside happens at open, or targets the ID from open time.
     #[test]
@@ -1257,7 +1267,7 @@ mod tests {
             current: Current::Overwrite,
             ..Faults::default()
         };
-        let (mut w, log, _) = writer(faults, None, None);
+        let (mut w, log, _) = writer(faults, None, Some("old-id"));
         w.write_all(b"abc").unwrap();
         assert!(log.events().is_empty(), "{:?}", log.events());
         w.flush().unwrap();
@@ -1281,6 +1291,25 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(events.last().unwrap(), "rename new a.jpg", "{events:?}");
+    }
+
+    /// A write opened onto a free name (no overwrite was confirmed) stops when an object appeared
+    /// under the name while the data was collected, and touches nothing (PR #3351 review).
+    ///
+    /// **Fails when**: the new copy turns into an overwrite and replaces (then deletes) the object
+    /// another client made.
+    #[test]
+    fn spooled_new_write_stops_on_a_name_taken_meanwhile() {
+        let faults = Faults {
+            current: Current::Overwrite,
+            ..Faults::default()
+        };
+        let (mut w, log, _) = writer(faults, None, None);
+        w.write_all(b"abc").unwrap();
+        let err = w.flush().unwrap_err();
+        drop(w);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err:?}");
+        assert_eq!(log.events(), vec!["look up current /S/a.jpg"]);
     }
 
     /// A lookup that fails at send time writes nothing, and a fatal device error does not send the
