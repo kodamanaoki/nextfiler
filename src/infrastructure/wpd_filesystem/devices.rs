@@ -802,6 +802,50 @@ mod tests {
                 contents(&gone)?,
                 contents(&format!("{dir}/gone2"))?,
             ));
+            // A write of unknown size looks its destination up when the data is sent: the folder
+            // renamed (and made again) while the data was collected is not written into
+            // (PR #3351 review).
+            let sp = format!("{dir}/sp");
+            let sp_file = format!("{sp}/f.txt");
+            w_a.create_dir(Path::new(&dir), "sp", None)?;
+            write(w_a, &sp_file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&sp))?;
+            let mut writer = w_a.open_write(Path::new(&sp_file), None, None, None)?;
+            writer.write_all(b"new contents").map_err(AppError::Io)?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&sp), "sp-old", None)?;
+            w_b.create_dir(Path::new(&dir), "sp", None)?;
+            write(w_b, &sp_file, b"from the phone")?;
+            let result = writer.flush().map_err(AppError::Io);
+            drop(writer);
+            eprintln!("unknown size, renamed while collecting: {result:?}");
+            outcome.push((
+                "unknown size, renamed while collecting",
+                result.is_ok(),
+                contents(&sp)?,
+                contents(&format!("{dir}/sp-old"))?,
+            ));
+            // A folder renamed away (recorded absent by a failed write) and back is found again
+            // (PR #3351 review).
+            let rb = format!("{dir}/rb");
+            let rb_file = format!("{rb}/f.txt");
+            w_a.create_dir(Path::new(&dir), "rb", None)?;
+            write(w_a, &rb_file, b"original")?;
+            collect_directory(fs_a.as_ref(), Path::new(&rb))?;
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&rb), "rb-away", None)?;
+            let away = write(w_a, &rb_file, b"new contents");
+            eprintln!("renamed away: {away:?}");
+            collect_directory(fs_b.as_ref(), Path::new(&dir))?;
+            w_b.rename(Path::new(&format!("{dir}/rb-away")), "rb", None)?;
+            let result = write(w_a, &rb_file, b"new contents");
+            eprintln!("renamed back: {result:?}");
+            outcome.push((
+                "renamed away and back",
+                matches!(away, Err(AppError::PathNotFound(_))) && result.is_ok(),
+                contents(&rb)?,
+                Vec::new(),
+            ));
             Ok(outcome)
         };
         let outcome = run();
@@ -827,8 +871,15 @@ mod tests {
                 named(&[("inner", 0)]),
                 named(&[("f.txt", 12)]),
             ),
+            (
+                "unknown size, renamed while collecting",
+                named(&[("f.txt", 12)]),
+                named(&[("f.txt", 8)]),
+            ),
+            ("renamed away and back", named(&[("f.txt", 12)]), named(&[])),
         ];
         let outcome = outcome.unwrap();
+        assert_eq!(outcome.len(), expected.len());
         for ((case, ok, under_path, renamed), (want_case, want_under, want_renamed)) in
             outcome.into_iter().zip(expected)
         {

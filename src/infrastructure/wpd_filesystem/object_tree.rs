@@ -22,7 +22,10 @@
 //! ([`ObjectIdCache::resolve_current`]): the object's name must equal the path segment and its
 //! parent must be the recorded ID of the level above. From the first mismatch (or `PathNotFound`)
 //! the level and everything below it is dropped and looked up again by enumeration; any other read
-//! error is returned, so nothing is written on a device that cannot answer. A rename made on the
+//! error is returned, so nothing is written on a device that cannot answer. An absence answered
+//! from the record is rechecked once (the folder may have been renamed back): the recorded prefix
+//! is enumerated again when the absent name is an intermediate folder, or the final name of a
+//! folder creation (not of a file write, see below). A rename made on the
 //! phone itself is not visible over MTP until the cable is replugged (measured on A208SH), and
 //! after a replug the IDs are reassigned and the record is cleared in `WpdProvider::connect`.
 //!
@@ -253,10 +256,19 @@ impl ObjectIdCache {
     /// parent's "enumerated" mark with them, since its children changed) and the rest is looked up
     /// by enumeration. Any other read error is returned. The final level is not read twice: its
     /// kind comes from the confirming read or from the enumeration.
+    ///
+    /// An absence answered from the record is not trusted either: the folder may have been renamed
+    /// back since it was recorded absent. When the result is `PathNotFound` and the longest
+    /// recorded prefix is an enumerated folder, that folder's mark is dropped and the lookup is
+    /// made once more (one enumeration of it) when the absent segment is an intermediate one, or
+    /// the final one with `recheck_final`. File writes pass `false` for the final name (copying
+    /// many new names into a large folder must not enumerate it per file, see the module doc);
+    /// a folder creation passes `true` (rare, and MTP can hold two objects of one name).
     pub(crate) fn resolve_current(
         &mut self,
         source: &dyn ObjectSource,
         path: &Path,
+        recheck_final: bool,
     ) -> Result<Resolved, AppError> {
         let segs = segments(path);
         let mut confirmed_kind = None;
@@ -288,7 +300,21 @@ impl ObjectIdCache {
             };
             confirmed_kind = (i + 1 == segs.len()).then_some(kind);
         }
-        let mut resolved = self.resolve(source, path)?;
+        let mut resolved = match self.resolve(source, path) {
+            Err(AppError::PathNotFound(missing)) => {
+                let k = (1..segs.len())
+                    .rev()
+                    .find(|&len| self.map.contains_key(&key_of(&segs[..len])))
+                    .unwrap_or(0);
+                let recheck = k < segs.len() && (k + 1 < segs.len() || recheck_final);
+                if recheck && self.listed.remove(&key_of(&segs[..k])) {
+                    self.resolve(source, path)?
+                } else {
+                    return Err(AppError::PathNotFound(missing));
+                }
+            }
+            other => other?,
+        };
         if confirmed_kind.is_some() {
             resolved.kind = confirmed_kind;
             resolved.from_cache = false;
@@ -930,7 +956,9 @@ mod tests {
         let mut cache = ObjectIdCache::default();
         assert_eq!(cache.resolve(&tree, Path::new(A_TXT)).unwrap().id, "a9");
         rename_x_and_make_new(&tree, vec![obj("b9", "a.txt", WpdObjectKind::File)]);
-        let got = cache.resolve_current(&tree, Path::new(A_TXT)).unwrap();
+        let got = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap();
         assert_eq!(got.id, "b9");
         assert_eq!(got.kind, Some(WpdObjectKind::File));
         assert_eq!(cache.map["/内部共有ストレージ/x"], "y9");
@@ -939,7 +967,9 @@ mod tests {
         let mut cache = ObjectIdCache::default();
         cache.resolve(&tree, Path::new(A_TXT)).unwrap();
         rename_x_and_make_new(&tree, Vec::new());
-        let err = cache.resolve_current(&tree, Path::new(A_TXT)).unwrap_err();
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
@@ -962,7 +992,7 @@ mod tests {
         tree.nodes
             .borrow_mut()
             .insert("y2".into(), vec![obj("a2", "a.txt", WpdObjectKind::File)]);
-        let got = cache.resolve_current(&tree, path).unwrap();
+        let got = cache.resolve_current(&tree, path, false).unwrap();
         assert_eq!(got.id, "a2");
         assert_eq!(cache.map["/内部共有ストレージ/x/y"], "y2");
     }
@@ -989,7 +1019,9 @@ mod tests {
                 .push(obj("y9", "x", WpdObjectKind::Folder));
             nodes.insert("y9".into(), Vec::new());
         }
-        let err = cache.resolve_current(&tree, Path::new(A_TXT)).unwrap_err();
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
         assert_eq!(cache.map["/内部共有ストレージ/x"], "y9");
     }
@@ -1007,7 +1039,9 @@ mod tests {
                 o.name = "x-old".into();
             }
         }
-        let err = cache.resolve_current(&tree, Path::new(A_TXT)).unwrap_err();
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
         assert!(!cache.map.contains_key("/内部共有ストレージ/x"));
         assert!(!cache.map.contains_key(A_TXT));
@@ -1024,7 +1058,9 @@ mod tests {
         let mut cache = ObjectIdCache::default();
         cache.resolve(&tree, Path::new(A_TXT)).unwrap();
         tree.unreadable.borrow_mut().insert("x9".into());
-        let err = cache.resolve_current(&tree, Path::new(A_TXT)).unwrap_err();
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
         assert!(matches!(err, AppError::Io(_)), "{err:?}");
         // Nothing was dropped on the way: the record is as it was.
         assert_eq!(cache.map["/内部共有ストレージ/x"], "x9");
@@ -1040,7 +1076,7 @@ mod tests {
         let mut cache = ObjectIdCache::default();
         cache.resolve(&tree, path).unwrap();
         tree.calls.borrow_mut().clear();
-        let got = cache.resolve_current(&tree, path).unwrap();
+        let got = cache.resolve_current(&tree, path, false).unwrap();
         assert_eq!(got.id, "p1");
         assert_eq!(got.kind, Some(WpdObjectKind::File));
         assert_eq!(*tree.reads.borrow(), vec!["s1", "f1", "f2", "p1"]);
@@ -1073,7 +1109,7 @@ mod tests {
             nodes.insert("s2".into(), children);
         }
         assert!(matches!(
-            cache.resolve_current(&tree, path),
+            cache.resolve_current(&tree, path, false),
             Err(AppError::PathNotFound(_))
         ));
         assert_eq!(cache.map["/内部共有ストレージ"], "s2");
@@ -1091,13 +1127,19 @@ mod tests {
         cache.resolve(&tree, Path::new(A_TXT)).unwrap();
         tree.calls.borrow_mut().clear();
         assert_eq!(
-            cache.resolve_current(&tree, Path::new(A_TXT)).unwrap().id,
+            cache
+                .resolve_current(&tree, Path::new(A_TXT), false)
+                .unwrap()
+                .id,
             "a9"
         );
         assert!(tree.calls.borrow().is_empty());
         rename_x_and_make_new(&tree, vec![obj("b9", "a.txt", WpdObjectKind::File)]);
         assert_eq!(
-            cache.resolve_current(&tree, Path::new(A_TXT)).unwrap().id,
+            cache
+                .resolve_current(&tree, Path::new(A_TXT), false)
+                .unwrap()
+                .id,
             "b9"
         );
     }
@@ -1109,5 +1151,59 @@ mod tests {
             segments(Path::new("\\内部共有ストレージ\\DCIM")),
             segments(Path::new("/内部共有ストレージ/DCIM/"))
         );
+    }
+
+    /// A folder renamed away and back is found again: the record's absence of an intermediate
+    /// folder is not trusted for a write.
+    ///
+    /// **Fails when**: the absence recorded while the folder was away answers the later lookup.
+    #[test]
+    fn folder_renamed_back_is_found_again() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        cache.resolve(&tree, Path::new(A_TXT)).unwrap();
+        for o in tree.nodes.borrow_mut().get_mut("s1").unwrap().iter_mut() {
+            if o.id == "x9" {
+                o.name = "x-old".into();
+            }
+        }
+        let err = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        for o in tree.nodes.borrow_mut().get_mut("s1").unwrap().iter_mut() {
+            if o.id == "x9" {
+                o.name = "x".into();
+            }
+        }
+        let got = cache
+            .resolve_current(&tree, Path::new(A_TXT), false)
+            .unwrap();
+        assert_eq!(got.id, "a9");
+    }
+
+    /// The final name absent in an enumerated folder is answered from the record for a file write
+    /// and looked up again only when asked (a folder creation).
+    ///
+    /// **Fails when**: file writes enumerate per name, or `recheck_final` does not enumerate.
+    #[test]
+    fn final_name_absent_in_the_record_is_rechecked_only_when_asked() {
+        let tree = with_x();
+        let mut cache = ObjectIdCache::default();
+        let path = Path::new("/内部共有ストレージ/x/new.txt");
+        // Enumerates `x`, so it is recorded as listed with the name absent.
+        assert!(cache.resolve(&tree, path).is_err());
+        tree.nodes.borrow_mut().get_mut("x9").unwrap().push(obj(
+            "n9",
+            "new.txt",
+            WpdObjectKind::File,
+        ));
+        tree.calls.borrow_mut().clear();
+        let err = cache.resolve_current(&tree, path, false).unwrap_err();
+        assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
+        assert!(tree.calls.borrow().is_empty(), "{:?}", tree.calls.borrow());
+        let got = cache.resolve_current(&tree, path, true).unwrap();
+        assert_eq!(got.id, "n9");
+        assert_eq!(tree.calls.borrow().len(), 1, "{:?}", tree.calls.borrow());
     }
 }

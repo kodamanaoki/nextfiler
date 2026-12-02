@@ -36,7 +36,7 @@
 
 use super::com::{WpdDownload, WpdSession, WpdUpload};
 use super::object_tree::ObjectIdCache;
-use super::provider::fresh_replaceable;
+use super::provider::{fresh_replaceable, replaceable_existing};
 use crate::domain::connection_provider::{SessionLease, is_disconnect_io_error};
 use crate::domain::error::{AppError, ErrorDetail};
 use std::fs::File;
@@ -82,6 +82,13 @@ pub(crate) trait UploadDevice: Send + 'static {
     /// Looks `path` up again on the device, without the record, as a target a file may replace.
     /// Used when the old object's ID turned out to be dead while setting it aside (#3347).
     fn look_up_again(
+        &self,
+        cache: &Mutex<ObjectIdCache>,
+        path: &Path,
+    ) -> Result<Destination, AppError>;
+    /// Where a write to `path` goes now, with every recorded level confirmed on the device (#3350).
+    /// Used when a spooled write is sent: the destination from open time may be long gone.
+    fn look_up_current(
         &self,
         cache: &Mutex<ObjectIdCache>,
         path: &Path,
@@ -283,6 +290,13 @@ impl UploadDevice for WpdSession {
     ) -> Result<Destination, AppError> {
         fresh_replaceable(cache, self, path)
     }
+    fn look_up_current(
+        &self,
+        cache: &Mutex<ObjectIdCache>,
+        path: &Path,
+    ) -> Result<Destination, AppError> {
+        replaceable_existing(cache, self, path)
+    }
 }
 
 impl UploadStream for WpdUpload {
@@ -344,8 +358,8 @@ impl<S: UploadDevice> WpdWriter<S> {
         progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, AppError> {
-        let replacement = match &target.replaces {
-            Some(old) => match set_aside(
+        let replacement = match (&target.replaces, size_hint) {
+            (Some(old), Some(_)) => match set_aside(
                 lease.get(),
                 &cache,
                 &target.path,
@@ -363,11 +377,12 @@ impl<S: UploadDevice> WpdWriter<S> {
                     return Err(e);
                 }
             },
-            None => None,
+            _ => None,
         };
         // Do not leave a record under the name the old one was set aside from (looking that name up
         // afterwards would find something else), nor the ID of an old one that is already gone.
         if target.replaces.is_some()
+            && size_hint.is_some()
             && let Ok(mut cache) = cache.lock()
         {
             cache.invalidate(&target.path);
@@ -471,6 +486,7 @@ impl<S: UploadDevice> WpdWriter<S> {
     fn send_spooled(&mut self, file: &mut File) -> io::Result<S::Upload> {
         let size = file.seek(SeekFrom::End(0))?;
         file.seek(SeekFrom::Start(0))?;
+        self.look_up_destination_now()?;
         let mut upload = self
             .lease
             .get()
@@ -495,6 +511,42 @@ impl<S: UploadDevice> WpdWriter<S> {
             }
         }
         Ok(upload)
+    }
+
+    /// For a spooled write (unknown size), where the data goes is decided only now: the folder may
+    /// have been renamed by another client while the data was being collected (#3350). Looks the
+    /// destination up again, then sets the current object aside as `new` does for a known size.
+    fn look_up_destination_now(&mut self) -> io::Result<()> {
+        let result = self.set_aside_current();
+        if let Err(e) = &result
+            && is_fatal_device_error(e)
+        {
+            self.lease.poison();
+        }
+        result.map_err(to_io)
+    }
+
+    fn set_aside_current(&mut self) -> Result<(), AppError> {
+        let dest = self
+            .lease
+            .get()
+            .look_up_current(&self.cache, &self.target.path)?;
+        self.target.parent_id = dest.parent_id;
+        self.target.replaces = dest.replaces;
+        if let Some(old) = self.target.replaces.clone() {
+            self.replacement = set_aside(
+                self.lease.get(),
+                &self.cache,
+                &self.target.path,
+                &old,
+                &self.target.name,
+                &mut self.target.parent_id,
+            )?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.invalidate(&self.target.path);
+            }
+        }
+        Ok(())
     }
 
     fn poison_if_disconnected(&mut self, e: &io::Error) {
@@ -599,6 +651,23 @@ mod tests {
         /// refuses the name property with `ERROR_NOT_FOUND`); `relookup` says which.
         old_rename_not_found: bool,
         relookup: Relookup,
+        current: Current,
+    }
+
+    /// What `look_up_current` (the lookup when a spooled write is sent) finds.
+    #[derive(Clone, Copy, Default)]
+    enum Current {
+        /// What the writer was opened with.
+        #[default]
+        Keep,
+        /// The folder was renamed meanwhile: it is `d2` now.
+        RenamedFolder,
+        /// An object `new` is under the name now.
+        Overwrite,
+        /// The device stopped answering.
+        Fatal,
+        /// The lookup fails with a plain error.
+        Refused,
     }
 
     /// What looking the name up again on the device finds.
@@ -620,6 +689,8 @@ mod tests {
     struct FakeDevice {
         log: Arc<Log>,
         faults: Faults,
+        /// The object the writer was opened to replace (what `Current::Keep` finds again).
+        opened_replaces: Option<String>,
     }
 
     struct FakeUpload {
@@ -629,6 +700,13 @@ mod tests {
 
     impl UploadDevice for FakeDevice {
         type Upload = FakeUpload;
+        fn look_up_current(
+            &self,
+            _cache: &Mutex<ObjectIdCache>,
+            path: &Path,
+        ) -> Result<Destination, AppError> {
+            self.look_up_current_impl(path)
+        }
         fn begin_upload(
             &self,
             parent: &str,
@@ -684,6 +762,23 @@ mod tests {
         }
     }
 
+    impl FakeDevice {
+        fn look_up_current_impl(&self, path: &Path) -> Result<Destination, AppError> {
+            self.log.push(format!("look up current {}", path.display()));
+            let (replaces, parent_id) = match self.faults.current {
+                Current::Keep => (self.opened_replaces.clone(), "parent"),
+                Current::RenamedFolder => (self.opened_replaces.clone(), "d2"),
+                Current::Overwrite => (Some("new".to_string()), "parent"),
+                Current::Fatal => return Err(AppError::DeviceUnresponsive("Phone".into())),
+                Current::Refused => return Err(AppError::PermissionDenied("x".into())),
+            };
+            Ok(Destination {
+                replaces,
+                parent_id: parent_id.into(),
+            })
+        }
+    }
+
     impl UploadStream for FakeUpload {
         fn buffer_size(&self) -> usize {
             4
@@ -730,6 +825,7 @@ mod tests {
         let device = FakeDevice {
             log: log.clone(),
             faults,
+            opened_replaces: replaces.map(String::from),
         };
         let cache = Arc::new(Mutex::new(ObjectIdCache::default()));
         let target = UploadTarget {
@@ -1052,6 +1148,7 @@ mod tests {
                 relookup,
                 ..Faults::default()
             },
+            opened_replaces: None,
         };
         (log, device)
     }
@@ -1107,10 +1204,13 @@ mod tests {
     fn unknown_size_is_spooled_then_sent() {
         let (mut w, log, cache) = writer(Faults::default(), None, Some("old-id"));
         w.write_all(b"hello").unwrap();
-        assert_eq!(log.events(), vec![aside()]);
+        // Nothing is looked up or set aside while the data is collected.
+        assert!(log.events().is_empty(), "{:?}", log.events());
         w.flush().unwrap();
         let events = log.events();
-        assert_eq!(events[1], "begin a.jpg 5");
+        assert_eq!(events[0], "look up current /S/a.jpg");
+        assert_eq!(events[1], aside());
+        assert_eq!(events[2], "begin a.jpg 5");
         assert_eq!(events.last().unwrap(), "delete old-id");
         drop(w);
         let got = cache
@@ -1119,5 +1219,109 @@ mod tests {
             .resolve(&NoSource, Path::new("/S/a.jpg"))
             .unwrap();
         assert_eq!(got.id, "new-id");
+    }
+
+    /// A spooled write sends to the folder now under the path, not the one from open time (#3350).
+    ///
+    /// **Fails when**: the parent ID from open time is used, or anything is renamed (set aside)
+    /// before the flush.
+    #[test]
+    fn spooled_write_looks_up_the_destination_when_sending() {
+        let faults = Faults {
+            current: Current::RenamedFolder,
+            ..Faults::default()
+        };
+        let (mut w, log, _) = writer(faults, None, None);
+        w.write_all(b"hello").unwrap();
+        assert!(log.events().is_empty(), "{:?}", log.events());
+        w.flush().unwrap();
+        assert_eq!(
+            log.events(),
+            vec![
+                "look up current /S/a.jpg",
+                "begin a.jpg 5 in d2",
+                "write 4",
+                "write 1",
+                "commit",
+            ]
+        );
+    }
+
+    /// The object found at send time is the one set aside (and deleted after the commit, restored
+    /// when the commit fails).
+    ///
+    /// **Fails when**: the set-aside happens at open, or targets the ID from open time.
+    #[test]
+    fn spooled_overwrite_sets_aside_the_current_object() {
+        let faults = Faults {
+            current: Current::Overwrite,
+            ..Faults::default()
+        };
+        let (mut w, log, _) = writer(faults, None, None);
+        w.write_all(b"abc").unwrap();
+        assert!(log.events().is_empty(), "{:?}", log.events());
+        w.flush().unwrap();
+        let events = log.events();
+        assert_eq!(events[1], format!("rename new {}", aside_name("a.jpg")));
+        assert_eq!(events.last().unwrap(), "delete new");
+        assert!(!events.iter().any(|e| e.contains("old-id")), "{events:?}");
+
+        let faults = Faults {
+            current: Current::Overwrite,
+            commit: true,
+            ..Faults::default()
+        };
+        let (mut w, log, _) = writer(faults, None, Some("old-id"));
+        w.write_all(b"abc").unwrap();
+        assert!(w.flush().is_err());
+        drop(w);
+        let events = log.events();
+        assert!(
+            !events.iter().any(|e| e.starts_with("delete")),
+            "{events:?}"
+        );
+        assert_eq!(events.last().unwrap(), "rename new a.jpg", "{events:?}");
+    }
+
+    /// A lookup that fails at send time writes nothing, and a fatal device error does not send the
+    /// session back to the pool.
+    ///
+    /// **Fails when**: the upload begins after a failed lookup, or the broken session is released.
+    #[test]
+    fn spooled_write_failed_lookup_writes_nothing() {
+        use std::sync::atomic::AtomicUsize;
+        for (current, poisoned) in [(Current::Refused, false), (Current::Fatal, true)] {
+            let log = Arc::new(Log::default());
+            let device = FakeDevice {
+                log: log.clone(),
+                faults: Faults {
+                    current,
+                    ..Faults::default()
+                },
+                opened_replaces: None,
+            };
+            let released = Arc::new(AtomicUsize::new(0));
+            let counter = released.clone();
+            let lease = SessionLease::new(
+                device,
+                Box::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let target = UploadTarget {
+                path: PathBuf::from("/S/a.jpg"),
+                parent_id: "parent".into(),
+                name: "a.jpg".into(),
+                replaces: None,
+            };
+            let cache = Arc::new(Mutex::new(ObjectIdCache::default()));
+            let mut w = WpdWriter::new(lease, target, None, cache, None, None).unwrap();
+            w.write_all(b"abc").unwrap();
+            assert!(w.flush().is_err());
+            drop(w);
+            assert_eq!(log.events(), vec!["look up current /S/a.jpg"]);
+            // A poisoned lease is not handed back to the pool.
+            assert_eq!(released.load(Ordering::SeqCst), usize::from(!poisoned));
+        }
     }
 }

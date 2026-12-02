@@ -145,13 +145,13 @@ impl WpdProvider {
 /// by another client would otherwise still be written into. That lookup also reads the final
 /// object, so its kind needs no second read, and a dead ID (#3347) is dropped by it and the name
 /// is looked up again.
-fn replaceable_existing(
+pub(super) fn replaceable_existing(
     cache: &Mutex<ObjectIdCache>,
     source: &dyn ObjectSource,
     path: &Path,
 ) -> Result<Destination, AppError> {
     let mut record = lock(cache);
-    let Some(resolved) = absent_is_none(record.resolve_current(source, path))? else {
+    let Some(resolved) = absent_is_none(record.resolve_current(source, path, false))? else {
         return destination(&mut record, source, path, None);
     };
     ensure_replaceable(kind_of(source, &resolved)?, path)?;
@@ -195,7 +195,7 @@ fn new_dir_parent(
 ) -> Result<String, AppError> {
     let (parent, _) = WpdProvider::split(path)?;
     let mut record = lock(cache);
-    if absent_is_none(record.resolve_current(source, path))?.is_some() {
+    if absent_is_none(record.resolve_current(source, path, true))?.is_some() {
         return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
     }
     Ok(record.resolve(source, &parent)?.id)
@@ -823,6 +823,23 @@ mod tests {
         let cache = listed(&phone);
         phone.rename_folder_and_make_new(Vec::new());
         assert_eq!(new_dir_parent(&cache, &phone, sub).unwrap(), "d2");
+    }
+
+    /// A folder name added on the phone after the parent was enumerated is not reported free
+    /// (MTP could hold two folders of one name).
+    ///
+    /// **Fails when**: `create_dir` answers the taken name from the record of the parent's
+    /// listing.
+    #[test]
+    fn create_dir_refuses_a_name_taken_after_the_listing() {
+        let phone = Phone::new();
+        let cache = listed(&phone);
+        phone.set_folder(vec![
+            named("old", "a.txt", WpdObjectKind::File),
+            named("sub1", "sub", WpdObjectKind::Folder),
+        ]);
+        let err = new_dir_parent(&cache, &phone, Path::new("/S/d/sub")).unwrap_err();
+        assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
     }
 
     /// The kind is checked on the object found by the fresh lookup: a folder the phone made under
