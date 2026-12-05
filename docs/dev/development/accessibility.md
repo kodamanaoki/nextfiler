@@ -154,12 +154,15 @@ Root (List / Tree)
   non-reentrant, so we set `ProviderOptions_UseComThreading` and have the calls moved to the COM apartment (the UI thread's
   STA). If this is dropped, it becomes a data race.
 - **"Not applicable" is returned as a failure HRESULT.** By the UIA convention, "does not have that pattern" and "there is no element in that direction"
-  should properly be S_OK + output NULL, but windows-rs 0.62.2's `#[implement]` has a return value of `Result<I>`, which cannot
-  express NULL, and on `Err` it returns that HRESULT **without writing anything to the output**. If we returned an
-  `Error::empty()` with code 0 here, it would become "S_OK but the output is uninitialized", which violates the COM convention that assumes the caller does not initialize [out]
-  (the caller could use a garbage pointer as a COM interface).
-  Instead we return `E_NOTIMPL` — reading [out] on failure is forbidden by the convention, so this errs on the safe side, and the result as seen from
+  should properly be S_OK + output NULL, but the `#[implement]` of windows-rs 0.62.2 had a return value of `Result<I>`, which could not
+  express NULL, and on `Err` it returned that HRESULT **without writing anything to the output**. If we had returned an
+  `Error::empty()` with code 0 there, it would have become "S_OK but the output is uninitialized", which violates the COM convention that assumes the caller does not initialize [out]
+  (the caller could use a garbage pointer as a COM interface). Since windows-rs 0.101 the generated shim zeroes the output on `Err`,
+  so S_OK + NULL has become expressible; we still return `E_NOTIMPL` (switching is a separate change) — reading [out] on failure is forbidden by the convention,
+  so this errs on the safe side, and the result as seen from
   UIAutomationCore is the same as S_OK + NULL (confirmed by measurement).
+- **Providers must be `Send + Sync`.** windows-rs 0.101 requires it of `#[implement]` types; the providers satisfy it with
+  `unsafe impl` because their fields (including the `HWND`) are fixed at construction and never mutated.
 
 ### Exposing the items of the bars (`accessibility/bar.rs` + each bar's `accessible.rs`)
 

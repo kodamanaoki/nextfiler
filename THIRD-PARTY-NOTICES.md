@@ -17,7 +17,7 @@ choice is always MIT or Apache-2.0.
 ## Overview of the dependencies
 
 As of 2026-12-05, the dependencies that go into the build (regular dependencies, excluding
-`dev-dependencies` and `build-dependencies`) come to 430 runtime crates **across every platform**.
+`dev-dependencies` and `build-dependencies`) come to 442 runtime crates **across every platform**.
 You can recount them with the following command; it prints a crate again with ` (*)` where it
 repeats, and counts the application itself, so 1 is taken off.
 
@@ -25,10 +25,15 @@ repeats, and counts the application itself, so 1 is taken off.
 cargo tree --edges normal --target all --prefix none --format "{p}" | sed 's/ (\*)$//' | sort -u | wc -l
 ```
 
+Two generations of windows-rs (`windows`, `windows-core` and the crates around them) are present
+at once: 0.101, which NextFiler itself uses, and 0.62.2. The older one stays because `pageant` (via
+`russh`) and `iana-time-zone` (via `chrono`) still depend on it, and both are at their latest
+versions on crates.io. The two will merge into one when those crates move to 0.101 (#3354).
+
 This overview and the license check below count every platform on purpose, so that a dependency
 of a platform not built today cannot bring in an unchecked license. The `THIRD-PARTY-LICENSES.md`
 and `SBOM.cdx.json` in a release zip list fewer crates: only those that the zip's executable was
-built with (`--target x86_64-pc-windows-msvc`, 380 crates on the same day). The other 50 are for
+built with (`--target x86_64-pc-windows-msvc`, 392 crates on the same day). The other 50 are for
 other platforms, such as WebAssembly, Android, macOS and Linux, and are not in the executable.
 
 **`tests/publishing_test.rs` checks mechanically both this number and that the dependencies can be
@@ -38,7 +43,7 @@ add it to the table. It goes red in the same way when you add a dependency and t
 
 | License | Crates | How this document treats it |
 | --- | ---: | --- |
-| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 391 | The list is in `THIRD-PARTY-LICENSES.md` |
+| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 403 | The list is in `THIRD-PARTY-LICENSES.md` |
 | `Unicode-3.0` | 18 | [Full text included](#unicode-30-icu4x) |
 | `BSD-3-Clause` alone | 7 | [See below](#bsd-3-clause--bsd-2-clause) |
 | `ISC` alone | 2 | `rustls-webpki` / `untrusted` (the latter is now a dependency of `rustls-webpki` alone). Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
@@ -53,9 +58,9 @@ add it to the table. It goes red in the same way when you add a dependency and t
 | `MPL-2.0` | 1 | [See below](#mpl-20-option-ext) |
 | `Zlib` alone | 2 | `foldhash` / `slotmap`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
 | `bzip2-1.0.6` | 1 | [Full text included](#bzip2-106-libbz2-rs-sys) |
-| **Total** | **430** | |
+| **Total** | **442** | |
 
-The 391 crates folded into the first row include some whose `OR` choices **contain a copyleft
+The 403 crates folded into the first row include some whose `OR` choices **contain a copyleft
 license** — `self_cell` (`Apache-2.0 OR GPL-2.0-only`) and `r-efi`
 (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`). Both choose the permissive option, so no obligation
 arises. **There is not a single copyleft crate that has no alternative.**

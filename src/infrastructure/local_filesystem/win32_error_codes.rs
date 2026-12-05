@@ -115,6 +115,21 @@ mod tests {
         windows::core::Error::from_hresult(HRESULT(hresult as i32))
     }
 
+    /// Pins the `windows::core::Error` -> `std::io::Error` conversion so that a future windows-rs
+    /// update that changes it again is noticed. Up to windows-rs 0.62 the conversion kept the
+    /// HRESULT (`from_raw_os_error(hresult)`); since 0.101 a FACILITY_WIN32 failure HRESULT is
+    /// unwrapped to the Win32 code and other HRESULTs keep the full value.
+    /// `write_denied::is_access_denied` accepts both forms, so it is not affected either way.
+    #[test]
+    fn windows_error_converts_to_the_win32_io_error() {
+        let denied = std::io::Error::from(error_from(0x8007_0005));
+        assert_eq!(denied.raw_os_error(), Some(5));
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let failed = std::io::Error::from(error_from(0x8000_4005));
+        assert_eq!(failed.raw_os_error(), Some(0x8000_4005_u32 as i32));
+    }
+
     #[test]
     fn test_is_cancelled_shell_cancelled() {
         assert!(is_cancelled(HRESULT_SHELL_CANCELLED));
