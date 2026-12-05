@@ -166,7 +166,7 @@ impl IRawElementProviderFragment_Impl for CellProvider_Impl {
     /// A cell cannot receive the focus (`IsKeyboardFocusable` is false too). The row is the unit of
     /// focus.
     fn SetFocus(&self) -> windows::core::Result<()> {
-        Err(no_value())
+        Err(not_focusable())
     }
 
     fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {
