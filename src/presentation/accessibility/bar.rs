@@ -36,6 +36,16 @@
 //! a living window of that class" and returns `None`, so it can be answered with `E_FAIL`. The
 //! check of the class name is done by [`is_class`] (the **value of a destroyed HWND can be
 //! reused for another window**, so always check the class before reading `GWLP_USERDATA`).
+//!
+//! # Threads
+//!
+//! The provider is **not agile** (`#[implement(IAccessible, Agile = false)]`, #3361). As an agile
+//! object (the `#[implement]` default) it was called on an RPC worker thread in the neutral
+//! apartment by out-of-process MSAA clients (measured with `tools/dump_accessibility_tree.ps1`),
+//! so the snapshot functions borrowed the bars' UI-thread `RefCell`s from another thread. Without
+//! agility, COM marshals it in the UI thread's STA, where `WM_GETOBJECT` is handled, and every
+//! call arrives there. The same applies to the list view's provider
+//! (`item_list_view/accessible.rs`).
 
 use std::hash::{Hash, Hasher};
 use windows::Win32::Foundation::{
@@ -458,7 +468,7 @@ fn target_from(variant: &VARIANT) -> windows::core::Result<Target> {
 /// It holds no state and keeps only an HWND and function pointers ("Lifetime" at the top of the
 /// module). It is newly created on every `WM_GETOBJECT` and released when the client lets go of
 /// it.
-#[implement(IAccessible)]
+#[implement(IAccessible, Agile = false)]
 struct BarAccessible {
     hwnd: HWND,
     access: BarAccess,
@@ -468,9 +478,8 @@ struct BarAccessible {
 // fixed at construction: an `HWND` is an opaque handle value (it is only `!Send` because it wraps
 // a raw pointer), and `BarAccess` is a set of plain `fn` pointers. Those functions, however, reach
 // the bar's state through `GWLP_USERDATA` and borrow `RefCell`s written for the UI thread alone.
-// So these impls rely on every MSAA call arriving on the UI thread, the same unmeasured premise
-// the object had before this impl existed (the object is agile; which thread actually calls it is
-// to be measured separately).
+// So these impls rely on every MSAA call arriving on the UI thread, which the object being
+// non-agile provides (see "Threads" at the top of the module; measured in #3361).
 unsafe impl Send for BarAccessible {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for BarAccessible {}
@@ -920,6 +929,25 @@ pub(crate) fn is_client_object(lparam: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bar provider must not be agile (#3361, "Threads" at the top of the module): as an agile
+    /// object it was called on an RPC worker thread by out-of-process MSAA clients.
+    #[test]
+    fn bar_accessible_is_not_agile() {
+        use windows::Win32::System::Com::IAgileObject;
+        use windows::core::Interface;
+
+        let accessible: IAccessible = BarAccessible {
+            hwnd: HWND::default(),
+            access: BarAccess {
+                snapshot: |_| None,
+                invoke: |_, _| false,
+                focus_item: None,
+            },
+        }
+        .into();
+        assert!(accessible.cast::<IAgileObject>().is_err());
+    }
 
     /// A snapshot for testing that has no items.
     fn snapshot(focus_authority: Option<bool>) -> BarSnapshot {

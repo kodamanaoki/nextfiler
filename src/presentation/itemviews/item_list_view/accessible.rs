@@ -33,6 +33,18 @@
 //! to 0, so a call on an object that outlived the view only has to return `E_FAIL` as "no state",
 //! and the lifetime of the view is not tied to the COM reference count.
 //!
+//! # Threads
+//!
+//! The objects here are **not agile** (`#[implement(..., Agile = false)]`, #3361). An agile object
+//! (the `#[implement]` default) aggregates the free-threaded marshaler, and when
+//! `LresultFromObject` hands it to a client in another process, the calls are served on an RPC
+//! worker thread in the neutral apartment — measured with `tools/dump_accessibility_tree.ps1` and
+//! with STA / MTA clients of our own: `get_acc*`, `accSelect` and the `IEnumVARIANT` of
+//! `accSelection` all arrived off the UI thread, touching the `ViewState` while the UI thread may
+//! be using it. Without agility, COM marshals the object in the apartment that created it (the UI
+//! thread's STA, where `WM_GETOBJECT` is handled), and the same clients saw every call arrive on
+//! the UI thread with identical results.
+//!
 //! # Event notification
 //!
 //! Changes of the focus row, the selection set, the checks (#2237) and the **order** are captured
@@ -630,7 +642,7 @@ fn target_from(variant: &VARIANT, state: &ViewState) -> windows::core::Result<Ta
 /// It holds no state and keeps only the HWND (see "Lifetime and re-entrancy" at the top of the
 /// module). It is created anew on every `WM_GETOBJECT` and released when the client lets go of
 /// it.
-#[implement(IAccessible)]
+#[implement(IAccessible, Agile = false)]
 struct ItemListAccessible {
     hwnd: HWND,
 }
@@ -639,8 +651,8 @@ struct ItemListAccessible {
 // `HWND` fixed at construction — an opaque handle value that is `!Send` only because it wraps a raw
 // pointer — but the `&self` methods read and write the `ViewState` through it (`with_state_mut`),
 // which is written for a single UI thread without re-entrancy. So these impls rely on every MSAA
-// call arriving on the UI thread, the same unmeasured premise the object had before this impl
-// existed (the object is agile; which thread actually calls it is to be measured separately).
+// call arriving on the UI thread, which the object being non-agile provides (see "Threads" at the
+// top of the module; measured in #3361).
 unsafe impl Send for ItemListAccessible {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for ItemListAccessible {}
@@ -1194,15 +1206,16 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
 /// A snapshot of the child ids is taken at creation. Even if the selection changes during
 /// enumeration, that enumeration returns a consistent set (MSAA clients call Next in several
 /// separate calls).
-#[implement(IEnumVARIANT)]
+#[implement(IEnumVARIANT, Agile = false)]
 struct SelectionEnum {
     child_ids: Vec<i32>,
     cursor: RefCell<usize>,
 }
 
 // SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. `child_ids` is fixed
-// at construction; `cursor` is a `RefCell` and relies on the MSAA client not calling one enumerator
-// from two threads at once, the same assumption the object made before this impl existed.
+// at construction; `cursor` is a `RefCell`, and the enumerator is non-agile like the
+// `IAccessible` that creates it, so every call arrives on the UI thread (see "Threads" at the top
+// of the module; measured in #3361).
 unsafe impl Send for SelectionEnum {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for SelectionEnum {}
@@ -1399,6 +1412,34 @@ pub(super) fn apply_accessible_name(hwnd: HWND, mode: ViewMode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The MSAA objects must not be agile (#3361, "Threads" at the top of the module). An agile
+    /// object answers `IAgileObject`, and that is what let out-of-process clients call it on an
+    /// RPC worker thread. Removing `Agile = false` from any of them fails here.
+    #[test]
+    fn msaa_objects_are_not_agile() {
+        use windows::Win32::System::Com::IAgileObject;
+        use windows::core::IUnknown;
+
+        // Positive control: the `#[implement]` default does answer `IAgileObject`, so the checks
+        // below cannot pass merely because the query never succeeds.
+        #[windows::core::implement]
+        struct AgileByDefault;
+        let agile: IUnknown = AgileByDefault.into();
+        assert!(agile.cast::<IAgileObject>().is_ok());
+
+        let accessible: IAccessible = ItemListAccessible {
+            hwnd: HWND::default(),
+        }
+        .into();
+        assert!(accessible.cast::<IAgileObject>().is_err());
+
+        let selection: IEnumVARIANT = SelectionEnum::new(vec![1, 2]).into();
+        assert!(selection.cast::<IAgileObject>().is_err());
+        // `Clone` builds a new enumerator; it must not come back agile either.
+        let clone = unsafe { selection.Clone() }.expect("Clone");
+        assert!(clone.cast::<IAgileObject>().is_err());
+    }
 
     /// The row layout of the grouped display (#1292): one `..` row, 3 groups (2 items / collapsed /
     /// 1 item).

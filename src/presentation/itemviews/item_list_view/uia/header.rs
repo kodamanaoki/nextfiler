@@ -77,7 +77,7 @@ fn runtime_id(element: Element, generation: Generation) -> windows::core::Result
 // ============================================================
 
 /// The band of column headers. A container that only bundles the individual headers.
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, Agile = false)]
 pub(super) struct HeaderProvider {
     hwnd: HWND,
     generation: Generation,
@@ -152,7 +152,7 @@ impl IRawElementProviderFragment_Impl for HeaderProvider_Impl {
 // ============================================================
 
 /// One item of the column header ("Name", "Size", and so on).
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment)]
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, Agile = false)]
 pub(super) struct HeaderItemProvider {
     hwnd: HWND,
     column: usize,

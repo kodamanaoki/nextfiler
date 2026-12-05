@@ -31,18 +31,26 @@
 //! By default UIA calls providers from a worker thread. `ViewState` is written on the premise of a
 //! single UI thread and no re-entrancy, so we set `ProviderOptions_UseComThreading` in
 //! [`PROVIDER_OPTIONS`] and have the calls moved onto the COM apartment (the STA of the UI
-//! thread). Dropping this causes data races.
+//! thread). Dropping this causes data races: measured with an out-of-process UIA client
+//! (`tools/dump_uia_tree.ps1`, #3361), every call arrived on the UI thread with the option set, and
+//! on an MTA worker thread without it.
+//!
+//! The providers are also **not agile** (`#[implement(..., Agile = false)]`, #3361), so that the
+//! guarantee sits at the COM boundary instead of resting on how UIAutomationCore moves the call:
+//! an agile object (the `#[implement]` default) aggregates the free-threaded marshaler, and COM
+//! then lets any thread call it directly. That is exactly what happened to the MSAA objects of this
+//! view (see "Threads" in [`accessible`](super::accessible)). With agility off, the same UIA client
+//! still saw every call on the UI thread and the exposed tree did not change.
 //!
 //! # Send and Sync
 //!
-//! windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync` (#3354). The providers
-//! satisfy it with `unsafe impl`: every field (`HWND`, indices, `Generation`) is fixed at
-//! construction and never mutated, and an `HWND` is an opaque handle value that is `!Send` only
-//! because it wraps a raw pointer. The fields alone do not make `Sync` true, though: the `&self`
-//! methods read the `ViewState` through the `HWND`, which is written for the UI thread alone, so
-//! the impls rely on the premise of "Threads" above — every call arriving on the UI thread. The
-//! objects stay agile (the `#[implement]` default, unchanged from 0.62), so whether
-//! `ProviderOptions_UseComThreading` really moves every call there is still to be measured.
+//! windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync` (#3354), with or
+//! without agility. The providers satisfy it with `unsafe impl`: every field (`HWND`, indices,
+//! `Generation`) is fixed at construction and never mutated, and an `HWND` is an opaque handle
+//! value that is `!Send` only because it wraps a raw pointer. The fields alone do not make `Sync`
+//! true, though: the `&self` methods read the `ViewState` through the `HWND`, which is written for
+//! the UI thread alone, so the impls rely on "Threads" above — every call arriving on the UI
+//! thread, which `UseComThreading` and the non-agile objects together provide.
 //!
 //! # How "not applicable" is returned
 //!
@@ -687,4 +695,38 @@ fn to_client(hwnd: HWND, x: f64, y: f64) -> POINT {
         let _ = ScreenToClient(hwnd, &mut point);
     }
     point
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::IAgileObject;
+
+    /// Every provider must be non-agile (#3361, "Threads" at the top of the module), so that COM
+    /// itself keeps the calls on the UI thread. It goes through [`fragment_for`], the one place
+    /// every provider is created, so a provider type added there later is covered too. A
+    /// view-less `HWND` is enough: creating a provider does not read the view.
+    #[test]
+    fn every_provider_is_not_agile() {
+        let elements = [
+            Element::Root,
+            Element::Header,
+            Element::HeaderItem(0),
+            Element::Row(0),
+            Element::GroupHeader(0),
+            Element::Cell { row: 0, column: 0 },
+        ];
+        for element in elements {
+            let provider = fragment_for(HWND::default(), element);
+            assert!(
+                provider.cast::<IAgileObject>().is_err(),
+                "{element:?} is agile"
+            );
+        }
+        assert!(
+            fragment_root_for(HWND::default())
+                .cast::<IAgileObject>()
+                .is_err()
+        );
+    }
 }

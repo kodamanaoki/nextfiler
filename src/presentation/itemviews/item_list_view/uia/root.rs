@@ -42,7 +42,8 @@ use windows::core::{IUnknown, implement};
     ISelectionProvider,
     IGridProvider,
     ITableProvider,
-    IScrollProvider
+    IScrollProvider,
+    Agile = false
 )]
 pub(super) struct RootProvider {
     hwnd: HWND,

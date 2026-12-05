@@ -112,7 +112,10 @@ pub struct ProgressSink {
 // operation has returned. "On the calling thread" holds because the callers run in an STA
 // (`ComScope::new()` on the job threads): calls that come back from another process (the elevated
 // copy broker) are delivered into that apartment. Driving `IFileOperation` from an MTA thread
-// would let them arrive on an RPC thread and break this premise.
+// would let them arrive on an RPC thread and break this premise. Measured in #3361 for both a
+// plain move and a copy that the user elevated through UAC: every sink call, including those
+// after the elevation, arrived on the job thread that created the sink, so the sink is left
+// agile.
 unsafe impl Send for ProgressSink {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for ProgressSink {}

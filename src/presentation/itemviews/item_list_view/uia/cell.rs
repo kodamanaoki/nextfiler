@@ -27,7 +27,8 @@ use windows::core::{BSTR, IUnknown, implement};
     IRawElementProviderFragment,
     IGridItemProvider,
     ITableItemProvider,
-    IValueProvider
+    IValueProvider,
+    Agile = false
 )]
 pub(super) struct CellProvider {
     hwnd: HWND,

@@ -187,7 +187,10 @@ pub struct ExternalDropTarget {
 // `DoDragDrop` loop calls it for drags from this process. Construction, registration,
 // `RevokeDragDrop` and the final release also happen on the UI thread, so the `Cell` /
 // `RefCell` fields and the thread-bound COM pointers (`IDataObject`, `IDropTargetHelper`) stay on
-// that one thread.
+// that one thread. Measured in #3361 with a real mouse drag from Explorer: `DragEnter`,
+// `DragOver`, `DragLeave` and `Drop` all arrived on the UI thread even though the object is agile
+// (unlike the MSAA objects handed out through `WM_GETOBJECT`, which an agile object let other
+// processes call on an RPC worker thread), so it is left agile.
 unsafe impl Send for ExternalDropTarget {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for ExternalDropTarget {}

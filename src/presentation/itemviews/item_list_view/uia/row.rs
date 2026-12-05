@@ -55,7 +55,8 @@ use windows::core::{IUnknown, implement};
     IExpandCollapseProvider,
     IInvokeProvider,
     IScrollItemProvider,
-    IToggleProvider
+    IToggleProvider,
+    Agile = false
 )]
 pub(super) struct RowProvider {
     hwnd: HWND,
