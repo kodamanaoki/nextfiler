@@ -63,8 +63,8 @@ Infrastructure
 
 | Crate | Version | Role |
 | --- | --- | --- |
-| `reqwest` | 0.13 (`rustls-no-provider`, `stream`) | HTTP client. HTTP/2 and response decompression are off, so the wire is HTTP/1.1 and a body is never transformed |
-| `rustls` | 0.23 (`ring`, `tls12`) | TLS, with the custom verifier of `cert_tofu` plugged in by `use_preconfigured_tls` |
+| `reqwest` | 0.13 (`rustls`, `stream`) | HTTP client. HTTP/2 and response decompression are off, so the wire is HTTP/1.1 and a body is never transformed |
+| `rustls` | 0.23 (`aws_lc_rs`, `tls12`) | TLS, with the custom verifier of `cert_tofu` plugged in by `use_preconfigured_tls` |
 | `quick-xml` | 0.42 | `PROPFIND` multistatus parsing |
 | `md5`, `sha2` | 0.8, 0.11 | Digest authentication |
 | `base64`, `urlencoding`, `chrono` | 0.23, 2.1, 0.4 | Basic header, path escaping, date parsing |
@@ -267,8 +267,8 @@ A `401` that remains becomes `AuthenticationError` ([§8.3](#83-errors)).
 
 ## 5. HTTPS and certificate verification (TOFU)
 
-`davs://` uses the same verifier as FTPS (`cert_tofu::build_tofu_tls_config`): rustls with the `ring`
-provider and its safe default protocol versions (TLS 1.2 and 1.3), and a custom `ServerCertVerifier`
+`davs://` uses the same verifier as FTPS (`cert_tofu::build_tofu_tls_config`): rustls with the aws-lc-rs
+provider (`http_client::crypto_provider`) and its safe default protocol versions (TLS 1.2 and 1.3), and a custom `ServerCertVerifier`
 (`TofuCertVerifier`):
 
 - The leaf certificate is identified by its **SHA256 fingerprint over the DER**, written `SHA256:`

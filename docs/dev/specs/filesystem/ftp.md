@@ -50,11 +50,12 @@ Infrastructure
 
 | Crate | Version | Role |
 | --- | --- | --- |
-| `suppaftp` | 13.0.0 | FTP client, synchronous API, `rustls-ring` feature for TLS |
+| `suppaftp` | 13.1.0 | FTP client, synchronous API, `rustls-aws-lc-rs` feature for TLS |
 | `rustls` | (through `suppaftp`) | TLS for the control and data connections |
 
-`suppaftp` is pure Rust and its TLS reuses the `ring` already in the dependency tree, so FTP adds no
-C dependency.
+`suppaftp` itself is pure Rust and its TLS reuses the `aws-lc-rs` already in the dependency tree
+(shared with rustls and reqwest). That brings a C dependency, `aws-lc-sys`, which the project
+accepted in #3353.
 
 ---
 
@@ -184,7 +185,7 @@ the server's reply text ([§8.3](#83-errors-and-reconnection)).
 and file contents are encrypted as well as the password. All of this happens before `USER`, so the
 password never crosses the network in plain text on an `ftps://` connection.
 
-The TLS configuration is `cert_tofu::build_tofu_tls_config`: rustls with the `ring` provider and
+The TLS configuration is `cert_tofu::build_tofu_tls_config`: rustls with the aws-lc-rs provider (`http_client::crypto_provider`) and
 its safe default protocol versions, and a custom `ServerCertVerifier` (`TofuCertVerifier`):
 
 - The leaf certificate is identified by its **SHA256 fingerprint over the DER**, written

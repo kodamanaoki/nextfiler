@@ -67,7 +67,7 @@ fn the_chosen_license_is_settled_for_the_expressions_in_the_tree() {
             "(MIT OR Apache-2.0) AND Unicode-3.0",
             vec!["MIT", "Unicode-3.0"],
         ), // unicode-ident
-        ("Apache-2.0 AND ISC", vec!["Apache-2.0", "ISC"]), // ring
+        ("ISC AND (Apache-2.0 OR ISC)", vec!["ISC", "Apache-2.0"]), // aws-lc-rs
         ("CC0-1.0 OR MIT-0", vec!["MIT-0"]), // ppmd-rust
         ("bzip2-1.0.6", vec!["bzip2-1.0.6"]), // libbz2-rs-sys
         ("MPL-2.0", vec!["MPL-2.0"]),      // option-ext

@@ -42,8 +42,9 @@ which `cc` passes to the C/C++ of the `-sys` crates. A trial build has `GUARD_CF
 functions, and `Get-ProcessMitigation` on the running process shows `Cfg: ON`. `cc` joins the
 target-specific variables with a plain `CFLAGS` / `CXXFLAGS`, so a releaser's own flags add to
 `/guard:cf`; only a value of the same target-specific name in the environment replaces it. They
-are x86-64 only because `ring` compiles its C with GNU-style `clang` on ARM64, which would read
-`/guard:cf` as a file name.
+are x86-64 only because the release is x64 only and the flag has not been measured with the ARM64
+C build (aws-lc-sys needs `clang-cl` there, #401). `aws-lc-sys`'s C is compiled through `cc` too,
+and was measured to carry `/guard:cf`: its objects have the CFG section `.gfids$y` (#3353).
 
 **CFG in std (accepted).** The standard library is precompiled without CFG instrumentation; only
 `-Z build-std` (nightly) would change that. Indirect calls inside std stay unchecked.

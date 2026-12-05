@@ -50,11 +50,12 @@ Infrastructure
 
 | Crate | Version | Role |
 | --- | --- | --- |
-| `russh` | 0.65.2 | SSH transport, key exchange, authentication, agent client |
+| `russh` | 0.66.0 | SSH transport, key exchange, authentication, agent client |
 | `russh-sftp` | 4.0.0 | SFTP v3 client over an SSH channel |
 
-Both are pure Rust and reuse the `ring` already in the dependency tree, so SFTP adds no C
-dependency.
+Both are pure Rust themselves, but `russh` 0.66.0 uses its default `aws-lc-rs` backend, the same
+`aws-lc-rs` that rustls uses (`http_client::crypto_provider`). That is a C dependency
+(`aws-lc-sys`), which the project accepted for the whole TLS / SSH stack in #3353.
 
 ---
 
@@ -158,9 +159,15 @@ empty result is an error.
 For a private key file:
 
 - The dialog's `collect_result` turns an empty passphrase into `None`.
-- The russh 0.65.2 parser (`keys::format::decode_secret_key`) recognizes OpenSSH, PKCS#1 / PKCS#5
-  RSA, PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files (read from the crate source, not
-  measured).
+- russh 0.66.0 is built with its default features. The parser (`keys::format::decode_secret_key`)
+  recognizes OpenSSH, PKCS#1 / PKCS#5 RSA, PKCS#8 and SEC1 EC PEM keys and PuTTY `.ppk` files:
+  `key-encryption` carries passphrase-protected keys and `.ppk`, and `key-ecdsa` the EC keys.
+  Passphrase-protected OpenSSH keys and ECDSA keys are pinned by the tests
+  `a_passphrase_protected_key_loads` and `an_ecdsa_key_loads` in
+  `src/infrastructure/sftp_filesystem/server_test.rs`; the default algorithm set (classic and
+  hybrid) by `the_default_algorithms_include_the_classic_and_hybrid_ones`.
+- Since russh 0.66 the algorithms are cargo features, so turning the default features off
+  silently drops them (no compile error; the connection would just fail to negotiate).
 - A load failure is `AuthenticationError` with `error-detail-private-key-load-failed`.
 - For an RSA key the best hash the server accepts (`rsa-sha2-256` / `-512`) is chosen.
 

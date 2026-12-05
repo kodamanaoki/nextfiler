@@ -1738,7 +1738,7 @@ mod tests {
     #[test]
     fn test_digest_authorization_keeps_a_non_ascii_user_name() {
         let value = r#"Digest username="ユーザー", realm="dav", nonce="n""#.to_string();
-        let client = reqwest::Client::builder()
+        let client = crate::infrastructure::http_client::builder()
             .build()
             .expect("a plain client builds");
         let request = with_authorization(client.get("http://127.0.0.1/dav/"), value.clone())
