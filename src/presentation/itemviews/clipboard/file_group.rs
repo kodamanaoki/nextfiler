@@ -86,8 +86,15 @@ pub fn clipboard_has_file_group() -> bool {
 /// (#3370).
 pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
     let data = unsafe { OleGetClipboard() }.ok()?;
+    materialize_pasted_group(&data)
+}
+
+/// [`materialize_file_group`] marked as our own paste (#3370), split out of
+/// [`materialize_clipboard_file_group`] so that a test can hand it our own sender on the thread
+/// that built it.
+fn materialize_pasted_group(data: &IDataObject) -> Option<MaterializedGroup> {
     crate::presentation::itemviews::virtual_data_object::reading_as_own_paste(|| {
-        materialize_file_group(&data)
+        materialize_file_group(data)
     })
 }
 
@@ -786,6 +793,24 @@ mod tests {
             marks,
             vec![(PathBuf::from("a.txt"), Some(ZoneId::Restricted))]
         );
+    }
+
+    /// A paste into another NextFiler window reads our own sender on the thread that built it (the
+    /// UI thread), where an unmarked reader gets no body (#3370). **Fails when** the paste is not
+    /// marked as our own: the body is refused and nothing is materialized.
+    #[test]
+    fn our_own_sender_is_pasted_on_the_thread_that_built_it() {
+        let fs = MockFileSystem::new(vec!["gdrive://body"]);
+        fs.set_read_data(PathBuf::from("gdrive://body"), b"body".to_vec());
+        let data = make_virtual_clipboard_data_object(
+            Arc::new(fs),
+            EntrySet::ready(vec![virtual_entry("a.txt", false)]),
+        );
+        let group = materialize_pasted_group(&data).expect("materialized");
+        let pasted = group.paths.first().expect("one file").clone();
+        let body = fs::read(&pasted);
+        let _ = fs::remove_dir_all(&group.temp_dir);
+        assert_eq!(body.expect("body"), b"body");
     }
 
     /// A sender that refuses the zone (an unmarked origin) leaves the file unmarked. Fails when a

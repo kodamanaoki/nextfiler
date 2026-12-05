@@ -39,7 +39,9 @@
 //!   [`reading_as_own_paste`], and is served as before.
 //!
 //! Windows' own clipboard history (Win+V) did not read these formats between a copy and a paste
-//! (measured in #3370).
+//! (measured in #3370). Neither does the shell's "Paste" of a folder's context menu, which runs
+//! on the UI thread too: it asks only for other formats and pastes nothing, with or without this
+//! guard (measured in #3370; a real file pasted through the same call).
 //!
 //! Their state is either thread-safe (`Mutex`, atomics, `Arc`, `OnceLock`) or immutable after
 //! construction, and the only thing they do with the UI is
@@ -920,7 +922,7 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             // A Google Vids plan waits here for Drive to prepare the MP4 (#3079). A drop target
             // has no way to cancel this call, so it passes `|| false` and the wait is bounded by
             // the reader's own deadline. For a drop or an OLE paste the drop target's thread, not
-            // NextFiler's UI thread, is the one that waits; on the UI thread only a paste into
+            // NextFiler's UI thread, is the one that waits; on the UI thread a marked paste into
             // another NextFiler window gets here (#3370), which reads the body there anyway.
             let (reader, size) = match &entry.export {
                 Some(plan) => self
