@@ -38,13 +38,15 @@ not listed.
     showing a raw error (#3345), and that error no longer shows an empty message but names its
     error code (#3348).
   - Copying over a file that was deleted or replaced on the device writes to what is now at that
-    path (#3347), and never into a folder that another program on the PC renamed (#3350).
+    path (#3347). Before writing, the folders on the path are checked against the names they
+    were recorded under, so a folder that another program on the PC renamed is looked up again
+    instead of being written into (#3350).
 - Connections and the folder tree
   - After a device or a server connection drops, the next read reconnects instead of failing once
     more on another dead session (#3335).
   - An SFTP, FTP or WebDAV address with a user name no longer signs in as another user saved for
-    the same host and port: it opens the connect dialog. Several saved rows for the same host and
-    port (possible only by editing the settings file) are reported as not connected (#3337).
+    the same host and port: it opens the connect dialog. Several saved rows for the same server
+    and path (possible only by editing the settings file) are reported as not connected (#3337).
   - Pinned SFTP, FTP, WebDAV, S3, Seafile and MEGA folders can be expanded in the folder tree, and
     the tree applies their per-folder hidden-file setting as the list does (#3327).
 
