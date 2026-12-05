@@ -18,9 +18,10 @@ not listed.
 - Dependencies are updated, among them sevenz-rust2 0.27, russh 0.66 and the windows crate 0.101
   (#3353, #3354). TLS and SSH now use aws-lc-rs instead of ring for their cryptography, and SFTP
   offers russh's default algorithms (#3353).
-- The README, the README in the zip and the installation guide say that SmartScreen may warn
-  about the unsigned executable and that Smart App Control may block it, and the README names
-  the changelog and the SBOM in the zip (#3311, #3316, #3319).
+- The README and the README in the zip say that SmartScreen may warn about the unsigned
+  executable and that Smart App Control may block it, and the README names the changelog and the
+  SBOM in the zip (#3311, #3316). The installation guide and the README in the zip say to check
+  the SHA-256 before choosing Run anyway (#3319).
 
 ### Fixed
 
@@ -29,20 +30,21 @@ not listed.
   - A tab on a phone that re-appears right away, as it does when USB use is switched to File
     transfer, is no longer reported as not connected (#3324).
   - Switching USB use to Charge only and back keeps the tab on the folder it showed (#3341).
-  - A listing that waits on a locked phone says why it waits and how it ended (#3330), and a
-    device that stays unreachable after unlocking is reported with how to recover: switch USB use
-    off and on, or replug the cable (#3331, #3334).
+  - A listing that waits on a locked phone says why it waits and how it ended, also when it was a
+    folder tree expansion (#3330), and a device that stays unreachable after unlocking is reported
+    with how to recover: switch USB use away from File transfer and back where the device has that
+    setting, or replug the cable (#3331, #3334).
   - Refreshing a folder that was deleted on the device moves the tab to its parent instead of
-    showing a raw error (#3345), and the error of an object that has vanished has a readable
-    message (#3348).
+    showing a raw error (#3345), and that error no longer shows an empty message but names its
+    error code (#3348).
   - Copying over a file that was deleted or replaced on the device writes to what is now at that
-    path (#3347), and never into a folder that was renamed on the device (#3350).
+    path (#3347), and never into a folder that another program on the PC renamed (#3350).
 - Connections and the folder tree
   - After a device or a server connection drops, the next read reconnects instead of failing once
     more on another dead session (#3335).
   - An SFTP, FTP or WebDAV address with a user name no longer signs in as another user saved for
-    the same host and port: it opens the connect dialog, and several matching saved connections
-    are refused as ambiguous (#3337).
+    the same host and port: it opens the connect dialog. Several saved rows for the same host and
+    port (possible only by editing the settings file) are reported as not connected (#3337).
   - Pinned SFTP, FTP, WebDAV, S3, Seafile and MEGA folders can be expanded in the folder tree, and
     the tree applies their per-folder hidden-file setting as the list does (#3327).
 
