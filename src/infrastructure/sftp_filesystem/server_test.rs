@@ -2014,3 +2014,89 @@ fn test_agent_auth_fails_when_server_rejects_publickey() {
         );
     });
 }
+
+// ─── What russh's features carry (#3353) ────────────────────────────────
+//
+// Since russh 0.66 the algorithms and key formats are cargo features. The in-process server above
+// speaks ed25519 / chacha20 with the same russh, so it stays green when a feature is dropped;
+// these tests fail instead. The keys are generated at run time (they are not fixtures, so the
+// secret scan has nothing to report).
+
+/// Writes `key` as an OpenSSH private key file and loads it the way a connection does.
+fn load_written_key(
+    key: &russh::keys::PrivateKey,
+    passphrase: Option<&str>,
+) -> Result<russh::keys::PrivateKey, russh::keys::Error> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("id_test");
+    let pem = key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("a generated key encodes");
+    std::fs::write(&path, pem.as_bytes()).expect("the key file is written");
+    russh::keys::load_secret_key(&path, passphrase)
+}
+
+/// A passphrase-protected key loads (russh's `key-encryption`, which also carries PuTTY `.ppk`).
+#[test]
+fn a_passphrase_protected_key_loads() {
+    let mut rng = rand::rng();
+    let key = russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519)
+        .expect("an ed25519 key is generated");
+    let encrypted = key
+        .encrypt(&mut rng, "nextfiler-test")
+        .expect("the key is encrypted");
+    let loaded = load_written_key(&encrypted, Some("nextfiler-test"))
+        .expect("a passphrase-protected key loads");
+    assert_eq!(loaded.public_key(), key.public_key());
+}
+
+/// An ECDSA key loads (russh's `key-ecdsa`).
+#[test]
+fn an_ecdsa_key_loads() {
+    let mut rng = rand::rng();
+    let key = russh::keys::PrivateKey::random(
+        &mut rng,
+        russh::keys::Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+    )
+    .expect("an ECDSA key is generated");
+    let loaded = load_written_key(&key, None).expect("an ECDSA key loads");
+    assert_eq!(loaded.public_key(), key.public_key());
+}
+
+/// The client offers the classic algorithms (AES, DH, ECDSA and RSA host keys) next to the hybrid
+/// post-quantum ones (ML-KEM key exchange, ML-DSA host keys).
+#[test]
+fn the_default_algorithms_include_the_classic_and_hybrid_ones() {
+    let preferred = russh::Preferred::DEFAULT;
+    let kex: Vec<&str> = preferred.kex.iter().map(|name| name.as_ref()).collect();
+    for name in ["mlkem768x25519-sha256", "diffie-hellman-group14-sha256"] {
+        assert!(
+            kex.contains(&name),
+            "key exchange `{name}` is missing: {kex:?}"
+        );
+    }
+    let ciphers: Vec<&str> = preferred.cipher.iter().map(|name| name.as_ref()).collect();
+    for name in ["aes256-gcm@openssh.com", "aes128-ctr"] {
+        assert!(
+            ciphers.contains(&name),
+            "cipher `{name}` is missing: {ciphers:?}"
+        );
+    }
+    for algorithm in [
+        russh::keys::Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        },
+        russh::keys::Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha256),
+        },
+        russh::keys::Algorithm::MlDsa44Ed25519,
+    ] {
+        assert!(
+            preferred.key.contains(&algorithm),
+            "host key algorithm `{algorithm}` is missing: {:?}",
+            preferred.key
+        );
+    }
+}
