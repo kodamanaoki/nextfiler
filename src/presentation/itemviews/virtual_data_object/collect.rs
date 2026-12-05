@@ -16,9 +16,14 @@
 //!   `GetData(CFSTR_FILEDESCRIPTORW)`
 //! - the thread on which the pasting app requests the same format
 //!
-//! and not the UI thread of NextFiler (the default of `#[implement]` is agile = a free-threaded
-//! marshaler, so a cross-process call is executed on an OS RPC worker). The collection is not
-//! awaited at the time of drag start / clipboard placement, so the UI thread does not stop.
+//! and not the UI thread of NextFiler: the data object is agile (the `#[implement]` default), and
+//! #3365 measured an Explorer drop and an Explorer paste calling it on an RPC worker thread. The
+//! collection is not awaited at the time of drag start / clipboard placement, so the UI thread does
+//! not stop.
+//!
+//! **One route breaks this**: a process that reads the clipboard with plain `GetClipboardData`
+//! (not OLE) makes OLE render the format through `WM_RENDERFORMAT` on the UI thread, where the
+//! descriptor request waits here without a bound (measured in #3365, to be fixed in #3370).
 //!
 //! # Fire `get_item` only for ambiguous kinds
 //!

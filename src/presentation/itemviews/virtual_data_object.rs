@@ -16,9 +16,25 @@
 //!
 //! It implements `IDataObjectAsyncCapability` so that the body transfer after the drop is done on
 //! the drop target's worker thread, and `DoDragDrop` returns immediately without freezing the UI
-//! thread. `#[implement]` of `windows` is agile (a free-threaded marshaler) by default, so a
-//! cross-process `IStream::Read` is executed on an OS RPC worker thread and does not involve the
-//! UI thread.
+//! thread.
+//!
+//! # Threads (#3365)
+//!
+//! The data object and its [`ReadStream`] are **agile on purpose** (the `#[implement]` default,
+//! pinned by `virtual_data_object_and_stream_stay_agile`). Measured with a temporary probe:
+//!
+//! - An Explorer drop and an Explorer paste call every method, including `StartOperation`, the body
+//!   `GetData`, every `IStream` call and `EndOperation`, on an RPC worker thread (neutral apartment
+//!   on the MTA). So does any other process the drag passes over.
+//! - Calls from this process (the drag image helper, [`is_own_virtual_source`]) arrive on the UI
+//!   thread.
+//! - A process that reads the clipboard with plain `GetClipboardData` instead of OLE gets the
+//!   format rendered through `WM_RENDERFORMAT`, on the UI thread (#3370).
+//!
+//! Their state is all `Mutex`, atomics and `Arc`, and the only thing they do with the UI is
+//! `PostMessage`, so any thread may call them. `Agile = false` would move the body download and the
+//! wait for the collection onto the UI thread, which is what this module avoids, and
+//! [`receiver::caller_is_explorer`] reads the caller from the RPC binding of the call.
 //!
 //! The same data object is also put on the clipboard (#874,
 //! [`make_virtual_clipboard_data_object`]). There are two differences from the D&D: (1) the way the
@@ -1416,6 +1432,26 @@ mod tests {
                 .code(),
             E_FAIL
         );
+    }
+
+    /// The data object and its stream must stay agile ("Threads" at the top of the module, #3365).
+    /// **Fails when** `Agile = false` is added to either: Explorer's calls, the body download and
+    /// the wait for the collection would then move onto the UI thread.
+    #[test]
+    fn virtual_data_object_and_stream_stay_agile() {
+        use windows::Win32::System::Com::IAgileObject;
+        let data: IDataObject = VirtualFileDataObject::new(
+            Arc::new(MockFileSystem::new(vec![])),
+            EntrySet::ready(Vec::new()),
+            Vec::new(),
+            HWND::default(),
+            false,
+            None,
+        )
+        .into();
+        assert!(data.cast::<IAgileObject>().is_ok());
+        let stream: IStream = ReadStream::new(Box::new(std::io::empty()), 0).into();
+        assert!(stream.cast::<IAgileObject>().is_ok());
     }
 
     /// When the data object is released, the collection is cut off (a drag that ended without being

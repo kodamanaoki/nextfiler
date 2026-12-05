@@ -16,8 +16,10 @@ use windows::core::{Owned, PWSTR};
 /// Whether the COM call being served on this thread comes from Explorer. A call from this process,
 /// or a caller that cannot be told, is not Explorer.
 ///
-/// `GetData` is served on an RPC worker (the object is agile), where the binding of the call being
-/// served names the caller.
+/// A call from another process through OLE is served on an RPC worker (the object is agile; the
+/// thread of an Explorer drop and paste was measured in #3365), where the binding of the call being
+/// served names the caller. A format rendered through `WM_RENDERFORMAT` runs on the UI thread
+/// outside any RPC, so its caller cannot be told and is not Explorer.
 pub(super) fn caller_is_explorer() -> bool {
     let Some(caller) = caller_pid().and_then(process_image_path) else {
         return false;
