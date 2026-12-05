@@ -308,7 +308,13 @@ impl SeafileClient {
             .post(url)
             .form(&[("username", username), ("password", password)]);
         if let Some(otp) = otp {
-            request = request.header("X-SEAFILE-OTP", otp);
+            // Made from the bytes: since `http` 1.6 a value made from a string refuses non-ASCII
+            // (an OTP typed in full-width digits) and the request would fail before it is sent,
+            // where up to 1.5 it reached the server and came back as a rejected code (#3353).
+            request = match reqwest::header::HeaderValue::from_bytes(otp.as_bytes()) {
+                Ok(value) => request.header("X-SEAFILE-OTP", value),
+                Err(_) => request.header("X-SEAFILE-OTP", otp),
+            };
         }
         let response = request
             .send()

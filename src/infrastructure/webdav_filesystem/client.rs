@@ -403,7 +403,7 @@ impl WebDavClient {
         let value = self.authorization_value(&method, url);
         let builder = client.request(method, url);
         Ok(match value {
-            Some(value) => with_authorization(builder, value),
+            Some(value) => with_header_bytes(builder, reqwest::header::AUTHORIZATION, &value),
             None => builder,
         })
     }
@@ -745,10 +745,12 @@ impl WebDavClient {
                 } else {
                     &dest_as_file
                 };
-                Ok(self
-                    .request(method.clone(), u)?
-                    .header("Destination", dest_url)
-                    .header("Overwrite", if overwrite { "T" } else { "F" }))
+                let builder = with_header_bytes(
+                    self.request(method.clone(), u)?,
+                    reqwest::header::HeaderName::from_static("destination"),
+                    dest_url,
+                );
+                Ok(builder.header("Overwrite", if overwrite { "T" } else { "F" }))
             })
             .await?;
         // A 412 with `Overwrite: F` means only "the destination already exists" (RFC 4918 §9.8.5
@@ -827,17 +829,22 @@ fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
     decode_path_segments(target) == format!("{}/", decode_path_segments(url_path(url)))
 }
 
-/// Sets `Authorization` to the bytes of `value`.
+/// Sets the header `name` to the bytes of `value`.
 ///
-/// A Digest value carries the user name as it is (`username="…"`), so a non-ASCII user name puts
-/// UTF-8 bytes in the header. Since `http` 1.6 a header value made **from a string** refuses
-/// them and the request fails before it is sent (#3353); one made from bytes still takes them,
-/// which is what was sent up to 1.5. A value that even the bytes cannot carry (a control
-/// character) is handed over as the string, so the request still fails when it is sent.
-fn with_authorization(builder: RequestBuilder, value: String) -> RequestBuilder {
+/// A Digest `Authorization` carries the user name as it is (`username="…"`), and `Destination`
+/// the host as configured, so a non-ASCII user name or host puts UTF-8 bytes in the header.
+/// Since `http` 1.6 a header value made **from a string** refuses them and the request fails
+/// before it is sent (#3353); one made from bytes still takes them, which is what was sent up to
+/// 1.5. A value that even the bytes cannot carry (a control character) is handed over as the
+/// string, so the request still fails when it is sent.
+fn with_header_bytes(
+    builder: RequestBuilder,
+    name: reqwest::header::HeaderName,
+    value: &str,
+) -> RequestBuilder {
     match reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
-        Ok(header) => builder.header(reqwest::header::AUTHORIZATION, header),
-        Err(_) => builder.header(reqwest::header::AUTHORIZATION, value),
+        Ok(header) => builder.header(name, header),
+        Err(_) => builder.header(name, value),
     }
 }
 
@@ -1741,9 +1748,13 @@ mod tests {
         let client = crate::infrastructure::http_client::builder()
             .build()
             .expect("a plain client builds");
-        let request = with_authorization(client.get("http://127.0.0.1/dav/"), value.clone())
-            .build()
-            .expect("the request builds with a non-ASCII user name");
+        let request = with_header_bytes(
+            client.get("http://127.0.0.1/dav/"),
+            reqwest::header::AUTHORIZATION,
+            &value,
+        )
+        .build()
+        .expect("the request builds with a non-ASCII user name");
         assert_eq!(
             request
                 .headers()

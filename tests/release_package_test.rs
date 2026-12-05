@@ -905,6 +905,17 @@ fn the_packaging_script_remaps_the_build_machine_paths() {
         has(&["GetFolder($cargoHome).ShortPath"]) && has(&["$trimPrefixes =", "$cargoHomeShort"]),
         "package_release.ps1 no longer trims the 8.3 short form of CARGO_HOME"
     );
+    // Every element of a short path is shortened, so a long user name escapes the long forms the
+    // gate looks for: the short forms are looked for too.
+    assert!(
+        has(&[
+            "check_release_exe.ps1",
+            "-ForbiddenPath",
+            "$cargoHomeShort",
+            "$userProfileShort"
+        ]),
+        "package_release.ps1 no longer checks the executable for the 8.3 short build-machine paths"
+    );
     // A compiler other than the one whose sysroot was remapped (`build.rustc`) leaves rust-src
     // paths behind, and a path under the profile can be neither CARGO_HOME nor the sysroot, so the
     // script hands all of them to the executable gate (check_release_exe.ps1 does the scan).

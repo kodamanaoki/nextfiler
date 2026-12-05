@@ -97,7 +97,12 @@ embedded `__FILE__` as a UTF-16 string, `<CARGO_HOME>\registry\src\...\lzma_comm
 `registry\src` strings, against 2 in the `lzma-sys` exe with the same scan (2026-11-28). The trim
 stays, so that a C dependency with an `assert` is covered too. The script appends MSVC's
 `/d1trimfile:<CARGO_HOME>\` to `CFLAGS` / `CXXFLAGS` for its build (`cc` joins them with the
-target-specific `/guard:cf`), which leaves `registry\src\...`. The switch is undocumented but
+target-specific `/guard:cf`), which leaves `registry\src\...`. `aws-lc-sys` (#3353) hands its
+sources to the compiler by their 8.3 short path, so its `__FILE__` strings start with the short
+form of CARGO_HOME (`...\CARGO~1\registry\...`; measured: 32 of them in a release exe trimmed by
+the long form only). The script therefore adds a second `/d1trimfile` for the short form (the
+switch can be given more than once; measured: 0 left), and hands the short forms of CARGO_HOME
+and of the profile to the exe check, since a long user name is shortened too. The switch is undocumented but
 long-lived; if a toolset dropped it, the check of the exe stops the release. Under
 `CC_SHELL_ESCAPED_FLAGS` (inherited, or turned on by the script for a CARGO_HOME with a space) the
 flag is single-quoted, since `cc` then reads a bare `\` as an escape; the script turns it on only

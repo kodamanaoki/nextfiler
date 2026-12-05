@@ -193,13 +193,15 @@ $remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Obje
 # aws-lc-sys hands its sources to `cc` by their 8.3 short path (`GetShortPathNameW`, against
 # MAX_PATH), so its `__FILE__` reads `<short CARGO_HOME>\registry\src\...` and the long prefix
 # does not match it (#3353, measured: 32 such strings). The short form gets its own flag; on a
-# volume without 8.3 names it equals the long one and only one flag is passed.
-$cargoHomeShort = $cargoHome
-try {
-    $cargoHomeShort = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($cargoHome).ShortPath
-}
-catch {
-    Write-Warning "could not read the 8.3 short form of CARGO_HOME ($cargoHome); only its long form is trimmed from C sources"
+# volume without 8.3 names it equals the long one and only one flag is passed. The short forms of
+# CARGO_HOME and of the profile also go to the executable gate below, because every element is
+# shortened (a long user name reads `KODAMA~1`) and the long forms would not catch it. A short form
+# that cannot be read stops the script rather than leaving that gap.
+$fso = New-Object -ComObject Scripting.FileSystemObject
+$cargoHomeShort = $fso.GetFolder($cargoHome).ShortPath
+$userProfileShort = $fso.GetFolder($env:USERPROFILE).ShortPath
+if (-not $cargoHomeShort -or -not $userProfileShort) {
+    throw "could not read the 8.3 short form of CARGO_HOME ($cargoHome) or USERPROFILE ($env:USERPROFILE), which the C build of aws-lc-sys embeds"
 }
 $trimPrefixes = @($cargoHome) + @($cargoHomeShort | Where-Object { $_ -and $_ -ne $cargoHome })
 $trimFlags = @($trimPrefixes | ForEach-Object { "/d1trimfile:$_\" })
@@ -270,7 +272,7 @@ Write-Host "packing the executable of this build: $ExePath"
 # sysroot. The exe inside the zip and the exe attached on its own are the same file,
 # so checking once protects both. The rules live in check_release_exe.ps1 so that
 # tests/release_exe_gate_test.rs can run them against deliberately broken copies.
-& (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE)
+& (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE, $cargoHomeShort, $userProfileShort)
 
 $stageRoot = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"
