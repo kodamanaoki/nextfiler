@@ -9,7 +9,8 @@
 //!   read back from the load config directory of the built exe;
 //! - `/DELAYLOAD` (`build.rs`) for every import whose dependency tree leaves the KnownDLLs, so it
 //!   is loaded after `main` has restricted the search — pinned by an allowlist of the static
-//!   imports and by a check of the export forwarders they resolve through;
+//!   imports, by a check of the export forwarders they resolve through, and by a check that every
+//!   listed DLL is still imported (a stale entry makes the linker warn LNK4199, #3358);
 //! - `infrastructure::dll_search::restrict_to_system32` as the first statement of `main` for the
 //!   loads by name (`main.rs` is read as text, since the exe cannot be run here);
 //! - no production code loading a DLL by bare name with `LoadLibraryW` / `LoadLibraryA`.
@@ -80,7 +81,8 @@ fn the_app_exe_restricts_its_static_imports_to_system32() {
     assert_eq!(
         flags, 0x0800,
         "DependentLoadFlags of {exe} is {flags:#x}, expected LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800). \
-         `cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800` in build.rs was dropped or overridden"
+         `cargo:rustc-link-arg-bin=nextfiler=/DEPENDENTLOADFLAG:0x800` in build.rs was dropped or \
+         overridden"
     );
 }
 
@@ -321,6 +323,48 @@ fn the_app_exe_imports_statically_only_what_resolves_without_its_folder() {
          resolved before `main`, and its dependencies are searched in the exe's folder first \
          (#3216). Add it to DELAY_LOADED_DLLS in build.rs, or, if the loader resolves it and its \
          whole tree without the exe's folder, to STATIC_IMPORTS_ALLOWED here with the reason"
+    );
+}
+
+/// The DLL names in `DELAY_LOADED_DLLS` of `build.rs`, read as text (a build script cannot be
+/// linked into a test).
+fn delay_loaded_dlls_of_build_rs() -> Vec<String> {
+    let path = common::repo_root().join("build.rs");
+    let src = fs::read_to_string(&path).unwrap();
+    let start = src
+        .find("const DELAY_LOADED_DLLS")
+        .expect("`const DELAY_LOADED_DLLS` not found in build.rs");
+    let list = &src[start..];
+    let open = list
+        .find("= &[")
+        .expect("no `= &[` after DELAY_LOADED_DLLS");
+    let close = list[open..]
+        .find("];")
+        .expect("no `];` closing DELAY_LOADED_DLLS")
+        + open;
+    list[open..close]
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+#[test]
+fn every_delay_loaded_dll_is_imported_by_the_app() {
+    let listed = delay_loaded_dlls_of_build_rs();
+    // If the reading breaks and yields nothing, the check below passes vacuously.
+    assert!(
+        listed.iter().any(|d| d == "advapi32.dll"),
+        "DELAY_LOADED_DLLS could not be read from build.rs (advapi32.dll not found): {listed:?}"
+    );
+    let delayed = app_exe().delay_imports();
+    let stale: Vec<&String> = listed.iter().filter(|d| !delayed.contains(d)).collect();
+    assert!(
+        stale.is_empty(),
+        "DELAY_LOADED_DLLS in build.rs lists {stale:?}, which nextfiler.exe does not import \
+         (its delay imports: {delayed:?}). The linker ignores the entry and warns LNK4199 on \
+         every build (#3358). Remove it from the list"
     );
 }
 

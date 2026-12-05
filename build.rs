@@ -2,7 +2,6 @@
 #[cfg(windows)]
 const DELAY_LOADED_DLLS: &[&str] = &[
     "advapi32.dll",
-    "bcrypt.dll",
     "cfgmgr32.dll",
     "crypt32.dll",
     "dwmapi.dll",
@@ -40,27 +39,33 @@ fn main() {
         // run from Downloads, and the loader searches the exe's folder first for every DLL that
         // is not a KnownDLL — unless told otherwise.
         //
+        // Only `nextfiler` gets these arguments (#3358). The other bins (`gen_app_icon`,
+        // `gen_third_party_licenses`) are build-time tools that are not shipped, and an entry
+        // they happen not to import would make the linker warn (LNK4199) on every build.
+        //
         // 0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32 for the exe's own static imports. It does not
         // reach the dependencies of those imports: a System32 DLL built without the flag
         // resolves its own imports, the delay loads its DllMain triggers and the export
         // forwarders it points at with the default search, exe folder first — measured: with
         // the flag alone, ncrypt / DPAPI / CRYPTBASE / SSPICLI / UMPDC / NTASN1 were still taken
         // from the exe's folder before `main`.
-        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        println!("cargo:rustc-link-arg-bin=nextfiler=/DEPENDENTLOADFLAG:0x800");
         // So every static import whose dependency tree leaves the KnownDLLs is delay-loaded: the
         // first call loads it after `main` has run `SetDefaultDllDirectories`, and then the whole
         // tree resolves from System32. `advapi32` is a KnownDLL, but `SystemFunction036`
         // (`getrandom` 0.2) is forwarded to CRYPTBASE, which the forwarder would load from the
-        // exe's folder. The list is pinned by `tests/dll_search_order_test.rs`: a new static
-        // import fails the test until it is added here or shown to be safe.
+        // exe's folder. The list is pinned both ways by `tests/dll_search_order_test.rs`: a new
+        // static import fails the test until it is added here or shown to be safe, and an entry
+        // the exe no longer imports (`bcrypt.dll` after `ring` left, #3358) fails it until it is
+        // removed.
         //
         // Accepted cost: a missing DLL or function is no longer refused by the loader at startup
         // but raises a structured exception (0xC06D007E / 0xC06D007F) at the first call, which
         // the panic hook does not see. Every DLL here ships in System32 on every supported
         // Windows.
         for dll in DELAY_LOADED_DLLS {
-            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+            println!("cargo:rustc-link-arg-bin=nextfiler=/DELAYLOAD:{dll}");
         }
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        println!("cargo:rustc-link-arg-bin=nextfiler=delayimp.lib");
     }
 }
