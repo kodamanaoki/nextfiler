@@ -55,19 +55,15 @@
 //! # How "not applicable" is returned
 //!
 //! By the UIA convention, "this pattern is not held" and "there is no element in that direction"
-//! are properly **S_OK + output NULL**. The vtable that `#[implement]` of windows-rs 0.62.2
-//! generated could not express NULL with a return value of `Result<I>`, and on `Err` it returned
-//! that HRESULT **without writing anything to the output**. Returning an `Error` with code 0
-//! (`Error::empty()`) would have left the output uninitialized despite S_OK, which violates the
-//! COM convention that the caller does not initialize an [out] argument — the caller could use a
-//! garbage pointer as a COM interface. (Since windows-rs 0.101 the generated shim zeroes the
-//! output on `Err`, so S_OK + NULL has become expressible; switching to it is a separate change.)
+//! are **S_OK + output NULL**. The vtable that `#[implement]` of windows-rs 0.62 generated could
+//! not express that: on `Err` it returned the HRESULT without writing the output, so a code-0
+//! error would have left an uninitialized [out] behind S_OK, and we returned `E_NOTIMPL` instead.
+//! Since windows-rs 0.101 the generated shim zeroes the [out] on `Err` before returning the
+//! HRESULT, and `windows::core::Error::empty()` has code 0, so [`no_value`] (an `Error::empty()`)
+//! now yields S_OK + NULL (#3360). This only works for methods that have an [out] argument.
 //!
-//! So [`no_value`] returns a **failure HRESULT (`E_NOTIMPL`)**. Reading an [out] argument on
-//! failure is forbidden by the COM convention, so the output is never used.
-//! UIAutomationCore treats this as "no such pattern" / "no element in that direction", and both
-//! the tree walk and the pattern resolution give the same result as when S_OK + NULL is returned
-//! (confirmed by measurement).
+//! The exception is `SetFocus`, which has no [out]: S_OK there would claim that the focus moved.
+//! Elements that cannot take focus return [`not_focusable`] (`E_NOTIMPL`) instead.
 //!
 //! Only when the view no longer exists does the meaning differ, so that is distinguished by
 //! returning `UIA_E_ELEMENTNOTAVAILABLE` via [`element_not_available`].
@@ -120,10 +116,16 @@ const PROVIDER_OPTIONS: ProviderOptions =
 /// "This pattern is not held" / "there is no element in that direction" (see "How 'not
 /// applicable' is returned" at the top of the module).
 ///
-/// The proper convention is S_OK + output NULL, but windows-rs cannot write NULL to the output.
-/// With a failure HRESULT the convention guarantees that the caller does not read the [out], so
-/// we fall to this side.
+/// Returns `Error::empty()` (code 0), which is S_OK + output NULL per the UIA convention. That
+/// works because the windows-rs 0.101 shim zeroes the [out] argument on `Err`. Use it only for
+/// methods that have an [out] argument; for `SetFocus` use [`not_focusable`].
 fn no_value() -> windows::core::Error {
+    windows::core::Error::empty()
+}
+
+/// `SetFocus` of an element that cannot take focus. `SetFocus` has no [out] argument, so S_OK
+/// would claim that the focus moved; it fails with `E_NOTIMPL` instead.
+fn not_focusable() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL)
 }
 
@@ -738,5 +740,58 @@ mod tests {
                 .cast::<IAgileObject>()
                 .is_err()
         );
+    }
+
+    /// Calls a provider's `GetPatternProvider` and `HostRawElementProvider` through the raw vtable
+    /// with a non-null dummy in the out pointer, and checks S_OK + NULL. Catches `no_value` going
+    /// back to a failure HRESULT, or the shim no longer zeroing the [out] on `Err`.
+    #[test]
+    fn not_applicable_is_s_ok_with_a_null_output() {
+        use std::ffi::c_void;
+        use windows::Win32::UI::Accessibility::UIA_InvokePatternId;
+        let dummy: *mut c_void = std::ptr::dangling_mut();
+        for element in [Element::Header, Element::HeaderItem(0)] {
+            let provider: IRawElementProviderSimple =
+                fragment_for(HWND::default(), element).cast().unwrap();
+            let vtable = Interface::vtable(&provider);
+            let mut out = dummy;
+            let hr = unsafe {
+                (vtable.GetPatternProvider)(provider.as_raw(), UIA_InvokePatternId, &mut out)
+            };
+            assert_eq!(hr, windows::Win32::Foundation::S_OK, "{element:?} pattern");
+            assert!(out.is_null(), "{element:?} pattern out");
+        }
+        for element in [
+            Element::Header,
+            Element::HeaderItem(0),
+            Element::Cell { row: 0, column: 0 },
+        ] {
+            let provider: IRawElementProviderSimple =
+                fragment_for(HWND::default(), element).cast().unwrap();
+            let vtable = Interface::vtable(&provider);
+            let mut out = dummy;
+            let hr = unsafe { (vtable.HostRawElementProvider)(provider.as_raw(), &mut out) };
+            assert_eq!(hr, windows::Win32::Foundation::S_OK, "{element:?} host");
+            assert!(out.is_null(), "{element:?} host out");
+        }
+    }
+
+    /// `SetFocus` has no [out], so it must not go through `no_value` (S_OK would claim the focus
+    /// moved). Catches `SetFocus` of an unfocusable element being routed to `no_value`.
+    #[test]
+    fn set_focus_on_an_unfocusable_element_fails() {
+        for element in [
+            Element::Cell { row: 0, column: 0 },
+            Element::Header,
+            Element::HeaderItem(0),
+        ] {
+            let err = unsafe { fragment_for(HWND::default(), element).SetFocus() }
+                .expect_err("SetFocus must fail");
+            assert_eq!(
+                err.code(),
+                windows::Win32::Foundation::E_NOTIMPL,
+                "{element:?}"
+            );
+        }
     }
 }

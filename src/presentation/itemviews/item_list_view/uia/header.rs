@@ -139,7 +139,7 @@ impl IRawElementProviderFragment_Impl for HeaderProvider_Impl {
 
     /// The header cannot be reached by keyboard (`IsKeyboardFocusable` is false too).
     fn SetFocus(&self) -> windows::core::Result<()> {
-        Err(no_value())
+        Err(not_focusable())
     }
 
     fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {
@@ -235,7 +235,7 @@ impl IRawElementProviderFragment_Impl for HeaderItemProvider_Impl {
     }
 
     fn SetFocus(&self) -> windows::core::Result<()> {
-        Err(no_value())
+        Err(not_focusable())
     }
 
     fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {

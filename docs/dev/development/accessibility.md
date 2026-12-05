@@ -161,14 +161,12 @@ Root (List / Tree)
   apartment, reading the `ViewState` and the bars' state off the UI thread. Without agility COM marshals the objects in the UI thread's
   STA, where `WM_GETOBJECT` is handled, and the same clients saw every call there with identical output. UIA was already right through
   `UseComThreading`; being non-agile puts the same guarantee at the COM boundary instead of relying on how UIAutomationCore moves the call.
-- **"Not applicable" is returned as a failure HRESULT.** By the UIA convention, "does not have that pattern" and "there is no element in that direction"
-  should properly be S_OK + output NULL, but the `#[implement]` of windows-rs 0.62.2 had a return value of `Result<I>`, which could not
-  express NULL, and on `Err` it returned that HRESULT **without writing anything to the output**. If we had returned an
-  `Error::empty()` with code 0 there, it would have become "S_OK but the output is uninitialized", which violates the COM convention that assumes the caller does not initialize [out]
-  (the caller could use a garbage pointer as a COM interface). Since windows-rs 0.101 the generated shim zeroes the output on `Err`,
-  so S_OK + NULL has become expressible; we still return `E_NOTIMPL` (switching is a separate change) — reading [out] on failure is forbidden by the convention,
-  so this errs on the safe side, and the result as seen from
-  UIAutomationCore is the same as S_OK + NULL (confirmed by measurement).
+- **"Not applicable" is returned as S_OK + NULL (#3360).** By the UIA convention, "does not have that pattern" and "there is no
+  element in that direction" are S_OK + output NULL. The `#[implement]` of windows-rs 0.62 could not express that (on `Err` it returned
+  the HRESULT without writing the output, so a code-0 error would have left an uninitialized [out]), and we returned `E_NOTIMPL`.
+  Since windows-rs 0.101 the generated shim zeroes the [out] on `Err`, and `Error::empty()` has code 0, so `no_value()` returns
+  `Error::empty()` and the caller sees S_OK + NULL. This only works for methods with an [out] argument. **`SetFocus` is the exception**:
+  it has no [out], so S_OK would claim the focus moved; elements that cannot take focus return `E_NOTIMPL` through `not_focusable()`.
 - **Providers must be `Send + Sync`.** windows-rs 0.101 requires it of `#[implement]` types; the providers satisfy it with
   `unsafe impl`. Their fields (including the `HWND`) are fixed at construction, but the methods reach the `ViewState` through the `HWND`,
   so the impls rest on the "Threads" and "not agile" bullets above — every call arriving on the UI thread.
