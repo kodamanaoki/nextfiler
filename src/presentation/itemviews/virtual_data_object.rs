@@ -860,8 +860,10 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             //
             // A Google Vids plan waits here for Drive to prepare the MP4 (#3079). A drop target
             // has no way to cancel this call, so it passes `|| false` and the wait is bounded by
-            // the reader's own deadline; the drop target's thread, not NextFiler's UI thread, is
-            // the one that waits.
+            // the reader's own deadline. For a drop or an OLE paste the drop target's thread, not
+            // NextFiler's UI thread, is the one that waits; a plain `GetClipboardData` reader gets
+            // here through `WM_RENDERFORMAT` on the UI thread, which then opens the body and waits
+            // itself (measured in #3365, to be fixed in #3370).
             let (reader, size) = match &entry.export {
                 Some(plan) => self
                     .fs
