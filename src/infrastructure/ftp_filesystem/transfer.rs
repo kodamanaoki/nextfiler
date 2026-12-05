@@ -486,7 +486,7 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(TEST_KEY_PEM.as_bytes()).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::infrastructure::http_client::crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -211,8 +211,8 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
                 .map(|dir| dir.to_string())
         });
 
-    // reqwest is configured as rustls-no-provider, so the crypto provider for TLS (ring) is
-    // registered as the process default at startup (creating a Client before registration panics).
+    // The crypto provider for TLS (aws-lc-rs) is registered as the process default at startup
+    // (with more than one provider compiled in, creating a Client before registration panics).
     infrastructure::http_client::ensure_crypto_provider();
 
     // Settle the initial code page for decoding ZIP file names.

@@ -105,7 +105,7 @@ resvg = "0.50.0"
 tiny-skia = "0.12.0"
 tokio = { version = "1.54.1", features = ["full"] }
 crossbeam-channel = "0.5.17"
-zip = { version = "9.7.0", default-features = false, features = [
+zip = { version = "9.9.0", default-features = false, features = [
     "aes-crypto",
     "bzip2",
     "deflate-flate2",
@@ -116,22 +116,26 @@ zip = { version = "9.7.0", default-features = false, features = [
     "zstd",
     "xz",
 ] }
-walkdir = "2.5.0"
+walkdir = "2.5.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
-toml = "1.2.1"
+toml = "1.2.3"
 log = "0.4.35"
 chrono = "0.4.45"
 i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
 i18n-embed-fl = "0.10.1"
 rust-embed = "8.14.0"
 unic-langid = "0.9.6"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 simplelog = "0.12.2"
 time = { version = "0.3.55", features = ["macros", "local-offset", "formatting"] }
 thiserror = "2.0.21"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart", "stream"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# TLS uses the aws-lc-rs crypto provider (#3353): rustls 0.23.48 deprecated ring's provider (no
+# post-quantum key exchange), and aws-lc-rs is the default of rustls, reqwest, russh and suppaftp.
+# Its C (aws-lc-sys) needs `clang-cl` to build on ARM64 Windows (#401), which the release (x64
+# only) does not cover.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "multipart", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 url = "2.5"
 # Used for the NFD expansion in name equivalence that ignores diacritics
 # (`NameEquivalence::IgnoreCaseAndAccents` / #1162). `url` → `idna` → `idna_adapter` already pull
@@ -165,13 +169,13 @@ num-bigint = "0.5"
 md5 = "0.8"
 rand = "0.10"
 dirs = "7.0"
-sevenz-rust2 = "0.25.0"
+sevenz-rust2 = "0.27.0"
 unrar = "0.5.8"
 tar = "0.4.46"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 bzip2 = "0.6.1"
 liblzma = "0.4.9"
-zstd = "0.14.4"
+zstd = "0.14.5"
 lz4_flex = "0.14"
 cab = "0.6.0"
 # Extracting ISO 9660. **Do not go below 2.1** — up to 2.0.0 it transitively pulls in the
@@ -187,22 +191,19 @@ bytemuck = "1"
 delharc = { version = "0.8.0", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
-toml_edit = "0.25.19"
-# SFTP (#539). Avoid the default aws-lc-rs (a C dependency) and choose ring, the same as the
-# existing rustls, as the crypto backend (closer to pure Rust, and no new C toolchain
-# dependency).
-russh = { version = "0.65.2", default-features = false, features = [
-    "ring",
-    "flate2",
-    "rsa",
-] }
+toml_edit = "0.25.21"
+# SFTP (#539). The default features: the aws-lc-rs backend shared with rustls (#3353) and every
+# algorithm russh turns on by default. Since 0.66 the algorithms are features, so turning the
+# defaults off silently drops ECDSA, AES, DH and passphrase-protected keys (pinned by
+# `sftp_filesystem::server_test`).
+russh = "0.66.0"
 russh-sftp = "4.0.0"
 # FTP / FTPS (#871). Use the synchronous API (`ConnectionProvider` is a synchronous contract) and
-# choose ring for the TLS backend, as with SFTP (avoiding the C dependency of aws-lc-rs). The
+# the aws-lc-rs TLS backend, as with SFTP and HTTPS (#3353). The
 # certificate verification of FTPS is replaced with fingerprint TOFU
 # (`infrastructure::cert_tofu`), so webpki-roots is not used.
-suppaftp = { version = "13.0.0", default-features = false, features = [
-    "rustls-ring",
+suppaftp = { version = "13.1.0", default-features = false, features = [
+    "rustls-aws-lc-rs",
 ] }
 # WebDAV (#870). Used to parse the PROPFIND multi-status XML. The WebDAV core (HTTP methods,
 # authentication, TLS) is implemented in-house on top of the existing reqwest + rustls stack, so
@@ -245,7 +246,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # Validates the generated CycloneDX SBOM against the official CycloneDX JSON schema, offline
 # (#3209). Dev-only, so it does not enter the exe. The default features (HTTP / file reference
 # resolution) are turned off; the schema references are registered from the fixtures instead.
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 
 [build-dependencies]
 winres = "0.1.12"

@@ -893,10 +893,28 @@ fn the_packaging_script_remaps_the_build_machine_paths() {
     // rustc's remap does not reach C: a C `assert` embeds `__FILE__` under CARGO_HOME as UTF-16
     // unless MSVC trims it (xz in the former lzma-sys did; liblzma-sys builds with NDEBUG, #3208).
     assert!(
-        has(&["$trimFlag = \"/d1trimfile:$cargoHome\\\""])
+        has(&["$trimFlags = @($trimPrefixes", "\"/d1trimfile:$_\\\""])
+            && has(&["$trimPrefixes = @($cargoHome)"])
             && has(&["$env:CFLAGS =", "$trimFlag"])
             && has(&["$env:CXXFLAGS =", "$trimFlag"]),
         "package_release.ps1 no longer trims CARGO_HOME from __FILE__ in the C/C++ dependencies"
+    );
+    // aws-lc-sys compiles its sources by their 8.3 short path, which the long prefix does not
+    // match (#3353): the short form of CARGO_HOME is trimmed too.
+    assert!(
+        has(&["GetFolder($cargoHome).ShortPath"]) && has(&["$trimPrefixes =", "$cargoHomeShort"]),
+        "package_release.ps1 no longer trims the 8.3 short form of CARGO_HOME"
+    );
+    // Every element of a short path is shortened, so a long user name escapes the long forms the
+    // gate looks for: the short forms are looked for too.
+    assert!(
+        has(&[
+            "check_release_exe.ps1",
+            "-ForbiddenPath",
+            "$cargoHomeShort",
+            "$userProfileShort"
+        ]),
+        "package_release.ps1 no longer checks the executable for the 8.3 short build-machine paths"
     );
     // A compiler other than the one whose sysroot was remapped (`build.rustc`) leaves rust-src
     // paths behind, and a path under the profile can be neither CARGO_HOME nor the sysroot, so the

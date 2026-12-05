@@ -243,7 +243,7 @@ receive the API token.
 ## 5. HTTPS and redirects
 
 `seafile://` uses the shared HTTP client (`http_client::builder`: `reqwest` with rustls and the
-`ring` provider) and its **normal certificate verification** against the Windows certificate store.
+aws-lc-rs provider, `http_client::crypto_provider`) and its **normal certificate verification** against the Windows certificate store.
 There is no fingerprint TOFU as in FTPS and WebDAV, no certificate prompt and no certificate record.
 **A server whose certificate Windows does not trust cannot be used over `seafile://`**; a
 self-signed development server is reached over `seafilehttp://`.

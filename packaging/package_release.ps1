@@ -189,25 +189,41 @@ $remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Obje
 # a space and only when the releaser's CFLAGS / CXXFLAGS are empty: their backslashes would
 # otherwise be read as escapes. Everything here is decided before the temporary file is written
 # or the environment is touched, so a refusal leaves nothing behind.
-$trimFlag = "/d1trimfile:$cargoHome\"
+#
+# aws-lc-sys hands its sources to `cc` by their 8.3 short path (`GetShortPathNameW`, against
+# MAX_PATH), so its `__FILE__` reads `<short CARGO_HOME>\registry\src\...` and the long prefix
+# does not match it (#3353, measured: 32 such strings). The short form gets its own flag; on a
+# volume without 8.3 names it equals the long one and only one flag is passed. The short forms of
+# CARGO_HOME and of the profile also go to the executable gate below, because every element is
+# shortened (a user folder named `ExampleUser` reads `EXAMPL~1`) and the long forms would not catch it. A short form
+# that cannot be read stops the script rather than leaving that gap.
+$fso = New-Object -ComObject Scripting.FileSystemObject
+$cargoHomeShort = $fso.GetFolder($cargoHome).ShortPath
+$userProfileShort = $fso.GetFolder($env:USERPROFILE).ShortPath
+if (-not $cargoHomeShort -or -not $userProfileShort) {
+    throw "could not read the 8.3 short form of CARGO_HOME ($cargoHome) or USERPROFILE ($env:USERPROFILE), which the C build of aws-lc-sys embeds"
+}
+$trimPrefixes = @($cargoHome) + @($cargoHomeShort | Where-Object { $_ -and $_ -ne $cargoHome })
+$trimFlags = @($trimPrefixes | ForEach-Object { "/d1trimfile:$_\" })
 $savedCcEnv = @{}
 foreach ($name in @('CFLAGS', 'CXXFLAGS', 'CC_SHELL_ESCAPED_FLAGS')) {
     $savedCcEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $shellEscaped = $savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -and ($savedCcEnv['CC_SHELL_ESCAPED_FLAGS'] -cnotin @('0', 'false', 'no'))
 $enableShellEscaped = $false
-if (-not $shellEscaped -and $trimFlag -match '\s') {
+if (-not $shellEscaped -and ($trimFlags -match '\s')) {
     if ($savedCcEnv['CFLAGS'] -or $savedCcEnv['CXXFLAGS']) {
         throw "CARGO_HOME contains a space ($cargoHome) and CFLAGS / CXXFLAGS is set, so /d1trimfile cannot be passed to the C compiler; clear those variables or use a CARGO_HOME without spaces"
     }
     $enableShellEscaped = $true
 }
 if ($shellEscaped -or $enableShellEscaped) {
-    if ($trimFlag.Contains("'")) {
+    if ($trimFlags -match "'") {
         throw "CARGO_HOME contains a single quote ($cargoHome), which cannot be passed to the C compiler as a shell-escaped flag; use a CARGO_HOME without one"
     }
-    $trimFlag = "'$trimFlag'"
+    $trimFlags = @($trimFlags | ForEach-Object { "'$_'" })
 }
+$trimFlag = $trimFlags -join ' '
 $remapConfig = Join-Path ([IO.Path]::GetTempPath()) "nextfiler-remap-$([guid]::NewGuid().ToString('N')).toml"
 try {
     [IO.File]::WriteAllText($remapConfig, $remapToml, [Text.UTF8Encoding]::new($false))
@@ -256,7 +272,7 @@ Write-Host "packing the executable of this build: $ExePath"
 # sysroot. The exe inside the zip and the exe attached on its own are the same file,
 # so checking once protects both. The rules live in check_release_exe.ps1 so that
 # tests/release_exe_gate_test.rs can run them against deliberately broken copies.
-& (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE)
+& (Join-Path $PSScriptRoot 'check_release_exe.ps1') -ExePath $ExePath -ForbiddenPath @($cargoHome, $sysroot, 'lib\rustlib\src\rust', $env:USERPROFILE, $cargoHomeShort, $userProfileShort)
 
 $stageRoot = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"

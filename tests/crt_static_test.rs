@@ -11,7 +11,7 @@
 //! distributed is checked by `packaging/package_release.ps1` with the same rule.
 //!
 //! Looking only at the test's own exe is not enough. The test exe does not link the dependencies
-//! that build C (ring / liblzma-sys / zstd-sys / unrar_sys), so even if one of them is compiled with
+//! that build C (aws-lc-sys / liblzma-sys / zstd-sys / unrar_sys), so even if one of them is compiled with
 //! /MD and the CRTs get mixed (the linker passes it with only an LNK4098 warning), it would go
 //! unnoticed. The app's own `nextfiler.exe` is read too.
 

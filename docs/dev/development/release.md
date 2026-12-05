@@ -250,7 +250,9 @@ packaging script therefore builds with `--remap-path-prefix` (CARGO_HOME → `/c
 sysroot's `lib\rustlib\src\rust` → `/rustc/<commit-hash>`), passed through `cargo build --config`
 so that the rustflags of `.cargo/config.toml` are kept. The C/C++ dependencies get MSVC's
 `/d1trimfile:<CARGO_HOME>\` through `CFLAGS` / `CXXFLAGS`, because a C `assert` embeds
-`__FILE__` as UTF-16 (the former `lzma-sys` did). It stops if `RUSTFLAGS` /
+`__FILE__` as UTF-16 (the former `lzma-sys` did); `aws-lc-sys` compiles by 8.3 short path, so the
+short form of CARGO_HOME is trimmed too, and the exe check looks for the short forms of CARGO_HOME
+and the profile as well (#3353). It stops if `RUSTFLAGS` /
 `CARGO_ENCODED_RUSTFLAGS` is set (remove it and run again), and if the built exe still contains
 the CARGO_HOME path, the sysroot or a rust-src path. **Build the release with the script, not
 with a plain `cargo build --release`**: only the script's build is remapped. Details and the

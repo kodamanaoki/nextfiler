@@ -72,14 +72,25 @@ fn secure_client_with_password(host: &str, port: u16, password: Option<&str>) ->
 }
 
 fn mock_client_with_password(server: &mockito::Server, password: Option<&str>) -> WebDavClient {
-    let dir = tempfile::tempdir().expect("tempdir");
     let host_with_port = server.host_with_port();
     let (host, port) = host_with_port
         .rsplit_once(':')
         .expect("mockito returns host:port");
+    plain_client_with_password(host, port.parse().expect("port is numeric"), password)
+}
+
+/// [`mock_client`] pointed at any plain-text endpoint, such as a
+/// [`test_servers`](crate::infrastructure::http_client::test_servers) one that answers with bytes
+/// mockito cannot produce (#3353).
+pub(crate) fn plain_client(host: &str, port: u16) -> WebDavClient {
+    plain_client_with_password(host, port, Some("secret"))
+}
+
+fn plain_client_with_password(host: &str, port: u16, password: Option<&str>) -> WebDavClient {
+    let dir = tempfile::tempdir().expect("tempdir");
     WebDavClient::new(
         host,
-        port.parse().expect("port is numeric"),
+        port,
         false,
         "alice",
         password,

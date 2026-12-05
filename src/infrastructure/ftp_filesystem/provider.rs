@@ -1,5 +1,5 @@
 //! FTP / FTPS provider (#871). Implements the [`ConnectionProvider`] of the connection file system
-//! base (#890) with suppaftp (synchronous, rustls-ring).
+//! base (#890) with suppaftp (synchronous, rustls with aws-lc-rs).
 //!
 //! A single provider handles `ftp://` (plain text) and `ftps://` (Explicit TLS), and whether a TLS
 //! upgrade is needed is decided by the `scheme` of the connection profile (`"ftp"` / `"ftps"`).

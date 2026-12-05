@@ -403,7 +403,7 @@ impl WebDavClient {
         let value = self.authorization_value(&method, url);
         let builder = client.request(method, url);
         Ok(match value {
-            Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
+            Some(value) => with_header_bytes(builder, reqwest::header::AUTHORIZATION, &value),
             None => builder,
         })
     }
@@ -745,10 +745,12 @@ impl WebDavClient {
                 } else {
                     &dest_as_file
                 };
-                Ok(self
-                    .request(method.clone(), u)?
-                    .header("Destination", dest_url)
-                    .header("Overwrite", if overwrite { "T" } else { "F" }))
+                let builder = with_header_bytes(
+                    self.request(method.clone(), u)?,
+                    reqwest::header::HeaderName::from_static("destination"),
+                    dest_url,
+                );
+                Ok(builder.header("Overwrite", if overwrite { "T" } else { "F" }))
             })
             .await?;
         // A 412 with `Overwrite: F` means only "the destination already exists" (RFC 4918 §9.8.5
@@ -825,6 +827,25 @@ fn is_trailing_slash_redirect(location: Option<&str>, url: &str) -> bool {
         return true;
     }
     decode_path_segments(target) == format!("{}/", decode_path_segments(url_path(url)))
+}
+
+/// Sets the header `name` to the bytes of `value`.
+///
+/// A Digest `Authorization` carries the user name as it is (`username="…"`), and `Destination`
+/// the host as configured, so a non-ASCII user name or host puts UTF-8 bytes in the header.
+/// Since `http` 1.6 a header value made **from a string** refuses them and the request fails
+/// before it is sent (#3353); one made from bytes still takes them, which is what was sent up to
+/// 1.5. A value that even the bytes cannot carry (a control character) is handed over as the
+/// string, so the request still fails when it is sent.
+fn with_header_bytes(
+    builder: RequestBuilder,
+    name: reqwest::header::HeaderName,
+    value: &str,
+) -> RequestBuilder {
+    match reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+        Ok(header) => builder.header(name, header),
+        Err(_) => builder.header(name, value),
+    }
 }
 
 /// Returns the path part of a URL (without the scheme, authority, query and fragment).
@@ -1608,18 +1629,25 @@ mod tests {
 
     /// When `Location` cannot be read as ASCII, the destination is omitted and only the hint text
     /// remains (extracting the header value does not panic).
+    ///
+    /// The server writes the raw bytes itself: mockito builds its headers from strings, which
+    /// `http` 1.6 refuses for non-ASCII (#3353).
     #[tokio::test]
     async fn test_non_ascii_location_is_dropped_not_fatal() {
-        let mut server = mockito::Server::new_async().await;
-        let _redirected = server
-            .mock("PUT", "/dav/a.txt")
-            .with_status(301)
-            // A raw UTF-8 header value (assuming a NAS that returns a Japanese name).
-            .with_header("Location", "/dav/資料.txt")
-            .create_async()
-            .await;
+        use crate::infrastructure::http_client::test_servers::{Reply, serve};
+        use crate::infrastructure::webdav_filesystem::test_support::plain_client;
 
-        let client = mock_client(&server);
+        // A raw UTF-8 header value (assuming a NAS that returns a Japanese name).
+        let mut response = b"HTTP/1.1 301 Moved Permanently\r\nLocation: ".to_vec();
+        response.extend_from_slice("/dav/資料.txt".as_bytes());
+        response.extend_from_slice(b"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let base = serve(Reply::Raw(response)).await;
+        let (host, port) = base
+            .trim_start_matches("http://")
+            .rsplit_once(':')
+            .expect("the endpoint is host:port");
+
+        let client = plain_client(host, port.parse().expect("port is numeric"));
         let err = client
             .put_empty("/dav/a.txt")
             .await
@@ -1710,6 +1738,31 @@ mod tests {
 
     use crate::infrastructure::webdav_filesystem::test_support::anonymous_mock_client;
     use mockito::Matcher;
+
+    /// A Digest value with a non-ASCII user name still makes a request, carrying the UTF-8 bytes
+    /// as they are (#3353). Made from the string, `http` 1.6 refuses the value and the request
+    /// fails before it is sent.
+    #[test]
+    fn test_digest_authorization_keeps_a_non_ascii_user_name() {
+        let value = r#"Digest username="ユーザー", realm="dav", nonce="n""#.to_string();
+        let client = crate::infrastructure::http_client::builder()
+            .build()
+            .expect("a plain client builds");
+        let request = with_header_bytes(
+            client.get("http://127.0.0.1/dav/"),
+            reqwest::header::AUTHORIZATION,
+            &value,
+        )
+        .build()
+        .expect("the request builds with a non-ASCII user name");
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .map(|v| v.as_bytes()),
+            Some(value.as_bytes())
+        );
+    }
 
     /// A Digest challenge (`qop=auth` / MD5). Reused across tests.
     fn digest_challenge(nonce: &str) -> String {

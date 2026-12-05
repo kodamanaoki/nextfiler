@@ -1,13 +1,13 @@
 //! Construction of the shared HTTP client.
 //!
-//! Because reqwest is configured as `rustls-no-provider` (to avoid building aws-lc-sys on ARM64
-//! Windows), no crypto provider is specified.
-//! Unless the ring provider is registered as the process default before a `reqwest::Client` is
-//! created, building the TLS configuration panics, so construction goes through the
+//! TLS uses rustls's aws-lc-rs provider (#3353; ring until then, whose provider rustls 0.23.48
+//! deprecated). rustls picks a process default on its own only when exactly one provider is
+//! compiled in, so the provider is registered explicitly before a `reqwest::Client` is created
+//! (otherwise building the TLS configuration can panic), and construction goes through the
 //! constructors of this module.
 //!
 //! Since construction is funneled through one place, settings that should apply to every client
-//! also live here. Currently, besides registering the ring provider, it carries the retry
+//! also live here. Currently, besides registering the crypto provider, it carries the retry
 //! policy for the connect stage ([`retry_policy`]), and the timeouts of the cloud file systems'
 //! clients ([`cloud_api_client`] / [`cloud_upload_client`] / [`cloud_transfer_client`], #3184, and
 //! their builders for the clients that add settings of their own, #3185).
@@ -18,19 +18,25 @@ use std::time::Duration;
 
 static INIT: Once = Once::new();
 
-/// Registers rustls's ring provider as the process default, only once.
+/// The rustls crypto provider every TLS connection of the app uses (HTTPS, FTPS and the
+/// certificate TOFU). The one place that names the backend.
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// Registers [`crypto_provider`] as the process default, only once.
 ///
 /// If it has already been registered by another route, `install_default` returns an error,
 /// but that can be ignored (the goal has been achieved if it is already registered).
 pub fn ensure_crypto_provider() {
     INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crypto_provider().install_default();
     });
 }
 
 /// Returns a `ClientBuilder` carrying the settings common to every client.
 ///
-/// Because the ring provider registration and the retry policy are taken care of here, always go
+/// Because the crypto provider registration and the retry policy are taken care of here, always go
 /// through this instead of calling `reqwest::Client::builder()` directly. Individual timeouts and
 /// redirect policies are added by the caller.
 pub(crate) fn builder() -> reqwest::ClientBuilder {

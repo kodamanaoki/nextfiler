@@ -16,8 +16,8 @@ choice is always MIT or Apache-2.0.
 
 ## Overview of the dependencies
 
-As of 2026-11-28, the dependencies that go into the build (regular dependencies, excluding
-`dev-dependencies` and `build-dependencies`) come to 436 runtime crates **across every platform**.
+As of 2026-12-05, the dependencies that go into the build (regular dependencies, excluding
+`dev-dependencies` and `build-dependencies`) come to 430 runtime crates **across every platform**.
 You can recount them with the following command; it prints a crate again with ` (*)` where it
 repeats, and counts the application itself, so 1 is taken off.
 
@@ -28,7 +28,7 @@ cargo tree --edges normal --target all --prefix none --format "{p}" | sed 's/ (\
 This overview and the license check below count every platform on purpose, so that a dependency
 of a platform not built today cannot bring in an unchecked license. The `THIRD-PARTY-LICENSES.md`
 and `SBOM.cdx.json` in a release zip list fewer crates: only those that the zip's executable was
-built with (`--target x86_64-pc-windows-msvc`, 377 crates on the same day). The other 59 are for
+built with (`--target x86_64-pc-windows-msvc`, 380 crates on the same day). The other 50 are for
 other platforms, such as WebAssembly, Android, macOS and Linux, and are not in the executable.
 
 **`tests/publishing_test.rs` checks mechanically both this number and that the dependencies can be
@@ -38,13 +38,14 @@ add it to the table. It goes red in the same way when you add a dependency and t
 
 | License | Crates | How this document treats it |
 | --- | ---: | --- |
-| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 398 | The list is in `THIRD-PARTY-LICENSES.md` |
+| **Those that offer a choice of MIT or Apache-2.0** (alone and in `OR` combinations) | 391 | The list is in `THIRD-PARTY-LICENSES.md` |
 | `Unicode-3.0` | 18 | [Full text included](#unicode-30-icu4x) |
 | `BSD-3-Clause` alone | 7 | [See below](#bsd-3-clause--bsd-2-clause) |
-| `ISC` alone | 2 | `rustls-webpki` / `untrusted`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
+| `ISC` alone | 2 | `rustls-webpki` / `untrusted` (the latter is now a dependency of `rustls-webpki` alone). Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
 | `(Apache-2.0 OR MIT) AND BSD-3-Clause` | 1 | [encoding_rs](#bsd-3-clause-encoding_rs-whatwg-data) |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident`. The [Unicode-3.0](#unicode-30-icu4x) notice is also needed |
-| `Apache-2.0 AND ISC` | 1 | `ring`. Both notices are needed (listed in `THIRD-PARTY-LICENSES.md`) |
+| `ISC AND (Apache-2.0 OR ISC)` | 1 | `aws-lc-rs`. It ships one LICENSE that carries every text; the notices are needed (listed in `THIRD-PARTY-LICENSES.md`, #3353) |
+| `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)` | 1 | `aws-lc-sys`. It ships one LICENSE that carries every text of that expression; the notices are needed (listed in `THIRD-PARTY-LICENSES.md`, #3353) |
 | `BSD-2-Clause` alone | 1 | `arrayref`. [See below](#bsd-3-clause--bsd-2-clause) |
 | `BSD-3-Clause AND BSD-2-Clause` | 1 | `zstd-sys`. [See below](#bsd-3-clause--bsd-2-clause) |
 | `CC0-1.0 OR MIT-0` | 1 | `ppmd-rust`. MIT-0 is chosen (no notice needed) |
@@ -52,9 +53,9 @@ add it to the table. It goes red in the same way when you add a dependency and t
 | `MPL-2.0` | 1 | [See below](#mpl-20-option-ext) |
 | `Zlib` alone | 2 | `foldhash` / `slotmap`. Copyright notice only (listed in `THIRD-PARTY-LICENSES.md`) |
 | `bzip2-1.0.6` | 1 | [Full text included](#bzip2-106-libbz2-rs-sys) |
-| **Total** | **436** | |
+| **Total** | **430** | |
 
-The 398 crates folded into the first row include some whose `OR` choices **contain a copyleft
+The 391 crates folded into the first row include some whose `OR` choices **contain a copyleft
 license** — `self_cell` (`Apache-2.0 OR GPL-2.0-only`) and `r-efi`
 (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`). Both choose the permissive option, so no obligation
 arises. **There is not a single copyleft crate that has no alternative.**

@@ -112,12 +112,12 @@ Hardening in place:
 
 | Client | TLS stack | Validation | Opt-out |
 | --- | --- | --- | --- |
-| REST clouds, OAuth token endpoints | reqwest + rustls (ring), `rustls-platform-verifier` | Windows chain and host name | none |
+| REST clouds, OAuth token endpoints | reqwest + rustls (aws-lc-rs), `rustls-platform-verifier` | Windows chain and host name | none |
 | S3, Seafile | same | same | plain `http` when the user clears "HTTPS" (warning label) |
 | MEGA | same | same; transfer URLs requested with `ssl: 2` | none |
 | WebDAV `davs://` | reqwest with its own rustls `ClientConfig` | TOFU on the leaf SHA-256 per host:port | plain `webdav://` (warning label) |
 | FTPS (explicit `AUTH TLS`) | suppaftp `RustlsFtpStream` with the same config | TOFU; the data channel is checked against the same pin (`PROT P`) | plain `ftp://` (warning label) |
-| SFTP | russh 0.65 (ring) | host-key TOFU on the SHA-256 fingerprint per host:port | none |
+| SFTP | russh 0.66 (aws-lc-rs; the defaults also offer hybrid post-quantum key exchange `mlkem768x25519-sha256` and ML-DSA host keys) | host-key TOFU on the SHA-256 fingerprint per host:port | none |
 
 Entry points read: `src/infrastructure/http_client.rs` (`builder`, the three cloud builders);
 the update check (`github_release_source.rs`, the same builder against `api.github.com`);
@@ -160,7 +160,7 @@ Windows trusts (a mis-issued one, or the root of a TLS-inspecting proxy) imperso
 without a prompt even when a self-signed fingerprint was recorded for it, and the connect dialog
 then overwrites that record.
 
-Also accepted: russh still offers `ssh-rsa` (SHA-1) last; with a pinned key an attacker would have to
+Also accepted: russh 0.66 still offers `ssh-rsa` (SHA-1) after the `rsa-sha2-*` variants (only the ML-DSA host keys come later); with a pinned key an attacker would have to
 forge a signature in real time. `endpoint_key` does not normalise host spelling, which can only
 cause a spurious "new host" prompt.
 

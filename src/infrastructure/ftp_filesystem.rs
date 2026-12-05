@@ -2,7 +2,7 @@
 //!
 //! Implements the [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
 //! of the connection file system base (#890, [`crate::infrastructure::connection_filesystem`])
-//! with suppaftp (synchronous, rustls-ring). Combining `FtpProvider` with [`ConnectionPool`] +
+//! with suppaftp (synchronous, rustls with aws-lc-rs). Combining `FtpProvider` with [`ConnectionPool`] +
 //! [`ConnectionFileSystem`] yields an `Arc<dyn FileSystem>`. A single provider handles `ftp://`
 //! (plain text) and `ftps://` (Explicit TLS), and the FTPS certificate is verified by fingerprint
 //! TOFU.

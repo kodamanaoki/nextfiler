@@ -4,7 +4,7 @@
 # not start on a machine without the Visual C++ Redistributable. NextFiler is distributed as
 # "just place one exe" (docs/user/installation.md), so the runtime goes into the exe.
 #
-# The dependencies that build C/C++ (ring / liblzma-sys / zstd-sys / unrar_sys) go through `cc`, and
+# The dependencies that build C/C++ (aws-lc-sys / liblzma-sys / zstd-sys / unrar_sys) go through `cc`, and
 # `cc` looks at this target-feature and compiles with /MT, so the CRT is never mixed.
 #
 # The same value applies to debug builds and tests. **If it were set only for release, we would
@@ -40,8 +40,8 @@ rustflags = ["-C", "link-arg=/CETCOMPAT"]
 # `cc` adds these to every C/C++ compilation for x86-64 MSVC (#3204, see CFG above). The
 # target-specific names are used on purpose: `cc` joins `CFLAGS_<target>` with a plain `CFLAGS`
 # instead of choosing one, so a releaser's own `CFLAGS` adds to `/guard:cf` rather than dropping
-# it; and ARM64 is left alone, because `ring` compiles its C with GNU-style `clang` there, which
-# would read `/guard:cf` as an input file. Only a value of these same names already in the
+# it; and ARM64 is left alone, because the release is x64 only and the flag has not been measured
+# with the ARM64 C build (aws-lc-sys needs `clang-cl` there, #401). Only a value of these same names already in the
 # environment replaces them; tests/binary_hardening_test.rs fails in that case.
 [env]
 CFLAGS_x86_64_pc_windows_msvc = "/guard:cf"

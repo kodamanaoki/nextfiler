@@ -4,7 +4,7 @@
 //! # Why hold it down mechanically
 //!
 //! [`nextfiler::infrastructure::http_client`] was originally an entrance only for "register the
-//! ring provider of rustls and then create". With #1692 the **retry policy of the connection
+//! crypto provider of rustls (aws-lc-rs) and then create". With #1692 the **retry policy of the connection
 //! stage** was put on it, so calling `reqwest::Client::builder()` directly without going through
 //! the entrance makes **both the registration of the provider and the retry silently drop out**.
 //!
@@ -601,7 +601,7 @@ fn named_reqwest_client_construction_goes_through_http_client() {
     assert!(
         violations.is_empty(),
         "`reqwest::Client` is written by name and assembled outside the common entrance, or its \
-         material is brought in (the registration of the ring provider and the retry of the \
+         material is brought in (the registration of the crypto provider and the retry of the \
          connection drop out). Go through `infrastructure::http_client::builder()`. If you only \
          want to write it as a type, fully qualify it as `reqwest::Client` (for the range the scan \
          guarantees, see \"What this scan does not guarantee\" in the module documentation):\n  {}",
