@@ -35,6 +35,10 @@ pub(crate) enum Reply {
     /// Accepts the connection and never reads from it (#3185): once the socket buffers are full,
     /// the client cannot send any more of a request body (a connection that stops taking data).
     Deaf,
+    /// Writes these bytes as the whole response and closes the connection: a response no mock
+    /// server can build, such as a header with raw non-ASCII bytes (#3353, `http` 1.6 refuses to
+    /// make one from a string).
+    Raw(Vec<u8>),
 }
 
 /// One path of [`Reply::Routes`].
@@ -101,6 +105,9 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
         }
         // Served before the request is read, above.
         Reply::Deaf => {}
+        Reply::Raw(bytes) => {
+            let _ = stream.write_all(&bytes).await;
+        }
         Reply::ShortBody {
             status,
             announced,
