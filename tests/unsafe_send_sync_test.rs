@@ -1,5 +1,5 @@
-//! Verifies that `unsafe impl Send` / `unsafe impl Sync` are exactly the 31 on the allowlist
-//! (#2044, #3354).
+//! Verifies that `unsafe impl Send` / `unsafe impl Sync` are exactly the 27 on the allowlist
+//! (#2044, #3354, #3362).
 //!
 //! # Why it is enforced by machine
 //!
@@ -76,16 +76,17 @@ struct Allowed {
 /// windows-rs are `!Send`). Those 7 need no `Sync` (the 6 of handles and COM are only moved, not
 /// shared; `CancelRef` needs only `Send`, as the contents of a `Mutex`).
 ///
-/// The other 24 are the `Send` and `Sync` of the 12 `#[implement]` types that hold an `HWND`, a
+/// The other 20 are the `Send` and `Sync` of the 10 `#[implement]` types that hold an `HWND`, a
 /// `RefCell` / `Cell`, an `Rc` or a raw pointer: windows-rs 0.101 makes `Send + Sync` a supertrait
 /// of `IUnknownImpl`, which every `#[implement]` type implements (#3354). The thread each one
-/// relies on is in its `SAFETY:` comment.
+/// relies on is in its `SAFETY:` comment. (`SelectionEnum` and the probe's `RecordingSink` were 2
+/// more until #3362 gave them thread-safe state.)
 ///
 /// Always write the "requiring party" when adding one. "Remove it if it still passes" can be used
 /// to take stock only while the requiring party stays in the table — #2044 measured without
 /// separating the requiring parties and wrongly noted the `Send` of `PipeServer` as "unneeded"
 /// (the `thread::spawn` in `main.rs` requires it).
-const ALLOWED: [Allowed; 31] = [
+const ALLOWED: [Allowed; 27] = [
     Allowed {
         file: "src/infrastructure/wic_image.rs",
         ty: "WicDib",
@@ -141,18 +142,6 @@ const ALLOWED: [Allowed; 31] = [
         required_by: IMPLEMENT,
     },
     Allowed {
-        file: "src/infrastructure/local_filesystem/transfer_outcome_probe.rs",
-        ty: "RecordingSink",
-        trait_name: "Send",
-        required_by: IMPLEMENT,
-    },
-    Allowed {
-        file: "src/infrastructure/local_filesystem/transfer_outcome_probe.rs",
-        ty: "RecordingSink",
-        trait_name: "Sync",
-        required_by: IMPLEMENT,
-    },
-    Allowed {
         file: "src/presentation/accessibility/bar.rs",
         ty: "BarAccessible",
         trait_name: "Send",
@@ -185,18 +174,6 @@ const ALLOWED: [Allowed; 31] = [
     Allowed {
         file: "src/presentation/itemviews/item_list_view/accessible.rs",
         ty: "ItemListAccessible",
-        trait_name: "Sync",
-        required_by: IMPLEMENT,
-    },
-    Allowed {
-        file: "src/presentation/itemviews/item_list_view/accessible.rs",
-        ty: "SelectionEnum",
-        trait_name: "Send",
-        required_by: IMPLEMENT,
-    },
-    Allowed {
-        file: "src/presentation/itemviews/item_list_view/accessible.rs",
-        ty: "SelectionEnum",
         trait_name: "Sync",
         required_by: IMPLEMENT,
     },
@@ -596,7 +573,7 @@ fn allowed_table() -> String {
         .join("\n")
 }
 
-/// `unsafe impl Send/Sync` is exactly the 31 of [`ALLOWED`].
+/// `unsafe impl Send/Sync` is exactly the 27 of [`ALLOWED`].
 ///
 /// If there are more, first see whether automatic derivation suffices because all the fields are
 /// `Send` (`Sync`). If it does, `unsafe impl` is not needed (writing it silences only the check).

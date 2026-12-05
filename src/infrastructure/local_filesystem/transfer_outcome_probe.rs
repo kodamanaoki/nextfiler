@@ -42,7 +42,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_KEEPNEWERFILE,
@@ -78,16 +78,10 @@ impl Event {
 
 #[implement(IFileOperationProgressSink)]
 struct RecordingSink {
-    events: Rc<RefCell<Vec<Event>>>,
+    /// Shared with `run_copy`, which reads it after `PerformOperations`. `Arc<Mutex<…>>` keeps the
+    /// sink `Send + Sync` (required by `#[implement]`) without relying on the calling thread.
+    events: Arc<Mutex<Vec<Event>>>,
 }
-
-// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. The probe creates
-// the sink, runs `PerformOperations` (which calls the sink synchronously on the calling thread)
-// and reads `events` afterwards, all on one thread, so the shared `Rc<RefCell<…>>` never crosses
-// threads.
-unsafe impl Send for RecordingSink {}
-// SAFETY: See `Send` above.
-unsafe impl Sync for RecordingSink {}
 
 impl RecordingSink {
     fn path_of(item: windows::core::Result<&IShellItem>) -> String {
@@ -113,11 +107,17 @@ impl RecordingSink {
         newly: windows::core::Result<&IShellItem>,
         hr: HRESULT,
     ) {
-        self.events.borrow_mut().push(Event {
+        // The display names are COM calls, so they are taken before the lock. A poisoned lock is
+        // taken over: this runs inside a shell callback, and a panic must not unwind across it.
+        let event = Event {
             src: Self::path_of(src),
             newly: Self::path_of(newly),
             hr: hr.0 as u32,
-        });
+        };
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
     }
 }
 
@@ -277,7 +277,7 @@ impl Run {
 
 /// Copies `srcs` to `dest` and returns the Post events and the result of `PerformOperations`.
 fn run_copy(srcs: &[PathBuf], dest: &Path, flags: FILEOPERATION_FLAGS) -> Run {
-    let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(Vec::new()));
+    let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
     // SAFETY: COM is already initialized by the caller. Everything below completes within the
     // same thread.
     unsafe {
@@ -302,7 +302,7 @@ fn run_copy(srcs: &[PathBuf], dest: &Path, flags: FILEOPERATION_FLAGS) -> Run {
         if cookie != 0 {
             let _ = op.Unadvise(cookie);
         }
-        let taken = events.borrow().clone();
+        let taken = events.lock().expect("events lock").clone();
         Run {
             events: taken,
             result,
