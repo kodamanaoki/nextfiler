@@ -353,7 +353,8 @@ LOAD_LIBRARY_SEARCH_SYSTEM32)` as the first statement of `main` (`infrastructure
 so loads by bare name — and the delay loads with their trees — skip the executable's folder, the
 current directory and `PATH`; no `LoadLibraryW` / `LoadLibraryA` by bare name in our code (all
 pinned by `tests/dll_search_order_test.rs`: the load config value, an allowlist of the static
-imports, their export forwarders, the call's effect and its position in `main`); measured on
+imports, their export forwarders, that every listed delay load is still imported (#3358), the
+call's effect and its position in `main`); measured on
 2026-11-23 by planting next to the exe a copy of every System32 DLL that is not a KnownDLL and
 that the app loads at startup or after a context menu, thumbnails and the settings dialog (115
 DLLs, the list grown until a further run added none): the build before #3216 took 23 of them from
