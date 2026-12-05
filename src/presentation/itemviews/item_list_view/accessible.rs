@@ -63,7 +63,7 @@
 
 use super::*;
 use crate::presentation::itemviews::controller::AccessibleSelect;
-use std::cell::RefCell;
+use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, POINT, RECT, S_FALSE};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO, IDispatch, IDispatch_Impl, ITypeInfo,
@@ -1206,32 +1206,42 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
 /// A snapshot of the child ids is taken at creation. Even if the selection changes during
 /// enumeration, that enumeration returns a consistent set (MSAA clients call Next in several
 /// separate calls).
+///
+/// The enumerator is non-agile, so its calls arrive on the UI thread (#3361), but it does not rely
+/// on that: each method holds the `cursor` lock for its whole read-and-advance (#3362), so a
+/// concurrent `Next` / `Skip` / `Reset` / `Clone` can neither hand out the same child twice nor
+/// overwrite another call's position with a stale value.
 #[implement(IEnumVARIANT, Agile = false)]
 struct SelectionEnum {
     child_ids: Vec<i32>,
-    cursor: RefCell<usize>,
+    cursor: Mutex<usize>,
 }
-
-// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. `child_ids` is fixed
-// at construction; `cursor` is a `RefCell`, and the enumerator is non-agile like the
-// `IAccessible` that creates it, so every call arrives on the UI thread (see "Threads" at the top
-// of the module; measured in #3361).
-unsafe impl Send for SelectionEnum {}
-// SAFETY: See `Send` above.
-unsafe impl Sync for SelectionEnum {}
 
 impl SelectionEnum {
     fn new(child_ids: Vec<i32>) -> Self {
+        Self::at(child_ids, 0)
+    }
+
+    fn at(child_ids: Vec<i32>, cursor: usize) -> Self {
         Self {
             child_ids,
-            cursor: RefCell::new(0),
+            cursor: Mutex::new(cursor),
         }
+    }
+
+    /// Locks the cursor. A poisoned lock is taken over rather than unwrapped: the value is a
+    /// single `usize` that is always written whole, so it cannot be half-updated, and a panic must
+    /// not unwind across the COM boundary.
+    fn cursor(&self) -> MutexGuard<'_, usize> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
 impl IEnumVARIANT_Impl for SelectionEnum_Impl {
     fn Next(&self, celt: u32, rgvar: *mut VARIANT, pceltfetched: *mut u32) -> HRESULT {
-        let mut cursor = self.cursor.borrow_mut();
+        let mut cursor = self.cursor();
         let remaining = self.child_ids.len().saturating_sub(*cursor);
         let fetched = remaining.min(celt as usize);
         for offset in 0..fetched {
@@ -1253,7 +1263,7 @@ impl IEnumVARIANT_Impl for SelectionEnum_Impl {
     }
 
     fn Skip(&self, celt: u32) -> HRESULT {
-        let mut cursor = self.cursor.borrow_mut();
+        let mut cursor = self.cursor();
         let remaining = self.child_ids.len().saturating_sub(*cursor);
         *cursor += remaining.min(celt as usize);
         if remaining >= celt as usize {
@@ -1264,16 +1274,13 @@ impl IEnumVARIANT_Impl for SelectionEnum_Impl {
     }
 
     fn Reset(&self) -> windows::core::Result<()> {
-        *self.cursor.borrow_mut() = 0;
+        *self.cursor() = 0;
         Ok(())
     }
 
     fn Clone(&self) -> windows::core::Result<IEnumVARIANT> {
-        let copy = SelectionEnum {
-            child_ids: self.child_ids.clone(),
-            cursor: RefCell::new(*self.cursor.borrow()),
-        };
-        Ok(copy.into())
+        let position = *self.cursor();
+        Ok(SelectionEnum::at(self.child_ids.clone(), position).into())
     }
 }
 
@@ -1439,6 +1446,94 @@ mod tests {
         // `Clone` builds a new enumerator; it must not come back agile either.
         let clone = unsafe { selection.Clone() }.expect("Clone");
         assert!(clone.cast::<IAgileObject>().is_err());
+    }
+
+    /// Calls `IEnumVARIANT::Next` and returns the HRESULT and the child ids it wrote.
+    fn next_ids(enumerator: &IEnumVARIANT, celt: u32) -> (HRESULT, Vec<i32>) {
+        let mut out = vec![VARIANT::default(); celt as usize];
+        let mut fetched = 0u32;
+        let hr = unsafe { enumerator.Next(&mut out, &mut fetched) };
+        let ids = out[..fetched as usize]
+            .iter()
+            .map(|v| child_id_from(v).expect("VT_I4"))
+            .collect();
+        (hr, ids)
+    }
+
+    #[test]
+    fn selection_enum_next_skip_reset_follow_the_cursor() {
+        use windows::Win32::Foundation::S_OK;
+        let e: IEnumVARIANT = SelectionEnum::new(vec![10, 20, 30, 40]).into();
+        assert_eq!(next_ids(&e, 2), (S_OK, vec![10, 20]));
+        // Fewer remain than asked for: what is left, and S_FALSE.
+        assert_eq!(next_ids(&e, 3), (S_FALSE, vec![30, 40]));
+        assert_eq!(next_ids(&e, 1), (S_FALSE, vec![]));
+
+        unsafe { e.Reset() }.expect("Reset");
+        assert_eq!(unsafe { e.Skip(1) }, S_OK);
+        assert_eq!(next_ids(&e, 1), (S_OK, vec![20]));
+        // Skipping past the end stops at the end.
+        assert_eq!(unsafe { e.Skip(5) }, S_FALSE);
+        assert_eq!(next_ids(&e, 1), (S_FALSE, vec![]));
+    }
+
+    #[test]
+    fn selection_enum_clone_keeps_an_independent_position() {
+        use windows::Win32::Foundation::S_OK;
+        let e: IEnumVARIANT = SelectionEnum::new(vec![1, 2, 3]).into();
+        assert_eq!(next_ids(&e, 1), (S_OK, vec![1]));
+        let copy = unsafe { e.Clone() }.expect("Clone");
+        // The copy starts where the original was ...
+        assert_eq!(next_ids(&copy, 1), (S_OK, vec![2]));
+        assert_eq!(next_ids(&copy, 1), (S_OK, vec![3]));
+        // ... and advancing it does not move the original.
+        assert_eq!(next_ids(&e, 2), (S_OK, vec![2, 3]));
+    }
+
+    /// The cursor is read and advanced under one lock (#3362): threads pulling one child at a
+    /// time from a shared enumerator together receive every child exactly once. A split
+    /// read-then-advance hands some child out twice; a `RefCell` cursor panics on the overlap.
+    #[test]
+    fn selection_enum_concurrent_next_hands_out_each_child_once() {
+        use std::collections::HashSet;
+        use windows::core::ComObject;
+
+        const CHILDREN: i32 = 20_000;
+        const THREADS: usize = 8;
+        let object = ComObject::new(SelectionEnum::new((1..=CHILDREN).collect()));
+
+        let taken: Vec<i32> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let object = &object;
+                    scope.spawn(move || {
+                        let mut mine = Vec::new();
+                        loop {
+                            let mut variant = VARIANT::default();
+                            let mut fetched = 0u32;
+                            let _ =
+                                IEnumVARIANT_Impl::Next(&**object, 1, &mut variant, &mut fetched);
+                            if fetched == 0 {
+                                return mine;
+                            }
+                            mine.push(child_id_from(&variant).expect("VT_I4"));
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("worker"))
+                .collect()
+        });
+
+        assert_eq!(
+            taken.len(),
+            CHILDREN as usize,
+            "a child was handed out twice or lost"
+        );
+        let distinct: HashSet<i32> = taken.iter().copied().collect();
+        assert_eq!(distinct, (1..=CHILDREN).collect::<HashSet<_>>());
     }
 
     /// The row layout of the grouped display (#1292): one `..` row, 3 groups (2 items / collapsed /
