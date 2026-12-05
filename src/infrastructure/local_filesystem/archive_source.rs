@@ -286,8 +286,9 @@ fn is_unsupported_query(e: &io::Error) -> bool {
 }
 
 /// When a Win32 code can be obtained, builds the `io::Error` from it (the same rule as
-/// `query.rs::to_io_error`; calling `into()` with the HRESULT as it is shows the user the form
-/// `os error -2147024891`).
+/// `query.rs::to_io_error`; up to windows-rs 0.62, calling `into()` with the HRESULT as it was
+/// showed the user the form `os error -2147024891`, and the explicit rule keeps the result
+/// independent of the crate's conversion).
 fn win32_to_io(e: windows::core::Error) -> io::Error {
     match win32_error_codes::win32_code(&e) {
         Some(code) => io::Error::from_raw_os_error(code as i32),

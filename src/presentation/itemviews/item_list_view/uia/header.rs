@@ -83,6 +83,12 @@ pub(super) struct HeaderProvider {
     generation: Generation,
 }
 
+// SAFETY: See "Send and Sync" in the `uia` module docs: every field is fixed at construction, and
+// the `HWND` is an opaque handle value.
+unsafe impl Send for HeaderProvider {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for HeaderProvider {}
+
 impl HeaderProvider {
     pub(super) fn new(hwnd: HWND, generation: Generation) -> Self {
         Self { hwnd, generation }
@@ -152,6 +158,12 @@ pub(super) struct HeaderItemProvider {
     column: usize,
     generation: Generation,
 }
+
+// SAFETY: See "Send and Sync" in the `uia` module docs: every field is fixed at construction, and
+// the `HWND` is an opaque handle value.
+unsafe impl Send for HeaderItemProvider {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for HeaderItemProvider {}
 
 impl HeaderItemProvider {
     pub(super) fn new(hwnd: HWND, column: usize, generation: Generation) -> Self {

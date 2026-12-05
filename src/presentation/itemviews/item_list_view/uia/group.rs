@@ -46,6 +46,12 @@ pub(super) struct GroupProvider {
     generation: Generation,
 }
 
+// SAFETY: See "Send and Sync" in the `uia` module docs: every field is fixed at construction, and
+// the `HWND` is an opaque handle value.
+unsafe impl Send for GroupProvider {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for GroupProvider {}
+
 impl GroupProvider {
     pub(super) fn new(hwnd: HWND, group: usize, generation: Generation) -> Self {
         Self {

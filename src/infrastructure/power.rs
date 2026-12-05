@@ -42,13 +42,15 @@ pub fn is_available(action: FinishAction) -> bool {
 
     let mut caps = SYSTEM_POWER_CAPABILITIES::default();
     // SAFETY: `caps` is a destination that is valid only for the duration of the call.
-    if !unsafe { GetPwrCapabilities(&mut caps) } {
+    if unsafe { GetPwrCapabilities(&mut caps) } == 0 {
         return true;
     }
     match action {
         FinishAction::None | FinishAction::Shutdown => true,
-        FinishAction::Sleep => caps.SystemS1 || caps.SystemS2 || caps.SystemS3 || caps.AoAc,
-        FinishAction::Hibernate => caps.SystemS4 && caps.HiberFilePresent,
+        FinishAction::Sleep => {
+            caps.SystemS1 != 0 || caps.SystemS2 != 0 || caps.SystemS3 != 0 || caps.AoAc != 0
+        }
+        FinishAction::Hibernate => caps.SystemS4 != 0 && caps.HiberFilePresent != 0,
     }
 }
 
@@ -74,7 +76,7 @@ fn suspend(hibernate: bool) -> windows::core::Result<()> {
     use windows::Win32::System::Power::SetSuspendState;
 
     // SAFETY: The arguments are values only.
-    if unsafe { SetSuspendState(hibernate, false, false) } {
+    if unsafe { SetSuspendState(u8::from(hibernate), 0, 0) } != 0 {
         Ok(())
     } else {
         Err(windows::core::Error::from_thread())

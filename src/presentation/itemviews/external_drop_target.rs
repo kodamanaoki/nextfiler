@@ -181,6 +181,17 @@ pub struct ExternalDropTarget {
     drag_window: std::cell::Cell<Option<Option<HWND>>>,
 }
 
+// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. OLE calls an
+// `IDropTarget` only on the thread that registered it with `RegisterDragDrop` — the UI thread,
+// whose STA the registration is marshaled into for drags from other processes and whose
+// `DoDragDrop` loop calls it for drags from this process. Construction, registration,
+// `RevokeDragDrop` and the final release also happen on the UI thread, so the `Cell` /
+// `RefCell` fields and the thread-bound COM pointers (`IDataObject`, `IDropTargetHelper`) stay on
+// that one thread.
+unsafe impl Send for ExternalDropTarget {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for ExternalDropTarget {}
+
 impl ExternalDropTarget {
     /// The receiver registered for an item view (list pane / tree, #588).
     pub fn new(view: HWND) -> Self {

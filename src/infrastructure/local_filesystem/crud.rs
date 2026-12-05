@@ -2074,7 +2074,8 @@ mod tests {
     fn should_elevate_create_requires_every_condition() {
         let short = Path::new(r"C:\Program Files\new");
         assert!(should_elevate_create(&denied(), short, Some(1), local));
-        // An access denied expressed as an HRESULT (from `windows::core::Error`) is also picked up.
+        // An access denied expressed as an HRESULT (what `windows::core::Error` converted to up
+        // to windows-rs 0.62) is also picked up.
         let hr = AppError::Io(std::io::Error::from_raw_os_error(0x8007_0005_u32 as i32));
         assert!(should_elevate_create(&hr, short, Some(1), local));
 

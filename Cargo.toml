@@ -14,7 +14,7 @@ license = "MIT"
 default-run = "nextfiler"
 
 [dependencies]
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
@@ -100,7 +100,7 @@ windows = { version = "0.62.2", features = [
     "UI",
     "UI_ViewManagement",
 ] }
-windows-core = "0.62.2"
+windows-core = "0.101.0"
 resvg = "0.50.0"
 tiny-skia = "0.12.0"
 tokio = { version = "1.54.1", features = ["full"] }

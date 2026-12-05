@@ -106,11 +106,13 @@ fn map_win32_error(code: u32, err: io::Error) -> AppError {
 /// Extracts the Win32 error code from a `windows::core::Error`. `Some` only for a FACILITY_WIN32
 /// HRESULT (`0x8007xxxx`).
 ///
-/// `io::Error::from(e).raw_os_error()` cannot be used — it returns **the HRESULT itself**, not
-/// the Win32 code (for example `ERROR_NOT_SUPPORTED` is `-2147024846` = `0x80070032`), so it does
+/// Up to windows-rs 0.62, `io::Error::from(e).raw_os_error()` returned **the HRESULT itself**, not
+/// the Win32 code (for example `ERROR_NOT_SUPPORTED` is `-2147024846` = `0x80070032`), so it did
 /// not match 1 / 50 and "not supported" surfaced as a generic I/O error (measured in the in-app
-/// verification of #1464). Reading the lower 16 bits unconditionally would in turn mistake an
-/// HRESULT of another facility for a Win32 code.
+/// verification of #1464). Since 0.101 the conversion unwraps FACILITY_WIN32, but this function
+/// keeps reading `e.code()` directly so the classification does not depend on the conversion
+/// (and stays correct for other facilities). Reading the lower 16 bits unconditionally would
+/// mistake an HRESULT of another facility for a Win32 code.
 fn win32_code_of(e: &windows::core::Error) -> Option<u32> {
     const FACILITY_WIN32: u32 = 7;
     let hr = e.code().0 as u32;

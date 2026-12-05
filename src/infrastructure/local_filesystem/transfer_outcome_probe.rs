@@ -81,6 +81,14 @@ struct RecordingSink {
     events: Rc<RefCell<Vec<Event>>>,
 }
 
+// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. The probe creates
+// the sink, runs `PerformOperations` (which calls the sink synchronously on the calling thread)
+// and reads `events` afterwards, all on one thread, so the shared `Rc<RefCell<…>>` never crosses
+// threads.
+unsafe impl Send for RecordingSink {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for RecordingSink {}
+
 impl RecordingSink {
     fn path_of(item: windows::core::Result<&IShellItem>) -> String {
         let Ok(item) = item else {

@@ -48,6 +48,12 @@ pub(super) struct RootProvider {
     hwnd: HWND,
 }
 
+// SAFETY: See "Send and Sync" in the `uia` module docs: the only field is an `HWND` fixed at
+// construction, an opaque handle value.
+unsafe impl Send for RootProvider {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for RootProvider {}
+
 impl RootProvider {
     pub(super) fn new(hwnd: HWND) -> Self {
         Self { hwnd }

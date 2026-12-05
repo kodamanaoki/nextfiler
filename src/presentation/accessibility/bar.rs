@@ -464,6 +464,17 @@ struct BarAccessible {
     access: BarAccess,
 }
 
+// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. Both fields are
+// fixed at construction: an `HWND` is an opaque handle value (it is only `!Send` because it wraps
+// a raw pointer), and `BarAccess` is a set of plain `fn` pointers. Those functions, however, reach
+// the bar's state through `GWLP_USERDATA` and borrow `RefCell`s written for the UI thread alone.
+// So these impls rely on every MSAA call arriving on the UI thread, the same unmeasured premise
+// the object had before this impl existed (the object is agile; which thread actually calls it is
+// to be measured separately).
+unsafe impl Send for BarAccessible {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for BarAccessible {}
+
 impl BarAccessible {
     /// Takes the current contents. `E_FAIL` if the bar is already gone.
     fn snapshot(&self) -> windows::core::Result<BarSnapshot> {
