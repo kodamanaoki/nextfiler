@@ -107,11 +107,17 @@ impl RecordingSink {
         newly: windows::core::Result<&IShellItem>,
         hr: HRESULT,
     ) {
-        self.events.lock().expect("events lock").push(Event {
+        // The display names are COM calls, so they are taken before the lock. A poisoned lock is
+        // taken over: this runs inside a shell callback, and a panic must not unwind across it.
+        let event = Event {
             src: Self::path_of(src),
             newly: Self::path_of(newly),
             hr: hr.0 as u32,
-        });
+        };
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
     }
 }
 
