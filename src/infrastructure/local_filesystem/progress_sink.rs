@@ -109,7 +109,10 @@ pub struct ProgressSink {
 // runs the operation and lets it go in one function). So the `RefCell` / `Rc` inside (`state`,
 // `TransferCapture`) are only touched on that one thread. The raw pointers point at an
 // `AtomicBool` and a `Fn + Send + Sync`, both `Sync`, which the caller keeps alive until the
-// operation has returned.
+// operation has returned. "On the calling thread" holds because the callers run in an STA
+// (`ComScope::new()` on the job threads): calls that come back from another process (the elevated
+// copy broker) are delivered into that apartment. Driving `IFileOperation` from an MTA thread
+// would let them arrive on an RPC thread and break this premise.
 unsafe impl Send for ProgressSink {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for ProgressSink {}

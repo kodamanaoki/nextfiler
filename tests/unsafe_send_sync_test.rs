@@ -1,5 +1,5 @@
-//! Verifies that `unsafe impl Send` / `unsafe impl Sync` are exactly the 7 on the allowlist
-//! (#2044).
+//! Verifies that `unsafe impl Send` / `unsafe impl Sync` are exactly the 31 on the allowlist
+//! (#2044, #3354).
 //!
 //! # Why it is enforced by machine
 //!
@@ -53,6 +53,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use syn::visit::Visit;
 
+/// The requiring party of the `#[implement]` types (#3354).
+const IMPLEMENT: &str =
+    "`IUnknownImpl: Send + Sync` of windows-core 0.101, implemented by every `#[implement]` type";
+
 /// One allowed `unsafe impl`.
 #[derive(Debug)]
 struct Allowed {
@@ -69,14 +73,19 @@ struct Allowed {
 /// The allowlist. 3 are types holding a Win32 handle that wraps a `*mut c_void`, 1 (`CancelRef`)
 /// is a `NonNull` that copies a borrow, and 3 (`Wpd*`) are types holding a COM interface obtained
 /// from `PortableDeviceFTM`; none of them becomes `Send` by automatic derivation (the COM types of
-/// windows-rs are `!Send`). **Not a single `Sync` is needed** (the 6 of handles and COM are only
-/// moved, not shared; `CancelRef` needs only `Send`, as the contents of a `Mutex`).
+/// windows-rs are `!Send`). Those 7 need no `Sync` (the 6 of handles and COM are only moved, not
+/// shared; `CancelRef` needs only `Send`, as the contents of a `Mutex`).
+///
+/// The other 24 are the `Send` and `Sync` of the 12 `#[implement]` types that hold an `HWND`, a
+/// `RefCell` / `Cell`, an `Rc` or a raw pointer: windows-rs 0.101 makes `Send + Sync` a supertrait
+/// of `IUnknownImpl`, which every `#[implement]` type implements (#3354). The thread each one
+/// relies on is in its `SAFETY:` comment.
 ///
 /// Always write the "requiring party" when adding one. "Remove it if it still passes" can be used
 /// to take stock only while the requiring party stays in the table — #2044 measured without
 /// separating the requiring parties and wrongly noted the `Send` of `PipeServer` as "unneeded"
 /// (the `thread::spawn` in `main.rs` requires it).
-const ALLOWED: [Allowed; 7] = [
+const ALLOWED: [Allowed; 31] = [
     Allowed {
         file: "src/infrastructure/wic_image.rs",
         ty: "WicDib",
@@ -118,6 +127,150 @@ const ALLOWED: [Allowed; 7] = [
         ty: "WpdDownload",
         trait_name: "Send",
         required_by: "the return value `Box<dyn Read + Send>` of `open_read` (held by `WpdReader`. src/infrastructure/wpd_filesystem/transfer.rs)",
+    },
+    Allowed {
+        file: "src/infrastructure/local_filesystem/progress_sink.rs",
+        ty: "ProgressSink",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/infrastructure/local_filesystem/progress_sink.rs",
+        ty: "ProgressSink",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/infrastructure/local_filesystem/transfer_outcome_probe.rs",
+        ty: "RecordingSink",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/infrastructure/local_filesystem/transfer_outcome_probe.rs",
+        ty: "RecordingSink",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/accessibility/bar.rs",
+        ty: "BarAccessible",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/accessibility/bar.rs",
+        ty: "BarAccessible",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/external_drop_target.rs",
+        ty: "ExternalDropTarget",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/external_drop_target.rs",
+        ty: "ExternalDropTarget",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/accessible.rs",
+        ty: "ItemListAccessible",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/accessible.rs",
+        ty: "ItemListAccessible",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/accessible.rs",
+        ty: "SelectionEnum",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/accessible.rs",
+        ty: "SelectionEnum",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/cell.rs",
+        ty: "CellProvider",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/cell.rs",
+        ty: "CellProvider",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/group.rs",
+        ty: "GroupProvider",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/group.rs",
+        ty: "GroupProvider",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/header.rs",
+        ty: "HeaderProvider",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/header.rs",
+        ty: "HeaderProvider",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/header.rs",
+        ty: "HeaderItemProvider",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/header.rs",
+        ty: "HeaderItemProvider",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/root.rs",
+        ty: "RootProvider",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/root.rs",
+        ty: "RootProvider",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/row.rs",
+        ty: "RowProvider",
+        trait_name: "Send",
+        required_by: IMPLEMENT,
+    },
+    Allowed {
+        file: "src/presentation/itemviews/item_list_view/uia/row.rs",
+        ty: "RowProvider",
+        trait_name: "Sync",
+        required_by: IMPLEMENT,
     },
 ];
 
@@ -443,7 +596,7 @@ fn allowed_table() -> String {
         .join("\n")
 }
 
-/// `unsafe impl Send/Sync` is exactly the 7 of [`ALLOWED`].
+/// `unsafe impl Send/Sync` is exactly the 31 of [`ALLOWED`].
 ///
 /// If there are more, first see whether automatic derivation suffices because all the fields are
 /// `Send` (`Sync`). If it does, `unsafe impl` is not needed (writing it silences only the check).

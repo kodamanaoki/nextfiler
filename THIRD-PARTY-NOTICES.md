@@ -28,7 +28,8 @@ cargo tree --edges normal --target all --prefix none --format "{p}" | sed 's/ (\
 Two generations of windows-rs (`windows`, `windows-core` and the crates around them) are present
 at once: 0.101, which NextFiler itself uses, and 0.62.2. The older one stays because `pageant` (via
 `russh`) and `iana-time-zone` (via `chrono`) still depend on it, and both are at their latest
-versions on crates.io. The two will merge into one when those crates move to 0.101 (#3354).
+versions on crates.io (checked when NextFiler moved to 0.101 in #3354). The two will merge into
+one when those crates move to 0.101.
 
 This overview and the license check below count every platform on purpose, so that a dependency
 of a platform not built today cannot bring in an unchecked license. The `THIRD-PARTY-LICENSES.md`

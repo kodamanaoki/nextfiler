@@ -637,8 +637,10 @@ struct ItemListAccessible {
 
 // SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. The only field is an
 // `HWND` fixed at construction — an opaque handle value that is `!Send` only because it wraps a raw
-// pointer. The `ViewState` is reached through it with the window-class check described above, as
-// before this impl existed.
+// pointer — but the `&self` methods read and write the `ViewState` through it (`with_state_mut`),
+// which is written for a single UI thread without re-entrancy. So these impls rely on every MSAA
+// call arriving on the UI thread, the same unmeasured premise the object had before this impl
+// existed (the object is agile; which thread actually calls it is to be measured separately).
 unsafe impl Send for ItemListAccessible {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for ItemListAccessible {}

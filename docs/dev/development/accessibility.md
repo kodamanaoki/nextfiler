@@ -162,7 +162,9 @@ Root (List / Tree)
   so this errs on the safe side, and the result as seen from
   UIAutomationCore is the same as S_OK + NULL (confirmed by measurement).
 - **Providers must be `Send + Sync`.** windows-rs 0.101 requires it of `#[implement]` types; the providers satisfy it with
-  `unsafe impl` because their fields (including the `HWND`) are fixed at construction and never mutated.
+  `unsafe impl`. Their fields (including the `HWND`) are fixed at construction, but the methods reach the `ViewState` through the `HWND`,
+  so the impls rest on the premise of the bullet above — every call arriving on the UI thread. The objects are agile (the `#[implement]`
+  default), so whether `UseComThreading` really moves every call there is still to be measured.
 
 ### Exposing the items of the bars (`accessibility/bar.rs` + each bar's `accessible.rs`)
 

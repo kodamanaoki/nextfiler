@@ -38,9 +38,11 @@
 //! windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync` (#3354). The providers
 //! satisfy it with `unsafe impl`: every field (`HWND`, indices, `Generation`) is fixed at
 //! construction and never mutated, and an `HWND` is an opaque handle value that is `!Send` only
-//! because it wraps a raw pointer. The objects stay agile (the `#[implement]` default, unchanged
-//! from 0.62); which thread reaches the `ViewState` through the `HWND` is the subject of
-//! "Threads" above.
+//! because it wraps a raw pointer. The fields alone do not make `Sync` true, though: the `&self`
+//! methods read the `ViewState` through the `HWND`, which is written for the UI thread alone, so
+//! the impls rely on the premise of "Threads" above — every call arriving on the UI thread. The
+//! objects stay agile (the `#[implement]` default, unchanged from 0.62), so whether
+//! `ProviderOptions_UseComThreading` really moves every call there is still to be measured.
 //!
 //! # How "not applicable" is returned
 //!

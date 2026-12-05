@@ -201,9 +201,12 @@ fn is_no_match(error: &windows::core::Error) -> bool {
 
 /// Maps a failure that fell outside the classification to [`AppError::Io`].
 ///
-/// When a Win32 code can be obtained, the [`std::io::Error`] is built **from it**. If
-/// `windows::core::Error` is simply `into()`-ed, the HRESULT remains as the OS error number and
-/// the user sees a value like `os error -2147024891` (the symptom of #1673 was this form).
+/// When a Win32 code can be obtained, the [`std::io::Error`] is built **from it**. Up to
+/// windows-rs 0.62, simply `into()`-ing a `windows::core::Error` kept the HRESULT as the OS error
+/// number and the user saw a value like `os error -2147024891` (the symptom of #1673 was this
+/// form). Since 0.101 the conversion unwraps FACILITY_WIN32 itself, but the code is still taken
+/// from [`win32_error_codes::win32_code`] so that the classification does not depend on the
+/// conversion of the crate version in use.
 fn to_io_error(error: &windows::core::Error) -> AppError {
     match win32_error_codes::win32_code(error) {
         Some(code) => AppError::Io(std::io::Error::from_raw_os_error(code as i32)),
@@ -1321,9 +1324,11 @@ mod tests {
         assert!(!is_no_match(&error_from(0x80004005))); // E_FAIL
     }
 
-    /// A failure outside the classification builds the [`std::io::Error`] from the Win32 code.
-    /// If the HRESULT is passed as it is, the user sees a value like `os error -2147024891`
-    /// (#1673).
+    /// A failure outside the classification builds the [`std::io::Error`] from the Win32 code
+    /// (#1673: with the HRESULT as it was, the user saw `os error -2147024891`). Since windows-rs
+    /// 0.101 a plain `into()` gives the same result, so this no longer tells the two apart; the
+    /// crate conversion itself is pinned by
+    /// `win32_error_codes::tests::windows_error_converts_to_the_win32_io_error`.
     #[test]
     fn to_io_error_uses_the_win32_code_not_the_raw_hresult() {
         let AppError::Io(io) = to_io_error(&error_from(0x80070005)) else {

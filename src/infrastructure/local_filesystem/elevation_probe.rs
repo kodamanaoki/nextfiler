@@ -1426,9 +1426,10 @@ fn probe_link_replace_backup_does_not_prompt() {
     report("set-aside (now: rename_without_elevation)", &r, &w, &sb);
     assert!(w.is_empty(), "must not show a window: {w:?}");
     let err = r.expect_err("cannot rename in a protected location");
-    // An io::Error made from a `windows::core::Error` carries the HRESULT (0x80070005) rather
-    // than Win32's 5 (measured). That too maps to the dedicated message, and what it names is
-    // the existing item, not the temporary name of the set-aside (#2343).
+    // Up to windows-rs 0.62 an io::Error made from a `windows::core::Error` carried the HRESULT
+    // (0x80070005) rather than Win32's 5 (measured); since 0.101 it carries 5. Either form maps
+    // to the dedicated message, and what it names is the existing item, not the temporary name
+    // of the set-aside (#2343).
     assert!(
         matches!(&err, crate::domain::error::AppError::WriteAccessDenied(p)
             if p.ends_with("a.txt")),
