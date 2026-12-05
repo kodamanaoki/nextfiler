@@ -86,13 +86,22 @@ pub(crate) fn plain_client(host: &str, port: u16) -> WebDavClient {
     plain_client_with_password(host, port, Some("secret"))
 }
 
+/// [`plain_client`] signing in as `user`, such as a non-ASCII name (#3357).
+pub(crate) fn plain_client_as(host: &str, port: u16, user: &str) -> WebDavClient {
+    plain_client_for(host, port, user, Some("secret"))
+}
+
 fn plain_client_with_password(host: &str, port: u16, password: Option<&str>) -> WebDavClient {
+    plain_client_for(host, port, "alice", password)
+}
+
+fn plain_client_for(host: &str, port: u16, user: &str, password: Option<&str>) -> WebDavClient {
     let dir = tempfile::tempdir().expect("tempdir");
     WebDavClient::new(
         host,
         port,
         false,
-        "alice",
+        user,
         password,
         Arc::new(TrustedCertsStore::with_path(
             dir.path().join("trusted_certs.json"),

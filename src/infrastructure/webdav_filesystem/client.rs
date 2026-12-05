@@ -1782,21 +1782,11 @@ mod tests {
             .trim_start_matches("http://")
             .rsplit_once(':')
             .expect("the endpoint is host:port");
-        let dir = tempfile::tempdir().unwrap();
-        let client = WebDavClient::new(
+        let client = crate::infrastructure::webdav_filesystem::test_support::plain_client_as(
             host,
             port.parse().expect("port is numeric"),
-            false,
             "ユーザー",
-            Some("secret"),
-            Arc::new(TrustedCertsStore::with_path(
-                dir.path().join("trusted_certs.json"),
-            )),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            CertMode::Strict,
-        )
-        .expect("client builds without network access");
+        );
 
         client
             .delete("/dav/a.txt")
