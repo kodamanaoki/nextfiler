@@ -21,9 +21,14 @@
 //! collection is not awaited at the time of drag start / clipboard placement, so the UI thread does
 //! not stop.
 //!
-//! **One route breaks this**: a process that reads the clipboard with plain `GetClipboardData`
-//! (not OLE) makes OLE render the format through `WM_RENDERFORMAT` on the UI thread, where the
-//! descriptor request waits here without a bound (measured in #3365, to be fixed in #3370).
+//! **Two callers reach the UI thread** (measured in #3365 / #3370), and only one of them waits:
+//!
+//! - A process that reads the clipboard with plain `GetClipboardData` (not OLE) makes OLE render
+//!   the format through `WM_RENDERFORMAT` on the UI thread. The data object does not wait for it:
+//!   it serves the descriptors only once the collection has finished (#3370).
+//! - A paste into another NextFiler window reads our own copy through `file_group` on the UI
+//!   thread (the record of our own copy is per window). That paste already runs synchronously on
+//!   the UI thread, so it waits here as before.
 //!
 //! # Fire `get_item` only for ambiguous kinds
 //!
@@ -151,6 +156,12 @@ impl EntrySet {
         Arc::new(set)
     }
 
+    /// A set whose collection never finishes, for tests that must not wait for it (#3370).
+    #[cfg(test)]
+    pub(crate) fn never_finishing(top_len: usize) -> Arc<Self> {
+        Arc::new(Self::pending(top_len, None))
+    }
+
     /// Collects the top-level items `top` **on the calling thread**, for a selection of files only
     /// (`File` / `Archive`).
     ///
@@ -242,8 +253,8 @@ impl EntrySet {
     /// Waits for the collection to complete and returns the result. `None` on failure or
     /// cancellation.
     ///
-    /// **Do not call from the UI thread.** `GetData` still does on the `WM_RENDERFORMAT` route (see
-    /// the module documentation; #3370).
+    /// **Do not call from the UI thread** for another process. `GetData` calls it there only for a
+    /// paste into another NextFiler window (see the module documentation; #3370).
     pub fn wait(&self) -> Option<Arc<Collected>> {
         let mut state = lock(&self.state);
         loop {

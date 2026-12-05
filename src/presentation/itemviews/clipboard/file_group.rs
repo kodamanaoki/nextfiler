@@ -80,9 +80,15 @@ pub fn clipboard_has_file_group() -> bool {
 /// # Safety preconditions
 ///
 /// Call it from a UI thread on which COM/OLE is initialized (`OleGetClipboard` requires STA COM).
+///
+/// The read is marked as our own paste: a copy from another NextFiler window is our own data
+/// object, read on the UI thread that built it, which otherwise refuses the body to a reader there
+/// (#3370).
 pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
     let data = unsafe { OleGetClipboard() }.ok()?;
-    materialize_file_group(&data)
+    crate::presentation::itemviews::virtual_data_object::reading_as_own_paste(|| {
+        materialize_file_group(&data)
+    })
 }
 
 /// Materializes the virtual files `data` offers into a temporary directory, and marks every file

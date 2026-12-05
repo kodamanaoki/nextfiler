@@ -29,7 +29,17 @@
 //! - Calls from this process (the drag image helper, [`is_own_virtual_source`]) arrive on the UI
 //!   thread.
 //! - A process that reads the clipboard with plain `GetClipboardData` instead of OLE gets the
-//!   format rendered through `WM_RENDERFORMAT`, on the UI thread (#3370).
+//!   format rendered through `WM_RENDERFORMAT`, on the UI thread (#3370). Such a reader cannot
+//!   take a body anyway (`GetClipboardData(FileContents)` returned NULL), so on the UI thread
+//!   `GetData` refuses the body without opening it, and serves the descriptors only once the
+//!   collection has finished instead of waiting for it.
+//! - A paste into another NextFiler window reads the same formats on the UI thread too (measured
+//!   in #3370: descriptors, then the body with `lindex=0`), because the record of our own copy is
+//!   per window and that paste goes through `file_group`. It marks itself with
+//!   [`reading_as_own_paste`], and is served as before.
+//!
+//! Windows' own clipboard history (Win+V) did not read these formats between a copy and a paste
+//! (measured in #3370).
 //!
 //! Their state is either thread-safe (`Mutex`, atomics, `Arc`, `OnceLock`) or immutable after
 //! construction, and the only thing they do with the UI is
@@ -141,6 +151,34 @@ pub fn is_own_virtual_source(data: &IDataObject) -> bool {
 
 /// How long the UI thread waits for the zone of a requested file (#3259).
 const OWNER_ZONE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+thread_local! {
+    /// How deep this thread is inside [`reading_as_own_paste`] (#3370).
+    static OWN_PASTE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` as NextFiler's own paste of virtual files, which the data object serves in full on
+/// the thread that built it (#3370).
+///
+/// Without this mark, a request on that thread (the UI thread) comes from a process that reads
+/// the clipboard without OLE, through `WM_RENDERFORMAT`, and is not served a body or a wait for
+/// the collection ("Threads" at the top of the module). A paste into another NextFiler window
+/// reads our own copy on the UI thread too, and must still get it.
+pub fn reading_as_own_paste<R>(f: impl FnOnce() -> R) -> R {
+    struct Mark;
+    impl Drop for Mark {
+        fn drop(&mut self) {
+            OWN_PASTE_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+    OWN_PASTE_DEPTH.with(|d| d.set(d.get() + 1));
+    let _mark = Mark;
+    f()
+}
+
+fn in_own_paste() -> bool {
+    OWN_PASTE_DEPTH.with(|d| d.get() > 0)
+}
 
 /// Meta information of one dragged entry. Corresponds to one descriptor of
 /// `FILEGROUPDESCRIPTORW`.
@@ -573,6 +611,14 @@ impl VirtualFileDataObject {
             .ok_or_else(|| DV_E_FORMATETC.into())
     }
 
+    /// Whether this request is another process reading the clipboard without OLE, served on the
+    /// thread that built the object (the UI thread) through `WM_RENDERFORMAT` (#3370). Our own
+    /// paste on that thread is marked by [`reading_as_own_paste`].
+    fn foreign_reader_on_owner(&self) -> bool {
+        let on_owner = unsafe { GetCurrentThreadId() } == self.owner_thread;
+        on_owner && !in_own_paste()
+    }
+
     fn wait_for_zone(&self, slot: &ZoneSlot) -> Option<ZoneId> {
         if unsafe { GetCurrentThreadId() } == self.owner_thread {
             slot.wait_timeout(OWNER_ZONE_WAIT).unwrap_or_else(|| {
@@ -812,12 +858,19 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         let f = unsafe { &*pformatetcin };
         if f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
             // If the collection has not finished, wait here (#1521). An OLE caller is a thread of
-            // the drop target / paste target, not the UI thread of NextFiler; a plain
-            // `GetClipboardData` reader gets here on the UI thread (#3370, "Threads" above).
-            let collected = self
-                .entries
-                .wait()
-                .ok_or(windows::core::Error::from(E_FAIL))?;
+            // the drop target / paste target, not the UI thread of NextFiler. A plain
+            // `GetClipboardData` reader gets here on the UI thread, which does not wait for it: it
+            // gets the descriptors once the collection has finished (#3370, "Threads" above).
+            let collected = if self.foreign_reader_on_owner() {
+                self.entries.finished().ok_or_else(|| {
+                    log::debug!("#3370: descriptors not ready for a reader on the UI thread");
+                    windows::core::Error::from(E_FAIL)
+                })?
+            } else {
+                self.entries
+                    .wait()
+                    .ok_or(windows::core::Error::from(E_FAIL))?
+            };
             // A receiver asking for the descriptors is where what was left out for its name goes
             // missing, so the user is told here, once (#3235).
             self.entries.report_omitted(&collected);
@@ -825,6 +878,12 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
         } else if f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0 {
+            // A plain `GetClipboardData` reader cannot take the stream (it got NULL in #3365), so
+            // the body is not opened for it, nor the collection awaited (#3370).
+            if self.foreign_reader_on_owner() {
+                log::debug!("#3370: refused a body to a reader on the UI thread");
+                return Err(DV_E_FORMATETC.into());
+            }
             let idx = if f.lindex < 0 {
                 0usize
             } else {
@@ -861,9 +920,8 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             // A Google Vids plan waits here for Drive to prepare the MP4 (#3079). A drop target
             // has no way to cancel this call, so it passes `|| false` and the wait is bounded by
             // the reader's own deadline. For a drop or an OLE paste the drop target's thread, not
-            // NextFiler's UI thread, is the one that waits; a plain `GetClipboardData` reader gets
-            // here through `WM_RENDERFORMAT` on the UI thread, which then opens the body and waits
-            // itself (measured in #3365, to be fixed in #3370).
+            // NextFiler's UI thread, is the one that waits; on the UI thread only a paste into
+            // another NextFiler window gets here (#3370), which reads the body there anyway.
             let (reader, size) = match &entry.export {
                 Some(plan) => self
                     .fs
@@ -1384,8 +1442,14 @@ mod tests {
     }
 
     /// Pulls `CFSTR_FILEDESCRIPTORW` and returns the number of descriptors (`cItems`, the first 4
-    /// bytes).
+    /// bytes), as a receiver that waits for the collection: our own paste on this (the owner)
+    /// thread, which is served like a drop target's thread (#3370).
     fn descriptor_count(data: &IDataObject) -> WinResult<u32> {
+        reading_as_own_paste(|| raw_descriptor_count(data))
+    }
+
+    /// [`descriptor_count`] without the mark: on the owner thread, a reader without OLE.
+    fn raw_descriptor_count(data: &IDataObject) -> WinResult<u32> {
         let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
         let mut medium = unsafe { data.GetData(&hglobal_format(cf)) }?;
         unsafe {
@@ -1472,6 +1536,95 @@ mod tests {
             set.is_cancelled(),
             "once released it does not keep running (a cut-off is requested)"
         );
+    }
+
+    // ===================== Readers on the owner (UI) thread (#3370) =====================
+
+    /// A reader without OLE is served on the owner thread through `WM_RENDERFORMAT`, and cannot
+    /// take a stream. **Fails when** the body is opened for it or handed over.
+    #[test]
+    fn owner_thread_refuses_the_body_to_a_reader_without_the_mark() {
+        let fs = fs_with(&[("gdrive://a", b"body")]);
+        let data = drag_object(fs.clone(), vec![file_entry("gdrive://a", 4)]);
+        let got = unsafe { data.GetData(&contents_format(0)) };
+        assert_eq!(got.err().map(|e| e.code()), Some(DV_E_FORMATETC));
+        assert!(
+            fs.get_calls().is_empty(),
+            "the body was opened: {:?}",
+            fs.get_calls()
+        );
+    }
+
+    /// On the owner thread a reader without the mark is not kept waiting for a collection that has
+    /// not finished, for the descriptors or for a body. **Fails when** either request waits for it.
+    #[test]
+    fn owner_thread_does_not_wait_for_an_unfinished_collection() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let data: IDataObject = VirtualFileDataObject::new(
+                Arc::new(MockFileSystem::new(vec![])),
+                EntrySet::never_finishing(1),
+                Vec::new(),
+                HWND::default(),
+                false,
+                Some(DROPEFFECT_COPY),
+            )
+            .into();
+            let descriptor = raw_descriptor_count(&data).map_err(|e| e.code());
+            let body = unsafe { data.GetData(&contents_format(0)) }
+                .err()
+                .map(|e| e.code());
+            let _ = tx.send((descriptor, body));
+        });
+        let got = rx
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .expect("the owner thread waited for the collection");
+        assert_eq!(got, (Err(E_FAIL), Some(DV_E_FORMATETC)));
+    }
+
+    /// Once the collection has finished, the owner thread serves the descriptors to a reader
+    /// without the mark. **Fails when** they are refused there regardless.
+    #[test]
+    fn owner_thread_serves_a_finished_collection() {
+        let data = drag_object(
+            Arc::new(MockFileSystem::new(vec![])),
+            vec![file_entry("a", 1), file_entry("b", 2)],
+        );
+        assert_eq!(raw_descriptor_count(&data).expect("descriptor"), 2);
+    }
+
+    /// A paste into another NextFiler window reads our own copy on the owner thread, marked by
+    /// [`reading_as_own_paste`], and takes the body; the mark ends with the paste. **Fails when**
+    /// the mark is not consulted, or outlives the paste.
+    #[test]
+    fn own_paste_on_the_owner_thread_takes_the_body() {
+        let fs = fs_with(&[("gdrive://a", b"body")]);
+        let data = drag_object(fs, vec![file_entry("gdrive://a", 4)]);
+        let (_, got) = read_once(&file_contents(&data, 0).expect("own paste"), 16);
+        assert_eq!(got, b"body");
+        assert!(
+            unsafe { data.GetData(&contents_format(0)) }.is_err(),
+            "the mark outlived the paste"
+        );
+    }
+
+    /// Another thread — a drop target's or an OLE paste's RPC worker — still gets the body without
+    /// the mark. **Fails when** the refusal is not limited to the owner thread.
+    #[test]
+    fn another_thread_takes_the_body_without_the_mark() {
+        let fs = fs_with(&[("gdrive://a", b"body")]);
+        let data = drag_object(fs, vec![file_entry("gdrive://a", 4)]);
+        let agile = windows::core::AgileReference::new(&data).expect("agile");
+        let got = std::thread::spawn(move || {
+            let data = agile.resolve().expect("resolve");
+            let mut medium = unsafe { data.GetData(&contents_format(0)) }.map_err(|e| e.code())?;
+            let stream = unsafe { (*medium.u.pstm).clone() }.expect("stream");
+            unsafe { ReleaseStgMedium(&mut medium) };
+            Ok::<_, HRESULT>(read_once(&stream, 16).1)
+        })
+        .join()
+        .expect("join");
+        assert_eq!(got, Ok(b"body".to_vec()));
     }
 
     // ===================== The zone to mark the file with (#3259) =====================
@@ -1963,15 +2116,16 @@ mod tests {
         }
     }
 
-    /// Pulls `CFSTR_FILECONTENTS` and takes out the `IStream`.
+    /// Pulls `CFSTR_FILECONTENTS` and takes out the `IStream`, as a receiver that takes bodies: our
+    /// own paste on this (the owner) thread, which is served like a drop target's thread (#3370).
     fn file_contents(data: &IDataObject, index: i32) -> WinResult<IStream> {
-        unsafe {
+        reading_as_own_paste(|| unsafe {
             let mut medium = data.GetData(&contents_format(index))?;
             assert_eq!(medium.tymed, TYMED_ISTREAM.0 as u32);
             let stream = (*medium.u.pstm).clone();
             ReleaseStgMedium(&mut medium);
             stream.ok_or_else(|| windows::core::Error::from(E_FAIL))
-        }
+        })
     }
 
     #[test]
