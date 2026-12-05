@@ -25,13 +25,14 @@
 //!
 //! - An Explorer drop and an Explorer paste call every method, including `StartOperation`, the body
 //!   `GetData`, every `IStream` call and `EndOperation`, on an RPC worker thread (neutral apartment
-//!   on the MTA). So does any other process the drag passes over.
+//!   on the MTA). So did the one other app the measured drag passed over on its way (Orca).
 //! - Calls from this process (the drag image helper, [`is_own_virtual_source`]) arrive on the UI
 //!   thread.
 //! - A process that reads the clipboard with plain `GetClipboardData` instead of OLE gets the
 //!   format rendered through `WM_RENDERFORMAT`, on the UI thread (#3370).
 //!
-//! Their state is all `Mutex`, atomics and `Arc`, and the only thing they do with the UI is
+//! Their state is either thread-safe (`Mutex`, atomics, `Arc`, `OnceLock`) or immutable after
+//! construction, and the only thing they do with the UI is
 //! `PostMessage`, so any thread may call them. `Agile = false` would move the body download and the
 //! wait for the collection onto the UI thread, which is what this module avoids, and
 //! [`receiver::caller_is_explorer`] reads the caller from the RPC binding of the call.
@@ -810,8 +811,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
         let f = unsafe { &*pformatetcin };
         if f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-            // If the collection has not finished, wait here (#1521). The caller is a thread of the
-            // drop target / paste target, not the UI thread of NextFiler.
+            // If the collection has not finished, wait here (#1521). An OLE caller is a thread of
+            // the drop target / paste target, not the UI thread of NextFiler; a plain
+            // `GetClipboardData` reader gets here on the UI thread (#3370, "Threads" above).
             let collected = self
                 .entries
                 .wait()

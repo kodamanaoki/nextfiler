@@ -242,7 +242,8 @@ impl EntrySet {
     /// Waits for the collection to complete and returns the result. `None` on failure or
     /// cancellation.
     ///
-    /// **Do not call from the UI thread.**
+    /// **Do not call from the UI thread.** `GetData` still does on the `WM_RENDERFORMAT` route (see
+    /// the module documentation; #3370).
     pub fn wait(&self) -> Option<Arc<Collected>> {
         let mut state = lock(&self.state);
         loop {
