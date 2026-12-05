@@ -109,10 +109,17 @@ pub struct ProgressSink {
 // runs the operation and lets it go in one function). So the `RefCell` / `Rc` inside (`state`,
 // `TransferCapture`) are only touched on that one thread. The raw pointers point at an
 // `AtomicBool` and a `Fn + Send + Sync`, both `Sync`, which the caller keeps alive until the
-// operation has returned. "On the calling thread" holds because the callers run in an STA
-// (`ComScope::new()` on the job threads): calls that come back from another process (the elevated
-// copy broker) are delivered into that apartment. Driving `IFileOperation` from an MTA thread
-// would let them arrive on an RPC thread and break this premise.
+// operation has returned. "On the calling thread" is a measured fact, not a guarantee that COM
+// gives: the sink is agile (the `#[implement]` default), so the apartment that created it does not
+// by itself decide where calls land — for the MSAA objects handed out through
+// `LresultFromObject`, #3361 measured out-of-process calls arriving on an RPC worker thread
+// although an STA created them. What #3361 measured here, for a plain move and for a copy the user
+// elevated through UAC (the callers run in an STA, `ComScope::new()` on the job threads), is that
+// every sink call — including those after the elevation — arrived on the job thread that created
+// the sink, which suggests the shell calls the sink in-process. The sink was left agile on
+// that basis (the owner's decision in #3361). A new route that may hand the sink to another
+// process needs the same measurement; if its calls land off the job thread, make the sink
+// `Agile = false` and measure again.
 unsafe impl Send for ProgressSink {}
 // SAFETY: See `Send` above.
 unsafe impl Sync for ProgressSink {}

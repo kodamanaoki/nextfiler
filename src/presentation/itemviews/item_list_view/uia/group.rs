@@ -38,7 +38,8 @@ use windows::core::{IUnknown, implement};
     IRawElementProviderFragment,
     IExpandCollapseProvider,
     IInvokeProvider,
-    IScrollItemProvider
+    IScrollItemProvider,
+    Agile = false
 )]
 pub(super) struct GroupProvider {
     hwnd: HWND,

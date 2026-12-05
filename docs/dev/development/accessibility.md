@@ -152,7 +152,15 @@ Root (List / Tree)
   matches a single selection). If it were passed through, `GetSelection` would return two items while claiming single selection.
 - **Threads**: UIA by default calls providers from a worker thread. `ViewState` is UI-thread-only and
   non-reentrant, so we set `ProviderOptions_UseComThreading` and have the calls moved to the COM apartment (the UI thread's
-  STA). If this is dropped, it becomes a data race.
+  STA). If this is dropped, it becomes a data race: measured with an out-of-process UIA client (`tools/dump_uia_tree.ps1`, #3361),
+  every call arrived on the UI thread with the option and on an MTA worker thread without it.
+- **The COM objects are not agile** (`#[implement(..., Agile = false)]`, #3361), for both the UIA providers and the MSAA objects
+  (`ItemListAccessible`, its `accSelection` enumerator, and the bars' `BarAccessible`). An agile object (the `#[implement]` default)
+  aggregates the free-threaded marshaler, which lets any thread call it directly. For MSAA this was a real defect: an out-of-process
+  client (`tools/dump_accessibility_tree.ps1`, or STA / MTA clients of our own) was served on an RPC worker thread in the neutral
+  apartment, reading the `ViewState` and the bars' state off the UI thread. Without agility COM marshals the objects in the UI thread's
+  STA, where `WM_GETOBJECT` is handled, and the same clients saw every call there with identical output. UIA was already right through
+  `UseComThreading`; being non-agile puts the same guarantee at the COM boundary instead of relying on how UIAutomationCore moves the call.
 - **"Not applicable" is returned as a failure HRESULT.** By the UIA convention, "does not have that pattern" and "there is no element in that direction"
   should properly be S_OK + output NULL, but the `#[implement]` of windows-rs 0.62.2 had a return value of `Result<I>`, which could not
   express NULL, and on `Err` it returned that HRESULT **without writing anything to the output**. If we had returned an
@@ -163,8 +171,7 @@ Root (List / Tree)
   UIAutomationCore is the same as S_OK + NULL (confirmed by measurement).
 - **Providers must be `Send + Sync`.** windows-rs 0.101 requires it of `#[implement]` types; the providers satisfy it with
   `unsafe impl`. Their fields (including the `HWND`) are fixed at construction, but the methods reach the `ViewState` through the `HWND`,
-  so the impls rest on the premise of the bullet above — every call arriving on the UI thread. The objects are agile (the `#[implement]`
-  default), so whether `UseComThreading` really moves every call there is still to be measured.
+  so the impls rest on the "Threads" and "not agile" bullets above — every call arriving on the UI thread.
 
 ### Exposing the items of the bars (`accessibility/bar.rs` + each bar's `accessible.rs`)
 
