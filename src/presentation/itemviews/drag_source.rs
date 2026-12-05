@@ -39,6 +39,11 @@ use windows::core::{BOOL, HRESULT, implement, w};
 /// An `IDropSource` that delegates the continue decision and the feedback to the OS defaults.
 /// `release_mask` is the button whose release confirms the drop (left drag = `MK_LBUTTON` / right
 /// drag = `MK_RBUTTON`, #590).
+///
+/// It is left agile (the `#[implement]` default): only the drag loop of `DoDragDrop` /
+/// `SHDoDragDrop` calls it, on the thread that started the drag, and it is never handed to another
+/// process. #3365 measured every call of a local and a virtual drag to Explorer arriving on the UI
+/// thread. Its only state is a `u32`.
 #[implement(IDropSource)]
 struct FileDropSource {
     release_mask: u32,
