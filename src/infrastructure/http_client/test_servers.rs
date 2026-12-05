@@ -2,6 +2,7 @@
 //! (#3184). mockito answers at once, so it cannot stand in for a server that stays silent or
 //! answers late.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,6 +40,14 @@ pub(crate) enum Reply {
     /// server can build, such as a header with raw non-ASCII bytes (#3353, `http` 1.6 refuses to
     /// make one from a string).
     Raw(Vec<u8>),
+    /// Answers the first request with `401` and `WWW-Authenticate: <challenge>`, and every later
+    /// one with `204`, recording the raw header bytes of each request in `seen` (#3357). For
+    /// checking what an authenticating client resends as bytes: mockito reads header values as
+    /// strings, which fail on non-ASCII.
+    DigestChallenge {
+        challenge: String,
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    },
 }
 
 /// One path of [`Reply::Routes`].
@@ -74,10 +83,26 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
         drop(stream);
         return;
     }
-    let Some(path) = read_request(&mut stream).await else {
+    let Some((path, head)) = read_request(&mut stream).await else {
         return;
     };
     match reply {
+        Reply::DigestChallenge { challenge, seen } => {
+            let first = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(head);
+                seen.len() == 1
+            };
+            let head = if first {
+                format!(
+                    "HTTP/1.1 401 X\r\nwww-authenticate: {challenge}\r\ncontent-length: 0\r\n\
+                     connection: close\r\n\r\n"
+                )
+            } else {
+                "HTTP/1.1 204 X\r\nconnection: close\r\n\r\n".to_string()
+            };
+            let _ = stream.write_all(head.as_bytes()).await;
+        }
         Reply::StallBody { status } => {
             let head = format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\
@@ -155,8 +180,9 @@ async fn handle(mut stream: TcpStream, reply: Reply) {
 }
 
 /// Reads one request to its end (by `content-length`, or to the last chunk of a chunked body) and
-/// returns its path with the query. `None` when the client went away first.
-async fn read_request(stream: &mut TcpStream) -> Option<String> {
+/// returns its path with the query and the raw bytes of its head (the request line and the
+/// headers). `None` when the client went away first.
+async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut data = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     let head_end = loop {
@@ -186,7 +212,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
             None => true,
         };
         if done {
-            return Some(path);
+            return Some((path, data[..head_end].to_vec()));
         }
         let n = stream.read(&mut buf).await.ok().filter(|&n| n > 0)?;
         data.extend_from_slice(&buf[..n]);

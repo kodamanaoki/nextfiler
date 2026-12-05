@@ -1764,6 +1764,61 @@ mod tests {
         );
     }
 
+    /// The same through the real path (#3357): a `401` with a Digest challenge is learned and the
+    /// request is resent through `request_on`, whose `Authorization` reaches the server with the
+    /// non-ASCII user name as UTF-8 bytes. Built from the string, the resend fails before it is
+    /// sent and the server sees only the first request.
+    #[tokio::test]
+    async fn test_non_ascii_digest_user_name_reaches_the_server() {
+        use crate::infrastructure::http_client::test_servers::{Reply, serve};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let base = serve(Reply::DigestChallenge {
+            challenge: digest_challenge("n0nce"),
+            seen: Arc::clone(&seen),
+        })
+        .await;
+        let (host, port) = base
+            .trim_start_matches("http://")
+            .rsplit_once(':')
+            .expect("the endpoint is host:port");
+        let dir = tempfile::tempdir().unwrap();
+        let client = WebDavClient::new(
+            host,
+            port.parse().expect("port is numeric"),
+            false,
+            "ユーザー",
+            Some("secret"),
+            Arc::new(TrustedCertsStore::with_path(
+                dir.path().join("trusted_certs.json"),
+            )),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            CertMode::Strict,
+        )
+        .expect("client builds without network access");
+
+        client
+            .delete("/dav/a.txt")
+            .await
+            .expect("it resends with Digest and succeeds");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one challenged request and one resend");
+        let resent = &seen[1];
+        let expected = r#"username="ユーザー""#.as_bytes();
+        assert!(
+            resent.windows(expected.len()).any(|w| w == expected),
+            "the resend carries the user name as UTF-8 bytes: {}",
+            String::from_utf8_lossy(resent)
+        );
+        let lower = String::from_utf8_lossy(resent).to_ascii_lowercase();
+        assert!(
+            lower.contains("\r\nauthorization: digest "),
+            "the resend is Digest: {lower}"
+        );
+    }
+
     /// A Digest challenge (`qop=auth` / MD5). Reused across tests.
     fn digest_challenge(nonce: &str) -> String {
         format!(r#"Digest realm="dav", qop="auth", nonce="{nonce}", opaque="op4que""#)
