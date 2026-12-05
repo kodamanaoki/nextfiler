@@ -322,12 +322,12 @@ pub enum CertMode {
     CaptureOnly,
 }
 
-/// Returns a CryptoProvider with ring as the crypto backend (used for TLS signature verification).
+/// Returns the app's CryptoProvider (used for TLS signature verification).
 ///
-/// Because reqwest is configured as `rustls-no-provider`, the process default may be unset, so it
-/// is built explicitly without depending on the process default.
-fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// The process default may not be registered yet when this runs, so it is built explicitly
+/// without depending on it.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(crate::infrastructure::http_client::crypto_provider())
 }
 
 /// The rustls [`ServerCertVerifier`] that verifies the server certificate with fingerprint TOFU.
@@ -501,7 +501,7 @@ pub fn build_tofu_tls_config(
     chain_verifier: Option<Arc<dyn ChainVerifier>>,
 ) -> (Arc<ClientConfig>, Arc<Mutex<Option<CapturedCert>>>) {
     let captured = Arc::new(Mutex::new(None));
-    let provider = ring_provider();
+    let provider = crypto_provider();
     let verifier = Arc::new(TofuCertVerifier {
         store,
         host: host.to_string(),
@@ -514,7 +514,7 @@ pub fn build_tofu_tls_config(
     });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("ring provider supports safe default protocol versions")
+        .expect("the crypto provider supports the safe default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -687,7 +687,7 @@ mod tests {
 
     #[test]
     fn test_build_tofu_tls_config_constructs() {
-        // The invariant that build_tofu_tls_config expects: "the ring provider has the safe default
+        // The invariant that build_tofu_tls_config expects: "the crypto provider has the safe default
         // versions".
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(TrustedCertsStore::with_path(
@@ -731,7 +731,7 @@ mod tests {
             port: 443,
             mode,
             captured: Arc::new(Mutex::new(None)),
-            provider: ring_provider(),
+            provider: crypto_provider(),
             chain_verifier,
             name_memo: Mutex::new(None),
         }

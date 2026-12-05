@@ -201,6 +201,10 @@ fn licenses_joined_by_and_each_get_a_text() {
             continue;
         }
         checked += 1;
+        if BUNDLED_LICENSE_FILES.contains(&notice.package.name.as_str()) {
+            assert_bundled_file_holds_every_text(notice);
+            continue;
+        }
         assert!(
             notice.texts.len() >= notice.chosen.len(),
             "{} {} follows {} licenses but has only {} texts ({})",
@@ -220,6 +224,39 @@ fn licenses_joined_by_and_each_get_a_text() {
         checked > 0,
         "not a single crate follows 2 or more licenses by `AND`. The tree has changed, or the scan has become a no-op"
     );
+}
+
+/// Crates that ship every license text they follow in **one** `LICENSE` file, one section per
+/// license (#3353: `aws-lc-rs`, and `aws-lc-sys` with the texts of the code it vendors). For them
+/// the count of files cannot show that a text is there, so the sections are looked for instead.
+const BUNDLED_LICENSE_FILES: &[&str] = &["aws-lc-rs", "aws-lc-sys"];
+
+/// The section heading by which a bundled file carries the text of a license.
+fn section_heading(id: &str) -> &'static str {
+    match id {
+        "Apache-2.0" => "Apache License",
+        "ISC" => "ISC License",
+        "MIT" => "MIT License",
+        "BSD-3-Clause" => "BSD 3-Clause License",
+        other => panic!("no section heading is known for `{other}` in a bundled license file"),
+    }
+}
+
+fn assert_bundled_file_holds_every_text(notice: &nextfiler::third_party_licenses::CrateNotice) {
+    let who = format!("{} {}", notice.package.name, notice.package.version);
+    let body: String = notice
+        .texts
+        .iter()
+        .filter(|t| !t.synthesized)
+        .map(|t| t.body.to_lowercase())
+        .collect();
+    for id in &notice.chosen {
+        let heading = section_heading(id);
+        assert!(
+            body.contains(&heading.to_lowercase()),
+            "{who} follows `{id}`, but its bundled license file has no `{heading}` section"
+        );
+    }
 }
 
 /// #3125 — the author's unnamed `LICENSE` and the vendored zstd's `LICENSE.BSD-3-Clause` (Meta) /
