@@ -195,7 +195,7 @@ $remapToml = "[target.'cfg(windows)']`nrustflags = [" + (($remaps | ForEach-Obje
 # does not match it (#3353, measured: 32 such strings). The short form gets its own flag; on a
 # volume without 8.3 names it equals the long one and only one flag is passed. The short forms of
 # CARGO_HOME and of the profile also go to the executable gate below, because every element is
-# shortened (a long user name reads `KODAMA~1`) and the long forms would not catch it. A short form
+# shortened (a user folder named `ExampleUser` reads `EXAMPL~1`) and the long forms would not catch it. A short form
 # that cannot be read stops the script rather than leaving that gap.
 $fso = New-Object -ComObject Scripting.FileSystemObject
 $cargoHomeShort = $fso.GetFolder($cargoHome).ShortPath
