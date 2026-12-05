@@ -102,6 +102,18 @@ pub struct ProgressSink {
     total_bytes_scan: Option<Arc<TotalBytesScan>>,
 }
 
+// SAFETY: windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync`; these impls
+// state the threading the sink already relies on. `IFileOperation` calls an advised sink
+// synchronously from inside `PerformOperations`, on the thread that called it, and that thread
+// also creates, releases and drops the sink (every caller in `crud.rs` / `transfer.rs` builds it,
+// runs the operation and lets it go in one function). So the `RefCell` / `Rc` inside (`state`,
+// `TransferCapture`) are only touched on that one thread. The raw pointers point at an
+// `AtomicBool` and a `Fn + Send + Sync`, both `Sync`, which the caller keeps alive until the
+// operation has returned.
+unsafe impl Send for ProgressSink {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for ProgressSink {}
+
 impl ProgressSink {
     pub fn new(
         cancellation_token: Option<*const AtomicBool>,

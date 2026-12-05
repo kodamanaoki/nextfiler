@@ -1512,7 +1512,7 @@ fn process_exists(pid: u32) -> bool {
             }
             running
         }
-        Err(e) => e.code() != windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+        Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
     }
 }
 

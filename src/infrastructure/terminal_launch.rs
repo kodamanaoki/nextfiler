@@ -387,7 +387,7 @@ fn failure_message(prefers_wt: bool) -> &'static str {
 fn launch(candidate: &TerminalCandidate, dir: &Path) -> windows::core::Result<()> {
     let Some(program) = resolve_program(candidate.program) else {
         return Err(windows::core::Error::from_hresult(
-            windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+            ERROR_FILE_NOT_FOUND.to_hresult(),
         ));
     };
     let mut command_line = command_line_for(&program, candidate, dir);

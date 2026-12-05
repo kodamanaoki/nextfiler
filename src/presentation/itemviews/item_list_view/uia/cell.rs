@@ -36,6 +36,12 @@ pub(super) struct CellProvider {
     generation: Generation,
 }
 
+// SAFETY: See "Send and Sync" in the `uia` module docs: every field is fixed at construction, and
+// the `HWND` is an opaque handle value.
+unsafe impl Send for CellProvider {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for CellProvider {}
+
 impl CellProvider {
     pub(super) fn new(hwnd: HWND, row: usize, column: usize, generation: Generation) -> Self {
         Self {

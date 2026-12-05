@@ -33,18 +33,28 @@
 //! [`PROVIDER_OPTIONS`] and have the calls moved onto the COM apartment (the STA of the UI
 //! thread). Dropping this causes data races.
 //!
+//! # Send and Sync
+//!
+//! windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync` (#3354). The providers
+//! satisfy it with `unsafe impl`: every field (`HWND`, indices, `Generation`) is fixed at
+//! construction and never mutated, and an `HWND` is an opaque handle value that is `!Send` only
+//! because it wraps a raw pointer. The objects stay agile (the `#[implement]` default, unchanged
+//! from 0.62); which thread reaches the `ViewState` through the `HWND` is the subject of
+//! "Threads" above.
+//!
 //! # How "not applicable" is returned
 //!
 //! By the UIA convention, "this pattern is not held" and "there is no element in that direction"
-//! are properly **S_OK + output NULL**. But the vtable that `#[implement]` of windows-rs 0.62.2
-//! generates cannot express NULL with a return value of `Result<I>`, and on `Err` it returns that
-//! HRESULT **without writing anything to the output**. Returning an `Error` with code 0
-//! (`Error::empty()`) here would leave the output uninitialized despite S_OK, which violates the
+//! are properly **S_OK + output NULL**. The vtable that `#[implement]` of windows-rs 0.62.2
+//! generated could not express NULL with a return value of `Result<I>`, and on `Err` it returned
+//! that HRESULT **without writing anything to the output**. Returning an `Error` with code 0
+//! (`Error::empty()`) would have left the output uninitialized despite S_OK, which violates the
 //! COM convention that the caller does not initialize an [out] argument — the caller could use a
-//! garbage pointer as a COM interface.
+//! garbage pointer as a COM interface. (Since windows-rs 0.101 the generated shim zeroes the
+//! output on `Err`, so S_OK + NULL has become expressible; switching to it is a separate change.)
 //!
 //! So [`no_value`] returns a **failure HRESULT (`E_NOTIMPL`)**. Reading an [out] argument on
-//! failure is forbidden by the COM convention, so leaving it unwritten falls to the safe side.
+//! failure is forbidden by the COM convention, so the output is never used.
 //! UIAutomationCore treats this as "no such pattern" / "no element in that direction", and both
 //! the tree walk and the pattern resolution give the same result as when S_OK + NULL is returned
 //! (confirmed by measurement).

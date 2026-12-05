@@ -464,6 +464,14 @@ struct BarAccessible {
     access: BarAccess,
 }
 
+// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. Both fields are
+// fixed at construction and never mutated: an `HWND` is an opaque handle value (it is only `!Send`
+// because it wraps a raw pointer), and `BarAccess` is a set of plain `fn` pointers. Any state is
+// reached through the `HWND` by those functions, as before this impl existed.
+unsafe impl Send for BarAccessible {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for BarAccessible {}
+
 impl BarAccessible {
     /// Takes the current contents. `E_FAIL` if the bar is already gone.
     fn snapshot(&self) -> windows::core::Result<BarSnapshot> {

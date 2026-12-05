@@ -635,6 +635,14 @@ struct ItemListAccessible {
     hwnd: HWND,
 }
 
+// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. The only field is an
+// `HWND` fixed at construction — an opaque handle value that is `!Send` only because it wraps a raw
+// pointer. The `ViewState` is reached through it with the window-class check described above, as
+// before this impl existed.
+unsafe impl Send for ItemListAccessible {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for ItemListAccessible {}
+
 impl ItemListAccessible {
     /// Reads the `ViewState` and applies `f`. If the view no longer exists, `E_FAIL`.
     ///
@@ -1189,6 +1197,13 @@ struct SelectionEnum {
     child_ids: Vec<i32>,
     cursor: RefCell<usize>,
 }
+
+// SAFETY: windows-rs 0.101 requires `#[implement]` types to be `Send + Sync`. `child_ids` is fixed
+// at construction; `cursor` is a `RefCell` and relies on the MSAA client not calling one enumerator
+// from two threads at once, the same assumption the object made before this impl existed.
+unsafe impl Send for SelectionEnum {}
+// SAFETY: See `Send` above.
+unsafe impl Sync for SelectionEnum {}
 
 impl SelectionEnum {
     fn new(child_ids: Vec<i32>) -> Self {

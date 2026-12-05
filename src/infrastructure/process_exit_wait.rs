@@ -86,7 +86,8 @@ impl ProcessExitWaiter {
                     let _ = CloseHandle(HANDLE(process_raw as *mut _));
                 }
                 Err(windows::core::Error::new(
-                    windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32),
+                    windows::Win32::Foundation::WIN32_ERROR(e.raw_os_error().unwrap_or(0) as u32)
+                        .to_hresult(),
                     format!("could not start the thread that waits for the process to exit: {e}"),
                 ))
             }
