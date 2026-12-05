@@ -704,10 +704,20 @@ mod tests {
 
     /// Every provider must be non-agile (#3361, "Threads" at the top of the module), so that COM
     /// itself keeps the calls on the UI thread. It goes through [`fragment_for`], the one place
-    /// every provider is created, so a provider type added there later is covered too. A
-    /// view-less `HWND` is enough: creating a provider does not read the view.
+    /// every provider is created; the `match` below has no wildcard, so adding an `Element`
+    /// variant does not compile until it is listed here. A view-less `HWND` is enough: creating a
+    /// provider reads the generation, but `live_state` rejects a window that is not a view.
     #[test]
     fn every_provider_is_not_agile() {
+        // Exhaustiveness guard for the list below.
+        let _ = |e: Element| match e {
+            Element::Root
+            | Element::Header
+            | Element::HeaderItem(_)
+            | Element::Row(_)
+            | Element::GroupHeader(_)
+            | Element::Cell { .. } => (),
+        };
         let elements = [
             Element::Root,
             Element::Header,
