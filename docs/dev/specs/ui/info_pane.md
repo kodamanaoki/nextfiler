@@ -201,7 +201,7 @@ virtual path (`RoleItem::is_virtual`) is out of scope, and so are `Multi` and `F
 
 | Row | Value | Omitted when |
 | --- | --- | --- |
-| Link type | "Symbolic link" or "Junction" | The item points nowhere |
+| Link type | "Symbolic link" or "Junction". A volume mounted on a folder has the same reparse tag and also reads "Junction", with `\\?\Volume{GUID}\` as its target | The item points nowhere |
 | Link target | The target as stored (a relative symbolic link stays relative); a path row | The item points nowhere |
 | Link status | "Target not found" / "Target could not be checked" | The state is not read yet, or the target exists |
 | Hard links | The number of names, including the one the item was reached by, as plain text | The file has one name |
@@ -214,7 +214,9 @@ that does not answer) is "could not be checked". Every target and name goes thro
 **Staleness.** A new name, or a target that came back, changes neither the size nor the modified
 time that make up `InfoKey`. Re-listing the folder, and a file-watch diff (`mark_links_stale`),
 therefore mark the held result stale, and `reread_stale_links` reads it again — **one read at a
-time**, waiting for the one in flight, so readings of a server that does not answer do not pile up.
+time** for the same item, waiting for the one in flight, so repeated listings do not pile up readings
+of a server that does not answer. Moving to another item cancels the read and starts the next one; a
+cancelled read that already waits for a server ends by itself and its result is discarded.
 The previous rows stay on screen until the new result arrives (a pointer that is read again keeps
 the state shown so far until its target is checked). Leaving the Details tab or closing the pane
 cancels the read. A panic releases the wait as "no link information" (`release_info_links`; test:
