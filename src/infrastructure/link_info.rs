@@ -101,8 +101,8 @@ fn query<T: Default>(handle: HANDLE, class: FILE_INFO_BY_HANDLE_CLASS) -> Option
 fn read_pointer(handle: HANDLE, path: &Path) -> Option<LinkPointer> {
     let tag: FILE_ATTRIBUTE_TAG_INFO = query(handle, FileAttributeTagInfo)?;
     let kind = match tag.ReparseTag {
-        t if t == IO_REPARSE_TAG_SYMLINK as u32 => PointerKind::Symbolic,
-        t if t == IO_REPARSE_TAG_MOUNT_POINT as u32 => PointerKind::Junction,
+        IO_REPARSE_TAG_SYMLINK => PointerKind::Symbolic,
+        IO_REPARSE_TAG_MOUNT_POINT => PointerKind::Junction,
         _ => return None,
     };
     let target = std::fs::read_link(win32_path::existing_item_path(path)).ok()?;
