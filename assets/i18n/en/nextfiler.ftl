@@ -859,6 +859,19 @@ info-row-created = Created
 info-row-count = Items
 info-row-total-size = Total size
 info-row-tags = Tags
+info-row-link-type = Link type
+info-row-link-target = Link target
+info-row-link-state = Link status
+info-row-hard-links = Hard links
+info-row-other-names = Other names
+info-link-symbolic = Symbolic link
+info-link-junction = Junction
+info-link-target-missing = Target not found
+info-link-target-unchecked = Target could not be checked
+info-other-names-more = { $count ->
+    [one] {$count} more
+   *[other] {$count} more
+}
 info-tags-none = No tags
 info-tag-add = +
 cmd-search = Search

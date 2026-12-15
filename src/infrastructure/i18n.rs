@@ -1321,6 +1321,7 @@ selected = { $n ->
         "file-type-group-video",
         "ftp-connect-dialog-host",
         "ftp-connect-dialog-port",
+        "info-link-junction",
         "info-row-tags",
         "info-tab-details",
         "ipc-forward-failed-title",

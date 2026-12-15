@@ -11,11 +11,12 @@ Implementation:
 
 | Layer | Files |
 | --- | --- |
-| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
+| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `sync_info_links`, `handle_info_links_ready`, `link_rows`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
 | presentation (component) | `presentation/components/preview_host/info_view.rs` (`InfoView`, tab band, chip layout and drawing), `preview_host.rs` (`set_info`, `set_tab`, clicks, `NFPV_CHIP_*`), `preview_host/accessible.rs` (#2612) |
 | state | `InfoShown` / `InfoShape` / `InfoKey` and the `info_*` fields in `window_state/layout_state.rs` |
-| job | `InfoMetadataJob` in `application/job_manager/jobs.rs`, `JobManager::request_info_metadata` |
-| messages | `AppMessage::InfoMetadataReady`, `AppMessage::InfoPaneAction` (`main_window/app_message.rs`, handled in `app_messages.rs`) |
+| job | `InfoMetadataJob` and `InfoLinksJob` in `application/job_manager/jobs.rs`, `JobManager::request_info_metadata` / `request_info_links` |
+| link reader | `LinkInfo` and `LinkInfoReader` in `domain/link.rs`, `NativeLinkInfoReader` in `infrastructure/link_info.rs` |
+| messages | `AppMessage::InfoMetadataReady`, `AppMessage::InfoLinksReady`, `AppMessage::InfoPaneAction` (`main_window/app_message.rs`, handled in `app_messages.rs`) |
 | keys | `presentation/keyboard/handlers/preview.rs` (`PreviewBodyState::chips` / `chip_removable`) |
 
 Related documents: opening, closing, the width and the floating window in
@@ -33,10 +34,13 @@ The Details tab owns no window. It is a display mode of `PreviewHost`: the host 
 at its top edge, and while `HostState::tab == SidePaneTab::Details` it draws the `InfoView` it was
 handed into the body instead of a preview.
 
-- `InfoView` holds only strings that are already localized (`title`, `rows: Vec<(label, value)>`)
+- `InfoView` holds only strings that are already localized (`title`, `rows: Vec<InfoRow>`, each a label, a value and an `is_path` flag)
   and an optional `InfoTagSection`. The host draws what it receives and does not depend on i18n.
 - The rows are drawn by the same `draw_details` as the preview's detail strip: the title on one line
   with an end ellipsis, then a label column one third of the width wide and the value to its right.
+  A value with `is_path` (the link target and the other names, §5.1) is shortened in the middle
+  (`DT_PATH_ELLIPSIS`, with the end ellipsis as a fallback) so that the file name stays visible; the
+  preview's strip passes `false` for every row, and the Location row keeps the end ellipsis.
 - The tab band is split into two halves, [Details] on the left. The selected tab is **bold and
   underlined** (at least 2 px, scaled with DPI), not only a different shade, so it stays
   distinguishable in high contrast (#905).
@@ -98,7 +102,7 @@ Closing the pane (`hide`) also cancels the metadata read and drops `info_shown`.
 
 | Shape | Heading | Rows, in order |
 | --- | --- | --- |
-| `Item` | The item name (`safe_title`) | Type, Location, Size, Created, Modified, Attributes, then the metadata rows |
+| `Item` | The item name (`safe_title`) | Type, Location, Size, Created, Modified, Attributes, then the link rows (§5.1), then the metadata rows |
 | `Multi` | `info-title-multi` ("N items selected") | Items, Total size |
 | `Folder` | The folder name (`safe_title`) | Location |
 
@@ -112,6 +116,7 @@ Rows of `Item`:
 | Created | Local time, `%Y/%m/%d %H:%M` | The FS or item has no creation time (the row is dropped rather than showing "Unknown"; test: `info_rows_omit_missing_created`) |
 | Modified | Local time, `%Y/%m/%d %H:%M`; `file-date-unknown` without a value | — |
 | Attributes | Read-only, Hidden, System joined with ", "; `preview-attr-none` ("—") when none is set, including the 0 that cloud and archive items carry | — |
+| Link rows | See §5.1 | The item is not a link, or its link information is not read yet |
 | Metadata | See §5 | The field has no value |
 
 **Location.** For a plain listing, the current folder's display text, built like the address bar
@@ -177,6 +182,46 @@ the read (test: `leaving_details_cancels_info_metadata`).
 
 Until the result arrives, the rows up to Attributes are shown without the metadata rows.
 
+### 5.1 Links
+
+What the item points to and its other names (#3373) are read by a **separate job**,
+`InfoLinksJob`, not by `InfoMetadataJob`: reading the metadata follows the link, so while the
+target does not answer (21 s was measured for a server that does not) the link rows would be held
+back with it. Two notifications come from one job (`AppMessage::InfoLinksReady`, Dedicated route,
+registered as `INFO_LINKS => Dedicated`): the first carries the kind, the target and the
+other names with `state: None`; the second (`finished`) adds whether the target exists.
+
+**What is read.** `info_links_target` accepts a file, or a folder that is a reparse point
+(`FileItem::is_reparse_point`); an ordinary folder has nothing to tell. As for the metadata, a
+virtual path (`RoleItem::is_virtual`) is out of scope, and so are `Multi` and `Folder`.
+`submit_info_links` is the only place that submits, keyed by the same `InfoKey` as §5, with its own
+`info_links_generation` so that a late result is discarded.
+
+**Rows**, in this order (`link_rows`); a row is omitted when its condition does not hold:
+
+| Row | Value | Omitted when |
+| --- | --- | --- |
+| Link type | "Symbolic link" or "Junction" | The item points nowhere |
+| Link target | The target as stored (a relative symbolic link stays relative); a path row | The item points nowhere |
+| Link status | "Target not found" / "Target could not be checked" | The state is not read yet, or the target exists |
+| Hard links | The number of names, including the one the item was reached by, as plain text | The file has one name |
+| Other names | One path row per name (at most 5); the label is on the first row only | The file system gives the count but not the names (SMB) |
+| (no label) | "N more", when the count is larger than the names listed plus one | Every name is listed |
+
+"Target not found" is for the Win32 errors 2 and 3 only; any other failure (no permission, a server
+that does not answer) is "could not be checked". Every target and name goes through `display_safe`.
+
+**Staleness.** A new name, or a target that came back, changes neither the size nor the modified
+time that make up `InfoKey`. Re-listing the folder, and a file-watch diff (`mark_links_stale`),
+therefore mark the held result stale, and `reread_stale_links` reads it again — **one read at a
+time**, waiting for the one in flight, so readings of a server that does not answer do not pile up.
+The previous rows stay on screen until the new result arrives (a pointer that is read again keeps
+the state shown so far until its target is checked). Leaving the Details tab or closing the pane
+cancels the read. A panic releases the wait as "no link information" (`release_info_links`; test:
+`panic_releases_info_links`).
+
+**SMB.** Only the number of names is available; the names are not listed (no row for them).
+
 ## 6. Rebuilding
 
 `show_info` compares an `InfoShown` value with the one last shown and returns without doing
@@ -198,6 +243,7 @@ showing:
 | Caller | Why |
 | --- | --- |
 | `handle_info_metadata_ready` | Metadata arrived (§5) |
+| `handle_info_links_ready` | Link information arrived or changed (§5.1) |
 | `TagController::refresh_tag_views` | A tag was assigned or removed by any route; every `persist_and_refresh` ends here (test: `tag_change_refreshes_info_pane`) |
 | `LayoutController::apply_theme_all` | The tag color table was rebuilt; chip colors are baked into the `InfoView` |
 | `MetadataSortController::handle_scanned` | Scanned metadata made a tag rule start to match (#2578) |
@@ -289,6 +335,8 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
 - No scrolling: rows and chip rows that do not fit are not shown (§4, §7).
 - Metadata is read only for a single local or SMB file (§5); a multiple selection shows no
   metadata and no common values other than the count, total size and tags.
+- A name added or removed in **another folder** shows up only on re-listing this one or moving the
+  cursor away and back; metadata is still not re-read then (§5.1).
 - The values are those the list holds; a change on disk shows up when the listing is refreshed
   (file watching, `F5`), not by polling.
 - Tags are not shown in the Recycle Bin or for `..` / the current folder.
@@ -299,6 +347,7 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
 | --- | --- |
 | Open / close rule, no preview job on Details, target shapes, rows, identity, advance landing, search base | `presentation/windows/window_state/preview_controller.rs` tests (`side_pane_command_table`, `details_tab_does_not_submit_preview_job`, `info_view_shapes_follow_the_target`, `info_rows_omit_missing_created`, `info_rows_skip_missing_fields`, `info_pane_skips_rebuild_when_nothing_changed`, `details_tab_follows_advance_landing`, `search_result_details_show_the_base_not_the_search_url`) |
 | Metadata submission and staleness | `preview_controller.rs` (`details_tab_submits_info_metadata_for_local_file`, `same_item_does_not_resubmit_info_metadata`, `stale_info_metadata_is_discarded`, `leaving_details_cancels_info_metadata`), `application/job_manager_test/metadata_scan_tests.rs` (`info_metadata_job_notifies_with_generation`, `info_metadata_completion_route_is_dedicated`, `a_cancelled_info_metadata_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_metadata`) |
+| Link rows and staleness | `preview_controller.rs` (`link_rows_follow_the_kind_and_state`, `hard_link_rows_list_the_names_and_the_rest`, `a_junction_row_submits_info_links_but_a_plain_folder_does_not`, `stale_info_links_are_discarded`, `leaving_details_cancels_info_links`, `relisting_rereads_links_and_keeps_the_shown_rows`, `relisting_does_not_stack_reads`), `application/job_manager_test/metadata_scan_tests.rs` (`info_links_job_reports_the_target_before_checking_it`, `info_links_job_without_a_target_notifies_once`, `a_cancelled_info_links_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_links`), `infrastructure/link_info.rs` tests |
 | Tag targets and actions | `preview_controller.rs` (`multi_selection_shows_common_tags_only`, `rule_only_tag_has_no_remove_button`, `tag_change_refreshes_info_pane`, `tag_change_still_refreshes_info_pane`, `remove_tag_unassigns_from_all_targets`, `advance_landing_does_not_show_or_touch_the_marks_tags`, `single_mark_away_from_the_cursor_hides_the_tag_section`, `open_tag_navigates_to_tag_query`) |
 | Tab band and chip layout, hit testing, key stops, focus frame | `preview_host/info_view.rs` tests |
 | Chip keys | `presentation/keyboard/handlers/preview.rs` (`chip_keys_are_consumed_only_while_chips_are_shown`, `delete_removes_only_a_removable_chip`, `shift_chords_are_not_taken_by_the_chips`, `chips_take_the_arrows_before_the_advance`) |

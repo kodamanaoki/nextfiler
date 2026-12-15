@@ -33,7 +33,7 @@ Application  JobManager (job_manager.rs)
                ├── [Exclusive] UpdateTimestampsJob / CreateChecksumJob / ConvertTextJob
                ├── [Exclusive] SyncApplyJob
                ├── [Concurrent] ListDirectoryJob / TreeExpansionJob
-               ├── [Concurrent] RoleResolveJob / MetadataScanJob / SortJob / PreviewJob / InfoMetadataJob
+               ├── [Concurrent] RoleResolveJob / MetadataScanJob / SortJob / PreviewJob / InfoMetadataJob / InfoLinksJob
                ├── [Concurrent] ShortcutResolveJob / DuplicateNameResolveJob
                ├── [Concurrent] ApplyViewPropsJob / SyncScanJob / FileHashJob / FolderSizeJob
                ├── [Concurrent] DuplicateScanJob / VerifyChecksumJob / ContentCompareJob / AnalyzeTextJob
@@ -49,7 +49,7 @@ A job goes to one of two lanes according to the `JobLane` that `FileJob::lane()`
 | `Exclusive` (default) | The `Dispatcher` works through a queue in submission order. **By default one job at a time, serially.** When parallelism is chosen (`[file_operations] parallel_transfers`, #1475), only jobs whose `resource_keys` do not intersect run side by side, and jobs that do intersect stay in submission order | File operations in general (copy / move / delete / create / rename / batch rename / attributes / compress / extract / split / join / sync apply, and so on). Because they can take long on cloud storage, all of them run serially by default. |
 | `Concurrent` | `thread::spawn` per job (**unlimited, parallel**) | Read-only work (directory listing, tree expansion, role resolution, sort computation, preview generation, shortcut resolution), and scans that mainly read and should not block other file operations (applying view properties to a subtree, the folder-sync scan). As exceptions, some jobs write yet still run Concurrent (the remote-edit write-back `EditWriteBackJob`, the list export `ExportListJob`). |
 
-The jobs that return `Concurrent` are as follows (22 kinds as of 2026-10. Update this table too when the count changes).
+The jobs that return `Concurrent` are as follows (23 kinds as of 2026-12. Update this table too when the count changes).
 
 | Job | `op_type` | Introduced |
 | --- | --- | --- |
@@ -68,6 +68,7 @@ The jobs that return `Concurrent` are as follows (22 kinds as of 2026-10. Update
 | `VerifyChecksumJob` | `VERIFY_CHECKSUMS` | #1391 |
 | `MetadataScanJob` | `METADATA_SCAN` | #1385 (a full scan for metadata columns and conditions) |
 | `InfoMetadataJob` | `INFO_METADATA` | #1507 (the details tab) |
+| `InfoLinksJob` | `INFO_LINKS` | #3373 (the link target and the other names of a hard link for the details tab; separate from `InfoMetadataJob` because reading the metadata follows the link) |
 | `FilteredDeleteScanJob` | `COLLECT_FILTERED_DELETE` | #2240 (the scan before the confirmation of a conditional delete) |
 | `ExportListJob` | `EXPORT_LIST` | #1366 (CSV/TSV export of the list) |
 | `CopyDirTreeJob` | `COPY_DIR_TREE` | #1365 (copying the folder structure) |
@@ -84,7 +85,7 @@ off it by mistake).
 
 | `CompletionRoute` | Handling | Applicable `op_type` |
 | --- | --- | --- |
-| `Dedicated` | Excluded from the generic completion route (progress dialog, processing count, re-listing of all panes); the result data is carried by a dedicated `AppMessage` variant | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `METADATA_SCAN` / `SORT` / `PREVIEW` / `INFO_METADATA` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
+| `Dedicated` | Excluded from the generic completion route (progress dialog, processing count, re-listing of all panes); the result data is carried by a dedicated `AppMessage` variant | `LIST_DIR` / `TREE_EXPAND` / `ROLE_RESOLVE` / `METADATA_SCAN` / `SORT` / `PREVIEW` / `INFO_METADATA` / `INFO_LINKS` / `RESOLVE_SHORTCUT` / `RESOLVE_DUPLICATE_NAME` / `FOLDER_SIZE` |
 | `Generic` | Put on the generic completion route | Everything else (write operations in general + `APPLY_VIEW_PROPS` / `SYNC_SCAN` / `EDIT_WRITE_BACK`) |
 | `GenericNoRefresh` | Put on the generic completion route, but **skips only the re-listing (`refresh_ui_after_op`)**. The progress dialog, the processing count and the error notification are the same as for `Generic` | `HASH_FILES` / `FIND_DUPLICATES` / `VERIFY_CHECKSUMS` / `COLLECT_FILTERED_DELETE` / `EXPORT_LIST` / `COPY_DIR_TREE` / `COMPARE_CONTENT` / `FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `ANALYZE_TEXT` |
 
@@ -819,7 +820,7 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // unfinished jobs in su
   (`file_operation_controller/dedicated_panic.rs`) and releases the wait per kind (#2646). **It is not
   put on the generic route (re-listing, processing count)** (#477).
   - For the kinds that can be rebuilt (LIST_DIR / TREE_EXPAND / PREVIEW / INFO_METADATA /
-    FOLDER_SIZE), it builds the failure version of the dedicated message and posts it, passing it
+    INFO_LINKS / FOLDER_SIZE), it builds the failure version of the dedicated message and posts it, passing it
     through the same receiver and borrowing convention as a normal completion. TREE_EXPAND finds the
     owner of the `job_id` among the 6 waits and decides the target.
   - For the kinds whose material does not remain on the UI side (SORT / RESOLVE_SHORTCUT /
