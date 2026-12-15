@@ -4715,6 +4715,10 @@ mod tests {
                 info_metadata_notifier: Arc::new(
                     crate::application::job_manager::NoopInfoMetadataNotifier,
                 ),
+                info_links_notifier: Arc::new(
+                    crate::application::job_manager::NoopInfoLinksNotifier,
+                ),
+                link_info_reader: Arc::new(crate::infrastructure::link_info::NativeLinkInfoReader),
                 preview_resolver: Arc::new(
                     crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
                 ),

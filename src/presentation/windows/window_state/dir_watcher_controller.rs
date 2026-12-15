@@ -1296,6 +1296,10 @@ impl DirWatcherController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
+            // A name added to or removed from this folder changes the link information of the
+            // other names, whose own rows do not change (#3373).
+            super::PreviewController::mark_links_stale(state);
+            super::PreviewController::reread_stale_links(state);
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
@@ -1686,6 +1690,10 @@ impl DirWatcherController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
+            // A name added to or removed from this folder changes the link information of the
+            // other names, whose own rows do not change (#3373).
+            super::PreviewController::mark_links_stale(state);
+            super::PreviewController::reread_stale_links(state);
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }

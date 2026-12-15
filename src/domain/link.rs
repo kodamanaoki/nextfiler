@@ -82,6 +82,72 @@ impl LinkMode {
     }
 }
 
+/// What an existing item says about its links, for the Details tab (#3373).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkInfo {
+    /// Where the item points, if it is a symbolic link or a junction.
+    pub pointer: Option<LinkPointer>,
+    /// The names of the file, if it has two or more.
+    pub hard_links: Option<HardLinks>,
+}
+
+/// The kind of an existing link that points somewhere (a hard link points nowhere; it is a name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    Symbolic,
+    Junction,
+}
+
+/// The target of a symbolic link or a junction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPointer {
+    pub kind: PointerKind,
+    /// The target **as it is stored** (a relative symbolic link stays relative).
+    pub target: PathBuf,
+    /// `None` until the target has been checked. The check can take tens of seconds on a server
+    /// that does not answer, so the rest is reported before it.
+    pub state: Option<LinkTargetState>,
+}
+
+/// Whether the target of a link is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkTargetState {
+    Exists,
+    Missing,
+    /// It could not be told (a server that does not answer, no permission, ...).
+    Unchecked,
+}
+
+/// The names of one file on its volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardLinks {
+    /// The number of names, including the one the item was reached by.
+    pub count: u32,
+    /// The other names as full paths, at most [`HardLinks::MAX_OTHER_NAMES`]. `None` if the file
+    /// system tells the count but not the names (SMB).
+    pub other_names: Option<Vec<PathBuf>>,
+}
+
+impl HardLinks {
+    pub const MAX_OTHER_NAMES: usize = 5;
+
+    /// How many other names exist beyond [`Self::other_names`]. 0 if the names are not known.
+    pub fn unlisted(&self) -> usize {
+        self.other_names.as_ref().map_or(0, |names| {
+            (self.count as usize).saturating_sub(1 + names.len())
+        })
+    }
+}
+
+/// Reads [`LinkInfo`] (#3373). Both methods do I/O and must not be called on the UI thread.
+pub trait LinkInfoReader: Send + Sync {
+    /// Reads the item itself without following it, so it does not wait for the target. The state
+    /// of the target is left `None`. `None` if the item has nothing to tell.
+    fn read(&self, path: &Path) -> Option<LinkInfo>;
+    /// Follows the link at `path`. It can block for tens of seconds.
+    fn target_state(&self, path: &Path) -> LinkTargetState;
+}
+
 /// The relative form from `link_dir` (the folder where the link is placed) to `target`. `Some`
 /// only when both are absolute paths with the same prefix (drive letters compare ignoring case; for
 /// UNC, up to server/share must match). Otherwise `None` (the caller falls back to absolute).

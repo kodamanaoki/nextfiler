@@ -5635,6 +5635,67 @@ impl FileJob for InfoMetadataJob {
     }
 }
 
+// ─── InfoLinksJob (Concurrent lane) ───────────────────────────────────────
+
+/// The job that reads the link information for the details tab (#3373).
+///
+/// It notifies **before** checking the target of a link and once more after it, because the check
+/// can wait tens of seconds for a server that does not answer.
+pub struct InfoLinksJob {
+    pub target: PreviewTarget,
+    pub path: PathBuf,
+    pub reader: Arc<dyn crate::domain::link::LinkInfoReader>,
+    pub notifier: Arc<dyn super::InfoLinksNotifier>,
+}
+
+impl FileJob for InfoLinksJob {
+    fn op_type(&self) -> usize {
+        file_op::INFO_LINKS
+    }
+
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let cancelled = || {
+            ctx.cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let notify = |info, finished| {
+            self.notifier.notify_info_links(super::InfoLinksPayload {
+                job_id: ctx.job_id,
+                target: self.target,
+                info,
+                finished,
+            });
+        };
+        if cancelled() {
+            return Ok(());
+        }
+        let mut info = self.reader.read(&self.path);
+        if cancelled() {
+            return Ok(());
+        }
+        if info.as_ref().is_some_and(|i| i.pointer.is_some()) {
+            notify(info.clone(), false);
+            let state = self.reader.target_state(&self.path);
+            if cancelled() {
+                return Ok(());
+            }
+            if let Some(pointer) = info.as_mut().and_then(|i| i.pointer.as_mut()) {
+                pointer.state = Some(state);
+            }
+        }
+        notify(info, true);
+        Ok(())
+    }
+
+    fn log_subjects(&self) -> Option<crate::application::operation_log::OperationSubjects> {
+        None
+    }
+}
+
 // ─── ShortcutResolveJob (Concurrent lane) ─────────────────────────────────
 // Asynchronously resolves the target of a link file (`.lnk` / `.url`) (#1054 / #1055 / #1062). The
 // result is sent to the UI as a custom window message through the dedicated

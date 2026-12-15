@@ -694,6 +694,7 @@ fn window_state_opened_with(
         folder_size: Arc::new(jm::NoopFolderSizeNotifier),
         metadata_scan: Arc::new(jm::NoopMetadataScanNotifier),
         info_metadata: Arc::new(jm::NoopInfoMetadataNotifier),
+        info_links: Arc::new(jm::NoopInfoLinksNotifier),
     };
     WindowState::with_shared(&AppConfig::default(), shared, notifiers, open)
 }

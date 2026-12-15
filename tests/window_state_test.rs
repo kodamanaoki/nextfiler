@@ -827,6 +827,7 @@ fn window_notifiers() -> nextfiler::presentation::windows::window_state::WindowN
         folder_size: Arc::new(NoopFolderSizeNotifier),
         metadata_scan: Arc::new(NoopMetadataScanNotifier),
         info_metadata: Arc::new(NoopInfoMetadataNotifier),
+        info_links: Arc::new(NoopInfoLinksNotifier),
     }
 }
 

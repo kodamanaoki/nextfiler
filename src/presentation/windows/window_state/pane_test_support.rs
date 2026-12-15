@@ -206,6 +206,8 @@ pub(crate) fn create_test_state_observing_dialogs(
             info_metadata_notifier: Arc::new(
                 crate::application::job_manager::NoopInfoMetadataNotifier,
             ),
+            info_links_notifier: Arc::new(crate::application::job_manager::NoopInfoLinksNotifier),
+            link_info_reader: Arc::new(crate::infrastructure::link_info::NativeLinkInfoReader),
             shortcut_resolver: Arc::new(crate::infrastructure::shortcut::NativeShortcutResolver),
             preview_resolver: Arc::new(
                 crate::infrastructure::preview_resolver::NativePreviewResolver::new(),
@@ -504,6 +506,7 @@ pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.sync_status_resolver = Arc::new(StubRoleResolver);
     state.services.zone_id_resolver = Arc::new(StubRoleResolver);
     state.services.metadata_resolver = Arc::new(StubRoleResolver);
+    state.services.link_info_reader = Arc::new(StubLinkInfoReader);
 }
 
 /// Loads `items` into a file list where only the first `rows` rows are visible, and puts role
@@ -921,4 +924,15 @@ pub(crate) fn attach_scan_probe(state: &mut WindowState, probe: &Arc<ScanProbe>)
 pub(crate) fn wait_until_jobs_idle(state: &WindowState) {
     let jm = state.services.job_manager.as_ref().expect("JobManager");
     crate::tests::wait::until(|| jm.list_jobs().is_empty(), "the background jobs finish");
+}
+
+/// Finds no link information and touches no file (#3373).
+pub(crate) struct StubLinkInfoReader;
+impl crate::domain::link::LinkInfoReader for StubLinkInfoReader {
+    fn read(&self, _path: &std::path::Path) -> Option<crate::domain::link::LinkInfo> {
+        None
+    }
+    fn target_state(&self, _path: &std::path::Path) -> crate::domain::link::LinkTargetState {
+        crate::domain::link::LinkTargetState::Unchecked
+    }
 }

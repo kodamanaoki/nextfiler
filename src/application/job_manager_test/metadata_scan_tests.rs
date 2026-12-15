@@ -296,3 +296,124 @@ fn a_cancelled_info_metadata_job_notifies_nothing() {
         "a result canceled during resolution is discarded"
     );
 }
+
+// ─── InfoLinksJob (Details tab, #3373) ───────────────────────────────────────
+
+use crate::domain::link::{LinkInfo, LinkInfoReader, LinkPointer, LinkTargetState, PointerKind};
+
+#[derive(Default)]
+struct LinksRecorder {
+    seen: Mutex<Vec<InfoLinksPayload>>,
+}
+
+impl InfoLinksNotifier for LinksRecorder {
+    fn notify_info_links(&self, payload: InfoLinksPayload) {
+        self.seen.lock().unwrap().push(payload);
+    }
+}
+
+/// Answers `info`, and records how many notifications had been sent when the target was checked.
+struct ScriptedLinks {
+    info: Option<LinkInfo>,
+    /// Cancels while the target is being checked.
+    cancel: Option<Arc<AtomicBool>>,
+    notifier: Arc<LinksRecorder>,
+    notified_before_check: Mutex<Option<usize>>,
+}
+
+impl LinkInfoReader for ScriptedLinks {
+    fn read(&self, _path: &std::path::Path) -> Option<LinkInfo> {
+        self.info.clone()
+    }
+    fn target_state(&self, _path: &std::path::Path) -> LinkTargetState {
+        *self.notified_before_check.lock().unwrap() =
+            Some(self.notifier.seen.lock().unwrap().len());
+        if let Some(token) = &self.cancel {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        LinkTargetState::Missing
+    }
+}
+
+fn links_job(
+    info: Option<LinkInfo>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> (InfoLinksJob, Arc<LinksRecorder>, Arc<ScriptedLinks>) {
+    let notifier = Arc::new(LinksRecorder::default());
+    let reader = Arc::new(ScriptedLinks {
+        info,
+        cancel,
+        notifier: notifier.clone(),
+        notified_before_check: Mutex::new(None),
+    });
+    let job = InfoLinksJob {
+        target: crate::application::preview::PreviewTarget(7),
+        path: PathBuf::from(r"C:\link"),
+        reader: reader.clone(),
+        notifier: notifier.clone(),
+    };
+    (job, notifier, reader)
+}
+
+fn pointer_info() -> Option<LinkInfo> {
+    Some(LinkInfo {
+        pointer: Some(LinkPointer {
+            kind: PointerKind::Junction,
+            target: PathBuf::from(r"C:\target"),
+            state: None,
+        }),
+        hard_links: None,
+    })
+}
+
+/// The target of a link is told before it is checked (the check can take tens of seconds).
+#[test]
+fn info_links_job_reports_the_target_before_checking_it() {
+    let token = Arc::new(AtomicBool::new(false));
+    let (job, notifier, reader) = links_job(pointer_info(), None);
+    assert_eq!(job.lane(), JobLane::Concurrent);
+    assert_eq!(
+        file_op::completion_route(job.op_type()),
+        file_op::CompletionRoute::Dedicated
+    );
+    assert!(run(&job, &token).is_ok());
+    assert_eq!(*reader.notified_before_check.lock().unwrap(), Some(1));
+    let seen = notifier.seen.lock().unwrap();
+    let states: Vec<_> = seen
+        .iter()
+        .map(|p| {
+            let pointer = p.info.as_ref().and_then(|i| i.pointer.as_ref());
+            (p.finished, pointer.and_then(|p| p.state))
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [(false, None), (true, Some(LinkTargetState::Missing))]
+    );
+}
+
+/// An item that points nowhere is notified once, without checking a target.
+#[test]
+fn info_links_job_without_a_target_notifies_once() {
+    let token = Arc::new(AtomicBool::new(false));
+    let (job, notifier, reader) = links_job(None, None);
+    assert!(run(&job, &token).is_ok());
+    assert_eq!(*reader.notified_before_check.lock().unwrap(), None);
+    let seen = notifier.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].finished && seen[0].info.is_none());
+}
+
+#[test]
+fn a_cancelled_info_links_job_notifies_nothing() {
+    let token = Arc::new(AtomicBool::new(true));
+    let (job, notifier, _) = links_job(pointer_info(), None);
+    assert!(run(&job, &token).is_ok());
+    assert!(notifier.seen.lock().unwrap().is_empty());
+
+    // Canceled while waiting for the target: nothing follows the first notification.
+    let token = Arc::new(AtomicBool::new(false));
+    let (job, notifier, _) = links_job(pointer_info(), Some(token.clone()));
+    assert!(run(&job, &token).is_ok());
+    assert_eq!(notifier.seen.lock().unwrap().len(), 1);
+}

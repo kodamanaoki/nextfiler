@@ -134,6 +134,7 @@ impl WindowState {
             // notifications to a window.
             metadata_scan: Arc::new(crate::application::job_manager::NoopMetadataScanNotifier),
             info_metadata: Arc::new(crate::application::job_manager::NoopInfoMetadataNotifier),
+            info_links: Arc::new(crate::application::job_manager::NoopInfoLinksNotifier),
         };
         Self::with_shared(config, shared, notifiers, WindowOpen::Startup)
     }
@@ -535,6 +536,8 @@ impl WindowState {
             folder_size_notifier: notifiers.folder_size,
             metadata_scan_notifier: notifiers.metadata_scan,
             info_metadata_notifier: notifiers.info_metadata,
+            info_links_notifier: notifiers.info_links,
+            link_info_reader: Arc::new(crate::infrastructure::link_info::NativeLinkInfoReader),
             role_resolver: Arc::new(
                 crate::infrastructure::system_icon::DefaultRoleResolver::new(icon_tuning.clone()),
             ),

@@ -417,6 +417,11 @@ pub unsafe fn handle(
                     );
                 }
             }
+            AppMessage::InfoLinksReady(payload) => {
+                if !state_ptr.is_null() {
+                    PreviewController::handle_info_links_ready(unsafe { &mut *state_ptr }, payload);
+                }
+            }
             AppMessage::ShortcutResolved(payload) => {
                 if !state_ptr.is_null() {
                     FileExecuteController::handle_shortcut_resolved(

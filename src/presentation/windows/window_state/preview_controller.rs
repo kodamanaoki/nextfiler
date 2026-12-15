@@ -192,6 +192,7 @@ impl PreviewController {
         Self::cancel_in_flight(state);
         // The Details tab's metadata read likewise (#1507).
         Self::cancel_info(state);
+        Self::clear_info_links(state);
         // Closing during generation discards the job and leaves "Loading…" in the host. While it is
         // closed we cannot claim "what is being shown", so the identity is dropped too (#1569). If
         // it were left, then on reopening it would be rejected as the same target and not
@@ -267,6 +268,7 @@ impl PreviewController {
                 // Leaving Details, so cancel the metadata read and advance the generation to
                 // discard late-arriving results (#1507).
                 Self::cancel_info(state);
+                Self::clear_info_links(state);
                 state.ui.layout_state.info_metadata = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
                     host.set_info(None);
@@ -1000,30 +1002,33 @@ impl PreviewController {
             return;
         }
 
-        // The target to read metadata for (only a local real file on the one cursor row).
-        let info_target = if summary.count >= 2 {
-            None
-        } else {
-            focused
-                .as_ref()
-                .and_then(|item| Self::info_metadata_target(pane, item))
-        };
+        // The targets to read in the background (only a local real item on the one cursor row).
+        let single = focused.as_ref().filter(|_| summary.count < 2);
+        let info_target = single.and_then(|item| Self::info_metadata_target(pane, item));
+        let links_target = single.and_then(|item| Self::info_links_target(pane, item));
         Self::sync_info_metadata(state, info_target);
+        Self::sync_info_links(state, links_target);
 
         let pane = &state.ui.pane_manager.panes[pane_index];
         let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
+        let links = state
+            .ui
+            .layout_state
+            .info_links
+            .as_ref()
+            .and_then(|(_, info)| info.as_ref());
         // For search results (`search://…`) the base is the origin's display, not the URL.
         let base = Self::location_base(pane.get_current_path());
         let base_text = Self::current_location_text(base);
         let mut view = if summary.count >= 2 {
-            Self::build_info(InfoTarget::Multi(summary), None)
+            Self::build_info(InfoTarget::Multi(summary), None, None)
         } else if let Some(item) = focused.as_ref() {
             // The location joins the relative directory decided by the enumeration side (search
             // results, recursive enumeration) onto the base; the base if there is none.
             // `item.path.parent()` is not used — with GD/Box flat IDs the path does not represent
             // the location.
             let location = Self::joined_location(&base_text, item.relative_dir.as_ref());
-            Self::build_info(InfoTarget::Item { item, location }, metadata)
+            Self::build_info(InfoTarget::Item { item, location }, links, metadata)
         } else {
             let name = base
                 .file_name()
@@ -1033,6 +1038,7 @@ impl PreviewController {
                     name,
                     location: base_text,
                 },
+                None,
                 None,
             )
         };
@@ -1177,6 +1183,125 @@ impl PreviewController {
         Self::refresh_info(state);
     }
 
+    /// Whether the Details tab reads link information for it (#3373): a file, or a folder that is a
+    /// reparse point. An ordinary folder has nothing to tell. Virtual paths are out of scope, as in
+    /// [`Self::info_metadata_target`].
+    fn info_links_target(
+        pane: &crate::presentation::components::pane::Pane,
+        item: &FileItem,
+    ) -> Option<InfoKey> {
+        if item.file_type.is_dir() && !item.is_reparse_point() {
+            return None;
+        }
+        let current = pane.get_current_path();
+        let role = super::roles_controller::build_role_item(0, item, current, 0, None)?;
+        (!role.is_virtual).then(|| InfoKey {
+            folder_url: current.to_canonical_url(),
+            path: item.path.clone(),
+            size: item.size,
+            modified: item.last_modified,
+        })
+    }
+
+    /// Aligns the Details tab's link information with the target (#3373). A target that is the
+    /// same as the one read or being read is not submitted again.
+    fn sync_info_links(state: &mut WindowState, target: Option<InfoKey>) {
+        let current = state.ui.layout_state.info_links.as_ref().map(|(k, _)| k);
+        if current == target.as_ref() {
+            return;
+        }
+        Self::clear_info_links(state);
+        if let Some(key) = target {
+            let path = key.path.clone();
+            state.ui.layout_state.info_links = Some((key, None));
+            Self::submit_info_links(state, path);
+        }
+    }
+
+    /// Submits the reading of the link information. **The only place that submits it.**
+    fn submit_info_links(state: &mut WindowState, path: std::path::PathBuf) {
+        let layout = &mut state.ui.layout_state;
+        layout.info_links_stale = false;
+        layout.info_links_generation.0 = layout.info_links_generation.0.wrapping_add(1);
+        let generation = layout.info_links_generation;
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            let job_id = jm.request_info_links(
+                generation,
+                path,
+                state.services.link_info_reader.clone(),
+                state.services.info_links_notifier.clone(),
+            );
+            state.ui.layout_state.info_links_in_flight = Some(job_id);
+        }
+    }
+
+    /// Stops the reading of the link information, discards late results and drops the value.
+    fn clear_info_links(state: &mut WindowState) {
+        let layout = &mut state.ui.layout_state;
+        layout.info_links = None;
+        layout.info_links_stale = false;
+        layout.info_links_generation.0 = layout.info_links_generation.0.wrapping_add(1);
+        if let Some(old) = layout.info_links_in_flight.take()
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(old);
+        }
+    }
+
+    /// The listing changed, so the link information held from before it can be out of date (#3373).
+    /// Called before the selection is synchronized: a target submitted by that is read after the
+    /// change and needs no second read.
+    pub(super) fn mark_links_stale(state: &mut WindowState) {
+        let layout = &mut state.ui.layout_state;
+        layout.info_links_stale = layout.info_links.is_some();
+    }
+
+    /// Reads the link information again if it is out of date (#3373), keeping the rows on screen
+    /// until the new result. While a reading is running it waits for it to finish, so readings of
+    /// a target that does not answer do not pile up.
+    pub(super) fn reread_stale_links(state: &mut WindowState) {
+        let layout = &state.ui.layout_state;
+        if !layout.info_links_stale || layout.info_links_in_flight.is_some() {
+            return;
+        }
+        if let Some((key, _)) = layout.info_links.as_ref() {
+            let path = key.path.clone();
+            Self::submit_info_links(state, path);
+        }
+    }
+
+    /// Receipt of `AppMessage::InfoLinksReady` (#3373). Only a result whose generation matches is
+    /// adopted.
+    pub fn handle_info_links_ready(
+        state: &mut WindowState,
+        payload: crate::application::job_manager::InfoLinksPayload,
+    ) {
+        let layout = &mut state.ui.layout_state;
+        if payload.target != layout.info_links_generation {
+            return;
+        }
+        if payload.finished {
+            layout.info_links_in_flight = None;
+        }
+        if let Some((_, shown)) = layout.info_links.as_mut() {
+            let mut info = payload.info;
+            // Reading the same link again: keep the state shown so far until the target has been
+            // checked.
+            if let Some(new) = info.as_mut().and_then(|i| i.pointer.as_mut())
+                && let Some(old) = shown.as_ref().and_then(|i| i.pointer.as_ref())
+                && new.state.is_none()
+                && (new.kind, &new.target) == (old.kind, &old.target)
+            {
+                new.state = old.state;
+            }
+            if *shown != info {
+                *shown = info;
+                Self::refresh_info(state);
+            }
+        }
+        Self::reread_stale_links(state);
+    }
+
     /// The location of the current folder for display. It is built the same as the address bar
     /// (#2415), but the Shell display-name query (I/O) is not passed.
     fn current_location_text(current: &VirtualPath) -> String {
@@ -1192,6 +1317,7 @@ impl PreviewController {
     /// Builds the Details tab's heading and rows, already localized (pure; no I/O).
     fn build_info(
         target: InfoTarget,
+        links: Option<&crate::domain::link::LinkInfo>,
         metadata: Option<&crate::domain::item_metadata::ItemMetadata>,
     ) -> InfoView {
         match target {
@@ -1224,6 +1350,9 @@ impl PreviewController {
                     crate::fl!("preview-details-attributes"),
                     Self::attributes_text(item.attributes),
                 ));
+                if let Some(links) = links {
+                    rows.extend(Self::link_rows(links));
+                }
                 if let Some(metadata) = metadata {
                     rows.extend(Self::metadata_rows(metadata));
                 }
@@ -1250,6 +1379,11 @@ impl PreviewController {
                 tags: None,
             },
         }
+    }
+
+    /// The link rows (#3373).
+    fn link_rows(_links: &crate::domain::link::LinkInfo) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// The metadata rows (date taken, image dimensions, title, etc.). **Only fields that have a
@@ -3857,6 +3991,7 @@ mod tests {
                     location: "C:/work".to_string(),
                 },
                 None,
+                None,
             )
             .rows
             .into_iter()
@@ -3892,6 +4027,7 @@ mod tests {
                 location: "C:/work".to_string(),
             },
             None,
+            None,
         );
         assert_eq!(single.title, "a.txt");
         assert!(
@@ -3908,6 +4044,7 @@ mod tests {
                 has_file: true,
             }),
             None,
+            None,
         );
         assert_eq!(multi.rows.len(), 2);
         assert_eq!(multi.rows[0].1, "3");
@@ -3917,6 +4054,7 @@ mod tests {
                 name: "work".to_string(),
                 location: "C:/work".to_string(),
             },
+            None,
             None,
         );
         assert_eq!(folder.title, "work");
@@ -4070,6 +4208,7 @@ mod tests {
                     item: &item,
                     location: "C:/".to_string(),
                 },
+                None,
                 m,
             )
             .rows
@@ -4101,6 +4240,136 @@ mod tests {
         ];
         assert_eq!(labels(&photo), photo_labels);
         assert!(labels(&ItemMetadata::default()).is_empty());
+    }
+
+    // ─── Details tab link information (#3373) ─────────────────────────────
+
+    use crate::domain::link::{LinkInfo, LinkPointer, LinkTargetState, PointerKind};
+
+    fn pointer(target: &str, state: Option<LinkTargetState>) -> LinkInfo {
+        LinkInfo {
+            pointer: Some(LinkPointer {
+                kind: PointerKind::Symbolic,
+                target: std::path::PathBuf::from(target),
+                state,
+            }),
+            hard_links: None,
+        }
+    }
+
+    /// Delivers a result for the current generation, as the job does.
+    fn deliver_links(state: &mut WindowState, info: Option<LinkInfo>, finished: bool) {
+        let layout = &state.ui.layout_state;
+        let payload = crate::application::job_manager::InfoLinksPayload {
+            job_id: layout.info_links_in_flight.expect("job"),
+            target: layout.info_links_generation,
+            info,
+            finished,
+        };
+        PreviewController::handle_info_links_ready(state, payload);
+    }
+
+    fn held_links(state: &WindowState) -> Option<&LinkInfo> {
+        let (_, info) = state.ui.layout_state.info_links.as_ref()?;
+        info.as_ref()
+    }
+
+    #[test]
+    fn a_junction_row_submits_info_links_but_a_plain_folder_does_not() {
+        let submitted = |item: FileItem| {
+            let mut state = state_with_details_open();
+            let name = item.name.clone();
+            navigate(&mut state, vec![item], &name);
+            state.ui.layout_state.info_links_in_flight.is_some()
+        };
+        assert!(submitted(mk_item("a.txt")));
+        assert!(!submitted(mk_dir("dir")));
+        let mut junction = mk_dir("junction");
+        junction.attributes = 0x0410;
+        assert!(submitted(junction));
+        let mut remote = mk_item("a.txt");
+        remote.path = std::path::PathBuf::from("https://example.com/a.txt");
+        assert!(!submitted(remote));
+    }
+
+    #[test]
+    fn stale_info_links_are_discarded() {
+        let mut state = state_with_details_open();
+        let items = || vec![mk_item("a.txt"), mk_item("b.txt")];
+        navigate(&mut state, items(), "a.txt");
+        let target = state.ui.layout_state.info_links_generation;
+        let job_id = state.ui.layout_state.info_links_in_flight.expect("job");
+        navigate(&mut state, items(), "b.txt");
+        PreviewController::handle_info_links_ready(
+            &mut state,
+            crate::application::job_manager::InfoLinksPayload {
+                job_id,
+                target,
+                info: Some(pointer("old", None)),
+                finished: true,
+            },
+        );
+        assert_eq!(held_links(&state), None);
+        assert!(state.ui.layout_state.info_links_in_flight.is_some());
+    }
+
+    #[test]
+    fn leaving_details_cancels_info_links() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+        let generation = state.ui.layout_state.info_links_generation;
+        PreviewController::apply_tab(&mut state, SidePaneTab::Preview);
+        let layout = &state.ui.layout_state;
+        assert!(layout.info_links_in_flight.is_none() && layout.info_links.is_none());
+        assert_ne!(layout.info_links_generation, generation);
+    }
+
+    /// Listing the same folder again reads the links again, and what was shown stays (with the
+    /// state of the target) until that target has been checked.
+    #[test]
+    fn relisting_rereads_links_and_keeps_the_shown_rows() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+        deliver_links(&mut state, Some(pointer("t", None)), false);
+        let missing = pointer("t", Some(LinkTargetState::Missing));
+        deliver_links(&mut state, Some(missing.clone()), true);
+        // The result of a read that became stale before it finished is read once more.
+        if state.ui.layout_state.info_links_in_flight.is_some() {
+            deliver_links(&mut state, Some(missing.clone()), true);
+        }
+        assert!(state.ui.layout_state.info_links_in_flight.is_none());
+
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+        assert!(
+            state.ui.layout_state.info_links_in_flight.is_some(),
+            "the links are read again although the size and the time did not change"
+        );
+        assert_eq!(held_links(&state), Some(&missing));
+        deliver_links(&mut state, Some(pointer("t", None)), false);
+        assert_eq!(held_links(&state), Some(&missing));
+        let exists = pointer("t", Some(LinkTargetState::Exists));
+        deliver_links(&mut state, Some(exists.clone()), true);
+        assert_eq!(held_links(&state), Some(&exists));
+        assert!(state.ui.layout_state.info_links_in_flight.is_none());
+    }
+
+    /// While a read waits for a target, listing again does not start another one; it runs once
+    /// after the first has finished.
+    #[test]
+    fn relisting_does_not_stack_reads() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+        let job = state.ui.layout_state.info_links_in_flight;
+        assert!(job.is_some());
+        for _ in 0..3 {
+            navigate(&mut state, vec![mk_item("a.txt")], "a.txt");
+            assert_eq!(state.ui.layout_state.info_links_in_flight, job);
+        }
+        deliver_links(&mut state, None, true);
+        let second = state.ui.layout_state.info_links_in_flight;
+        assert!(second.is_some() && second != job);
+        deliver_links(&mut state, None, true);
+        assert_eq!(state.ui.layout_state.info_links_in_flight, None);
     }
 
     // ─── Details tab tags (#1507 M3) ──────────────────────────────────────

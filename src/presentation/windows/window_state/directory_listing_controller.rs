@@ -1294,7 +1294,9 @@ impl DirectoryListingController {
         // It is limited to the active pane so that the re-listing of a background pane does not
         // steal the preview.
         if pane_index == state.ui.pane_manager.active_pane_index() {
+            super::PreviewController::mark_links_stale(state);
             super::PreviewController::update_for_selection(state, pane_index);
+            super::PreviewController::reread_stale_links(state);
         }
 
         Ok(())
