@@ -4237,7 +4237,7 @@ mod tests {
         }
         .expect("message-only parent window");
         let colors = crate::presentation::components::preview_host::PreviewColors::from_tokens(
-            &state.ui.theme_state.theme.colors(),
+            state.ui.theme_state.theme.colors(),
             false,
         );
         state.ui.ui_components.preview_host = Some(
