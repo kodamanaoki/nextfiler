@@ -14,16 +14,22 @@
 //! - `FindFirstStreamW` reads the streams of a link itself, not those of its target. It works over
 //!   SMB and on a file another program holds exclusively, and does not download a OneDrive
 //!   placeholder. A folder without streams fails with `ERROR_HANDLE_EOF`.
+//!
+//! The item can be the root of a drive without media (a row of the drive list), and a link can
+//! point to one, so both methods keep Windows from asking the user to insert a disk.
 
 use crate::domain::link::{
     HardLinks, LinkInfo, LinkInfoReader, LinkPointer, LinkTargetState, NamedStream, NamedStreams,
     PointerKind,
 };
+use crate::infrastructure::drives_root_filesystem::with_fail_critical_errors;
 use crate::infrastructure::win32_path;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_PATH_NOT_FOUND, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -44,17 +50,19 @@ pub struct NativeLinkInfoReader;
 
 impl LinkInfoReader for NativeLinkInfoReader {
     fn read(&self, path: &Path) -> Option<LinkInfo> {
-        let handle = open(path, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
-        let info = LinkInfo {
-            pointer: read_pointer(*handle, path),
-            hard_links: read_hard_links(*handle, path),
-            streams: read_streams(path),
-        };
-        (info != LinkInfo::default()).then_some(info)
+        with_fail_critical_errors(|| {
+            let handle = open(path, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
+            let info = LinkInfo {
+                pointer: read_pointer(*handle, path),
+                hard_links: read_hard_links(*handle, path),
+                streams: read_streams(path),
+            };
+            (info != LinkInfo::default()).then_some(info)
+        })
     }
 
     fn target_state(&self, path: &Path) -> LinkTargetState {
-        match open(path, FILE_FLAGS_AND_ATTRIBUTES(0)) {
+        match with_fail_critical_errors(|| open(path, FILE_FLAGS_AND_ATTRIBUTES(0))) {
             Ok(_) => LinkTargetState::Exists,
             Err(e)
                 if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
@@ -192,7 +200,8 @@ fn read_other_names(handle: HANDLE, path: &Path) -> Option<Vec<PathBuf>> {
     Some(names)
 }
 
-/// The named streams of an item. `None` if it has none, or if the file system cannot list them.
+/// The named streams of an item. `None` if it has none, or if they cannot be listed to the end (a
+/// count that stops halfway would pass for the real one).
 fn read_streams(path: &Path) -> Option<NamedStreams> {
     let wide = win32_path::existing_item_wide(path);
     let mut data = WIN32_FIND_STREAM_DATA::default();
@@ -219,8 +228,10 @@ fn read_streams(path: &Path) -> Option<NamedStreams> {
         }
         let buffer = &mut data as *mut WIN32_FIND_STREAM_DATA as *mut core::ffi::c_void;
         // SAFETY: as above, and `search` is still open.
-        if unsafe { FindNextStreamW(search.0, buffer) }.is_err() {
-            break;
+        match unsafe { FindNextStreamW(search.0, buffer) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => break,
+            Err(_) => return None,
         }
     }
     (streams.count > 0).then_some(streams)

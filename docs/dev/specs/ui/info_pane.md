@@ -224,6 +224,10 @@ the state shown so far until its target is checked). Leaving the Details tab or 
 cancels the read. A panic releases the wait as "no link information" (`release_info_links`; test:
 `panic_releases_info_links`).
 
+**The item itself can be slow or absent.** A row of the drive list is read too. A drive without media
+shows no rows and no "insert a disk" dialog (`with_fail_critical_errors`), and an item on a server
+that does not answer waits on the job thread only, as a target does.
+
 **SMB.** Only the number of names is available; the names are not listed (no row for them).
 
 ### 5.2 Named streams
