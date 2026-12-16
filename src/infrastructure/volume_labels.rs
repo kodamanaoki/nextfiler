@@ -1,9 +1,9 @@
 //! Volume information of local drives: the enumeration of their labels (the `/$label` of #1461)
 //! and the file system name of one drive ([`local_file_system_name`], #3378).
 //!
-//! For each drive letter of `GetLogicalDrives`, the enumeration looks at the type and fetches the label with
-//! `GetVolumeInformationW` for local ones only. It is called on the UI thread when `/$` is
-//! committed, and not on every keystroke.
+//! For each drive letter of `GetLogicalDrives`, the enumeration looks at the type and fetches the
+//! label with `GetVolumeInformationW` for local ones only. It is called on the UI thread when
+//! `/$` is committed, and not on every keystroke.
 //!
 //! - **Network drives are excluded.** Getting the label touches the share, and on an unreachable
 //!   NAS it stops the UI thread for tens of seconds (47 seconds at worst on the development

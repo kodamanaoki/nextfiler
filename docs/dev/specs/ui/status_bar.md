@@ -103,7 +103,7 @@ The disk usage calculation (#1481) uses the same segment and only re-composes th
 
 The disk capacity query (`GetDiskFreeSpaceExW`) is issued not on every selection change but only at the junctures that go through `StatusUiController::update_status_bar` (navigation completion, file operation completion, a directory watch change notification, and so on). The state is held by `UIState::disk_space` (`DiskSpaceState` in `window_state/disk_space.rs`).
 
-The formatting `utils::format_disk_free_total` for `status-disk` and the background query `utils::spawn_disk_free_total` (which sends `disk_free_total`, with `with_fail_critical_errors`, to a `thread::Builder` worker) are a single source shared with the free-space display of the drive bar (#881, [drive_bar.md](drive_bar.md) §6). The status bar shows only the **current drive**, and the comparison between drives is the job of the drive bar's dropdown.
+The formatting `utils::format_disk_free_total` for `status-disk` and the start of the background query `utils::spawn_disk_probe` (which runs the query, with `with_fail_critical_errors`, on a `thread::Builder` worker; the status bar sends `disk_free_total` to it through `utils::spawn_disk_free_total`) are a single source shared with the free-space display of the drive bar (#881, [drive_bar.md](drive_bar.md) §6). The status bar shows only the **current drive**, and the comparison between drives is the job of the drive bar's dropdown.
 
 #### Background query and delayed display (#1192)
 

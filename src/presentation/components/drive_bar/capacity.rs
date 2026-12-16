@@ -10,13 +10,13 @@
 //!   on hover while the dropdown is collapsed. For a local drive it also names the file system
 //!   (#3378), which explains why links, streams, permissions or large files do not work there.
 //!
-//! The query (`GetDiskFreeSpaceExW`, then `GetVolumeInformationW` for a local drive) is not polled continuously; it runs only when the dropdown
-//! is opened and when a hover starts (the user-operation milestones that correspond to Issue
-//! #881's "update on navigation and on job completion"). A drive whose capacity cannot be
-//! obtained (no media, a disconnected network drive, etc.) falls back to showing only the drive
-//! name without the capacity. **When a drive that was once obtained can no longer be obtained,
-//! it is removed from the cache** ([`finish_probe`]). Leaving it would keep showing the old
-//! numbers of a drive that is gone.
+//! The query (`GetDiskFreeSpaceExW`, then `GetVolumeInformationW` for a local drive) is not
+//! polled continuously; it runs only when the dropdown is opened and when a hover starts (the
+//! user-operation milestones that correspond to Issue #881's "update on navigation and on job
+//! completion"). A drive whose capacity cannot be obtained (no media, a disconnected network
+//! drive, etc.) falls back to showing only the drive name without the capacity. **When a drive
+//! that was once obtained can no longer be obtained, it is removed from the cache**
+//! ([`finish_probe`]). Leaving it would keep showing the old numbers of a drive that is gone.
 //!
 //! Queries to the same drive are limited to **one at a time** ([`begin_probe`]). A hover runs
 //! on every leave and re-entry of the island, so without the limit, merely moving the mouse back
