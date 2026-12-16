@@ -362,7 +362,7 @@ fn pointer_info() -> Option<LinkInfo> {
             target: PathBuf::from(r"C:\target"),
             state: None,
         }),
-        hard_links: None,
+        ..Default::default()
     })
 }
 

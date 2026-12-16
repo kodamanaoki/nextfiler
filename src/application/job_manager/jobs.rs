@@ -5637,7 +5637,8 @@ impl FileJob for InfoMetadataJob {
 
 // ─── InfoLinksJob (Concurrent lane) ───────────────────────────────────────
 
-/// The job that reads the link information for the details tab (#3373).
+/// The job that reads the link information (#3373) and the named streams (#3374) for the details
+/// tab.
 ///
 /// It notifies **before** checking the target of a link and once more after it, because the check
 /// can wait tens of seconds for a server that does not answer.

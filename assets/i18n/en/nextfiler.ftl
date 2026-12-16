@@ -870,6 +870,8 @@ info-link-symbolic = Symbolic link
 info-link-junction = Junction
 info-link-target-missing = Target not found
 info-link-target-unchecked = Target could not be checked
+info-row-streams = Alternate streams
+info-stream-value = {$name} ({$size})
 info-other-names-more = { $count ->
     [one] {$count} more
    *[other] {$count} more

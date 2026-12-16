@@ -209,9 +209,10 @@ pub mod file_op {
         /// generic route like `PREVIEW`, every completion would loop through re-fetching the list →
         /// resetting the selection → resubmitting.
         INFO_METADATA => Dedicated;
-        /// A job that reads where a link points and the other names of a hard link for the Details
-        /// tab (#3373; Concurrent lane). The result is `AppMessage::InfoLinksReady`, up to twice
-        /// per job. Not on the generic route for the same reason as `INFO_METADATA`.
+        /// A job that reads where a link points, the other names of a hard link (#3373) and the
+        /// named streams (#3374) for the Details tab (Concurrent lane). The result is
+        /// `AppMessage::InfoLinksReady`, up to twice per job. Not on the generic route for the same
+        /// reason as `INFO_METADATA`.
         INFO_LINKS => Dedicated;
         /// The batch rename job (#934, parent #43). Renames the plan's targets one after another
         /// in a single job.
@@ -1043,13 +1044,13 @@ pub trait InfoLinksNotifier: Send + Sync {
     fn notify_info_links(&self, payload: InfoLinksPayload);
 }
 
-/// The link information of the Details tab (#3373). The receiving side adopts it only when `target`
-/// matches the current generation.
+/// The link information of the Details tab (#3373), with the named streams (#3374). The receiving
+/// side adopts it only when `target` matches the current generation.
 #[derive(Debug)]
 pub struct InfoLinksPayload {
     pub job_id: JobId,
     pub target: crate::application::preview::PreviewTarget,
-    /// `None` means the item has no link information, or it could not be read.
+    /// `None` means the item has neither links nor named streams, or it could not be read.
     pub info: Option<crate::domain::link::LinkInfo>,
     /// `false` while the target of the link is still being checked; another payload follows.
     pub finished: bool,
@@ -2939,8 +2940,8 @@ impl JobManager {
         }))
     }
 
-    /// Submits the reading of the link information of the selected item of the Details tab to the
-    /// Concurrent lane (#3373).
+    /// Submits the reading of the link information and the named streams of the selected item of
+    /// the Details tab to the Concurrent lane (#3373, #3374).
     ///
     /// It is separate from [`Self::request_info_metadata`] because reading the metadata follows
     /// the link, and would hold back the link information while the target does not answer. The

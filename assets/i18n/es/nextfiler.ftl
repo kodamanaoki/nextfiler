@@ -996,6 +996,8 @@ info-link-symbolic = Vínculo simbólico
 info-link-junction = Unión
 info-link-target-missing = Destino no encontrado
 info-link-target-unchecked = No se pudo comprobar el destino
+info-row-streams = Flujos alternativos
+info-stream-value = {$name} ({$size})
 info-other-names-more = { $count ->
     [one] {$count} más
    *[other] {$count} más

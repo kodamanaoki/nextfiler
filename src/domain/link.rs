@@ -82,13 +82,16 @@ impl LinkMode {
     }
 }
 
-/// What an existing item says about its links, for the Details tab (#3373).
+/// What an existing item says about its links and its named streams, for the Details tab (#3373,
+/// #3374).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkInfo {
     /// Where the item points, if it is a symbolic link or a junction.
     pub pointer: Option<LinkPointer>,
     /// The names of the file, if it has two or more.
     pub hard_links: Option<HardLinks>,
+    /// The named streams of the item itself, if it has any (of a link, not those of its target).
+    pub streams: Option<NamedStreams>,
 }
 
 /// The kind of an existing link that points somewhere (a hard link points nowhere; it is a name).
@@ -136,6 +139,31 @@ impl HardLinks {
         self.other_names.as_ref().map_or(0, |names| {
             (self.count as usize).saturating_sub(1 + names.len())
         })
+    }
+}
+
+/// The named data streams of a file or a folder (#3374). The unnamed main stream is not one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStreams {
+    /// The number of named streams.
+    pub count: usize,
+    /// The first of them, at most [`NamedStreams::MAX_LISTED`].
+    pub listed: Vec<NamedStream>,
+}
+
+/// One named data stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStream {
+    pub name: String,
+    pub size: u64,
+}
+
+impl NamedStreams {
+    pub const MAX_LISTED: usize = 5;
+
+    /// How many streams exist beyond [`Self::listed`].
+    pub fn unlisted(&self) -> usize {
+        self.count.saturating_sub(self.listed.len())
     }
 }
 

@@ -1183,16 +1183,13 @@ impl PreviewController {
         Self::refresh_info(state);
     }
 
-    /// Whether the Details tab reads link information for it (#3373): a file, or a folder that is a
-    /// reparse point. An ordinary folder has nothing to tell. Virtual paths are out of scope, as in
-    /// [`Self::info_metadata_target`].
+    /// Whether the Details tab reads the links (#3373) and the named streams (#3374) of it: any
+    /// file or folder, because a folder can have streams too. Virtual paths are out of scope, as
+    /// in [`Self::info_metadata_target`].
     fn info_links_target(
         pane: &crate::presentation::components::pane::Pane,
         item: &FileItem,
     ) -> Option<InfoKey> {
-        if item.file_type.is_dir() && !item.is_reparse_point() {
-            return None;
-        }
         let current = pane.get_current_path();
         let role = super::roles_controller::build_role_item(0, item, current, 0, None)?;
         (!role.is_virtual).then(|| InfoKey {
@@ -1355,6 +1352,9 @@ impl PreviewController {
                 ));
                 if let Some(links) = links {
                     rows.extend(Self::link_rows(links));
+                    if let Some(streams) = &links.streams {
+                        rows.extend(Self::stream_rows(streams));
+                    }
                 }
                 if let Some(metadata) = metadata {
                     rows.extend(Self::metadata_rows(metadata));
@@ -1436,6 +1436,36 @@ impl PreviewController {
                     ));
                 }
             }
+        }
+        rows
+    }
+
+    /// The named-stream rows (#3374): the label on the first row only, `name (size)` per stream
+    /// (a size of 0 is shown too), and the "N more" line when the pane does not list them all. The
+    /// name is a string chosen by whoever wrote the stream, so it goes through `display_safe`.
+    fn stream_rows(streams: &crate::domain::link::NamedStreams) -> Vec<InfoRow> {
+        let mut rows = Vec::new();
+        for (i, stream) in streams.listed.iter().enumerate() {
+            let label = if i == 0 {
+                crate::fl!("info-row-streams")
+            } else {
+                String::new()
+            };
+            rows.push(InfoRow::text(
+                label,
+                crate::fl!(
+                    "info-stream-value",
+                    name = crate::domain::suspicious_name::display_safe(&stream.name).into_owned(),
+                    size = format_size(stream.size)
+                ),
+            ));
+        }
+        let unlisted = streams.unlisted();
+        if unlisted > 0 {
+            rows.push(InfoRow::text(
+                String::new(),
+                crate::fl!("info-other-names-more", count = unlisted),
+            ));
         }
         rows
     }
@@ -4305,7 +4335,7 @@ mod tests {
                 target: std::path::PathBuf::from(target),
                 state,
             }),
-            hard_links: None,
+            ..Default::default()
         }
     }
 
@@ -4362,11 +4392,11 @@ mod tests {
         use crate::domain::link::HardLinks;
         crate::tests::i18n::init_i18n();
         let hard = |count: u32, names: Option<Vec<&str>>| LinkInfo {
-            pointer: None,
             hard_links: Some(HardLinks {
                 count,
                 other_names: names.map(|n| n.into_iter().map(std::path::PathBuf::from).collect()),
             }),
+            ..Default::default()
         };
 
         let r = PreviewController::link_rows(&hard(3, Some(vec!["C:/a/one", "C:/b/two"])));
@@ -4399,7 +4429,77 @@ mod tests {
     }
 
     #[test]
-    fn a_junction_row_submits_info_links_but_a_plain_folder_does_not() {
+    fn stream_rows_show_the_name_and_the_size() {
+        use crate::domain::link::{NamedStream, NamedStreams};
+        crate::tests::i18n::init_i18n();
+        let stream = |name: &str, size: u64| NamedStream {
+            name: name.to_string(),
+            size,
+        };
+        let streams = |count: usize, listed: Vec<NamedStream>| NamedStreams { count, listed };
+
+        let r = PreviewController::stream_rows(&streams(
+            2,
+            vec![stream("Zone.Identifier", 0), stream("note", 2048)],
+        ));
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(r[0].label, crate::fl!("info-row-streams"));
+        assert_eq!(
+            r[0].value,
+            crate::fl!(
+                "info-stream-value",
+                name = "Zone.Identifier",
+                size = format_size(0)
+            ),
+            "a size of 0 is shown too"
+        );
+        assert_eq!(r[1].label, "", "only the first row carries the label");
+        assert_eq!(
+            r[1].value,
+            crate::fl!("info-stream-value", name = "note", size = format_size(2048))
+        );
+        assert!(r.iter().all(|row| !row.is_path));
+
+        let five: Vec<NamedStream> = (0..5).map(|i| stream(&format!("s{i}"), 1)).collect();
+        let r = PreviewController::stream_rows(&streams(5, five.clone()));
+        assert_eq!(r.len(), 5, "exactly the limit has no remainder row: {r:?}");
+
+        let r = PreviewController::stream_rows(&streams(8, five));
+        assert_eq!(r.len(), 6, "{r:?}");
+        assert_eq!(r[5].label, "");
+        assert_eq!(r[5].value, crate::fl!("info-other-names-more", count = 3));
+        assert!(!r[5].is_path);
+
+        let r = PreviewController::stream_rows(&streams(1, vec![stream("a\u{202E}b", 1)]));
+        assert!(r[0].value.contains("<U+202E>"), "{:?}", r[0].value);
+        assert!(!r[0].value.contains('\u{202E}'));
+
+        // Through `build_info`: after the attributes, before the metadata.
+        let item = mk_item("a.jpg");
+        let links = LinkInfo {
+            streams: Some(streams(1, vec![stream("note", 5)])),
+            ..Default::default()
+        };
+        let metadata = crate::domain::item_metadata::ItemMetadata {
+            title: Some("T".to_string()),
+            ..Default::default()
+        };
+        let view = PreviewController::build_info(
+            InfoTarget::Item {
+                item: &item,
+                location: "C:/".to_string(),
+            },
+            Some(&links),
+            Some(&metadata),
+        );
+        let pos = |label: String| view.rows.iter().position(|r| r.label == label).unwrap();
+        let streams_at = pos(crate::fl!("info-row-streams"));
+        assert!(pos(crate::fl!("preview-details-attributes")) < streams_at);
+        assert!(streams_at < pos(crate::infrastructure::i18n::tr("label-col-title")));
+    }
+
+    #[test]
+    fn files_and_folders_submit_info_links_but_virtual_paths_do_not() {
         let submitted = |item: FileItem| {
             let mut state = state_with_details_open();
             let name = item.name.clone();
@@ -4407,10 +4507,7 @@ mod tests {
             state.ui.layout_state.info_links_in_flight.is_some()
         };
         assert!(submitted(mk_item("a.txt")));
-        assert!(!submitted(mk_dir("dir")));
-        let mut junction = mk_dir("junction");
-        junction.attributes = 0x0410;
-        assert!(submitted(junction));
+        assert!(submitted(mk_dir("dir")), "a folder can have streams");
         let mut remote = mk_item("a.txt");
         remote.path = std::path::PathBuf::from("https://example.com/a.txt");
         assert!(!submitted(remote));
