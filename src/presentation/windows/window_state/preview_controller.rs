@@ -251,6 +251,9 @@ impl PreviewController {
         // Force Details to be rebuilt (because the host's contents are gone after reopening or a
         // tab switch).
         state.ui.layout_state.info_shown = None;
+        // A tab switch returns the details to the top (#3382). The host drops its own position; the
+        // one set aside during a listing in parts must not bring the old one back.
+        state.ui.layout_state.info_scroll_parked = None;
         match tab {
             SidePaneTab::Details => {
                 super::SlideshowController::stop(state, super::StopReason::Silent);
@@ -4279,6 +4282,15 @@ mod tests {
         show("x", Some(70), false);
         assert_eq!(show("y", None, false), 0, "another row without a listing");
         assert_eq!(show("x", None, false), 0);
+
+        // A tab switch in the middle of the listing returns to the top: the position set aside is
+        // not used when the row is back.
+        show("x", Some(70), false);
+        assert_eq!(show("first", None, true), 0);
+        PreviewController::apply_tab(&mut state, SidePaneTab::Preview);
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        let scroll = PreviewController::info_scroll_for(&mut state, id("x"), false);
+        assert_eq!(scroll, 0, "the tab was switched during the listing");
 
         state.ui.ui_components.preview_host = None;
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent) };
