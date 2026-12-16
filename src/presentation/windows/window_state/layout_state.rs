@@ -141,6 +141,11 @@ pub struct LayoutState {
     /// What the content handed to the host last is about (#3382). Unlike [`Self::info_shown`] it
     /// is not dropped by a rebuild, because it tells whether the scroll position may be kept.
     pub info_target: Option<InfoTargetId>,
+    /// The target and the scroll position of the details from before a listing in progress (#3382).
+    ///
+    /// A listing that arrives in parts may not have the cursor row yet, and shows another row until
+    /// it does. The position is put back when the target returns, and dropped when the listing ends.
+    pub info_scroll_parked: Option<(InfoTargetId, i32)>,
     /// The real-entity path of the row where the preview advance (#1408) / slideshow (#2015)
     /// landed (#2430).
     ///
@@ -448,6 +453,7 @@ impl Default for LayoutState {
             info_view: None,
             info_shown: None,
             info_target: None,
+            info_scroll_parked: None,
             preview_advanced_to: None,
             preview_request: None,
             preview_deferred: None,

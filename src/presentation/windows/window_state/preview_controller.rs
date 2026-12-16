@@ -271,7 +271,7 @@ impl PreviewController {
                 Self::clear_info_links(state);
                 state.ui.layout_state.info_metadata = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-                    host.set_info(None, false);
+                    host.set_info(None, 0);
                     host.set_tab(SidePaneTab::Preview);
                 }
                 state.ui.layout_state.info_view = None;
@@ -998,7 +998,11 @@ impl PreviewController {
             folder_url: pane.get_current_path().to_canonical_url(),
             shape,
         };
+        let listing = pane.active_tab().streaming_listing.is_some();
         if state.ui.layout_state.info_shown.as_ref() == Some(&shown) {
+            if !listing {
+                state.ui.layout_state.info_scroll_parked = None;
+            }
             return;
         }
 
@@ -1008,6 +1012,7 @@ impl PreviewController {
         let links_target = single.and_then(|item| Self::info_links_target(pane, item));
         Self::sync_info_metadata(state, info_target);
         Self::sync_info_links(state, links_target);
+        let scroll = Self::info_scroll_for(state, shown.target(), listing);
 
         let pane = &state.ui.pane_manager.panes[pane_index];
         let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
@@ -1045,13 +1050,46 @@ impl PreviewController {
         view.tags = Self::build_info_tags(state, pane_index);
         Self::set_window_title(state, view.title.clone());
         state.ui.layout_state.info_view = Some(view.clone());
-        let target = Some(shown.target());
-        let same_target = state.ui.layout_state.info_target == target;
-        state.ui.layout_state.info_target = target;
         state.ui.layout_state.info_shown = Some(shown);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            host.set_info(Some(view), same_target);
+            host.set_info(Some(view), scroll);
         }
+    }
+
+    /// The scroll position `target` starts with (#3382): the current one if it is already shown,
+    /// the one from before the listing if it is back after a listing in parts, otherwise the top.
+    /// `listing`: the listing of the tab shown is still arriving.
+    fn info_scroll_for(
+        state: &mut WindowState,
+        target: super::layout_state::InfoTargetId,
+        listing: bool,
+    ) -> i32 {
+        let current = state
+            .ui
+            .ui_components
+            .preview_host
+            .as_ref()
+            .map_or(0, |host| host.info_scroll());
+        let layout = &mut state.ui.layout_state;
+        let previous = layout.info_target.replace(target.clone());
+        if previous.as_ref() == Some(&target) {
+            if !listing {
+                layout.info_scroll_parked = None;
+            }
+            return current;
+        }
+        if listing && layout.info_scroll_parked.is_none() {
+            layout.info_scroll_parked = previous.map(|previous| (previous, current));
+        }
+        let scroll = layout
+            .info_scroll_parked
+            .as_ref()
+            .filter(|(parked, _)| *parked == target)
+            .map_or(0, |(_, scroll)| *scroll);
+        if !listing {
+            layout.info_scroll_parked = None;
+        }
+        scroll
     }
 
     /// The Details tab's tag section (#1507). The targets are [`TagController::details_targets`]
@@ -4169,6 +4207,81 @@ mod tests {
             None,
             0,
         )
+    }
+
+    /// A folder listed in parts shows another row until the cursor row arrives. The scroll position
+    /// of the details comes back with the row (#3382), and is not handed to another row or kept
+    /// after the listing.
+    #[test]
+    fn the_details_scroll_survives_a_listing_in_parts() {
+        use super::super::layout_state::InfoTargetId;
+        let mut state = state_with_details_open();
+        let parent = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+            };
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only parent window");
+        let colors = crate::presentation::components::preview_host::PreviewColors::from_tokens(
+            &state.ui.theme_state.theme.colors(),
+            false,
+        );
+        state.ui.ui_components.preview_host = Some(
+            crate::presentation::components::preview_host::PreviewHost::create(parent, colors)
+                .expect("preview host"),
+        );
+        let id = |name: &str| -> InfoTargetId {
+            InfoShown {
+                pane: 0,
+                view_id: crate::application::roles_updater::ViewId(1),
+                folder_url: "C:/a".into(),
+                shape: InfoShape::Item {
+                    path: name.into(),
+                    size: 1,
+                    modified: None,
+                    attributes: 0,
+                    created: None,
+                    mark_epoch: 0,
+                },
+            }
+            .target()
+        };
+        let mut show = |name: &str, scrolled: Option<i32>, listing: bool| {
+            let scroll = PreviewController::info_scroll_for(&mut state, id(name), listing);
+            let host = state.ui.ui_components.preview_host.as_mut().expect("host");
+            host.set_info(None, scrolled.unwrap_or(scroll));
+            scroll
+        };
+        show("x", Some(70), false);
+        assert_eq!(show("x", None, true), 70, "the same row in the first part");
+        assert_eq!(show("first", None, true), 0, "a row shown for a moment");
+        assert_eq!(show("second", None, true), 0);
+        assert_eq!(show("x", None, false), 70, "the listing is complete");
+
+        assert_eq!(show("first", None, true), 0);
+        assert_eq!(show("first", None, false), 0, "the row is gone");
+        assert_eq!(show("x", None, false), 0, "not kept after the listing");
+
+        show("x", Some(70), false);
+        assert_eq!(show("y", None, false), 0, "another row without a listing");
+        assert_eq!(show("x", None, false), 0);
+
+        state.ui.ui_components.preview_host = None;
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent) };
     }
 
     /// The scroll position of the details is kept while the target is the same (#3382): reading the

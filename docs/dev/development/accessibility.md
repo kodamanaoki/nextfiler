@@ -227,6 +227,7 @@ handler's holder as child windows, and if it returned `OBJID_CLIENT` itself they
 a query to the holder owned by a worker thread would run on the UI thread, and if the handler froze the UI would stop too (the isolation of #1363 would break). So during [Preview] it leaves it to
 `DefWindowProcW`, and on a tab switch it sends only `EVENT_OBJECT_REORDER` to make the tree be re-fetched
 (during [Preview] the two tabs of the tab strip are not exposed. You can return to Details with `toggle-info-pane`).
+The rows of [Details] and their scroll bar (#3382, also a child window) are not exposed.
 
 The pane's own name **switches to match the tab it shows** (#2618). [Details] is `acc-name-info-pane`
 ("Details Pane") and [Preview] is `acc-name-preview-pane` ("Preview"). During [Preview] the

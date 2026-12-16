@@ -152,7 +152,10 @@ and path, `InfoTargetId`) is read again, because the metadata, link and stream r
 the rows changing for a moment must not throw the user back to the top; it returns to the top for
 another target and on a tab switch. If the rows shrink for a moment, the position is clamped for
 drawing only, so it returns when the rows do (test:
-`the_scroll_survives_a_reread_and_resets_on_another_item`).
+`the_scroll_survives_a_reread_and_resets_on_another_item`). A folder listed in parts can show
+another row until the cursor row arrives; the position from before the listing is set aside
+(`info_scroll_parked`) and returns with that row (test:
+`the_details_scroll_survives_a_listing_in_parts`).
 
 The heading is also the title of the floating window (#1443) while the pane is floating
 (`set_window_title`).
@@ -376,6 +379,7 @@ first (test: `chips_take_the_arrows_before_the_advance`).
 
 The scroll keys are consumed only while the rows do not all fit; with modifiers they are not
 consumed (test: `scroll_keys_are_consumed_only_while_the_rows_overflow`).
+
 The selectable stops (`chip_stops`) are the chip bodies and "+", in layout order; "×" is not a
 separate stop. The selection index survives `set_info` (after a removal the same index is the next
 chip) and returns to the first chip on a tab switch (`set_tab`). The selected chip gets a 2 px frame
@@ -393,7 +397,7 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
   `OFFSCREEN` but can still be invoked. The pane's accessible name follows the tab
   (`acc-name-info-pane` / `acc-name-preview-pane`, #2618). Details are in
   [accessibility.md](../../development/accessibility.md). The rectangles it reports come from the
-  same `layout_details` result as drawing. The rows themselves are not exposed.
+  same `layout_details` result as drawing. The rows and their scroll bar are not exposed.
 - The scroll bar is a standard child scroll bar, themed like the text body's
   (`apply_scroll_bar_theme`), and it follows theme and DPI changes. It is
   shown only on the Details tab, while the rows do not fit (test: `the_preview_tab_has_no_info_scroll_bar`).
@@ -426,6 +430,6 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
 | Link rows and staleness | `preview_controller.rs` (`link_rows_follow_the_kind_and_state`, `hard_link_rows_list_the_names_and_the_rest`, `stream_rows_show_the_name_and_the_size`, `files_and_folders_submit_info_links_but_virtual_paths_do_not`, `stale_info_links_are_discarded`, `leaving_details_cancels_info_links`, `relisting_rereads_links_and_keeps_the_shown_rows`, `relisting_does_not_stack_reads`), `application/job_manager_test/metadata_scan_tests.rs` (`info_links_job_reports_the_target_before_checking_it`, `info_links_job_without_a_target_notifies_once`, `a_cancelled_info_links_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_links`), `infrastructure/link_info.rs` tests |
 | Tag targets and actions | `preview_controller.rs` (`multi_selection_shows_common_tags_only`, `rule_only_tag_has_no_remove_button`, `tag_change_refreshes_info_pane`, `tag_change_still_refreshes_info_pane`, `remove_tag_unassigns_from_all_targets`, `advance_landing_does_not_show_or_touch_the_marks_tags`, `single_mark_away_from_the_cursor_hides_the_tag_section`, `open_tag_navigates_to_tag_query`) |
 | Tab band and chip layout, hit testing, key stops, focus frame | `preview_host/info_view.rs` tests |
-| Scrolling and the split (#3382) | `preview_host/info_view.rs` (`rows_that_fit_keep_the_old_layout`, `overflowing_rows_keep_the_tags_at_the_bottom`, `tag_lines_stop_at_half_of_the_area`, `a_pane_too_low_for_the_tags_shows_the_rows_only`, `chips_stay_under_the_pointer_at_any_scroll`, `tags_without_a_chip_are_counted`, `the_scroll_survives_a_reread_and_resets_on_another_item`, `the_preview_tab_has_no_info_scroll_bar`), `preview_controller.rs` (`the_details_target_ignores_what_changes_on_a_reread`) |
+| Scrolling and the split (#3382) | `preview_host/info_view.rs` (`rows_that_fit_keep_the_old_layout`, `overflowing_rows_keep_the_tags_at_the_bottom`, `tag_lines_stop_at_half_of_the_area`, `a_pane_too_low_for_the_tags_shows_the_rows_only`, `chips_stay_under_the_pointer_at_any_scroll`, `tags_without_a_chip_are_counted`, `the_scroll_survives_a_reread_and_resets_on_another_item`, `the_preview_tab_has_no_info_scroll_bar`), `preview_controller.rs` (`the_details_target_ignores_what_changes_on_a_reread`, `the_details_scroll_survives_a_listing_in_parts`), `preview_host.rs` (`the_details_wheel_follows_the_setting_and_keeps_small_rotations`) |
 | Chip keys | `presentation/keyboard/handlers/preview.rs` (`scroll_keys_are_consumed_only_while_the_rows_overflow`, `chip_keys_are_consumed_only_while_chips_are_shown`, `delete_removes_only_a_removable_chip`, `shift_chords_are_not_taken_by_the_chips`, `chips_take_the_arrows_before_the_advance`) |
 | MSAA | `preview_host/accessible.rs` |

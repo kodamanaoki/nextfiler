@@ -821,14 +821,18 @@ unsafe fn draw_tag_section(
             right: area.right,
             bottom: layout.heading_top + lh,
         };
-        text_at(&section.heading, &heading_rc, colors.muted, left_align);
         // The tags that did not fit are counted at the right end of the heading; they can be seen
         // and changed from "+".
         let hidden = hidden_tags(section.tags.len(), &layout.chips);
+        let mut name_rc = heading_rc;
         if hidden > 0 {
             let more = (section.more_label)(hidden);
             text_at(&more, &heading_rc, colors.muted, DT_RIGHT);
+            // In a narrow pane the heading is shortened, not drawn over the count.
+            let more_w = crate::presentation::text_draw::measure_width(hdc, &more);
+            name_rc.right = (area.right - more_w - m.gap).max(area.left);
         }
+        text_at(&section.heading, &name_rc, colors.muted, left_align);
         if let Some(rc) = layout.none_rect {
             text_at(&section.none_label, &rc, colors.muted, left_align);
         }
@@ -1303,13 +1307,13 @@ mod tests {
     fn fill_rows(
         host: &mut crate::presentation::components::preview_host::PreviewHost,
         rows: usize,
-        same_target: bool,
+        scroll: i32,
     ) {
         let mut info = unsafe { (*host.state).info.clone() }.expect("info");
         info.rows = (0..rows)
             .map(|i| InfoRow::text(format!("label {i}"), format!("value {i}")))
             .collect();
-        host.set_info(Some(info), same_target);
+        host.set_info(Some(info), scroll);
     }
 
     fn resize(hwnd: HWND, width: i32, height: i32) {
@@ -1362,7 +1366,7 @@ mod tests {
         let hwnd = host.hwnd;
         host.update_dpi(96);
         resize(hwnd, 300, 335);
-        fill_rows(&mut host, 12, false);
+        fill_rows(&mut host, 12, 0);
         let top = layout_of_host(&host);
         assert!(top.max_scroll > 0 && bar_shown(&host));
         let bar = top.scroll_bar.expect("bar");
@@ -1377,12 +1381,10 @@ mod tests {
         let chips = places(&top);
         assert_eq!(chips.last().map(|c| c.0), Some(ChipKind::Add));
 
-        let mut seen = vec![];
-        let mut at = |expected: i32, what: &str| {
+        let at = |expected: i32, what: &str| {
             let l = layout_of_host(&host);
             assert_eq!(l.scroll, expected, "{what}");
             assert_eq!(places(&l), chips, "{what}");
-            seen.push(l.scroll);
         };
         let max = top.max_scroll;
         let key = |op: InfoScroll| send(hwnd, NFPV_INFO_SCROLL, op.to_wparam());
@@ -1402,6 +1404,12 @@ mod tests {
         at(3, "dragging the thumb");
         send(hwnd, WM_VSCROLL, SB_TOP.0 as usize);
         at(0, "scroll bar to the top");
+        // The rest is about the wheel, which a Windows setting can turn off.
+        if crate::presentation::components::preview_host::wheel_lines() == 0 {
+            drop(host);
+            let _ = unsafe { DestroyWindow(parent) };
+            return;
+        }
         for _ in 0..30 {
             send(hwnd, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
         }
@@ -1431,21 +1439,24 @@ mod tests {
         let hwnd = host.hwnd;
         host.update_dpi(96);
         resize(hwnd, 300, 335);
-        fill_rows(&mut host, 20, false);
+        fill_rows(&mut host, 20, 0);
         let down = || send(hwnd, NFPV_INFO_SCROLL, InfoScroll::PageDown.to_wparam());
         down();
         let moved = layout_of_host(&host).scroll;
         assert!(moved > 0);
 
-        fill_rows(&mut host, 20, true);
+        let kept = host.info_scroll();
+        fill_rows(&mut host, 20, kept);
         assert_eq!(layout_of_host(&host).scroll, moved);
-        fill_rows(&mut host, 6, true);
+        let kept = host.info_scroll();
+        fill_rows(&mut host, 6, kept);
         assert_eq!(layout_of_host(&host).scroll, 0, "everything fits");
         assert!(!bar_shown(&host));
-        fill_rows(&mut host, 20, true);
+        let kept = host.info_scroll();
+        fill_rows(&mut host, 20, kept);
         assert_eq!(layout_of_host(&host).scroll, moved, "the rows came back");
 
-        fill_rows(&mut host, 20, false);
+        fill_rows(&mut host, 20, 0);
         assert_eq!(layout_of_host(&host).scroll, 0, "another target");
         down();
         host.set_tab(SidePaneTab::Preview);
@@ -1465,7 +1476,7 @@ mod tests {
         let (parent, mut host) = details_host_with_two_tags();
         host.update_dpi(96);
         resize(host.hwnd, 300, 335);
-        fill_rows(&mut host, 20, false);
+        fill_rows(&mut host, 20, 0);
         host.set_tab(SidePaneTab::Preview);
         resize(host.hwnd, 300, 250);
         assert!(!bar_shown(&host));
@@ -1537,7 +1548,7 @@ mod tests {
                     tags: vec![tag("a", "alpha", true), tag("b", "beta", false)],
                 }),
             }),
-            false,
+            0,
         );
         host.set_tab(SidePaneTab::Details);
         (parent, host)

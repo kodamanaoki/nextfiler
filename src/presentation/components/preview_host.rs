@@ -536,6 +536,8 @@ struct HostState {
     /// at each use ([`info_view::DetailsLayout::scroll`]) and not written back, so that the
     /// position returns when rows that go away for a moment (metadata being read again) come back.
     info_scroll: i32,
+    /// The part of the wheel rotation that was less than a pixel (see [`wheel_pixels`]).
+    info_wheel_rest: i32,
     /// The scroll bar of the Details tab (#3382). It is a child control, not the `WS_VSCROLL` of
     /// this window, so that the [Preview] tab keeps its whole width. `None` only when creation
     /// fails.
@@ -664,6 +666,7 @@ impl PreviewHost {
             info: None,
             chip_focus: 0,
             info_scroll: 0,
+            info_wheel_rest: 0,
             info_scroll_bar: None,
             tab_labels: (String::new(), String::new()),
             last_a11y: crate::presentation::accessibility::bar::BarSignature::default(),
@@ -1292,9 +1295,9 @@ impl PreviewHost {
     /// Replaces the content drawn on the Details tab (#1507). With `None`, neither the heading nor
     /// the rows are drawn.
     ///
-    /// `same_target`: the content is about the same target as before (it was read again, or late
-    /// rows arrived), so the scroll position is kept. Otherwise it returns to the top (#3382).
-    pub fn set_info(&mut self, info: Option<InfoView>, same_target: bool) {
+    /// `scroll`: the position the rows start at (#3382). The caller passes [`Self::info_scroll`] to
+    /// keep it, because only the caller knows whether the target is the same as before.
+    pub fn set_info(&mut self, info: Option<InfoView>, scroll: i32) {
         if self.state.is_null() {
             return;
         }
@@ -1302,12 +1305,19 @@ impl PreviewHost {
         unsafe {
             let state = &mut *self.state;
             state.info = info;
-            if !same_target {
-                state.info_scroll = 0;
-            }
+            state.info_scroll = scroll;
             sync_info_scroll_bar(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
+    }
+
+    /// The scroll position of the rows of the Details tab, as the user left it (#3382).
+    pub fn info_scroll(&self) -> i32 {
+        if self.state.is_null() {
+            return 0;
+        }
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
+        unsafe { (*self.state).info_scroll }
     }
 
     /// Replaces the wording of the tab headings (#1507). Called both at creation and at a locale
@@ -3019,8 +3029,8 @@ unsafe fn find_step(hwnd: HWND, step: FindStep) {
     }
 }
 
-/// The wheel. On the Details tab it scrolls the rows. For an image, `Ctrl` zooms and without it pans vertically; for the body, it is left
-/// to the scrolling of the EDIT itself.
+/// The wheel. On the Details tab it scrolls the rows. For an image, `Ctrl` zooms and without it
+/// pans vertically; for the body, it is left to the scrolling of the EDIT itself.
 ///
 /// # Safety
 /// Same as [`state_of`] (on the UI thread only).
@@ -3037,9 +3047,10 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     // applies to it. `Ctrl`+wheel does nothing there.
     if state.tab == SidePaneTab::Details {
         if !ctrl && let Some(layout) = unsafe { details_layout_of(hwnd, state) } {
-            let notch = wheel_scroll_distance(state.dpi, layout.page());
-            let to = layout.scroll - delta * notch / WHEEL_DELTA as i32;
-            unsafe { scroll_info_to(hwnd, state, &layout, to) };
+            let notch = wheel_scroll_distance(wheel_lines(), state.dpi, layout.page());
+            let (pixels, rest) = wheel_pixels(delta, notch, state.info_wheel_rest);
+            state.info_wheel_rest = rest;
+            unsafe { scroll_info_to(hwnd, state, &layout, layout.scroll - pixels) };
         }
         return LRESULT(0);
     }
@@ -3086,9 +3097,9 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     LRESULT(0)
 }
 
-/// How far one notch of the wheel scrolls the rows of the Details tab: the number of lines (or the
-/// page) set in Windows.
-fn wheel_scroll_distance(dpi: u32, page: i32) -> i32 {
+/// The number of lines per notch of the wheel set in Windows. `u32::MAX` (`WHEEL_PAGESCROLL`, which
+/// the `windows` crate does not define) means a page.
+fn wheel_lines() -> u32 {
     let mut lines: u32 = 3;
     // SAFETY: the parameter points to the u32 this action writes.
     unsafe {
@@ -3099,13 +3110,23 @@ fn wheel_scroll_distance(dpi: u32, page: i32) -> i32 {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
     }
+    lines
+}
+
+/// How far one notch of the wheel scrolls the rows of the Details tab, for the setting
+/// [`wheel_lines`]. However many lines are set, a notch does not skip past a page.
+fn wheel_scroll_distance(lines: u32, dpi: u32, page: i32) -> i32 {
     let page = info_view::InfoScroll::PageDown.distance(dpi, page);
-    // `WHEEL_PAGESCROLL`, which the `windows` crate does not define.
-    if lines == u32::MAX {
-        return page;
-    }
-    // However many lines are set, a notch does not skip past a page.
-    (lines.min(100) as i32 * line_height(dpi)).min(page)
+    (lines.min(1000) as i32 * line_height(dpi)).min(page)
+}
+
+/// The pixels for a rotation of `delta` at `notch` pixels per notch, and the rest to pass in next
+/// time. A high-resolution wheel sends a notch in small parts, and without the rest parts of less
+/// than a pixel would never move anything.
+fn wheel_pixels(delta: i32, notch: i32, rest: i32) -> (i32, i32) {
+    let total = rest + delta * notch;
+    let pixels = total / WHEEL_DELTA as i32;
+    (pixels, total - pixels * WHEEL_DELTA as i32)
 }
 
 /// Creates the scroll bar of the Details tab, hidden.
@@ -3812,6 +3833,32 @@ mod tests {
     }
 
     // ─── The destination of the wheel (#1362) ──────────────────────────────────────
+
+    /// The distance of a notch follows the Windows setting up to a page, and small rotations add up
+    /// to the same distance as a whole notch (#3382).
+    #[test]
+    fn the_details_wheel_follows_the_setting_and_keeps_small_rotations() {
+        let line = line_height(96);
+        let page = 10 * line;
+        for (lines, expected) in [
+            (0, 0),
+            (1, line),
+            (3, 3 * line),
+            (100, 9 * line),
+            (u32::MAX, 9 * line),
+        ] {
+            assert_eq!(wheel_scroll_distance(lines, 96, page), expected, "{lines}");
+        }
+        for sign in [1, -1] {
+            let (mut moved, mut rest) = (0, 0);
+            for _ in 0..WHEEL_DELTA {
+                let (pixels, next) = wheel_pixels(sign, line, rest);
+                moved += pixels;
+                rest = next;
+            }
+            assert_eq!((moved, rest), (sign * line, 0));
+        }
+    }
 
     /// The redirection of the wheel exists in **both directions**.
     ///

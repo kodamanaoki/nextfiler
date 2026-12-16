@@ -7,7 +7,8 @@
 //! Its own provider is returned **only while the [Details] tab is shown**. The host of the
 //! [Preview] tab has child windows (the body EDIT, the find bar, the handler's holder), and
 //! returning its own provider would make them disappear from the MSAA tree, so `WM_GETOBJECT` is
-//! passed on to `DefWindowProcW` as before.
+//! passed on to `DefWindowProcW` as before. The scroll bar of the [Details] tab (#3382) is a child
+//! window too and is not listed for the same reason; like the rows it scrolls, it is not exposed.
 //!
 //! The child id follows the **declaration order** ([`item_kinds`]). The placement of the chips
 //! moves with the width of the pane, so if the placement order were the child id, merely changing
@@ -653,7 +654,7 @@ mod tests {
                     tag("b", "beta", false),
                 ])),
             }),
-            false,
+            0,
         );
         host.set_tab(SidePaneTab::Details);
         let hwnd = host.hwnd;
@@ -739,7 +740,7 @@ mod tests {
                 rows: vec![],
                 tags: Some(section(tags)),
             }),
-            false,
+            0,
         );
         host.set_tab(SidePaneTab::Details);
         let hwnd = host.hwnd;
