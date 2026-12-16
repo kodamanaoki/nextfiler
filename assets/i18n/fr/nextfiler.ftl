@@ -994,6 +994,19 @@ info-row-created = Création
 info-row-count = Éléments
 info-row-total-size = Taille totale
 info-row-tags = Étiquettes
+info-row-link-type = Type de lien
+info-row-link-target = Cible du lien
+info-row-link-state = État du lien
+info-row-hard-links = Liens physiques
+info-row-other-names = Autres noms
+info-link-symbolic = Lien symbolique
+info-link-junction = Jonction
+info-link-target-missing = Cible introuvable
+info-link-target-unchecked = Cible non vérifiable
+info-other-names-more = { $count ->
+    [one] {$count} autre
+   *[other] {$count} autres
+}
 info-tags-none = Aucune étiquette
 info-tag-add = +
 cmd-search = Rechercher

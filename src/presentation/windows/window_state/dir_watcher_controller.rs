@@ -1296,6 +1296,10 @@ impl DirWatcherController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
+            // A name added to or removed from this folder changes the link information of the
+            // other names, whose own rows do not change (#3373).
+            super::PreviewController::mark_links_stale(state);
+            super::PreviewController::reread_stale_links(state);
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
@@ -1686,6 +1690,10 @@ impl DirWatcherController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
+            // A name added to or removed from this folder changes the link information of the
+            // other names, whose own rows do not change (#3373).
+            super::PreviewController::mark_links_stale(state);
+            super::PreviewController::reread_stale_links(state);
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
@@ -2843,6 +2851,78 @@ mod tests {
         );
         assert_eq!(done[0].results.len(), 2);
 
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// The Details tab shows the links of `C:\\a.txt`, read to the end (#3373).
+    fn show_read_links(state: &mut WindowState) {
+        use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
+        enable_role_resolve_jobs(state);
+        let layout = &mut state.ui.layout_state;
+        layout.preview_visible = true;
+        layout.side_pane_tab = crate::domain::config::SidePaneTab::Details;
+        layout.info_links = Some((
+            crate::presentation::windows::window_state::layout_state::InfoKey {
+                folder_url: "C:/".to_string(),
+                path: PathBuf::from(r"C:\a.txt"),
+                size: 0,
+                modified: None,
+            },
+            None,
+        ));
+        layout.info_links_in_flight = None;
+    }
+
+    /// A name added to the folder changes neither the size nor the time of the other names, so a
+    /// watch diff has the links read again (#3373).
+    #[test]
+    fn watcher_diff_rereads_the_shown_links() {
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, _fs) = watchable_state();
+        let host = attach_real_list_view(&mut state, vec![mk_item("a.txt")]);
+        show_read_links(&mut state);
+        DirWatcherController::apply_list_events(
+            &mut state,
+            0,
+            std::path::Path::new("C:\\"),
+            vec![FsEvent::Added("b.txt".into())],
+            &stats_for("C:\\", &["b.txt"]),
+        );
+        assert!(state.ui.layout_state.info_links_in_flight.is_some());
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// The same for the diff of a search result listing, which is applied by another function.
+    #[test]
+    fn search_diff_rereads_the_shown_links() {
+        use crate::domain::live_search::LiveSearchChange;
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let listing = show_search_listing(
+            &mut state,
+            fs.clone(),
+            PathBuf::from(r"C:\base"),
+            r"x in:C:\root1",
+        );
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let host = attach_real_list_view(&mut state, vec![mk_item("a.txt")]);
+        show_read_links(&mut state);
+        let result = search_rematch_result(
+            &state,
+            listing,
+            vec![LiveSearchChange::Upsert(mk_item("b.txt"))],
+        );
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+        assert!(state.ui.layout_state.info_links_in_flight.is_some());
         unsafe {
             let _ = DestroyWindow(host);
         }

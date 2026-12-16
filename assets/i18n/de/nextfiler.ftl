@@ -976,6 +976,19 @@ info-row-created = Erstellt
 info-row-count = Elemente
 info-row-total-size = Gesamtgröße
 info-row-tags = Tags
+info-row-link-type = Linktyp
+info-row-link-target = Linkziel
+info-row-link-state = Linkstatus
+info-row-hard-links = Hardlinks
+info-row-other-names = Weitere Namen
+info-link-symbolic = Symbolischer Link
+info-link-junction = Junction
+info-link-target-missing = Ziel nicht gefunden
+info-link-target-unchecked = Ziel nicht prüfbar
+info-other-names-more = { $count ->
+    [one] {$count} weiterer
+   *[other] {$count} weitere
+}
 info-tags-none = Keine Tags
 info-tag-add = +
 cmd-search = Suchen

@@ -15,9 +15,9 @@
 //! the danger of type-erasing casts disappears.
 
 use crate::application::job_manager::{
-    DuplicateNameResolvedPayload, FolderSizeUpdate, InfoMetadataPayload, JobId, ListDirCompletion,
-    ListDirPartial, MetadataScanCompletion, PreviewReadyPayload, RoleResolvedPayload,
-    ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
+    DuplicateNameResolvedPayload, FolderSizeUpdate, InfoLinksPayload, InfoMetadataPayload, JobId,
+    ListDirCompletion, ListDirPartial, MetadataScanCompletion, PreviewReadyPayload,
+    RoleResolvedPayload, ShortcutResolvedPayload, SortDoneCompletion, TreeExpansionCompletion,
 };
 use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
@@ -60,6 +60,9 @@ pub enum AppMessage {
     /// The metadata of the selected item for the Details tab has been read (#1507). It is adopted
     /// only when the generation of `target` matches the current one.
     InfoMetadataReady(InfoMetadataPayload),
+    /// The link information of the selected item for the Details tab (#3373). It arrives up to
+    /// twice per job, and is adopted only when the generation of `target` matches the current one.
+    InfoLinksReady(InfoLinksPayload),
     /// The target of a link file (`.lnk` / `.url`) has been resolved (#1054 / #1055 / #1062). A
     /// folder or a cloud location is navigated to within the pane, and a broken link is
     /// reported. A file target is handled by kind: for a `.lnk` the link itself is handed to the
@@ -849,6 +852,7 @@ impl AppMessage {
             | AppMessage::MetadataScanned { .. }
             | AppMessage::PreviewReady { .. }
             | AppMessage::InfoMetadataReady { .. }
+            | AppMessage::InfoLinksReady { .. }
             | AppMessage::ShortcutResolved { .. }
             | AppMessage::DuplicateNameResolved { .. }
             | AppMessage::FolderSizeUpdate { .. }

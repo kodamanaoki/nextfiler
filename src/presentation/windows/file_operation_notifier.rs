@@ -1,11 +1,11 @@
 use crate::application::job_manager::{
     DuplicateNameResolvedNotifier, DuplicateNameResolvedPayload, FileOperationNotifier,
-    FolderSizeNotifier, FolderSizeUpdate, InfoMetadataNotifier, InfoMetadataPayload, JobId,
-    ListDirCompletion, ListDirPartial, ListDirectoryNotifier, MetadataScanCompletion,
-    MetadataScanNotifier, PreviewReadyNotifier, PreviewReadyPayload, RoleResolvedNotifier,
-    RoleResolvedPayload, ShortcutResolvedNotifier, ShortcutResolvedPayload, SortDoneCompletion,
-    SortDoneNotifier, TransferReport, TransferUndoInfo, TreeExpansionCompletion,
-    TreeExpansionNotifier,
+    FolderSizeNotifier, FolderSizeUpdate, InfoLinksNotifier, InfoLinksPayload,
+    InfoMetadataNotifier, InfoMetadataPayload, JobId, ListDirCompletion, ListDirPartial,
+    ListDirectoryNotifier, MetadataScanCompletion, MetadataScanNotifier, PreviewReadyNotifier,
+    PreviewReadyPayload, RoleResolvedNotifier, RoleResolvedPayload, ShortcutResolvedNotifier,
+    ShortcutResolvedPayload, SortDoneCompletion, SortDoneNotifier, TransferReport,
+    TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
@@ -204,6 +204,19 @@ impl InfoMetadataNotifier for FileOperationWindowsNotifier {
         post_app_message(
             HWND(hwnd_val as *mut _),
             AppMessage::InfoMetadataReady(payload),
+        );
+    }
+}
+
+impl InfoLinksNotifier for FileOperationWindowsNotifier {
+    fn notify_info_links(&self, payload: InfoLinksPayload) {
+        let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::InfoLinksReady(payload),
         );
     }
 }

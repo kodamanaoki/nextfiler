@@ -52,7 +52,7 @@ pub mod text_body;
 
 use find_bar::{FindBar, FindStatus};
 use image_view::ImageView;
-pub use info_view::{InfoTag, InfoTagSection, InfoView};
+pub use info_view::{InfoRow, InfoTag, InfoTagSection, InfoView};
 use orientation::Orientation;
 use text_body::TextBody;
 
@@ -62,11 +62,11 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DIBSECTION, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteDC,
-    DeleteObject, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect, FrameRect, GetObjectW,
-    HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect, InvalidateRect,
-    OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode,
-    SetStretchBltMode, SetTextColor, TRANSPARENT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_TOP,
+    DT_VCENTER, DeleteDC, DeleteObject, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect,
+    FrameRect, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect,
+    InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject,
+    SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
@@ -1950,7 +1950,10 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 hdc,
                 &strip_rc,
                 &details.title,
-                &details.rows,
+                details
+                    .rows
+                    .iter()
+                    .map(|(l, v)| (l.as_str(), v.as_str(), false)),
                 state.fonts.ui,
                 &PaintCtx {
                     colors: &state.colors,
@@ -2204,11 +2207,11 @@ fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
 
 /// Draws the detail information (the heading + two columns of label / value) from the top left
 /// (#796). The caller has already selected the UI font.
-unsafe fn draw_details(
+unsafe fn draw_details<'a>(
     hdc: HDC,
     area: &RECT,
     title: &str,
-    rows: &[(String, String)],
+    rows: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
     font: Option<HFONT>,
     ctx: &PaintCtx,
 ) {
@@ -2226,13 +2229,13 @@ unsafe fn draw_details(
             right: area.right,
             bottom: y + title_h,
         };
-        draw_line_ellipsis(hdc, &title_rc, title, colors.text);
+        draw_line_ellipsis(hdc, &title_rc, title, colors.text, false);
         y += title_h;
 
         // The width of the label column (leaving room for the value on the right).
         let avail = (area.right - area.left).max(1);
         let label_w = (avail / 3).clamp(0, avail - 1);
-        for (label, value) in rows {
+        for (label, value, is_path) in rows {
             if y + lh > area.bottom {
                 break;
             }
@@ -2242,14 +2245,14 @@ unsafe fn draw_details(
                 right: area.left + label_w,
                 bottom: y + lh,
             };
-            draw_line_ellipsis(hdc, &label_rc, label, colors.muted);
+            draw_line_ellipsis(hdc, &label_rc, label, colors.muted, false);
             let value_rc = RECT {
                 left: area.left + label_w,
                 top: y,
                 right: area.right,
                 bottom: y + lh,
             };
-            draw_line_ellipsis(hdc, &value_rc, value, colors.text);
+            draw_line_ellipsis(hdc, &value_rc, value, colors.text, is_path);
             y += lh;
         }
         if let Some(old) = old {
@@ -2259,17 +2262,20 @@ unsafe fn draw_details(
 }
 
 /// Draws single-line text left-aligned with an ellipsis at the end (`…`) (for the heading /
-/// label / value of the details strip).
-unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF) {
+/// label / value of the details strip). With `is_path` the middle is shortened first
+/// (`DT_PATH_ELLIPSIS`) so the file name at the end stays visible; the end ellipsis still applies
+/// when even the name does not fit.
+unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF, is_path: bool) {
     unsafe {
         SetTextColor(hdc, color);
         let mut rc = *area;
-        crate::presentation::text_draw::draw_text(
-            hdc,
-            text,
-            &mut rc,
-            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        let base = DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        let format = if is_path {
+            base | DT_PATH_ELLIPSIS
+        } else {
+            base
+        };
+        crate::presentation::text_draw::draw_text(hdc, text, &mut rc, format);
     }
 }
 

@@ -114,6 +114,19 @@ pub struct LayoutState {
     /// reading" (without holding the empty value, an item with no values would be resubmitted on
     /// every redraw).
     pub info_metadata: Option<(InfoKey, crate::domain::item_metadata::ItemMetadata)>,
+    /// The generation of the link information reading of the Details tab (#3373). Independent of
+    /// `info_generation`: the two jobs are submitted and re-read separately.
+    pub info_links_generation: PreviewTarget,
+    /// The link information job that has not finished (#3373).
+    pub info_links_in_flight: Option<JobId>,
+    /// The target whose link information is being read or has been read, and the value. The value
+    /// is `None` until the first result arrives and when there is nothing to show. While the same
+    /// target is being read again, the previous value stays here so the rows do not flicker.
+    pub info_links: Option<(InfoKey, Option<crate::domain::link::LinkInfo>)>,
+    /// The listing was replaced since the link information was read, so it has to be read again
+    /// (#3373). A new link, or a target that came back, changes neither the size nor the
+    /// modification time, so `InfoKey` does not notice.
+    pub info_links_stale: bool,
     /// What was most recently handed to the host as the Details tab (#1507). The host's window
     /// cannot be read from outside drawing, so this doubles as an observation point of "what was
     /// handed over" (tests read whether a tag attach/detach reached the details). `None` once the
@@ -392,6 +405,10 @@ impl Default for LayoutState {
             info_in_flight: None,
             info_pending: None,
             info_metadata: None,
+            info_links_generation: PreviewTarget(0),
+            info_links_in_flight: None,
+            info_links: None,
+            info_links_stale: false,
             info_view: None,
             info_shown: None,
             preview_advanced_to: None,

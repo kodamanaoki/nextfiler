@@ -126,7 +126,7 @@ impl FocusedPane {
     }
 }
 
-/// The background-job notification targets of one window (#798). Each of the 11 trait objects holds
+/// The background-job notification targets of one window (#798). Each of the 12 trait objects holds
 /// the same `FileOperationWindowsNotifier`, which holds **that window's HWND**, under a different
 /// face. Each window has its own entity, so the completion notification of a job of window A
 /// structurally cannot reach window B.
@@ -143,10 +143,11 @@ pub struct WindowNotifiers {
     pub folder_size: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
     pub metadata_scan: Arc<dyn crate::application::job_manager::MetadataScanNotifier>,
     pub info_metadata: Arc<dyn crate::application::job_manager::InfoMetadataNotifier>,
+    pub info_links: Arc<dyn crate::application::job_manager::InfoLinksNotifier>,
 }
 
 impl WindowNotifiers {
-    /// Builds the 11 faces from one notification target that implements all the traits (the
+    /// Builds the 12 faces from one notification target that implements all the traits (the
     /// product's `FileOperationWindowsNotifier` has this form).
     pub fn from_one<T>(notifier: Arc<T>) -> Self
     where
@@ -161,6 +162,7 @@ impl WindowNotifiers {
             + crate::application::job_manager::FolderSizeNotifier
             + crate::application::job_manager::MetadataScanNotifier
             + crate::application::job_manager::InfoMetadataNotifier
+            + crate::application::job_manager::InfoLinksNotifier
             + 'static,
     {
         Self {
@@ -174,7 +176,8 @@ impl WindowNotifiers {
             duplicate_name_resolved: notifier.clone(),
             folder_size: notifier.clone(),
             metadata_scan: notifier.clone(),
-            info_metadata: notifier,
+            info_metadata: notifier.clone(),
+            info_links: notifier,
         }
     }
 }
@@ -274,6 +277,11 @@ pub struct WindowServices {
     /// (`InfoMetadataJob`, #1507). Carried to the UI thread by `WM_APP`. Like
     /// `metadata_scan_notifier`, it is passed to `request_info_metadata` on every submission.
     pub info_metadata_notifier: Arc<dyn crate::application::job_manager::InfoMetadataNotifier>,
+    /// The notification target of the Details tab's link information (`InfoLinksJob`, #3373).
+    /// Passed on every submission, as `info_metadata_notifier` is.
+    pub info_links_notifier: Arc<dyn crate::application::job_manager::InfoLinksNotifier>,
+    /// The reader behind `InfoLinksJob` (#3373).
+    pub link_info_reader: Arc<dyn crate::domain::link::LinkInfoReader>,
     /// The backend of visible-range role resolution (by default `SHGetFileInfoW`-based). Called
     /// from `RolesUpdater` via `JobManager::request_role_resolve`.
     pub role_resolver: Arc<dyn RoleResolver>,

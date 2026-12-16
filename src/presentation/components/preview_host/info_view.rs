@@ -25,11 +25,39 @@ use windows::Win32::Graphics::Gdi::{
 pub struct InfoView {
     /// The heading (a name, a count, and so on). Drawn on one line with end ellipsis.
     pub title: String,
-    /// The sequence of info rows (label, value).
-    pub rows: Vec<(String, String)>,
+    /// The sequence of info rows.
+    pub rows: Vec<InfoRow>,
     /// The tag section drawn below the rows (#1507). `None` omits the whole section (the tag
     /// feature is unavailable, or there is no target).
     pub tags: Option<InfoTagSection>,
+}
+
+/// One label / value row of the Details tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoRow {
+    pub label: String,
+    pub value: String,
+    /// The value is a path: it is shortened in the middle so that the file name stays visible.
+    pub is_path: bool,
+}
+
+impl InfoRow {
+    /// A row whose value is plain text (shortened at the end).
+    pub fn text(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            is_path: false,
+        }
+    }
+
+    /// A row whose value is a path (shortened in the middle).
+    pub fn path(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            is_path: true,
+            ..Self::text(label, value)
+        }
+    }
 }
 
 /// The tag section of the Details tab. The wording is received already localized, and the host does
@@ -530,7 +558,9 @@ pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState, focus
             hdc,
             &area,
             &info.title,
-            &info.rows,
+            info.rows
+                .iter()
+                .map(|r| (r.label.as_str(), r.value.as_str(), r.is_path)),
             state.fonts.ui,
             &PaintCtx {
                 colors: &state.colors,

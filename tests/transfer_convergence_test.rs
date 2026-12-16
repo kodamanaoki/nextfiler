@@ -83,7 +83,7 @@ const TRANSFER_REQUESTS: [&str; 4] = [
 /// into one of the two** — with only 4 hard-coded spellings, the check of the submission points
 /// would silently pass a new transfer-type job when it sprouts (and then the claim of this check,
 /// "it turns red when a fourth one sprouts", would be a lie).
-const NON_TRANSFER_REQUESTS: [&str; 54] = [
+const NON_TRANSFER_REQUESTS: [&str; 55] = [
     // Only read or resolve, and create nothing.
     "request_cancel",
     "request_list_directory",
@@ -97,6 +97,8 @@ const NON_TRANSFER_REQUESTS: [&str; 54] = [
     "request_preview",
     // Reading the metadata of the Details tab (#1507). Only reads properties and carries nothing.
     "request_info_metadata",
+    // Reading where a link points and the names of a hard link (#3373). Read-only.
+    "request_info_links",
     "request_file_hashes",
     // Verify with a checksum file (#1391). Only reads the file the checksums are written in.
     "request_verify_checksums",

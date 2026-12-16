@@ -19,8 +19,8 @@
 
 use super::FileOperationController;
 use crate::application::job_manager::{
-    ExpansionTarget, FolderSizePhase, FolderSizeUpdate, InfoMetadataPayload, JobId,
-    ListDirCompletion, PreviewReadyPayload, TreeExpansionCompletion, file_op,
+    ExpansionTarget, FolderSizePhase, FolderSizeUpdate, InfoLinksPayload, InfoMetadataPayload,
+    JobId, ListDirCompletion, PreviewReadyPayload, TreeExpansionCompletion, file_op,
 };
 use crate::application::preview::{MetaReason, PreviewMeta, PreviewResult};
 use crate::domain::error::AppError;
@@ -87,6 +87,7 @@ impl FileOperationController {
             file_op::TREE_EXPAND => Some(Self::release_tree_expand(state, job_id, err)),
             file_op::PREVIEW => Some(Self::release_preview(state, job_id)),
             file_op::INFO_METADATA => Some(Self::release_info_metadata(state, job_id)),
+            file_op::INFO_LINKS => Some(Self::release_info_links(state, job_id)),
             file_op::FOLDER_SIZE => Some(Self::release_folder_size(state, job_id)),
             // For the following 4 kinds, the material from submission (sort order, link path,
             // target items) does not remain on the UI side, so the dedicated message cannot be
@@ -327,6 +328,21 @@ impl FileOperationController {
         }))
     }
 
+    /// When `info_links_in_flight == Some(job_id)`, builds "no link information" as the result of
+    /// having finished reading.
+    fn release_info_links(state: &WindowState, job_id: JobId) -> DedicatedRelease {
+        let layout = &state.ui.layout_state;
+        if layout.info_links_in_flight != Some(job_id) {
+            return DedicatedRelease::nothing();
+        }
+        DedicatedRelease::post(AppMessage::InfoLinksReady(InfoLinksPayload {
+            job_id,
+            target: layout.info_links_generation,
+            info: None,
+            finished: true,
+        }))
+    }
+
     /// If the in-progress display belongs to `job_id`, makes it fold as an abort (`Cancelled`). The
     /// receiver only removes the whole display and shows nothing to the user, so the failure
     /// notification is shown on the completion side (`notify`).
@@ -499,6 +515,30 @@ mod tests {
 
         PreviewController::handle_info_metadata_ready(&mut state, payload);
         assert_eq!(state.ui.layout_state.info_in_flight, None);
+    }
+
+    #[test]
+    fn panic_releases_info_links() {
+        use crate::presentation::windows::window_state::PreviewController;
+        let (mut state, _d, _fs) = setup_test_state();
+        let id = job(15);
+        state.ui.layout_state.info_links_generation = PreviewTarget(7);
+        state.ui.layout_state.info_links_in_flight = Some(id);
+
+        let release = FileOperationController::release_dedicated_wait(
+            &mut state,
+            id,
+            file_op::INFO_LINKS,
+            &panic_err(),
+        )
+        .expect("the arm exists");
+        let Some(AppMessage::InfoLinksReady(payload)) = release.post else {
+            panic!("expected InfoLinksReady to be built");
+        };
+        assert!(payload.info.is_none() && payload.finished);
+
+        PreviewController::handle_info_links_ready(&mut state, payload);
+        assert_eq!(state.ui.layout_state.info_links_in_flight, None);
     }
 
     #[test]
@@ -852,7 +892,7 @@ mod tests {
             );
         }
         assert_eq!(
-            count, 10,
+            count, 11,
             "The number of Dedicated kinds changed. Add the arm for the new kind, then update this number"
         );
     }
@@ -887,6 +927,7 @@ mod tests {
             file_op::TREE_EXPAND,
             file_op::PREVIEW,
             file_op::INFO_METADATA,
+            file_op::INFO_LINKS,
             file_op::FOLDER_SIZE,
             file_op::SORT,
             file_op::RESOLVE_SHORTCUT,

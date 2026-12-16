@@ -60,6 +60,7 @@ pub mod jump_list;
 pub mod keyboard_layout;
 pub mod known_folder_names;
 pub mod known_network_hosts;
+pub mod link_info;
 pub mod local_filesystem;
 pub mod lz4_provider;
 pub mod lzh_provider;
