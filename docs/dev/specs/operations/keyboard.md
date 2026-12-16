@@ -379,7 +379,8 @@ The following key operations are available when the folder tree has the focus.
   What the preview shows and how each viewer behaves is specified in [preview_pane.md §11](../ui/preview_pane.md#11-keyboard-focus-and-mouse).
   - What this lane consumes in the body is `/` (only while text is displayed; opens the search), the
     `Escape` while the band is open, `Ctrl+A` (select all), and **`Ctrl+C` and `Escape` while a
-    rectangle selection exists** (#2003). The rest is handed to the read-only EDIT's default
+    rectangle selection exists** (#2003), and, on the Details tab only while its rows do not all
+    fit, `↑` / `↓` / `PageUp` / `PageDown` (scroll the rows, #3382). The rest is handed to the read-only EDIT's default
     processing (range selection, `Ctrl+C`, scrolling, `PageUp` / `PageDown` / `Home` / `End`).
   - **A rectangular (block) selection (#2003) is made by `Alt`+drag** (extended with
     `Alt+Shift`+click). From the keyboard it is **`Alt+Shift+↑/↓/←/→/Home/End`** (#2050): if there

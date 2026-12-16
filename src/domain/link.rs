@@ -132,7 +132,7 @@ pub struct HardLinks {
 }
 
 impl HardLinks {
-    pub const MAX_OTHER_NAMES: usize = 5;
+    pub const MAX_OTHER_NAMES: usize = 50;
 
     /// How many other names exist beyond [`Self::other_names`]. 0 if the names are not known.
     pub fn unlisted(&self) -> usize {
@@ -159,7 +159,7 @@ pub struct NamedStream {
 }
 
 impl NamedStreams {
-    pub const MAX_LISTED: usize = 5;
+    pub const MAX_LISTED: usize = 50;
 
     /// How many streams exist beyond [`Self::listed`].
     pub fn unlisted(&self) -> usize {

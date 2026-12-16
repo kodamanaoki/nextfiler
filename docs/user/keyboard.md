@@ -197,6 +197,11 @@ link, the alternate data streams, and the tags attached. There is no default key
 (you can assign the command `toggle-info-pane` in `[keybindings]`). Click a tag to move to the list
 of items with that tag, remove it with "×", and add one with "+".
 
+When the rows do not all fit, they scroll with the mouse wheel, the scroll bar at the right edge, or
+the keys below, and the tags stay visible at the bottom of the pane (a very low pane shows the rows
+only). Tags that do not fit are counted as "N more" next to the "Tags" heading; "+" is always
+there.
+
 Tags can also be operated from the keyboard. When you move focus to the details pane with `Tab`, the
 selected tag gets a thick frame.
 
@@ -206,6 +211,8 @@ selected tag gets a thick frame.
 | `Home` / `End` | Selects the first tag / "+" |
 | `Enter` | Moves to the list of items with the selected tag. For "+", opens the menu for attaching a tag |
 | `Delete` | Removes the selected tag (only for a tag showing "×") |
+| `↑` / `↓` | Scrolls the rows by one line (only while the rows do not all fit) |
+| `PageUp` / `PageDown` | Scrolls the rows by one page (only while the rows do not all fit) |
 
 There is also a command `switch-side-pane-tab` that switches between the *Details* and *Preview*
 tabs without closing the pane. It has no default key (run it from the command palette, or assign it

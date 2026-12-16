@@ -251,6 +251,9 @@ impl PreviewController {
         // Force Details to be rebuilt (because the host's contents are gone after reopening or a
         // tab switch).
         state.ui.layout_state.info_shown = None;
+        // A tab switch returns the details to the top (#3382). The host drops its own position; the
+        // one set aside during a listing in parts must not bring the old one back.
+        state.ui.layout_state.info_scroll_parked = None;
         match tab {
             SidePaneTab::Details => {
                 super::SlideshowController::stop(state, super::StopReason::Silent);
@@ -271,7 +274,7 @@ impl PreviewController {
                 Self::clear_info_links(state);
                 state.ui.layout_state.info_metadata = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-                    host.set_info(None);
+                    host.set_info(None, 0);
                     host.set_tab(SidePaneTab::Preview);
                 }
                 state.ui.layout_state.info_view = None;
@@ -998,7 +1001,11 @@ impl PreviewController {
             folder_url: pane.get_current_path().to_canonical_url(),
             shape,
         };
+        let listing = pane.active_tab().streaming_listing.is_some();
         if state.ui.layout_state.info_shown.as_ref() == Some(&shown) {
+            if !listing {
+                state.ui.layout_state.info_scroll_parked = None;
+            }
             return;
         }
 
@@ -1008,6 +1015,7 @@ impl PreviewController {
         let links_target = single.and_then(|item| Self::info_links_target(pane, item));
         Self::sync_info_metadata(state, info_target);
         Self::sync_info_links(state, links_target);
+        let scroll = Self::info_scroll_for(state, shown.target(), listing);
 
         let pane = &state.ui.pane_manager.panes[pane_index];
         let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
@@ -1047,8 +1055,44 @@ impl PreviewController {
         state.ui.layout_state.info_view = Some(view.clone());
         state.ui.layout_state.info_shown = Some(shown);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            host.set_info(Some(view));
+            host.set_info(Some(view), scroll);
         }
+    }
+
+    /// The scroll position `target` starts with (#3382): the current one if it is already shown,
+    /// the one from before the listing if it is back after a listing in parts, otherwise the top.
+    /// `listing`: the listing of the tab shown is still arriving.
+    fn info_scroll_for(
+        state: &mut WindowState,
+        target: super::layout_state::InfoTargetId,
+        listing: bool,
+    ) -> i32 {
+        let current = state
+            .ui
+            .ui_components
+            .preview_host
+            .as_ref()
+            .map_or(0, |host| host.info_scroll());
+        let layout = &mut state.ui.layout_state;
+        let previous = layout.info_target.replace(target.clone());
+        if previous.as_ref() == Some(&target) {
+            if !listing {
+                layout.info_scroll_parked = None;
+            }
+            return current;
+        }
+        if listing && layout.info_scroll_parked.is_none() {
+            layout.info_scroll_parked = previous.map(|previous| (previous, current));
+        }
+        let scroll = layout
+            .info_scroll_parked
+            .as_ref()
+            .filter(|(parked, _)| *parked == target)
+            .map_or(0, |(_, scroll)| *scroll);
+        if !listing {
+            layout.info_scroll_parked = None;
+        }
+        scroll
     }
 
     /// The Details tab's tag section (#1507). The targets are [`TagController::details_targets`]
@@ -1073,6 +1117,7 @@ impl PreviewController {
             heading: crate::fl!("info-row-tags"),
             none_label: crate::fl!("info-tags-none"),
             add_label: crate::fl!("info-tag-add"),
+            more_label: |count| crate::fl!("info-other-names-more", count = count),
             tags,
         })
     }
@@ -4165,6 +4210,121 @@ mod tests {
             None,
             0,
         )
+    }
+
+    /// A folder listed in parts shows another row until the cursor row arrives. The scroll position
+    /// of the details comes back with the row (#3382), and is not handed to another row or kept
+    /// after the listing.
+    #[test]
+    fn the_details_scroll_survives_a_listing_in_parts() {
+        use super::super::layout_state::InfoTargetId;
+        let mut state = state_with_details_open();
+        let parent = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+            };
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only parent window");
+        let colors = crate::presentation::components::preview_host::PreviewColors::from_tokens(
+            state.ui.theme_state.theme.colors(),
+            false,
+        );
+        state.ui.ui_components.preview_host = Some(
+            crate::presentation::components::preview_host::PreviewHost::create(parent, colors)
+                .expect("preview host"),
+        );
+        let id = |name: &str| -> InfoTargetId {
+            InfoShown {
+                pane: 0,
+                view_id: crate::application::roles_updater::ViewId(1),
+                folder_url: "C:/a".into(),
+                shape: InfoShape::Item {
+                    path: name.into(),
+                    size: 1,
+                    modified: None,
+                    attributes: 0,
+                    created: None,
+                    mark_epoch: 0,
+                },
+            }
+            .target()
+        };
+        let mut show = |name: &str, scrolled: Option<i32>, listing: bool| {
+            let scroll = PreviewController::info_scroll_for(&mut state, id(name), listing);
+            let host = state.ui.ui_components.preview_host.as_mut().expect("host");
+            host.set_info(None, scrolled.unwrap_or(scroll));
+            scroll
+        };
+        show("x", Some(70), false);
+        assert_eq!(show("x", None, true), 70, "the same row in the first part");
+        assert_eq!(show("first", None, true), 0, "a row shown for a moment");
+        assert_eq!(show("second", None, true), 0);
+        assert_eq!(show("x", None, false), 70, "the listing is complete");
+
+        assert_eq!(show("first", None, true), 0);
+        assert_eq!(show("first", None, false), 0, "the row is gone");
+        assert_eq!(show("x", None, false), 0, "not kept after the listing");
+
+        show("x", Some(70), false);
+        assert_eq!(show("y", None, false), 0, "another row without a listing");
+        assert_eq!(show("x", None, false), 0);
+
+        // A tab switch in the middle of the listing returns to the top: the position set aside is
+        // not used when the row is back.
+        show("x", Some(70), false);
+        assert_eq!(show("first", None, true), 0);
+        PreviewController::apply_tab(&mut state, SidePaneTab::Preview);
+        PreviewController::apply_tab(&mut state, SidePaneTab::Details);
+        let scroll = PreviewController::info_scroll_for(&mut state, id("x"), false);
+        assert_eq!(scroll, 0, "the tab was switched during the listing");
+
+        state.ui.ui_components.preview_host = None;
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent) };
+    }
+
+    /// The scroll position of the details is kept while the target is the same (#3382): reading the
+    /// item again with another size, time or mark does not change the target; another item, another
+    /// folder and another kind of selection do.
+    #[test]
+    fn the_details_target_ignores_what_changes_on_a_reread() {
+        let shown = |folder: &str, shape: InfoShape| InfoShown {
+            pane: 0,
+            view_id: crate::application::roles_updater::ViewId(1),
+            folder_url: folder.into(),
+            shape,
+        };
+        let item = |name: &str, size: u64| InfoShape::Item {
+            path: name.into(),
+            size,
+            modified: (size > 1).then(std::time::SystemTime::now),
+            attributes: size as u32,
+            created: None,
+            mark_epoch: size,
+        };
+        let base = shown("C:/a", item("x", 1)).target();
+        assert_eq!(base, shown("C:/a", item("x", 2)).target());
+        for other in [
+            shown("C:/a", item("y", 1)),
+            shown("C:/b", item("x", 1)),
+            shown("C:/a", InfoShape::Folder),
+            shown("C:/a", InfoShape::Multi { mark_epoch: 1 }),
+        ] {
+            assert_ne!(base, other.target());
+        }
     }
 
     /// Selecting a real file on the Details tab submits a metadata read. Directories and virtual

@@ -223,6 +223,23 @@ impl Drop for TextBody {
     }
 }
 
+/// Matches the scroll bar of `hwnd` (its own, or a `SCROLLBAR` control) to the theme. See
+/// [`TextBody::apply_theme`] for why the light side removes the theme.
+pub(super) fn apply_scroll_bar_theme(hwnd: HWND, dark: bool) {
+    crate::presentation::dark_mode::allow_dark_mode_for_window(hwnd, dark);
+    unsafe {
+        let _ = SetWindowTheme(
+            hwnd,
+            if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                PCWSTR::null()
+            },
+            PCWSTR::null(),
+        );
+    }
+}
+
 impl TextBody {
     /// Creates it hidden as a child of the parent.
     ///
@@ -290,18 +307,7 @@ impl TextBody {
     /// here is only the non-client side. When going back to light, the theme is removed (leaving
     /// `DarkMode_Explorer` applied keeps a dark thumb).
     pub fn apply_theme(&self, dark: bool) {
-        crate::presentation::dark_mode::allow_dark_mode_for_window(self.hwnd, dark);
-        unsafe {
-            let _ = SetWindowTheme(
-                self.hwnd,
-                if dark {
-                    w!("DarkMode_Explorer")
-                } else {
-                    PCWSTR::null()
-                },
-                PCWSTR::null(),
-            );
-        }
+        apply_scroll_bar_theme(self.hwnd, dark);
     }
 
     /// Replaces the body font (on a DPI change, #1126).

@@ -12,8 +12,8 @@ Implementation:
 | Layer | Files |
 | --- | --- |
 | presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `sync_info_links`, `handle_info_links_ready`, `link_rows`, `stream_rows`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
-| presentation (component) | `presentation/components/preview_host/info_view.rs` (`InfoView`, tab band, chip layout and drawing), `preview_host.rs` (`set_info`, `set_tab`, clicks, `NFPV_CHIP_*`), `preview_host/accessible.rs` (#2612) |
-| state | `InfoShown` / `InfoShape` / `InfoKey` and the `info_*` fields in `window_state/layout_state.rs` |
+| presentation (component) | `presentation/components/preview_host/info_view.rs` (`InfoView`, tab band, `details_layout` / `split_details`, chip layout and drawing), `preview_host.rs` (`set_info`, `set_tab`, clicks, the wheel, the scroll bar, `NFPV_CHIP_*`, `NFPV_INFO_SCROLL`), `preview_host/accessible.rs` (#2612) |
+| state | `InfoShown` / `InfoShape` / `InfoKey` / `InfoTargetId` and the `info_*` fields in `window_state/layout_state.rs` |
 | job | `InfoMetadataJob` and `InfoLinksJob` in `application/job_manager/jobs.rs`, `JobManager::request_info_metadata` / `request_info_links` |
 | link reader | `LinkInfo`, `NamedStreams` and `LinkInfoReader` in `domain/link.rs`, `NativeLinkInfoReader` in `infrastructure/link_info.rs` |
 | messages | `AppMessage::InfoMetadataReady`, `AppMessage::InfoLinksReady`, `AppMessage::InfoPaneAction` (`main_window/app_message.rs`, handled in `app_messages.rs`) |
@@ -47,6 +47,10 @@ handed into the body instead of a preview.
 - Drawing and hit testing of the band (`tab_rects`) and of the chips (`tag_chip_layout`) each come
   from one pure function, so the drawn element and the element that answers a click cannot drift
   apart.
+- The body is laid out by `layout_details` (through `details_layout`): the
+  heading and rows with their scroll position, the tag section and the scroll bar range. Drawing,
+  clicks, the keys, the scroll bar and MSAA all use that one result, so none of them can disagree
+  about where a row or a chip is (§4, §7).
 
 ## 2. Opening and switching
 
@@ -136,8 +140,22 @@ rearrange the pane. The Type value embeds the item's extension, and that extensi
 "Type" column (see
 [configuration.md, visualizing bidirectional control characters](../operations/configuration.md#visualizing-bidirectional-control-characters-1987)).
 
-**Overflow.** The pane does not scroll. Rows that do not fit above the bottom edge are not drawn;
-the tag section starts below the last row that was drawn (`details_end_y`).
+**Overflow** (#3382). The heading and the rows scroll together; the tag section does not scroll.
+When everything fits, the layout is the same as before: the tag section sits right under the last
+row, and there is no scroll bar and no key is consumed. When the rows do not fit, the pane gets a
+vertical scroll bar and the tag section is pinned to the bottom edge (§7). Where the rows can no
+longer leave room for the tag section, the rows scroll over the whole pane (§7).
+
+The wheel scrolls by the number of lines set in Windows (at most one page) per notch; `Ctrl`+wheel
+does nothing on the Details tab. The position is kept when the **same target** (pane, tab, folder
+and path, `InfoTargetId`) is read again, because the metadata, link and stream rows arriving or
+the rows changing for a moment must not throw the user back to the top; it returns to the top for
+another target and on a tab switch. If the rows shrink for a moment, the position is clamped for
+drawing only, so it returns when the rows do (test:
+`the_scroll_survives_a_reread_and_resets_on_another_item`). A folder listed in parts can show
+another row until the cursor row arrives; the position from before the listing is set aside
+(`info_scroll_parked`) and returns with that row (test:
+`the_details_scroll_survives_a_listing_in_parts`).
 
 The heading is also the title of the floating window (#1443) while the pane is floating
 (`set_window_title`).
@@ -207,7 +225,7 @@ virtual path (`RoleItem::is_virtual`) is out of scope, and so are `Multi` and `F
 | Link target | The target as stored (a relative symbolic link stays relative); a path row | The item points nowhere |
 | Link status | "Target not found" / "Target could not be checked" | The state is not read yet, or the target exists |
 | Hard links | The number of names, including the one the item was reached by, as plain text | The file has one name |
-| Other names | One path row per name (at most 5); the label is on the first row only | The file system gives the count but not the names (SMB) |
+| Other names | One path row per name (at most 50); the label is on the first row only | The file system gives the count but not the names (SMB) |
 | (no label) | "N more", when the count is larger than the names listed plus one | Every name is listed |
 
 "Target not found" is for the Win32 errors 2 and 3 only; any other failure (no permission, a server
@@ -244,7 +262,8 @@ text rows:
 
 - The unnamed main stream (`::$DATA`) is not a named stream and is never shown. `Zone.Identifier`
   (the mark of the web) is shown like any other, and a stream of size 0 is shown too.
-- At most 5 streams are listed, with "N more" for the rest, because the pane does not scroll.
+- At most 50 streams are listed, with "N more" for the rest. A file can carry a thousand of them,
+  so a limit stays even though the pane scrolls (#3382).
 - The size of a stream is not part of the size in the list (that is the main stream).
 - A link shows its own streams, not those of its target. A folder can have streams too.
 - Streams can be read on an SMB share. The read opens nothing for data, so a OneDrive file that
@@ -284,6 +303,15 @@ showing:
 Below the rows, `build_info_tags` adds a "Tags" heading and one chip per tag, followed by "+". If
 there is no tag, `info-tags-none` ("No tags") is drawn in the dimmed color in front of "+".
 
+**Where it sits** (`split_details`, #3382). When the rows fit, the section starts right under the
+last row. When they do not, it is pinned to the bottom edge of the pane. Its height is at most half
+of the content area, or more when the rows would leave more room than that. The number of tags that
+did not fit is shown at the right end of the "Tags" heading as "N more" (`info-other-names-more`;
+tests: `tag_lines_stop_at_half_of_the_area`, `tags_without_a_chip_are_counted`). "+" is always
+kept. When the pane is too low for a heading, one row and one chip row (about 156 px of pane height
+at 96 DPI), the tag section is not shown and the rows scroll over the whole pane (test:
+`a_pane_too_low_for_the_tags_shows_the_rows_only`).
+
 **Targets** (`TagController::details_targets`). The section is omitted entirely (`tags: None`)
 when the list is empty:
 
@@ -309,9 +337,10 @@ the manual assignment would change what is seen. A tag that only a rule grants h
 **Layout** (`tag_chip_layout`). Each chip is the color dot (not drawn in high contrast or when tag
 colors are off, but its space is kept), the name and, if removable, a "×" area on its right; the whole chip has a 1 px
 `border` frame. Chips wrap to the next row when the width runs out. Rows that do not fit above the
-bottom edge are dropped (not drawn, not hit, not selectable). **"+" is always kept**: if it was cut
-off, it is placed after the last chip that fit, dropping chips from the end of that row until it
-fits, so a tag can always be added. Nothing is laid out only when not even one chip row fits.
+bottom edge of the tag section are dropped (not drawn, not hit, not selectable). **"+" is always
+kept**: if it was cut off, it is placed after the last chip that fit, dropping chips from the end of
+that row until it fits, so a tag can always be added. Nothing is laid out only when the pane is too
+low for the tag section (see above).
 
 ## 8. Operations
 
@@ -324,6 +353,10 @@ posted to the top-level window:
 | Chip body | `OpenTag(id)` | `TagController::open_tag`: the active pane navigates to `tag://{id}` (test: `open_tag_navigates_to_tag_query`) |
 | "×" | `RemoveTag(id)` | `TagController::handle_unassign_tag`: removes the manual assignment from **all** targets; not recorded in the undo history (test: `remove_tag_unassigns_from_all_targets`) |
 | "+" | `AddTag { screen_x, screen_y }` | `TagController::open_quick_popup_at`, anchored at the bottom-left of "+" |
+
+The wheel and the scroll bar (§4) are handled inside the host and post nothing. The chips do not
+move with the rows, so a click hits the same chip at any scroll position (test:
+`chips_stay_under_the_pointer_at_any_scroll`).
 
 The quick assignment popup runs a modal loop, so the handler opens it **before** it creates a
 `&mut WindowState` (#1725); the other three run with the state borrowed. Clicking a chip also moves
@@ -341,6 +374,11 @@ first (test: `chips_take_the_arrows_before_the_advance`).
 | `←` `→` `Home` `End` | `NFPV_CHIP_STEP` | Move the selection; stops at both ends (`step_chip_focus`) |
 | `Enter` | `NFPV_CHIP_ACTIVATE` | Press the selected chip (open the tag, or open the popup on "+") |
 | `Delete` | `NFPV_CHIP_REMOVE` | Press "×" of the selected chip; consumed only when it has one |
+| `↑` `↓` | `NFPV_INFO_SCROLL` | Scroll the rows by one line (#3382) |
+| `PageUp` `PageDown` | `NFPV_INFO_SCROLL` | Scroll the rows by one page, overlapping by one line (#3382) |
+
+The scroll keys are consumed only while the rows do not all fit; with modifiers they are not
+consumed (test: `scroll_keys_are_consumed_only_while_the_rows_overflow`).
 
 The selectable stops (`chip_stops`) are the chip bodies and "+", in layout order; "×" is not a
 separate stop. The selection index survives `set_info` (after a removal the same index is the next
@@ -358,11 +396,17 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
   declaration order. A chip that dropped out of the layout is
   `OFFSCREEN` but can still be invoked. The pane's accessible name follows the tab
   (`acc-name-info-pane` / `acc-name-preview-pane`, #2618). Details are in
-  [accessibility.md](../../development/accessibility.md).
+  [accessibility.md](../../development/accessibility.md). The rectangles it reports come from the
+  same `layout_details` result as drawing. The rows and their scroll bar are not exposed.
+- The scroll bar is a standard child scroll bar, themed like the text body's
+  (`apply_scroll_bar_theme`), and it follows theme and DPI changes. It is
+  shown only on the Details tab, while the rows do not fit (test: `the_preview_tab_has_no_info_scroll_bar`).
 
 ## 10. Limitations
 
-- No scrolling: rows and chip rows that do not fit are not shown (§4, §7).
+- A pane too low for the heading, one row and one chip row shows no tag section, and chips that do
+  not fit in the section are not shown (§7). Such a tag is still reached from "+" or from the
+  right-click menu's [Tags] item; the "N more" counts them.
 - Metadata is read only for a single local or SMB file (§5); a multiple selection shows no
   metadata and no common values other than the count, total size and tags.
 - A name added or removed in **another folder** shows up only on re-listing this one or moving the
@@ -386,5 +430,6 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
 | Link rows and staleness | `preview_controller.rs` (`link_rows_follow_the_kind_and_state`, `hard_link_rows_list_the_names_and_the_rest`, `stream_rows_show_the_name_and_the_size`, `files_and_folders_submit_info_links_but_virtual_paths_do_not`, `stale_info_links_are_discarded`, `leaving_details_cancels_info_links`, `relisting_rereads_links_and_keeps_the_shown_rows`, `relisting_does_not_stack_reads`), `application/job_manager_test/metadata_scan_tests.rs` (`info_links_job_reports_the_target_before_checking_it`, `info_links_job_without_a_target_notifies_once`, `a_cancelled_info_links_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_links`), `infrastructure/link_info.rs` tests |
 | Tag targets and actions | `preview_controller.rs` (`multi_selection_shows_common_tags_only`, `rule_only_tag_has_no_remove_button`, `tag_change_refreshes_info_pane`, `tag_change_still_refreshes_info_pane`, `remove_tag_unassigns_from_all_targets`, `advance_landing_does_not_show_or_touch_the_marks_tags`, `single_mark_away_from_the_cursor_hides_the_tag_section`, `open_tag_navigates_to_tag_query`) |
 | Tab band and chip layout, hit testing, key stops, focus frame | `preview_host/info_view.rs` tests |
-| Chip keys | `presentation/keyboard/handlers/preview.rs` (`chip_keys_are_consumed_only_while_chips_are_shown`, `delete_removes_only_a_removable_chip`, `shift_chords_are_not_taken_by_the_chips`, `chips_take_the_arrows_before_the_advance`) |
+| Scrolling and the split (#3382) | `preview_host/info_view.rs` (`rows_that_fit_keep_the_old_layout`, `overflowing_rows_keep_the_tags_at_the_bottom`, `tag_lines_stop_at_half_of_the_area`, `a_pane_too_low_for_the_tags_shows_the_rows_only`, `chips_stay_under_the_pointer_at_any_scroll`, `tags_without_a_chip_are_counted`, `the_scroll_survives_a_reread_and_resets_on_another_item`, `the_preview_tab_has_no_info_scroll_bar`), `preview_controller.rs` (`the_details_target_ignores_what_changes_on_a_reread`, `the_details_scroll_survives_a_listing_in_parts`), `preview_host.rs` (`the_details_wheel_follows_the_setting_and_keeps_small_rotations`) |
+| Chip keys | `presentation/keyboard/handlers/preview.rs` (`scroll_keys_are_consumed_only_while_the_rows_overflow`, `chip_keys_are_consumed_only_while_chips_are_shown`, `delete_removes_only_a_removable_chip`, `shift_chords_are_not_taken_by_the_chips`, `chips_take_the_arrows_before_the_advance`) |
 | MSAA | `preview_host/accessible.rs` |
