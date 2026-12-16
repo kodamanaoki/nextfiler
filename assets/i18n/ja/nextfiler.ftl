@@ -500,6 +500,8 @@ folder-size-with-allocated-dedup = {$size}（ディスク上 {$allocated}・ハ�
 status-disk = 空き {$free} / 全体 {$total}
 # ドライブバーのツールチップ（#881）。$capacity は整形済みの status-disk 文字列。
 drive-bar-tooltip = {$drive}  —  {$capacity}
+# ローカルドライブのツールチップ（#3378）。$fs はファイルシステム名（NTFS・exFAT など）。
+drive-bar-tooltip-fs = {$drive}  —  {$fs}  —  {$capacity}
 omnibar-filter-placeholder = フィルター (例: *.jpg size:>1MB m/…/)
 omnibar-tree-filter-placeholder = ツリーを絞り込み (例: proj *.d m/…/)
 omnibar-command-placeholder = コマンド

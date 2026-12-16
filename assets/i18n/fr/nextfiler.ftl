@@ -676,6 +676,7 @@ folder-size-with-allocated-dedup = { $links ->
 }
 status-disk = {$free} libres sur {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
+drive-bar-tooltip-fs = {$drive}  —  {$fs}  —  {$capacity}
 omnibar-filter-placeholder = Filtre (ex. *.jpg size:>1MB m/…/)
 omnibar-tree-filter-placeholder = Filtrer l'arborescence (ex. proj *.d m/…/)
 omnibar-command-placeholder = Commande

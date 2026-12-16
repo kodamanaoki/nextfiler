@@ -249,7 +249,7 @@ src/
 │   ├── chunk_uploader.rs          # Chunked upload
 │   ├── upload_config.rs           # Chunked upload settings
 │   ├── directory_watcher.rs       # Watching external changes of local folders
-│   ├── volume_labels.rs           # Enumerating the volume labels of local drives (`/$label`, #1461)
+│   ├── volume_labels.rs           # Volume labels (`/$label`, #1461) and file system name (#3378) of local drives
 │   ├── http_client.rs             # Common foundation of the HTTP client
 │   ├── graph_api_utils.rs         # Microsoft Graph API utilities
 │   ├── transfer_utils.rs          # Cross-FS transfer utilities
@@ -738,7 +738,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `cert_tofu.rs`                              | TOFU verification of TLS server certificates and persistence of trusted certificates (FTPS / `davs://`) |
 | `chunk_uploader.rs` / `upload_config.rs`    | Chunked upload for clouds. Details: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
 | `directory_watcher.rs`                      | Watching external changes of local folders. The watch handle implements `DirectoryWatch`, and `LocalFileSystem` implements `WatchableFileSystem`, which exposes the capability. Details: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
-| `volume_labels.rs`                          | Enumerating the volume labels of local drives (#1461, `/$label`). It queries only fixed disks, removable drives, CD-ROMs and RAM disks under `SEM_FAILCRITICALERRORS`, and leaves out network drives (getting the label stalls the UI thread for tens of seconds) and `subst` (which duplicates the label of the real drive). Details: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12.2 |
+| `volume_labels.rs`                          | The file system name of one local drive for the drive bar tooltip (`local_file_system_name`, #3378), and enumerating the volume labels of local drives (#1461, `/$label`). It queries only fixed disks, removable drives, CD-ROMs and RAM disks under `SEM_FAILCRITICALERRORS`, and leaves out network drives (getting the label stalls the UI thread for tens of seconds) and `subst` (which duplicates the label of the real drive). Details: [`specs/ui/address_bar.md`](specs/ui/address_bar.md) §12.2 |
 | `dos_device.rs`                             | Assigning drive letters (#1414, the equivalent of `subst`). A thin wrapper over `DefineDosDeviceW` / `QueryDosDeviceW`, holding the check for a free letter, assigning, removing, and interpreting the real target of `subst`. Definitions for the same letter pile up, so a free letter is checked again right before assigning, and when removing, only the current definition is removed by exact match. It returns immediately (no I/O), so it may be called from the UI thread |
 | `network_drive.rs`                          | Network drives (the OS's network connections, #1378). The OS-standard assignment dialog (`WNetConnectionDialog1W`), disconnecting (`WNetCancelConnection2W`; `CONNECT_UPDATE_PROFILE` also erases a persistent assignment), and querying the target of a drive letter (`WNetGetConnectionW`. The UNC conversion in `local_filesystem::resource_key` uses it too). It does not touch the saved connections inside the app (`smb_filesystem` / #1329) |
 | `http_client.rs` / `graph_api_utils.rs`     | The HTTP client and Microsoft Graph API utilities            |

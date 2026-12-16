@@ -9,6 +9,11 @@ not listed.
 
 ## [Unreleased]
 
+### Added
+
+- The tooltip of the drive bar shows the file system (NTFS, exFAT, FAT32 and so on) of a local
+  drive (#3378).
+
 ## [0.2.1] - 2026-12-05
 
 ### Changed

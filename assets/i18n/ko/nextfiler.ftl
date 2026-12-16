@@ -590,6 +590,7 @@ folder-size-with-allocated = {$size} (디스크 {$allocated})
 folder-size-with-allocated-dedup = {$size} (디스크 {$allocated}, 중복 하드 링크 {$links}개 제외)
 status-disk = 사용 가능 {$free} / {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
+drive-bar-tooltip-fs = {$drive}  —  {$fs}  —  {$capacity}
 omnibar-filter-placeholder = 필터 (예: *.jpg size:>1MB m/…/)
 omnibar-tree-filter-placeholder = 트리 필터 (예: proj *.d m/…/)
 omnibar-command-placeholder = 명령

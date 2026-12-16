@@ -555,6 +555,7 @@ folder-size-with-allocated = {$size}（占用 {$allocated}）
 folder-size-with-allocated-dedup = {$size}（占用 {$allocated}，已排除 {$links} 个重复的硬链接）
 status-disk = 可用 {$free} / 共 {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
+drive-bar-tooltip-fs = {$drive}  —  {$fs}  —  {$capacity}
 omnibar-filter-placeholder = 筛选（例如 *.jpg size:>1MB m/…/）
 omnibar-tree-filter-placeholder = 筛选树（例如 proj *.d m/…/）
 omnibar-command-placeholder = 命令

@@ -7,9 +7,10 @@
 //!   drive). A popup menu cannot have a tooltip per item, so it is expressed as a right-aligned
 //!   column separated by `\t`.
 //! - **The tooltip of the island (field)**: the capacity of the selected drive. It can be read
-//!   on hover while the dropdown is collapsed.
+//!   on hover while the dropdown is collapsed. For a local drive it also names the file system
+//!   (#3378), which explains why links, streams, permissions or large files do not work there.
 //!
-//! The query (`GetDiskFreeSpaceExW`) is not polled continuously; it runs only when the dropdown
+//! The query (`GetDiskFreeSpaceExW`, then `GetVolumeInformationW` for a local drive) is not polled continuously; it runs only when the dropdown
 //! is opened and when a hover starts (the user-operation milestones that correspond to Issue
 //! #881's "update on navigation and on job completion"). A drive whose capacity cannot be
 //! obtained (no media, a disconnected network drive, etc.) falls back to showing only the drive
@@ -43,10 +44,11 @@
 //! capacity does not change on a scale of seconds, so showing it one time late is no problem).
 
 use super::state::DriveBarState;
+use crate::infrastructure::volume_labels::local_file_system_name;
 use crate::presentation::components::tooltip::Tooltip;
-use crate::presentation::utils::{format_disk_free_total, spawn_disk_free_total};
+use crate::presentation::utils::{disk_free_total, format_disk_free_total, spawn_disk_probe};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -59,12 +61,37 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 /// display.
 pub(crate) const PROBE_BUDGET: Duration = Duration::from_millis(400);
 
+/// What one query learned about a drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DriveInfo {
+    /// The free bytes.
+    free: u64,
+    /// The total capacity in bytes.
+    total: u64,
+    /// The file system name (`NTFS`, `exFAT`, ...). `None` for a network drive and when the name
+    /// could not be obtained (#3378). It is kept together with the capacity, so it is removed
+    /// and discarded with it when a drive is gone or its letter is reassigned.
+    file_system: Option<String>,
+}
+
+/// Queries `drive` (synchronous; runs on the worker of [`probe`]). `None` when the capacity
+/// cannot be obtained, in which case the file system name is not asked for either: nothing is
+/// shown for that drive.
+fn query_drive(drive: &str) -> Option<DriveInfo> {
+    let (free, total) = disk_free_total(Path::new(drive))?;
+    Some(DriveInfo {
+        free,
+        total,
+        file_system: local_file_system_name(drive),
+    })
+}
+
 /// The shared state that the background threads write and the UI thread reads.
 #[derive(Default)]
 pub(crate) struct CapacityState {
-    /// Drive string → `(free, total capacity)`. **A drive whose query failed is not put in**
+    /// Drive string → [`DriveInfo`]. **A drive whose query failed is not put in**
     /// ([`finish_probe`] below removes it).
-    values: HashMap<String, (u64, u64)>,
+    values: HashMap<String, DriveInfo>,
     /// The drives being queried. A mark so that duplicate workers are not started for the same
     /// drive.
     in_flight: HashSet<String>,
@@ -113,7 +140,7 @@ fn begin_probe(cache: &CapacityCache, drive: &str) -> Option<u64> {
 /// of an old device that was supposed to be removed. It does not touch the mark either —
 /// [`clear_cache`] flushed the marks along with it, and the mark that exists now belongs to a
 /// **new** query (clearing it would break the invariant of one at a time).
-fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>, generation: u64) {
+fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<DriveInfo>, generation: u64) {
     let Ok(mut state) = cache.lock() else {
         return;
     };
@@ -158,7 +185,7 @@ pub(crate) fn clear_cache(cache: &CapacityCache) {
 }
 
 /// A snapshot of the current values of the cache.
-fn snapshot(cache: &CapacityCache) -> HashMap<String, (u64, u64)> {
+fn snapshot(cache: &CapacityCache) -> HashMap<String, DriveInfo> {
     cache
         .lock()
         .map(|state| state.values.clone())
@@ -178,12 +205,12 @@ fn snapshot(cache: &CapacityCache) -> HashMap<String, (u64, u64)> {
 /// A thread that was cut off may be left alone. The result is read only through the cache, so
 /// even if it completes late, it merely lands in the next display and does no harm. Moving to a
 /// background thread and applying `with_fail_critical_errors` are delegated to
-/// [`spawn_disk_free_total`].
+/// [`spawn_disk_probe`].
 pub(crate) fn probe(
     drives: &[String],
     cache: &CapacityCache,
     budget: Duration,
-) -> HashMap<String, (u64, u64)> {
+) -> HashMap<String, DriveInfo> {
     let (tx, rx) = mpsc::channel();
     let mut spawned = 0usize;
     for drive in drives {
@@ -193,15 +220,19 @@ pub(crate) fn probe(
             continue;
         };
         let key = drive.clone();
+        let query_target = drive.clone();
         let worker_drive = drive.clone();
         let worker_cache = Arc::clone(cache);
         let worker_tx = tx.clone();
         // Moving to a background thread and applying `with_fail_critical_errors` are handled by
-        // `spawn_disk_free_total` (the single source shared with the status bar, #1192).
-        let spawned_ok = spawn_disk_free_total(PathBuf::from(&drive), move |probed| {
-            finish_probe(&worker_cache, &worker_drive, probed, generation);
-            let _ = worker_tx.send(());
-        });
+        // `spawn_disk_probe` (the single source shared with the status bar, #1192).
+        let spawned_ok = spawn_disk_probe(
+            move || query_drive(&query_target),
+            move |probed| {
+                finish_probe(&worker_cache, &worker_drive, probed, generation);
+                let _ = worker_tx.send(());
+            },
+        );
         if spawned_ok {
             spawned += 1;
         } else {
@@ -225,11 +256,11 @@ pub(crate) fn probe(
     snapshot(cache)
 }
 
-/// Converts the cached `(free, total capacity)` into text ("Free 120.5 GB / 465.8 GB").
+/// Converts the cached free space and total capacity into text ("Free 120.5 GB / 465.8 GB").
 /// A drive that has not been obtained gives `None` (= no capacity is shown).
-pub(crate) fn capacity_text(cache: &HashMap<String, (u64, u64)>, drive: &str) -> Option<String> {
-    let &(free, total) = cache.get(drive)?;
-    Some(format_disk_free_total(free, total))
+pub(crate) fn capacity_text(cache: &HashMap<String, DriveInfo>, drive: &str) -> Option<String> {
+    let info = cache.get(drive)?;
+    Some(format_disk_free_total(info.free, info.total))
 }
 
 /// The display string of a dropdown item (pure).
@@ -251,10 +282,23 @@ pub(crate) fn menu_item_text(drive: &str, capacity: Option<&str>) -> String {
 /// Making it empty means the tooltip itself is not shown. Without a capacity, only the same
 /// content as the island's label (the drive name) would remain, and it would be mere noise that
 /// shows the same string on every hover.
-pub(crate) fn tooltip_text(drive: &str, capacity: Option<&str>) -> String {
-    match capacity {
-        Some(cap) => crate::fl!("drive-bar-tooltip", drive = drive, capacity = cap),
-        None => String::new(),
+///
+/// Without a file system name (a network drive, or a failed query), the text is the drive name
+/// and the capacity only (#3378).
+pub(crate) fn tooltip_text(
+    drive: &str,
+    file_system: Option<&str>,
+    capacity: Option<&str>,
+) -> String {
+    match (capacity, file_system) {
+        (Some(cap), Some(fs)) => crate::fl!(
+            "drive-bar-tooltip-fs",
+            drive = drive,
+            fs = fs,
+            capacity = cap
+        ),
+        (Some(cap), None) => crate::fl!("drive-bar-tooltip", drive = drive, capacity = cap),
+        (None, _) => String::new(),
     }
 }
 
@@ -297,7 +341,14 @@ pub(crate) fn refresh_tooltip(state: &DriveBarState, window: HWND, restart_probe
     unsafe {
         let _ = GetClientRect(window, &mut rect);
     }
-    let text = tooltip_text(&drive, capacity_text(&cache, &drive).as_deref());
+    let file_system = cache
+        .get(&drive)
+        .and_then(|info| info.file_system.as_deref());
+    let text = tooltip_text(
+        &drive,
+        file_system,
+        capacity_text(&cache, &drive).as_deref(),
+    );
     tooltip.set_tool(0, rect, &text);
 }
 
@@ -310,6 +361,14 @@ pub(crate) fn create_tooltip(parent: HWND, target: HWND) -> Option<Tooltip> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(free: u64, total: u64, file_system: Option<&str>) -> DriveInfo {
+        DriveInfo {
+            free,
+            total,
+            file_system: file_system.map(str::to_string),
+        }
+    }
 
     #[test]
     fn menu_item_puts_capacity_in_the_right_aligned_column() {
@@ -332,7 +391,8 @@ mod tests {
     fn tooltip_is_empty_without_capacity() {
         // An empty string means no tooltip is shown (avoids duplicating the same content as the
         // island's label).
-        assert!(tooltip_text("E:\\", None).is_empty());
+        assert!(tooltip_text("E:\\", None, None).is_empty());
+        assert!(tooltip_text("E:\\", Some("NTFS"), None).is_empty());
     }
 
     #[test]
@@ -340,7 +400,7 @@ mod tests {
         // A drive that did not return within the budget / failed to be obtained does not land in
         // the cache. The display side takes "no value" at face value and falls back to the drive
         // name only.
-        let cache = HashMap::from([("C:\\".to_string(), (1u64, 2u64))]);
+        let cache = HashMap::from([("C:\\".to_string(), info(1, 2, None))]);
         assert!(capacity_text(&cache, "L:\\").is_none());
         assert!(capacity_text(&cache, "C:\\").is_some());
     }
@@ -387,8 +447,8 @@ mod tests {
         // numbers of a drive that is gone would keep being shown.
         let cache = new_cache();
         let generation = begin_probe(&cache, "L:\\").expect("the first one can start");
-        finish_probe(&cache, "L:\\", Some((10, 20)), generation);
-        assert_eq!(snapshot(&cache).get("L:\\"), Some(&(10, 20)));
+        finish_probe(&cache, "L:\\", Some(info(10, 20, None)), generation);
+        assert_eq!(snapshot(&cache).get("L:\\"), Some(&info(10, 20, None)));
 
         let generation = begin_probe(&cache, "L:\\").expect("can start again after completion");
         finish_probe(&cache, "L:\\", None, generation);
@@ -396,6 +456,25 @@ mod tests {
             !snapshot(&cache).contains_key("L:\\"),
             "the old capacity remains after the failed query"
         );
+    }
+
+    #[test]
+    fn a_probe_without_a_file_system_name_drops_the_previous_name() {
+        // Other media in the same drive (no hot-plug rebuild of the list) whose name cannot be
+        // obtained must not keep the name of the old media (#3378).
+        let cache = new_cache();
+        let generation = begin_probe(&cache, "E:\\").expect("can start");
+        finish_probe(&cache, "E:\\", Some(info(1, 2, Some("exFAT"))), generation);
+        let generation = begin_probe(&cache, "E:\\").expect("can start again");
+        finish_probe(&cache, "E:\\", Some(info(3, 4, None)), generation);
+        assert_eq!(snapshot(&cache).get("E:\\"), Some(&info(3, 4, None)));
+    }
+
+    #[test]
+    fn query_names_the_file_system_of_the_system_drive() {
+        // The worker really asks for the name together with the capacity (#3378).
+        let info = query_drive("C:\\").expect("C: always has a capacity");
+        assert!(info.file_system.is_some(), "{info:?}");
     }
 
     #[test]
@@ -430,7 +509,7 @@ mod tests {
         let cache = new_cache();
         let stale = begin_probe(&cache, "E:\\").expect("can start");
         clear_cache(&cache);
-        finish_probe(&cache, "E:\\", Some((1, 2)), stale);
+        finish_probe(&cache, "E:\\", Some(info(1, 2, Some("NTFS"))), stale);
         assert!(
             !snapshot(&cache).contains_key("E:\\"),
             "a worker of the old generation resurrected the value"
@@ -450,7 +529,7 @@ mod tests {
         // The completion of the old worker must not clear the mark of the **new** query
         // (clearing it would run a second query on the same drive and break the invariant of
         // one at a time).
-        finish_probe(&cache, "E:\\", Some((1, 2)), stale);
+        finish_probe(&cache, "E:\\", Some(info(1, 2, Some("NTFS"))), stale);
         assert!(
             begin_probe(&cache, "E:\\").is_none(),
             "the completion of the old generation cleared the mark of the new query"
@@ -464,7 +543,7 @@ mod tests {
         // different device.
         let cache = new_cache();
         let generation = begin_probe(&cache, "E:\\").expect("can start");
-        finish_probe(&cache, "E:\\", Some((1, 2)), generation);
+        finish_probe(&cache, "E:\\", Some(info(1, 2, Some("NTFS"))), generation);
         clear_cache(&cache);
         assert!(!snapshot(&cache).contains_key("E:\\"));
     }
@@ -478,11 +557,11 @@ mod tests {
         // empty.
         let cache = new_cache();
         let generation = begin_probe(&cache, "Z:\\").expect("can start");
-        finish_probe(&cache, "Z:\\", Some((10, 20)), generation);
+        finish_probe(&cache, "Z:\\", Some(info(10, 20, None)), generation);
         let carried = probe(&[], &cache, Duration::ZERO);
         assert_eq!(
             carried.get("Z:\\"),
-            Some(&(10, 20)),
+            Some(&info(10, 20, None)),
             "an existing cache entry disappeared"
         );
     }
@@ -496,11 +575,30 @@ mod tests {
         // The word order and separators change with the language of the environment (en/ja), so
         // check not the wording but that **both arguments appear**. The capacity is passed as an
         // already-formatted opaque string, so a sentinel is enough.
-        let text = tooltip_text("C:\\", Some("<capacity>"));
+        let text = tooltip_text("C:\\", None, Some("<capacity>"));
         assert!(text.contains("C:\\"), "the drive name is missing: {text}");
         assert!(
             text.contains("<capacity>"),
             "the capacity is missing: {text}"
         );
+    }
+
+    #[test]
+    fn tooltip_puts_the_file_system_between_the_drive_and_the_capacity() {
+        crate::tests::i18n::init_i18n();
+
+        let text = tooltip_text("C:\\", Some("<fs>"), Some("<capacity>"));
+        let position = |part: &str| {
+            text.find(part)
+                .unwrap_or_else(|| panic!("{part} is missing: {text}"))
+        };
+        assert!(
+            position("C:\\") < position("<fs>") && position("<fs>") < position("<capacity>"),
+            "{text}"
+        );
+
+        // Without a name, the text is the one before #3378: no empty column is left.
+        let without = tooltip_text("C:\\", None, Some("<capacity>"));
+        assert_eq!(text.replacen("<fs>  —  ", "", 1), without);
     }
 }

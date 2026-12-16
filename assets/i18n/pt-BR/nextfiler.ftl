@@ -688,6 +688,7 @@ folder-size-with-allocated = {$size} ({$allocated} em disco)
 folder-size-with-allocated-dedup = {$size} ({$allocated} em disco, links físicos duplicados deixados de fora: {$links})
 status-disk = Livre: {$free} / {$total}
 drive-bar-tooltip = {$drive}  —  {$capacity}
+drive-bar-tooltip-fs = {$drive}  —  {$fs}  —  {$capacity}
 omnibar-filter-placeholder = Filtro (ex.: *.jpg size:>1MB m/…/)
 omnibar-tree-filter-placeholder = Filtrar árvore (ex.: proj *.d m/…/)
 omnibar-command-placeholder = Comando

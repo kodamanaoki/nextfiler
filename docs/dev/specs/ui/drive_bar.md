@@ -79,20 +79,22 @@ When the user **presses** the field (`WM_LBUTTONDOWN`; or Down arrow / F4 / Spac
 
 ---
 
-## 6. Display of free space (#881)
+## 6. Display of free space (#881) and the file system name (#3378)
 
 `drive_bar/capacity.rs` is in charge, and there are two display destinations.
 
 | Display destination | Content | When it queries | Wait of the UI thread |
 | --- | --- | --- | --- |
 | Drop-down item | `C:\` + `\t` + "Free 120.5 GB / 465.8 GB" | Every time the drop-down is opened | At most `PROBE_BUDGET` (400ms) |
-| Tooltip of the island (field) | `drive-bar-tooltip` (`{$drive} — {$capacity}`) | Hover start and selection change | **None** (fire and forget + display of the cache) |
+| Tooltip of the island (field) | Local drive: `drive-bar-tooltip-fs` (`{$drive} — {$fs} — {$capacity}`). Network drive, or no name: `drive-bar-tooltip` (`{$drive} — {$capacity}`) | Hover start and selection change | **None** (fire and forget + display of the cache) |
 
 - **The capacity is written beside the label of the item with `\t`.** The own popup has no per-item tooltip (there is no tooltip implementation in `popup_menu/`), and draws what follows `\t` in a column at the right edge (`split_shortcut` of `popup_menu/layout.rs`, [popup_menu.md](popup_menu.md) §2). The requirement "the capacity of each drive can be compared in a list" is satisfied here, not by the status bar (#680 can show only the current drive's share).
 - **For a drive that cannot be obtained**, the drop-down shows only the drive name, and the tooltip is the **empty string = not shown** (if there is no capacity, only the same content as the label of the island would remain, and showing the same string on every hover would just be noise).
+- **The file system name (`NTFS`, `exFAT`, `FAT32` and so on) appears only in the tooltip, and only for a local drive** (#3378). It explains why links, streams, permissions or large files do not work on that drive. `local_file_system_name` (`infrastructure/volume_labels.rs`) checks `GetDriveTypeW` first, which involves no I/O, and asks `GetVolumeInformationW` only for a fixed, removable, optical or RAM drive. A network drive is not asked, because the name is only what the server claims and can differ from the file system that really holds the files. When the name cannot be obtained, the tooltip shows the drive name and the capacity only.
+- **The name is queried by the same worker, right after the capacity**, and is cached in the same value (`DriveInfo`). The removal of a lost drive, the generation and the one-query-at-a-time limit below therefore apply to it as they are. When the capacity cannot be obtained, the name is not asked for.
 - **When a drive that could once be obtained can no longer be obtained, it is removed from the cache** (`finish_probe`). If it were merely not updated, the old capacity would keep being shown even after disconnection, media ejection or a temporary error, and the contract above would be broken.
 - **A rebuild of the drive configuration (`clear_drives` of hot-plug #661) discards the cache and advances the generation** (`clear_cache`). This is because the same drive letter can be reassigned to a different device. A running worker carries the generation with it from its start, and reflects its result only when it matches at completion. Without this, **when a rebuild happens during a query of a slow drive, the capacity of the old device comes back after the clear**. The in-progress mark is flushed at the same time, so a new query can start without waiting for the old worker to finish (the old worker does not match the generation, so it cannot lower that new mark either).
-- The capacity acquisition `disk_free_total`, the background query `spawn_disk_free_total` and the text formatting `format_disk_free_total` are in `presentation/utils.rs`, and are the single source shared with the status bar (#680 / #1192, [status_bar.md](status_bar.md) §4). The visual display of the capacity bar is the job of the drive cards of the Home screen (#681) and is not held here.
+- The capacity acquisition `disk_free_total`, the start of the background query `spawn_disk_probe` and the text formatting `format_disk_free_total` are in `presentation/utils.rs`, and are the single source shared with the status bar (#680 / #1192, [status_bar.md](status_bar.md) §4). The visual display of the capacity bar is the job of the drive cards of the Home screen (#681) and is not held here.
 
 ### Not blocking the UI thread (measured values)
 
@@ -105,7 +107,7 @@ So the queries are **sent out to background threads, and even when waiting, a ca
 - **Only the drop-down waits** (`PROBE_BUDGET` = 400ms). This is because the menu strings must be fixed on the spot. A drive that did not make it in time shows no capacity this time, and the value that returned late **appears the next time it is opened**. The capacity does not change on the scale of seconds, so being one time late is no problem.
 - **The triggers of the tooltip (hover start, selection change) never wait** (budget `Duration::ZERO` = only throw the worker). Hover also happens when the mouse merely passes over the island, so waiting even a few hundred ms here would make it stutter at every pass. The display uses the cache at that moment, and the re-acquired value is reflected next time. The reason a value appears even on the first hover is that the selection confirmation at startup (`select_drive_from_path`) has already thrown the same query first.
 - **`resize` does not even wake a thread.** It is sent consecutively during a drag, so it only reads the cache and re-attaches the string and the rectangle.
-- A thread that was cut off / thrown without waiting may be left alone by design (because the result is read only via the cache). How a worker is woken is concentrated in `utils::spawn_disk_free_total`. `with_fail_critical_errors` touches the error mode **per thread**, so it is called inside the worker (wrapping it on the caller's thread has no effect), and the thread is created with `thread::Builder` so that a failure is received as a value (`thread::spawn` panics on failure, and from a call in the UI thread's `wnd_proc` the whole process would go down).
+- A thread that was cut off / thrown without waiting may be left alone by design (because the result is read only via the cache). How a worker is woken is concentrated in `utils::spawn_disk_probe`. `with_fail_critical_errors` touches the error mode **per thread**, so it is called inside the worker (wrapping it on the caller's thread has no effect), and the thread is created with `thread::Builder` so that a failure is received as a value (`thread::spawn` panics on failure, and from a call in the UI thread's `wnd_proc` the whole process would go down).
 - **Queries to the same drive are limited to one at a time** (`begin_probe` / `finish_probe`). Hover runs on every leave and re-entry of the island, so without the limit, merely moving the mouse back and forth over a remote drive of the 5.8-second class would pile up threads without bound. As a side effect, it also prevents an old result that returned late from overwriting a new result (an inversion of generations).
 
 ---
@@ -154,7 +156,8 @@ The entering and leaving of hover are connected with a short fade (#682; enter 1
 | `components/menu_builder.rs` | The drop-down (own popup #853; [popup_menu.md](popup_menu.md)) |
 | `window_state/popup_host.rs` | The entry `popup_host::open` that opens the drop-down and the right-click menu (#1725; it holds the sectioning of the borrow across a modal loop) |
 | `components/tooltip.rs` | The free-space tooltip of the island (per rectangle, one tool #881) |
-| `presentation/utils.rs` | The capacity acquisition `disk_free_total` and the text formatting `format_disk_free_total` (#881) |
+| `presentation/utils.rs` | The capacity acquisition `disk_free_total`, the start of the background query `spawn_disk_probe` and the text formatting `format_disk_free_total` (#881) |
+| `infrastructure/volume_labels.rs` | The file system name of a local drive `local_file_system_name` (#3378) |
 | `infrastructure/drives_root_filesystem.rs` | `with_fail_critical_errors`, which wraps the capacity query in each worker thread (#881) |
 
 ---
