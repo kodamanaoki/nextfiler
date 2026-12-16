@@ -168,6 +168,14 @@ pub enum NameEquivalence {
     /// Does not distinguish case (Windows local, OneDrive / SharePoint / Dropbox).
     /// `readme.txt` and `README.TXT` refer to the same name.
     IgnoreCase,
+    /// Does not distinguish case, and **Windows decides** which spellings are the same name: an
+    /// ordinary folder of the local file system (#3391).
+    ///
+    /// Windows folds less than Unicode lowercasing. `\u{212B}` and `\u{E5}`, or `\u{212A}` and `k`, share
+    /// a lowercase form and still coexist in one folder. The decision needs the OS, so it is not in
+    /// this type: the [key](Self::name_key) is the one of [`IgnoreCase`](Self::IgnoreCase) and only
+    /// gathers the candidates, and `infrastructure::path_identity::same_name` decides.
+    IgnoreCaseAsWindows,
     /// Distinguishes neither case nor diacritics (Box).
     /// `Test.txt` and `tèst.txt` cannot coexist in the same folder.
     IgnoreCaseAndAccents,
@@ -193,7 +201,8 @@ impl NameEquivalence {
     /// (for [`stricter`](Self::stricter)).
     fn granularity(self) -> u8 {
         match self {
-            Self::Exact => 2,
+            Self::Exact => 3,
+            Self::IgnoreCaseAsWindows => 2,
             Self::IgnoreCase => 1,
             Self::IgnoreCaseAndAccents => 0,
         }
@@ -223,7 +232,7 @@ impl NameEquivalence {
     pub fn name_key(self, name: &str) -> String {
         match self {
             Self::Exact => name.to_string(),
-            Self::IgnoreCase => name.to_lowercase(),
+            Self::IgnoreCase | Self::IgnoreCaseAsWindows => name.to_lowercase(),
             Self::IgnoreCaseAndAccents => strip_diacritics(name).to_lowercase(),
         }
     }

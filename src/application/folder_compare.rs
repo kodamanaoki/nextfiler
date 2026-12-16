@@ -32,6 +32,7 @@
 
 use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use crate::domain::timestamp_tolerance::TimestampTolerance;
+use crate::infrastructure::path_identity;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -255,21 +256,22 @@ impl FolderIndex {
     }
 
     /// The item matched with `name`: **the one spelled the same**, otherwise the last one added
-    /// under the same key.
+    /// that is the same name by the rule ([`path_identity::same_name`]).
     ///
-    /// Lowercasing folds some names that an ordinary Windows folder keeps apart (`\u{130}.txt` and
-    /// `i\u{307}.txt`). If only one of them stayed in the index, the other would be matched with it
-    /// and a sync would overwrite an unrelated file (#3386).
+    /// The key alone does not decide. Lowercasing folds some names that an ordinary Windows folder
+    /// keeps apart (`\u{130}.txt` and `i\u{307}.txt`). Matched with each other, two such folders would
+    /// be synchronized into one: the right contents overwritten or deleted. Two such files would
+    /// not overwrite each other, since a copy keeps the left name, but the left one could be taken
+    /// for identical and silently not copied (#3386 / #3391).
     ///
     /// Google Drive allows several items of the very same name in one folder. The last one is taken
     /// then too, because `classify_level` reads the size and the link state of the last one.
     fn find(&self, name: &str) -> Option<&Facts> {
         let same_key = self.by_name.get(&self.key_of(name))?;
-        same_key
-            .iter()
-            .rev()
-            .find(|f| f.name == name)
-            .or_else(|| same_key.last())
+        same_key.iter().rev().find(|f| f.name == name).or_else(|| {
+            let mut last_first = same_key.iter().rev();
+            last_first.find(|f| path_identity::same_name(self.case, &f.name, name))
+        })
     }
 
     /// Records the result of the content comparison job (#1349) by the own pane's real path
@@ -497,6 +499,26 @@ mod tests {
         }
     }
 
+    /// The other side holds only the other spelling of the pair (#3391).
+    ///
+    /// Fails when: an ordinary Windows folder pairs names that only share a lowercase form or stops
+    /// pairing `ReadMe.txt` with `readme.TXT`, or the rule of a cloud file system changes.
+    #[test]
+    fn names_sharing_only_a_key_are_not_matched_in_a_windows_folder() {
+        for (rule, paired) in [
+            (NameEquivalence::IgnoreCaseAsWindows, false),
+            (NameEquivalence::IgnoreCase, true),
+        ] {
+            let other = index_with(rule, &[file("\u{E5}", 10, 100), file("ReadMe.txt", 1, 100)]);
+            let item = file("\u{212B}", 10, 100);
+            assert_eq!(other.diff_of(&item).missing, !paired, "{rule:?}");
+            assert_eq!(other.counterpart_of("\u{212B}").is_some(), paired);
+            assert_eq!(other.content_counterpart(&item).is_some(), paired);
+            let found = other.counterpart_of("readme.TXT").expect("same name");
+            assert_eq!(found.name, "ReadMe.txt");
+        }
+    }
+
     /// Fails when: of several items of the very same name (Google Drive), another one than the last
     /// is matched.
     #[test]
@@ -539,12 +561,18 @@ mod tests {
 
     #[test]
     fn stricter_prefers_the_finer_grained_rule() {
-        use NameEquivalence::{Exact, IgnoreCase, IgnoreCaseAndAccents};
+        use NameEquivalence::{Exact, IgnoreCase, IgnoreCaseAndAccents, IgnoreCaseAsWindows};
         // #970: if either one distinguishes, go to the side that distinguishes.
         assert_eq!(IgnoreCase.stricter(IgnoreCase), IgnoreCase);
         assert_eq!(Exact.stricter(IgnoreCase), Exact);
         assert_eq!(IgnoreCase.stricter(Exact), Exact);
         assert_eq!(Exact.stricter(Exact), Exact);
+        // #3391: an ordinary Windows folder folds less than a cloud that ignores case.
+        assert_eq!(IgnoreCaseAsWindows.stricter(Exact), Exact);
+        for coarser in [IgnoreCase, IgnoreCaseAndAccents] {
+            assert_eq!(IgnoreCaseAsWindows.stricter(coarser), IgnoreCaseAsWindows);
+            assert_eq!(coarser.stricter(IgnoreCaseAsWindows), IgnoreCaseAsWindows);
+        }
         // #1162: Box, which folds even diacritics, is the coarsest. Whoever the counterpart is, the
         // counterpart's side wins.
         assert_eq!(IgnoreCaseAndAccents.stricter(IgnoreCase), IgnoreCase);

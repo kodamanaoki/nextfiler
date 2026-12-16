@@ -1039,7 +1039,8 @@ pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIden
 ///
 /// Only when the attribute is not known (2, or a folder that cannot be opened) does the listing
 /// `names` decide: two names that Windows would take for one prove that the folder distinguishes
-/// case ([`holds_case_variants`]). Without such a pair it is `IgnoreCase`.
+/// case ([`holds_case_variants`]). Without such a pair it is `IgnoreCaseAsWindows`: an ordinary folder
+/// also keeps some names apart that share a lowercase form (#3391).
 ///
 /// Links on the way are followed, and 1 and 2 are decided by **where they lead**: opening a
 /// local-looking `C:\work\nas\dir` whose `nas` points at a NAS would wait for the NAS all the same.
@@ -1057,7 +1058,7 @@ pub fn directory_name_equivalence(dir: &Path, names: &[&str]) -> NameEquivalence
 /// The decision is the OS's own ([`path_identity::same_wide`]), not Unicode lowercasing: lowercasing
 /// also folds pairs that an ordinary folder keeps apart (`İ` U+0130 and `i` + U+0307), and those
 /// prove nothing. Lowercasing only gathers the candidates, so a pair that it keeps apart is missed
-/// (the folder then stays `IgnoreCase`, as before #3386).
+/// (the folder then stays `IgnoreCaseAsWindows`).
 ///
 /// [`path_identity::same_wide`]: crate::infrastructure::path_identity::same_wide
 fn holds_case_variants(names: &[&str]) -> bool {
@@ -1124,7 +1125,7 @@ fn name_equivalence_of(
     if known.unwrap_or_else(|| holds_case_variants(names)) {
         NameEquivalence::Exact
     } else {
-        NameEquivalence::IgnoreCase
+        NameEquivalence::IgnoreCaseAsWindows
     }
 }
 
@@ -1847,11 +1848,11 @@ mod tests {
         );
         assert_eq!(
             directory_name_equivalence(&plain, &[]),
-            NameEquivalence::IgnoreCase
+            NameEquivalence::IgnoreCaseAsWindows
         );
         assert_eq!(
             directory_name_equivalence(&child, &[]),
-            NameEquivalence::IgnoreCase
+            NameEquivalence::IgnoreCaseAsWindows
         );
     }
 
@@ -1871,7 +1872,7 @@ mod tests {
     }
 
     /// Fails when: a network path is asked for its attribute (a NAS that does not answer would
-    /// stall the UI thread) or is not `IgnoreCase`.
+    /// stall the UI thread) or is not `IgnoreCaseAsWindows`.
     #[test]
     fn directory_name_equivalence_does_not_query_a_network_path() {
         let got = name_equivalence_of(
@@ -1880,7 +1881,7 @@ mod tests {
             |_| panic!("must not look for links in a network path"),
             |_| panic!("must not query a network path"),
         );
-        assert_eq!(got, NameEquivalence::IgnoreCase);
+        assert_eq!(got, NameEquivalence::IgnoreCaseAsWindows);
     }
 
     /// Fails when: a local-looking path is decided by its spelling alone, so a link on the way to
@@ -1888,8 +1889,8 @@ mod tests {
     #[test]
     fn directory_name_equivalence_decides_by_where_a_link_leads() {
         for (target, expected) in [
-            (r"\\nas\share", NameEquivalence::IgnoreCase),
-            (r"\\?\UNC\nas\share", NameEquivalence::IgnoreCase),
+            (r"\\nas\share", NameEquivalence::IgnoreCaseAsWindows),
+            (r"\\?\UNC\nas\share", NameEquivalence::IgnoreCaseAsWindows),
             (r"\\wsl.localhost\Ubuntu", NameEquivalence::Exact),
             (r"\\?\UNC\wsl.localhost\Ubuntu", NameEquivalence::Exact),
         ] {
@@ -1918,7 +1919,7 @@ mod tests {
             |p| (p == Path::new(r"C:\a")).then(|| PathBuf::from("a")),
             |p| panic!("must not open {p:?}"),
         );
-        assert_eq!(looped, NameEquivalence::IgnoreCase);
+        assert_eq!(looped, NameEquivalence::IgnoreCaseAsWindows);
     }
 
     /// Fails when: the listing overrules an attribute that was read, is not looked at where the
@@ -1926,19 +1927,24 @@ mod tests {
     /// Windows keeps apart in an ordinary folder counts as evidence.
     #[test]
     fn directory_name_equivalence_uses_the_listing_only_without_an_attribute() {
-        use NameEquivalence::{Exact, IgnoreCase};
+        use NameEquivalence::{Exact, IgnoreCaseAsWindows};
         const VARIANTS: &[&str] = &["x.txt", "Ä.txt", "ä.txt"];
         // The same under Unicode lowercasing, different files in an ordinary NTFS folder.
         const APART: &[&str] = &["\u{130}.txt", "i\u{307}.txt", "\u{212A}.txt", "k.txt"];
         let local = Path::new(r"C:\work");
         let share = Path::new(r"\\server\share");
         for (dir, attribute, names, expected) in [
-            (local, Some(false), VARIANTS, IgnoreCase),
+            (local, Some(false), VARIANTS, IgnoreCaseAsWindows),
             (local, Some(true), &["a.txt"][..], Exact),
             (local, None, VARIANTS, Exact),
             (share, None, VARIANTS, Exact),
-            (share, None, APART, IgnoreCase),
-            (share, None, &["a.txt", "a.txt", "b.txt"][..], IgnoreCase),
+            (share, None, APART, IgnoreCaseAsWindows),
+            (
+                share,
+                None,
+                &["a.txt", "a.txt", "b.txt"][..],
+                IgnoreCaseAsWindows,
+            ),
         ] {
             let got = name_equivalence_of(dir, names, |_| None, |_| attribute);
             assert_eq!(got, expected, "{dir:?} {attribute:?} {names:?}");
