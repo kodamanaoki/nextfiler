@@ -1003,6 +1003,8 @@ info-link-symbolic = Lien symbolique
 info-link-junction = Jonction
 info-link-target-missing = Cible introuvable
 info-link-target-unchecked = Cible non vérifiable
+info-row-streams = Flux alternatifs
+info-stream-value = {$name} ({$size})
 info-other-names-more = { $count ->
     [one] {$count} autre
    *[other] {$count} autres

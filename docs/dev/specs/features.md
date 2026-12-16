@@ -307,7 +307,8 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   the cursor row, for a local file it reads asynchronously and lists the date taken, image size,
   title, artist, album and page count, **only those that have a value**. For a symbolic link or a
   junction it also shows where the link points (and whether the target is missing), and for a file
-  with several hard links their number and up to 5 of the other names. With 2 or more marks it
+  with several hard links their number and up to 5 of the other names. Up to 5 alternate data
+  streams (name and size) of a file or folder are listed too. With 2 or more marks it
   shows the count, the total size and the **tags common to all of them**. Tags are lined up as chips;
   clicking a chip moves to the cross-location view of that tag (`tag://{id}`), "×" removes a manual
   assignment (it does not appear on a tag that only a rule hands out), and "+" opens the quick

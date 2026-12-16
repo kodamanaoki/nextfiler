@@ -985,6 +985,8 @@ info-link-symbolic = Symbolischer Link
 info-link-junction = Junction
 info-link-target-missing = Ziel nicht gefunden
 info-link-target-unchecked = Ziel nicht prüfbar
+info-row-streams = Alt. Datenströme
+info-stream-value = {$name} ({$size})
 info-other-names-more = { $count ->
     [one] {$count} weiterer
    *[other] {$count} weitere

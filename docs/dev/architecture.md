@@ -162,7 +162,7 @@ src/
 │   ├── item_metadata.rs           # Model of item metadata (EXIF, audio tags, page count, etc., #1385)
 │   ├── job_ui.rs                  # Abstraction of job-to-UI notification
 │   ├── jump_list.rs               # The item model of the Jump List and the public abstraction (#799)
-│   ├── link.rs                    # The kinds of link creation (LinkMode / LinkKind), relative path computation, and what an existing link tells (LinkInfo, #3373)
+│   ├── link.rs                    # The kinds of link creation (LinkMode / LinkKind), relative path computation, and what an existing link and its named streams tell (LinkInfo, #3373 / #3374)
 │   ├── live_search.rs             # Following watch events in the search result list (#2250)
 │   ├── mouse_gesture.rs           # Pure logic of mouse gestures (#1436)
 │   ├── name_matcher.rs            # Matching rules for display names (shared by the instant filter, bulk pattern marking and search terms)
@@ -310,7 +310,7 @@ src/
 │   ├── network_path.rs            # I/O-free check of whether a path goes over the network (#1374)
 │   ├── network_reachability.rs    # Reachability probe of network shares (#1376)
 │   ├── known_network_hosts.rs     # Known SMB servers added to the "Network" folder (#2561)
-│   ├── link_info.rs               # Reading the target of a link and the other names of a hard link (#3373)
+│   ├── link_info.rs               # Reading the target of a link, the other names of a hard link and the named streams (#3373 / #3374)
 │   ├── known_folder_names.rs      # Table from the real path of a known folder to its localized display name (#2320)
 │   ├── device_eject.rs            # Request to safely remove a drive (#1495)
 │   ├── path_identity.rs           # Identity check of paths that does not touch the file system
@@ -497,7 +497,7 @@ src/
 | `shortcut.rs` / `internet_shortcut.rs` | Abstraction of resolving the targets of `.lnk` / `.url`, and the interpretation of `.url` (#1054 / #1055) |
 | `office_uri.rs` / `cloud_web_url.rs` | Building Office URIs (`ms-excel:` etc.), and converting a cloud item to a Web URL for the browser (#857 / #858) |
 | `shell_new.rs`        | The model of the shell's "New" templates (#884)                        |
-| `link.rs`             | The kinds of link creation (`LinkMode`, which the user chooses, and `LinkKind`, which is requested of the FS), and the relative path computation for storing symbolic links in relative form (#1342). Also what an existing item tells about its links (`LinkInfo`) and the trait that reads it (`LinkInfoReader`, #3373) |
+| `link.rs`             | The kinds of link creation (`LinkMode`, which the user chooses, and `LinkKind`, which is requested of the FS), and the relative path computation for storing symbolic links in relative form (#1342). Also what an existing item tells about its links and named streams (`LinkInfo`, `NamedStreams`) and the trait that reads it (`LinkInfoReader`, #3373) |
 | `drop_target.rs`      | Deciding whether a drop is allowed (shared by drag and drop and by copy/move through the menu) |
 | `fs_boundary_path.rs` | Convention for joining a child name onto the directory path at an FS boundary (#1079) |
 | `job_ui.rs`           | Trait that abstracts notification from jobs to the UI                  |
@@ -768,7 +768,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `archive_wiring.rs` / `code_page.rs` / `dos_time.rs` | Wiring around archives—the wiring that hands per-archive values (encoding #1502, key #1397) to the provider (#1972), decoding names by Windows code page (#1502 / #1633), and converting MS-DOS date and time |
 | `path_identity.rs` / `win32_path.rs` / `user_sid.rs` | Identity check of paths that does not touch the file system, how to build UTF-16 paths to hand to Win32 (#1198 / #1327), and getting the user SID and the session of the current process |
 | `network_path.rs` / `network_reachability.rs` / `known_network_hosts.rs` | I/O-free check of whether a path goes over the network (#1374), the reachability probe of network shares (#1376), and the known SMB servers added to the "Network" folder (#2561) |
-| `link_info.rs`                              | `NativeLinkInfoReader`, the implementation of `domain::link::LinkInfoReader`: the target of a symbolic link or a junction, whether it exists, and the other names of a hard link, for the details pane (#3373). Creating links is in `local_filesystem/link.rs` |
+| `link_info.rs`                              | `NativeLinkInfoReader`, the implementation of `domain::link::LinkInfoReader`: the target of a symbolic link or a junction, whether it exists, the other names of a hard link and the named streams (`FindFirstStreamW`), for the details pane (#3373 / #3374). Creating links is in `local_filesystem/link.rs` |
 | `known_folder_names.rs`                     | The table from the real path of a known folder (Downloads, Documents, etc.) to its localized display name (#2320) |
 | `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | The common part of launching external processes (a direct `CreateProcessW` call), and the launches that ride on it—registered external apps (viewer #855, editor #1490), Explorer (#1360), and user-defined external commands (#867) |
 | `process_exit_wait.rs`                      | Waits on another thread for a launched external process to exit and notifies (to close a remote edit session, #1458) |

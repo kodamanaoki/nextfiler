@@ -68,7 +68,7 @@ The jobs that return `Concurrent` are as follows (23 kinds as of 2026-12. Update
 | `VerifyChecksumJob` | `VERIFY_CHECKSUMS` | #1391 |
 | `MetadataScanJob` | `METADATA_SCAN` | #1385 (a full scan for metadata columns and conditions) |
 | `InfoMetadataJob` | `INFO_METADATA` | #1507 (the details tab) |
-| `InfoLinksJob` | `INFO_LINKS` | #3373 (the link target and the other names of a hard link for the details tab; separate from `InfoMetadataJob` because reading the metadata follows the link) |
+| `InfoLinksJob` | `INFO_LINKS` | #3373 / #3374 (the link target, the other names of a hard link and the named streams for the details tab; separate from `InfoMetadataJob` because reading the metadata follows the link) |
 | `FilteredDeleteScanJob` | `COLLECT_FILTERED_DELETE` | #2240 (the scan before the confirmation of a conditional delete) |
 | `ExportListJob` | `EXPORT_LIST` | #1366 (CSV/TSV export of the list) |
 | `CopyDirTreeJob` | `COPY_DIR_TREE` | #1365 (copying the folder structure) |

@@ -11,11 +11,11 @@ Implementation:
 
 | Layer | Files |
 | --- | --- |
-| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `sync_info_links`, `handle_info_links_ready`, `link_rows`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
+| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `sync_info_links`, `handle_info_links_ready`, `link_rows`, `stream_rows`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
 | presentation (component) | `presentation/components/preview_host/info_view.rs` (`InfoView`, tab band, chip layout and drawing), `preview_host.rs` (`set_info`, `set_tab`, clicks, `NFPV_CHIP_*`), `preview_host/accessible.rs` (#2612) |
 | state | `InfoShown` / `InfoShape` / `InfoKey` and the `info_*` fields in `window_state/layout_state.rs` |
 | job | `InfoMetadataJob` and `InfoLinksJob` in `application/job_manager/jobs.rs`, `JobManager::request_info_metadata` / `request_info_links` |
-| link reader | `LinkInfo` and `LinkInfoReader` in `domain/link.rs`, `NativeLinkInfoReader` in `infrastructure/link_info.rs` |
+| link reader | `LinkInfo`, `NamedStreams` and `LinkInfoReader` in `domain/link.rs`, `NativeLinkInfoReader` in `infrastructure/link_info.rs` |
 | messages | `AppMessage::InfoMetadataReady`, `AppMessage::InfoLinksReady`, `AppMessage::InfoPaneAction` (`main_window/app_message.rs`, handled in `app_messages.rs`) |
 | keys | `presentation/keyboard/handlers/preview.rs` (`PreviewBodyState::chips` / `chip_removable`) |
 
@@ -102,7 +102,7 @@ Closing the pane (`hide`) also cancels the metadata read and drops `info_shown`.
 
 | Shape | Heading | Rows, in order |
 | --- | --- | --- |
-| `Item` | The item name (`safe_title`) | Type, Location, Size, Created, Modified, Attributes, then the link rows (§5.1), then the metadata rows |
+| `Item` | The item name (`safe_title`) | Type, Location, Size, Created, Modified, Attributes, then the link rows (§5.1), then the stream rows (§5.2), then the metadata rows |
 | `Multi` | `info-title-multi` ("N items selected") | Items, Total size |
 | `Folder` | The folder name (`safe_title`) | Location |
 
@@ -117,6 +117,7 @@ Rows of `Item`:
 | Modified | Local time, `%Y/%m/%d %H:%M`; `file-date-unknown` without a value | — |
 | Attributes | Read-only, Hidden, System joined with ", "; `preview-attr-none` ("—") when none is set, including the 0 that cloud and archive items carry | — |
 | Link rows | See §5.1 | The item is not a link, or its link information is not read yet |
+| Stream rows | See §5.2 | The item has no named stream, or its stream information is not read yet |
 | Metadata | See §5 | The field has no value |
 
 **Location.** For a plain listing, the current folder's display text, built like the address bar
@@ -184,15 +185,16 @@ Until the result arrives, the rows up to Attributes are shown without the metada
 
 ### 5.1 Links
 
-What the item points to and its other names (#3373) are read by a **separate job**,
+What the item points to and its other names (#3373), and its named streams (§5.2, #3374), are read
+by a **separate job**,
 `InfoLinksJob`, not by `InfoMetadataJob`: reading the metadata follows the link, so while the
 target does not answer (21 s was measured for a server that does not) the link rows would be held
 back with it. Two notifications come from one job (`AppMessage::InfoLinksReady`, Dedicated route,
 registered as `INFO_LINKS => Dedicated`): the first carries the kind, the target and the
 other names with `state: None`; the second (`finished`) adds whether the target exists.
 
-**What is read.** `info_links_target` accepts a file, or a folder that is a reparse point
-(`FileItem::is_reparse_point`); an ordinary folder has nothing to tell. As for the metadata, a
+**What is read.** `info_links_target` accepts a file or a folder (a folder can be a reparse point,
+and can also carry named streams, §5.2). As for the metadata, a
 virtual path (`RoleItem::is_virtual`) is out of scope, and so are `Multi` and `Folder`.
 `submit_info_links` is the only place that submits, keyed by the same `InfoKey` as §5, with its own
 `info_links_generation` so that a late result is discarded.
@@ -223,6 +225,28 @@ cancels the read. A panic releases the wait as "no link information" (`release_i
 `panic_releases_info_links`).
 
 **SMB.** Only the number of names is available; the names are not listed (no row for them).
+
+### 5.2 Named streams
+
+The names and sizes of the alternate data streams (#3374) are read by the same `InfoLinksJob`
+(`FindFirstStreamW`), so the cancellation, the generation check and the re-read on a listing change
+of §5.1 apply unchanged; they arrive with the first notification. Rows (`stream_rows`), all plain
+text rows:
+
+| Row | Value | Omitted when |
+| --- | --- | --- |
+| Alternate streams | `info-stream-value`: `name (size)`, the size by `format_size`. The label is on the first row only. The name goes through `display_safe` | The item has no named stream, the file system does not support them, or they cannot be read |
+| (no label) | "N more", when the count is larger than the streams listed | Every stream is listed |
+
+- The unnamed main stream (`::$DATA`) is not a named stream and is never shown. `Zone.Identifier`
+  (the mark of the web) is shown like any other, and a stream of size 0 is shown too.
+- At most 5 streams are listed, with "N more" for the rest, because the pane does not scroll.
+- The size of a stream is not part of the size in the list (that is the main stream).
+- A link shows its own streams, not those of its target. A folder can have streams too.
+- Streams can be read on an SMB share. The read opens nothing for data, so a OneDrive file that
+  is not downloaded is not downloaded.
+- Adding a stream changes the item's modification time and reaches the folder watcher; the
+  watch diff then re-reads it (§5.1). Removing one does not (§10).
 
 ## 6. Rebuilding
 
@@ -339,6 +363,12 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
   metadata and no common values other than the count, total size and tags.
 - A name added or removed in **another folder** shows up only on re-listing this one or moving the
   cursor away and back; metadata is still not re-read then (§5.1).
+- A stream **removed** by another program changes neither the modification time nor anything the
+  folder watcher reports, so its row stays until the folder is listed again (`F5`) or the cursor
+  moves away and back. A stream added does reach the watcher.
+- A long stream name can push its size out of the row: the end of the row is shortened with an
+  ellipsis (§4), which hides the size first.
+- Named streams on FAT32 and exFAT have not been checked on a real volume.
 - The values are those the list holds; a change on disk shows up when the listing is refreshed
   (file watching, `F5`), not by polling.
 - Tags are not shown in the Recycle Bin or for `..` / the current folder.
@@ -349,7 +379,7 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
 | --- | --- |
 | Open / close rule, no preview job on Details, target shapes, rows, identity, advance landing, search base | `presentation/windows/window_state/preview_controller.rs` tests (`side_pane_command_table`, `details_tab_does_not_submit_preview_job`, `info_view_shapes_follow_the_target`, `info_rows_omit_missing_created`, `info_rows_skip_missing_fields`, `info_pane_skips_rebuild_when_nothing_changed`, `details_tab_follows_advance_landing`, `search_result_details_show_the_base_not_the_search_url`) |
 | Metadata submission and staleness | `preview_controller.rs` (`details_tab_submits_info_metadata_for_local_file`, `same_item_does_not_resubmit_info_metadata`, `stale_info_metadata_is_discarded`, `leaving_details_cancels_info_metadata`), `application/job_manager_test/metadata_scan_tests.rs` (`info_metadata_job_notifies_with_generation`, `info_metadata_completion_route_is_dedicated`, `a_cancelled_info_metadata_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_metadata`) |
-| Link rows and staleness | `preview_controller.rs` (`link_rows_follow_the_kind_and_state`, `hard_link_rows_list_the_names_and_the_rest`, `a_junction_row_submits_info_links_but_a_plain_folder_does_not`, `stale_info_links_are_discarded`, `leaving_details_cancels_info_links`, `relisting_rereads_links_and_keeps_the_shown_rows`, `relisting_does_not_stack_reads`), `application/job_manager_test/metadata_scan_tests.rs` (`info_links_job_reports_the_target_before_checking_it`, `info_links_job_without_a_target_notifies_once`, `a_cancelled_info_links_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_links`), `infrastructure/link_info.rs` tests |
+| Link rows and staleness | `preview_controller.rs` (`link_rows_follow_the_kind_and_state`, `hard_link_rows_list_the_names_and_the_rest`, `stream_rows_show_the_name_and_the_size`, `files_and_folders_submit_info_links_but_virtual_paths_do_not`, `stale_info_links_are_discarded`, `leaving_details_cancels_info_links`, `relisting_rereads_links_and_keeps_the_shown_rows`, `relisting_does_not_stack_reads`), `application/job_manager_test/metadata_scan_tests.rs` (`info_links_job_reports_the_target_before_checking_it`, `info_links_job_without_a_target_notifies_once`, `a_cancelled_info_links_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_links`), `infrastructure/link_info.rs` tests |
 | Tag targets and actions | `preview_controller.rs` (`multi_selection_shows_common_tags_only`, `rule_only_tag_has_no_remove_button`, `tag_change_refreshes_info_pane`, `tag_change_still_refreshes_info_pane`, `remove_tag_unassigns_from_all_targets`, `advance_landing_does_not_show_or_touch_the_marks_tags`, `single_mark_away_from_the_cursor_hides_the_tag_section`, `open_tag_navigates_to_tag_query`) |
 | Tab band and chip layout, hit testing, key stops, focus frame | `preview_host/info_view.rs` tests |
 | Chip keys | `presentation/keyboard/handlers/preview.rs` (`chip_keys_are_consumed_only_while_chips_are_shown`, `delete_removes_only_a_removable_chip`, `shift_chords_are_not_taken_by_the_chips`, `chips_take_the_arrows_before_the_advance`) |
