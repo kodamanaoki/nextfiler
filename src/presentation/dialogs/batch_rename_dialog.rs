@@ -72,7 +72,7 @@ use crate::domain::file_system::FileType;
 // The conventions of a named list (an empty name is not registered, the same name overwrites,
 // the order is the saved order) are held by `domain::named_presets` (extracted in #1487, when the
 // pattern-mark presets became its second user). Here only the names are aligned.
-use crate::domain::file_system::NameEquivalence;
+use crate::domain::file_system::{NameEquivalence, listed_folder_rule};
 use crate::domain::named_presets::{
     button_states as preset_button_states, find as find_preset,
     normalize_name as normalize_preset_name, sanitize as sanitize_presets, upsert as upsert_preset,
@@ -1150,33 +1150,52 @@ fn read_pad_target(window: HWND) -> NumberTarget {
     }
 }
 
-/// The set of existing paths per parent folder (normalized by `case`), used to judge conflicts
-/// with existing files.
+/// What is known about one parent folder of the targets.
+struct ParentSnapshot {
+    /// The name rule of this folder (#3386). A selection can span folders, and a case-sensitive
+    /// attribute belongs to a single folder, so it is held per parent.
+    case: NameEquivalence,
+    /// The set of existing paths (normalized by `case`). `None` when the enumeration failed.
+    existing: Option<HashSet<String>>,
+}
+
+/// The state of the parent folders of the targets, used to judge conflicts with existing files.
 ///
-/// [`collect_existing`] builds it. A parent that could not be enumerated is not included, and
-/// only the queries under that parent fall to [`FileSystem::exists`] ([`Self::exists`]).
-struct ExistingSnapshot(HashMap<PathBuf, HashSet<String>>);
+/// [`collect_existing`] builds it. Only for a parent that could not be enumerated does
+/// [`exists`](Self::exists) query `fs.exists` one item at a time.
+struct ExistingSnapshot(HashMap<PathBuf, ParentSnapshot>);
 
 impl ExistingSnapshot {
-    /// Whether `path` already exists. If the parent has been enumerated, a set lookup; otherwise
-    /// `fs.exists`.
-    ///
-    /// A path with no parent (a root, or a bare name that `compute_new_path` builds from an old
-    /// path with no parent) cannot be in the set, so it falls to `fs.exists`.
-    fn exists(&self, fs: &dyn FileSystem, case: NameEquivalence, path: &Path) -> bool {
-        match path.parent().and_then(|parent| self.0.get(parent)) {
-            Some(set) => set.contains(&case.key(path)),
-            None => fs.exists(path),
+    fn parent_of(&self, path: &Path) -> Option<&ParentSnapshot> {
+        path.parent().and_then(|parent| self.0.get(parent))
+    }
+
+    /// The name rule of the folder that holds `path`. The conflict judgment of [`build_plan`] must
+    /// normalize with the same rule as the set below, so both take it from here.
+    fn rule_at(&self, fs: &dyn FileSystem, path: &Path) -> NameEquivalence {
+        self.parent_of(path)
+            .map_or_else(|| fs.name_equivalence(), |parent| parent.case)
+    }
+
+    /// Whether `path` exists. A path whose parent is not in the snapshot (including a path with no
+    /// parent) cannot be in the set, so it falls to `fs.exists`.
+    fn exists(&self, fs: &dyn FileSystem, path: &Path) -> bool {
+        match self.parent_of(path) {
+            Some(ParentSnapshot {
+                case,
+                existing: Some(set),
+            }) => set.contains(&case.key(path)),
+            _ => fs.exists(path),
         }
     }
 }
 
 /// Enumerates the parent folders of the targets **once each**, and builds the set of existing
-/// paths per parent (normalized by `case`).
+/// paths per parent (normalized by the name rule of that folder, [`listed_folder_rule`]).
 ///
 /// The parents are the deduplicated set of the `parent()` of `items`. A parent whose enumeration
-/// failed is not put in the result, and the caller falls to sequential `fs.exists` queries for
-/// that parent only ([`ExistingSnapshot::exists`]).
+/// failed has no set, and the caller falls to sequential `fs.exists` queries for that parent only
+/// ([`ExistingSnapshot::exists`]).
 ///
 /// It used to enumerate only when "all items are under the same folder", and otherwise fell back
 /// to `fs.exists` for every item. The premise was "the targets of this UI are the selected files
@@ -1191,7 +1210,7 @@ impl ExistingSnapshot {
 /// drift from the real state, but the `rename` at execution time fails and goes on the ordinary
 /// error route, so the result is never irreversible.
 ///
-/// When `case` is [`NameEquivalence::Exact`], the set is looked up by **an exact match of the
+/// When the rule is [`NameEquivalence::Exact`], the set is looked up by **an exact match of the
 /// real spelling the server returned** (#970). So even against a case-insensitive real entity (a
 /// WebDAV/FTP server hosted on Windows, etc.), if only `readme.txt` was enumerated, a rename to
 /// `README.TXT` is not a conflict and can be executed as before. A false detection when the
@@ -1207,22 +1226,20 @@ impl ExistingSnapshot {
 /// enumerated equivalently for the list display, and (2) the heavy side is a one-time cost at
 /// open time and does not ride on the input operation. The idea of switching the route by the
 /// number of items is not adopted because it adds branches for a small gain.
-fn collect_existing(
-    fs: &Arc<dyn FileSystem>,
-    items: &[(PathBuf, String)],
-    case: NameEquivalence,
-) -> ExistingSnapshot {
+fn collect_existing(fs: &Arc<dyn FileSystem>, items: &[(PathBuf, String)]) -> ExistingSnapshot {
     let parents: HashSet<PathBuf> = items
         .iter()
         .filter_map(|(p, _)| p.parent().map(Path::to_path_buf))
         .collect();
     let map = parents
         .into_iter()
-        .filter_map(|parent| {
-            let entries =
-                crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok()?;
-            let set = entries.iter().map(|item| case.key(&item.path)).collect();
-            Some((parent, set))
+        .map(|parent| {
+            let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok();
+            let names = entries.iter().flatten().map(|item| item.name.as_str());
+            let case = listed_folder_rule(fs.as_ref(), &parent, names);
+            let existing =
+                entries.map(|items| items.iter().map(|item| case.key(&item.path)).collect());
+            (parent, ParentSnapshot { case, existing })
         })
         .collect();
     ExistingSnapshot(map)
@@ -1628,12 +1645,7 @@ struct DialogState {
     /// The FS used to judge conflicts with existing files. Used for the fallback (querying
     /// `exists` one item at a time) under parents that are not in [`existing`](Self::existing).
     fs: Arc<dyn FileSystem>,
-    /// Whether the target FS distinguishes the case of paths (#970). The same value as when the
-    /// set of [`existing`](Self::existing) was built is handed to [`build_plan`], so that the
-    /// keys of the conflict judgment match.
-    case: NameEquivalence,
-    /// The set of existing paths per parent folder of the targets (normalized by
-    /// [`case`](Self::case)).
+    /// The name rule and the set of existing paths of each parent folder of the targets.
     ///
     /// A cache so that the judgment of conflicts with existing files is covered by **one
     /// enumeration per parent at the time the dialog was opened**. If `fs.exists` for the number
@@ -2399,14 +2411,13 @@ impl DialogState {
         self.pattern_error = None;
         self.rule_needs_scan = rule.needs_scan();
         self.rule_needs_times = needs_times;
-        let case = self.case;
         let fs = self.fs.as_ref();
         self.plan = build_plan(
             &self.items,
             &rule,
             self.scope,
-            case,
-            |p| self.existing.exists(fs, case, p),
+            &|p| self.existing.rule_at(fs, p),
+            |p| self.existing.exists(fs, p),
             &|i| lookup_at(names, scan, needs_times, i),
         );
     }
@@ -2767,13 +2778,9 @@ impl BatchRenameDialog {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
-        // The key of the conflict judgment follows the case distinction of the target FS (#970).
-        // If the snapshot set and the plan computation are not normalized with the same value, an
-        // existing file that differs only in case is missed.
-        let case = fs.name_equivalence();
         // The snapshot for the existing-conflict judgment is taken only once, before the window is
         // created.
-        let existing = collect_existing(&fs, &items, case);
+        let existing = collect_existing(&fs, &items);
         let folder_names = items
             .iter()
             .map(|(path, _)| item_folder_names(path))
@@ -2783,7 +2790,6 @@ impl BatchRenameDialog {
             folder_names,
             shown_ext_label: String::new(),
             fs,
-            case,
             existing,
             inputs: RuleInputs::default(),
             scope: ExtensionScope::Stem,
@@ -2926,16 +2932,15 @@ mod tests {
             (PathBuf::from("C:\\b\\y.txt"), "y.txt".to_string()),
             (PathBuf::from("C:\\a\\z.txt"), "z.txt".to_string()),
         ];
-        let case = fs.name_equivalence();
 
-        let snapshot = collect_existing(&fs, &items, case);
+        let snapshot = collect_existing(&fs, &items);
 
         // Imitating two inputs (a recomputation per character), query the new paths of all items
         // for 2 rounds.
         for round in ["n", "ne"] {
             for (old, _) in &items {
                 let new_path = old.with_file_name(format!("{round}.txt"));
-                assert!(!snapshot.exists(fs.as_ref(), case, &new_path));
+                assert!(!snapshot.exists(fs.as_ref(), &new_path));
             }
         }
 
@@ -2967,14 +2972,13 @@ mod tests {
             (PathBuf::from("C:\\a\\x.txt"), "x.txt".to_string()),
             (PathBuf::from("C:\\b\\y.txt"), "y.txt".to_string()),
         ];
-        let case = fs.name_equivalence();
-        assert_eq!(case, NameEquivalence::IgnoreCase);
+        assert_eq!(fs.name_equivalence(), NameEquivalence::IgnoreCase);
 
-        let snapshot = collect_existing(&fs, &items, case);
+        let snapshot = collect_existing(&fs, &items);
 
-        assert!(snapshot.exists(fs.as_ref(), case, Path::new("C:\\b\\taken.txt")));
-        assert!(snapshot.exists(fs.as_ref(), case, Path::new("C:\\b\\TAKEN.TXT")));
-        assert!(!snapshot.exists(fs.as_ref(), case, Path::new("C:\\a\\taken.txt")));
+        assert!(snapshot.exists(fs.as_ref(), Path::new("C:\\b\\taken.txt")));
+        assert!(snapshot.exists(fs.as_ref(), Path::new("C:\\b\\TAKEN.TXT")));
+        assert!(!snapshot.exists(fs.as_ref(), Path::new("C:\\a\\taken.txt")));
     }
 
     /// **Only** items under a parent whose enumeration failed fall to `fs.exists`. Items under a
@@ -2995,16 +2999,15 @@ mod tests {
             (PathBuf::from("C:\\a\\x.txt"), "x.txt".to_string()),
             (PathBuf::from("C:\\b\\y.txt"), "y.txt".to_string()),
         ];
-        let case = fs.name_equivalence();
 
-        let snapshot = collect_existing(&fs, &items, case);
+        let snapshot = collect_existing(&fs, &items);
         // Tell the record made during collection (the `exists(C:\b)` that the mock calls
         // internally when an enumeration fails) apart from the queries.
         let before = mock.get_calls().len();
 
         for _ in 0..2 {
-            assert!(!snapshot.exists(fs.as_ref(), case, Path::new("C:\\a\\new.txt")));
-            assert!(snapshot.exists(fs.as_ref(), case, Path::new("C:\\b\\new.txt")));
+            assert!(!snapshot.exists(fs.as_ref(), Path::new("C:\\a\\new.txt")));
+            assert!(snapshot.exists(fs.as_ref(), Path::new("C:\\b\\new.txt")));
         }
 
         let calls = mock.get_calls();
@@ -3014,6 +3017,117 @@ mod tests {
             vec![PathBuf::from("C:\\b\\new.txt"); 2],
             "only items under a parent that could not be enumerated fall to exists: {calls:?}"
         );
+    }
+
+    /// The plan of "convert to uppercase" for `items`, judged with the snapshot of `fs` as the
+    /// dialog does.
+    fn uppercase_plan(fs: &Arc<dyn FileSystem>, items: &[(PathBuf, String)]) -> RenamePlan {
+        let snapshot = collect_existing(fs, items);
+        build_plan(
+            items,
+            &crate::application::batch_rename::ConvertCase {
+                mode: CaseMode::Upper,
+            },
+            ExtensionScope::FullName,
+            &|p| snapshot.rule_at(fs.as_ref(), p),
+            |p| snapshot.exists(fs.as_ref(), p),
+            &|_| TokenLookup::EMPTY,
+        )
+    }
+
+    /// In a folder that distinguishes case, `a.txt` → `A.TXT` while `A.TXT` exists is a conflict
+    /// (#3386). Before, the preview accepted it and the result became `A (2).TXT`.
+    ///
+    /// The listing alone is enough here, because the conflict needs both spellings to exist.
+    ///
+    /// Fails when: the rule is taken from the whole file system, so the new name looks like a
+    /// rename to itself.
+    #[test]
+    fn batch_rename_reports_a_case_variant_conflict_in_a_case_sensitive_folder() {
+        let mock = MockFileSystem::new(vec![]);
+        mock.set_directory_listing(
+            PathBuf::from("C:\\cs"),
+            listing("C:\\cs", &["a.txt", "A.TXT"]),
+        );
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+        let plan = uppercase_plan(
+            &fs,
+            &[(PathBuf::from("C:\\cs\\a.txt"), "a.txt".to_string())],
+        );
+
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
+        );
+        assert!(!plan_can_execute(&plan));
+    }
+
+    /// The rule comes from the folder itself, even when its listing proves nothing or could not be
+    /// read (#3386).
+    ///
+    /// Fails when: the folder is not asked, or a parent that could not be enumerated falls back to
+    /// the rule of the whole file system.
+    #[test]
+    fn existing_snapshot_asks_each_folder_for_its_rule() {
+        let mock = MockFileSystem::new(vec![]);
+        for dir in ["C:\\cs", "C:\\plain"] {
+            mock.set_directory_listing(PathBuf::from(dir), listing(dir, &["a.txt"]));
+        }
+        for dir in ["C:\\cs", "C:\\unlisted"] {
+            mock.set_name_equivalence_in(PathBuf::from(dir), NameEquivalence::Exact);
+        }
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let items: Vec<_> = ["C:\\cs", "C:\\plain", "C:\\unlisted"]
+            .iter()
+            .map(|dir| (Path::new(dir).join("a.txt"), "a.txt".to_string()))
+            .collect();
+
+        let snapshot = collect_existing(&fs, &items);
+
+        let rules: Vec<_> = items
+            .iter()
+            .map(|(path, _)| snapshot.rule_at(fs.as_ref(), path))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                NameEquivalence::Exact,
+                NameEquivalence::IgnoreCase,
+                NameEquivalence::Exact
+            ]
+        );
+    }
+
+    /// A batch that spans folders uses the rule of each item's own folder (#3386).
+    ///
+    /// Fails when: one rule is used for all items — the stricter one makes the case-only rename in
+    /// the ordinary folder a conflict (its own entry is listed as `A.TXT` there), the looser one
+    /// misses the conflict in the case-sensitive folder.
+    #[test]
+    fn batch_rename_uses_the_rule_of_each_parent() {
+        let mock = MockFileSystem::new(vec![]);
+        mock.set_directory_listing(
+            PathBuf::from("C:\\cs"),
+            listing("C:\\cs", &["a.txt", "A.TXT"]),
+        );
+        mock.set_name_equivalence_in(PathBuf::from("C:\\cs"), NameEquivalence::Exact);
+        mock.set_directory_listing(PathBuf::from("C:\\plain"), listing("C:\\plain", &["A.TXT"]));
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+        let plan = uppercase_plan(
+            &fs,
+            &[
+                (PathBuf::from("C:\\cs\\a.txt"), "a.txt".to_string()),
+                (PathBuf::from("C:\\plain\\a.txt"), "a.txt".to_string()),
+            ],
+        );
+
+        assert_eq!(
+            plan.entries[0].status,
+            EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
+        );
+        assert_eq!(plan.entries[1].status, EntryStatus::Ok);
     }
 
     /// The status display covers all variants and does not produce a column that is an empty
@@ -4055,7 +4169,7 @@ mod tests {
             &items,
             &rule,
             scope,
-            NameEquivalence::IgnoreCase,
+            &|_| NameEquivalence::IgnoreCase,
             |_| false,
             &|_| TokenLookup::EMPTY,
         )

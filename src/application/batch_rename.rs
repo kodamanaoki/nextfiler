@@ -996,12 +996,13 @@ fn is_invalid_name(name: &str) -> bool {
 /// path already exists on the FS", used to detect collisions with existing files (tests use an
 /// arbitrary set; presentation uses a snapshot of a directory enumeration or `fs.exists`).
 ///
-/// `case` is the case sensitivity of the target FS ([`FileSystem::name_equivalence`]). Duplicates
-/// in the batch, collisions with existing items, and the decision of "is it a rename to itself" are
-/// all made with the key of [`NameEquivalence::key`], so on an FS that distinguishes case,
+/// `rule_at` returns the name rule of **the folder that holds the given path** (#3386; a batch can
+/// span folders, and a case-sensitive attribute belongs to a single folder). Duplicates in the
+/// batch, collisions with existing items, and the decision of "is it a rename to itself" are all
+/// made with the key of [`NameEquivalence::key`], so in a folder that distinguishes case,
 /// `readme.txt` -> `README.TXT` is treated as a different path and becomes a target of the check
 /// for collisions with existing items (#970). A caller that builds `exists` as a set lookup must
-/// normalize that set with **the same `case`** as well. If they diverge, an existing file differing
+/// normalize that set with **the same rule** as well. If they diverge, an existing file differing
 /// only in case is missed.
 ///
 /// Collision detection is conservative:
@@ -1026,13 +1027,15 @@ pub fn build_plan<'m, E>(
     items: &[(PathBuf, String)],
     rule: &dyn RenameRule,
     scope: ExtensionScope,
-    case: NameEquivalence,
+    rule_at: &dyn Fn(&Path) -> NameEquivalence,
     exists: E,
     lookup: &dyn Fn(usize) -> TokenLookup<'m>,
 ) -> RenamePlan
 where
     E: Fn(&Path) -> bool,
 {
+    let key_of = |path: &Path| rule_at(path).key(path);
+
     // 1st pass: computes the new name, new path and
     // provisional status (Invalid / Unchanged / Ok / Pending / MissingValue).
     let mut entries: Vec<RenamePlanEntry> = items
@@ -1081,12 +1084,11 @@ where
                 | EntryStatus::Pending
                 | EntryStatus::MissingValue
         ) {
-            *counts.entry(case.key(&e.new_path)).or_insert(0) += 1;
+            *counts.entry(key_of(&e.new_path)).or_insert(0) += 1;
         }
     }
     for e in entries.iter_mut() {
-        if e.status == EntryStatus::Ok
-            && counts.get(&case.key(&e.new_path)).copied().unwrap_or(0) > 1
+        if e.status == EntryStatus::Ok && counts.get(&key_of(&e.new_path)).copied().unwrap_or(0) > 1
         {
             e.status = EntryStatus::Conflict(ConflictKind::DuplicateInBatch);
         }
@@ -1098,7 +1100,7 @@ where
     // here (#970).
     for e in entries.iter_mut() {
         if e.status == EntryStatus::Ok
-            && case.key(&e.new_path) != case.key(&e.old_path)
+            && key_of(&e.new_path) != key_of(&e.old_path)
             && exists(&e.new_path)
         {
             e.status = EntryStatus::Conflict(ConflictKind::ExistsOnDisk);
@@ -1385,7 +1387,7 @@ mod tests {
             items,
             rule,
             scope,
-            NameEquivalence::IgnoreCase,
+            &|_| NameEquivalence::IgnoreCase,
             exists,
             &|_| TokenLookup::EMPTY,
         )
@@ -2220,7 +2222,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            NameEquivalence::Exact,
+            &|_| NameEquivalence::Exact,
             |p| p == existing,
             &|_| TokenLookup::EMPTY,
         );
@@ -2259,7 +2261,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            case,
+            &|_| case,
             |p| existing.contains(&case.key(p)),
             &|_| TokenLookup::EMPTY,
         );
@@ -2285,7 +2287,7 @@ mod tests {
             &items(&[("/d/a.txt", "a.txt")]),
             &FixedStringReplace::new("a", "b"),
             ExtensionScope::Stem,
-            case,
+            &|_| case,
             |p| existing.contains(&case.key(p)),
             &|_| TokenLookup::EMPTY,
         );
@@ -2307,7 +2309,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            NameEquivalence::Exact,
+            &|_| NameEquivalence::Exact,
             // The old path itself exists, but the new name (differing in case) does not.
             |p| p == Path::new("C:\\d\\a.txt"),
             &|_| TokenLookup::EMPTY,
@@ -2519,7 +2521,7 @@ mod tests {
             &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
-            NameEquivalence::Exact,
+            &|_| NameEquivalence::Exact,
             |_| false,
             &|_| TokenLookup::EMPTY,
         );
@@ -3132,7 +3134,7 @@ mod tests {
             items,
             rule,
             ExtensionScope::Stem,
-            NameEquivalence::IgnoreCase,
+            &|_| NameEquivalence::IgnoreCase,
             |_| false,
             &|i| TokenLookup::scanned(Scanned::Ready(facts[i].as_ref())),
         )
@@ -3178,7 +3180,7 @@ mod tests {
                 &items(&[("C:\\d\\memo.txt", "memo.txt")]),
                 rule.as_ref(),
                 ExtensionScope::Stem,
-                NameEquivalence::IgnoreCase,
+                &|_| NameEquivalence::IgnoreCase,
                 |_| false,
                 &|_| PENDING,
             );
@@ -3195,7 +3197,7 @@ mod tests {
             &items(&[("C:\\d\\p_1.txt", "p_1.txt"), ("C:\\d\\p_2.txt", "p_2.txt")]),
             rule.as_ref(),
             ExtensionScope::Stem,
-            NameEquivalence::IgnoreCase,
+            &|_| NameEquivalence::IgnoreCase,
             |_| false,
             &|i| {
                 if i == 0 { ready(&f) } else { PENDING }
@@ -3401,7 +3403,7 @@ mod tests {
                 &items(&[("C:\\Trip\\IMG_1.jpg", "IMG_1.jpg")]),
                 rule.as_ref(),
                 ExtensionScope::Stem,
-                NameEquivalence::IgnoreCase,
+                &|_| NameEquivalence::IgnoreCase,
                 |_| false,
                 &|_| in_trip(Scanned::Pending),
             );
@@ -3534,7 +3536,7 @@ mod tests {
             &items,
             &rule,
             ExtensionScope::FullName,
-            NameEquivalence::IgnoreCase,
+            &|_| NameEquivalence::IgnoreCase,
             |_| false,
             &|_| ready(&f),
         );
@@ -3704,7 +3706,7 @@ mod tests {
             &items,
             &rule,
             ExtensionScope::Stem,
-            NameEquivalence::IgnoreCase,
+            &|_| NameEquivalence::IgnoreCase,
             |_| false,
             &|_| PENDING,
         );
