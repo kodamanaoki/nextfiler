@@ -1650,6 +1650,50 @@ fn undoing_a_reinherited_move_puts_the_permissions_back() {
     );
 }
 
+/// The access rights of one item are not written to its case variant (#3387).
+///
+/// `A.txt` moved back without a record of its own (it had no access rights to restore), while the
+/// record holds `a.txt`, which stayed behind or came back separately.
+///
+/// Fails when: the snapshot is looked up by the folded key alone.
+#[test]
+fn restore_does_not_write_to_a_case_variant() {
+    use crate::infrastructure::local_filesystem::query::set_case_sensitive;
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    if !set_case_sensitive(&fx.src, true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    let lower = fx.src_file("a.txt");
+    let upper = fx.src_file("A.txt");
+    let landed = |path: &Path| TransferDest {
+        src: fx.dest.join("moved.txt"),
+        dest: path.to_path_buf(),
+        overwrote: false,
+    };
+    let record = || {
+        vec![AclSnapshot {
+            path: lower.clone(),
+            acl: Vec::new(),
+            protected: true,
+        }]
+    };
+
+    for present in [true, false] {
+        if !present {
+            std::fs::remove_file(&lower).expect("remove a.txt");
+        }
+        adjust(&[landed(&upper)], &AclAction::Restore(record()));
+        let after = read_security(&upper);
+        assert!(
+            !after.protected,
+            "a.txt present: {present}: {}",
+            after.dump()
+        );
+    }
+}
+
 /// The write-back touches only **the items this return transfer actually moved**.
 ///
 /// If it went to write at a path that is only on the record's side (for example, an item the
