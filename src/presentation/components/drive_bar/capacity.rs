@@ -74,16 +74,48 @@ pub(crate) struct DriveInfo {
     file_system: Option<String>,
 }
 
-/// Queries `drive` (synchronous; runs on the worker of [`probe`]). `None` when the capacity
-/// cannot be obtained, in which case the file system name is not asked for either: nothing is
-/// shown for that drive.
-fn query_drive(drive: &str) -> Option<DriveInfo> {
-    let (free, total) = disk_free_total(Path::new(drive))?;
-    Some(DriveInfo {
+/// Queries `drive` and reflects the results in the cache (synchronous; runs on the worker of
+/// [`probe`]). See [`query_drive_with`] for `on_capacity`.
+fn query_drive(cache: &CapacityCache, drive: &str, generation: u64, on_capacity: impl FnOnce()) {
+    query_drive_with(
+        cache,
+        drive,
+        generation,
+        || disk_free_total(Path::new(drive)),
+        || local_file_system_name(drive),
+        on_capacity,
+    );
+}
+
+/// The order of [`query_drive`], with the queries to the OS received as arguments.
+///
+/// **The capacity is reflected, and `on_capacity` is called, before the name is asked for.** The
+/// dropdown waits for the capacity only, so a slow name query must not use up its budget and
+/// leave the row without a capacity that has already been obtained (#3378).
+///
+/// When the capacity cannot be obtained, the name is not asked for: nothing is shown for that
+/// drive. `on_capacity` is called in that case too, after the old value has been removed.
+fn query_drive_with(
+    cache: &CapacityCache,
+    drive: &str,
+    generation: u64,
+    capacity: impl FnOnce() -> Option<(u64, u64)>,
+    file_system: impl FnOnce() -> Option<String>,
+    on_capacity: impl FnOnce(),
+) {
+    let Some((free, total)) = capacity() else {
+        finish_probe(cache, drive, None, generation);
+        on_capacity();
+        return;
+    };
+    store_capacity(cache, drive, (free, total), generation);
+    on_capacity();
+    let info = DriveInfo {
         free,
         total,
-        file_system: local_file_system_name(drive),
-    })
+        file_system: file_system(),
+    };
+    finish_probe(cache, drive, Some(info), generation);
 }
 
 /// The shared state that the background threads write and the UI thread reads.
@@ -126,6 +158,32 @@ fn begin_probe(cache: &CapacityCache, drive: &str) -> Option<u64> {
         return None;
     }
     Some(state.generation)
+}
+
+/// Reflects the capacity while the file system name is still being queried. The mark of
+/// [`begin_probe`] stays until [`finish_probe`], and a stale generation is ignored as it is there.
+///
+/// The name of the previous query is kept until then. If it were cleared, a hover that reads the
+/// cache at this moment would show a tooltip without the name although it is known.
+fn store_capacity(cache: &CapacityCache, drive: &str, (free, total): (u64, u64), generation: u64) {
+    let Ok(mut state) = cache.lock() else {
+        return;
+    };
+    if state.generation != generation {
+        return;
+    }
+    let file_system = state
+        .values
+        .get(drive)
+        .and_then(|info| info.file_system.clone());
+    state.values.insert(
+        drive.to_string(),
+        DriveInfo {
+            free,
+            total,
+            file_system,
+        },
+    );
 }
 
 /// Reflects the query result and clears the mark of [`begin_probe`].
@@ -220,18 +278,18 @@ pub(crate) fn probe(
             continue;
         };
         let key = drive.clone();
-        let query_target = drive.clone();
         let worker_drive = drive.clone();
         let worker_cache = Arc::clone(cache);
         let worker_tx = tx.clone();
         // Moving to a background thread and applying `with_fail_critical_errors` are handled by
         // `spawn_disk_probe` (the single source shared with the status bar, #1192).
         let spawned_ok = spawn_disk_probe(
-            move || query_drive(&query_target),
-            move |probed| {
-                finish_probe(&worker_cache, &worker_drive, probed, generation);
-                let _ = worker_tx.send(());
+            move || {
+                query_drive(&worker_cache, &worker_drive, generation, || {
+                    let _ = worker_tx.send(());
+                });
             },
+            |()| {},
         );
         if spawned_ok {
             spawned += 1;
@@ -473,8 +531,90 @@ mod tests {
     #[test]
     fn query_names_the_file_system_of_the_system_drive() {
         // The worker really asks for the name together with the capacity (#3378).
-        let info = query_drive("C:\\").expect("C: always has a capacity");
+        let cache = new_cache();
+        let generation = begin_probe(&cache, "C:\\").expect("can start");
+        query_drive(&cache, "C:\\", generation, || {});
+        let values = snapshot(&cache);
+        let info = values.get("C:\\").expect("C: always has a capacity");
         assert!(info.file_system.is_some(), "{info:?}");
+    }
+
+    #[test]
+    fn the_capacity_is_reflected_before_the_name_is_asked_for() {
+        // A slow name query must not use up the budget of the dropdown: at the time the name is
+        // asked for, the capacity is in the cache and the waiting side has been told.
+        let cache = new_cache();
+        let generation = begin_probe(&cache, "E:\\").expect("can start");
+        finish_probe(&cache, "E:\\", Some(info(1, 2, Some("exFAT"))), generation);
+
+        let generation = begin_probe(&cache, "E:\\").expect("can start again");
+        let told = std::cell::Cell::new(false);
+        query_drive_with(
+            &cache,
+            "E:\\",
+            generation,
+            || Some((3, 4)),
+            || {
+                assert!(told.get(), "the dropdown still waits for the name");
+                // The known name stays until the new answer comes.
+                assert_eq!(
+                    snapshot(&cache).get("E:\\"),
+                    Some(&info(3, 4, Some("exFAT")))
+                );
+                assert!(
+                    begin_probe(&cache, "E:\\").is_none(),
+                    "a second query started while the name is being queried"
+                );
+                Some("FAT32".to_string())
+            },
+            || told.set(true),
+        );
+        assert_eq!(
+            snapshot(&cache).get("E:\\"),
+            Some(&info(3, 4, Some("FAT32")))
+        );
+        assert!(begin_probe(&cache, "E:\\").is_some(), "the mark was left");
+    }
+
+    #[test]
+    fn a_failed_capacity_removes_the_value_before_the_waiting_side_is_told() {
+        let cache = new_cache();
+        let generation = begin_probe(&cache, "E:\\").expect("can start");
+        finish_probe(&cache, "E:\\", Some(info(1, 2, Some("exFAT"))), generation);
+        let generation = begin_probe(&cache, "E:\\").expect("can start again");
+        let told = std::cell::Cell::new(false);
+        query_drive_with(
+            &cache,
+            "E:\\",
+            generation,
+            || None,
+            || panic!("the name of a drive without a capacity was asked for"),
+            || {
+                assert!(!snapshot(&cache).contains_key("E:\\"));
+                told.set(true);
+            },
+        );
+        assert!(told.get());
+    }
+
+    #[test]
+    fn a_stale_worker_cannot_store_its_capacity_early() {
+        // The early reflection of the capacity checks the generation like the final one.
+        let cache = new_cache();
+        let stale = begin_probe(&cache, "E:\\").expect("can start");
+        clear_cache(&cache);
+        query_drive_with(
+            &cache,
+            "E:\\",
+            stale,
+            || Some((1, 2)),
+            || {
+                assert!(!snapshot(&cache).contains_key("E:\\"));
+                None
+            },
+            || {},
+        );
+        assert!(!snapshot(&cache).contains_key("E:\\"));
     }
 
     #[test]
