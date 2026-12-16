@@ -260,10 +260,14 @@ impl FolderIndex {
     /// Lowercasing folds some names that an ordinary Windows folder keeps apart (`\u{130}.txt` and
     /// `i\u{307}.txt`). If only one of them stayed in the index, the other would be matched with it
     /// and a sync would overwrite an unrelated file (#3386).
+    ///
+    /// Google Drive allows several items of the very same name in one folder. The last one is taken
+    /// then too, because `classify_level` reads the size and the link state of the last one.
     fn find(&self, name: &str) -> Option<&Facts> {
         let same_key = self.by_name.get(&self.key_of(name))?;
         same_key
             .iter()
+            .rev()
             .find(|f| f.name == name)
             .or_else(|| same_key.last())
     }
@@ -490,6 +494,24 @@ mod tests {
                 assert!(other.diff_of(&item).is_identical(), "{name:?}");
                 assert_eq!(other.content_counterpart(&item).unwrap().name, *name);
             }
+        }
+    }
+
+    /// Fails when: of several items of the very same name (Google Drive), another one than the last
+    /// is matched.
+    #[test]
+    fn the_last_of_several_items_of_one_name_is_matched() {
+        for case in [NameEquivalence::Exact, NameEquivalence::IgnoreCase] {
+            let mut first = file("a.txt", 10, 100);
+            first.path = PathBuf::from("id-1");
+            let mut last = file("a.txt", 20, 200);
+            last.path = PathBuf::from("id-2");
+            let other = index_with(case, &[first, last]);
+            assert_eq!(
+                other.counterpart_of("a.txt").unwrap().path,
+                Path::new("id-2")
+            );
+            assert!(other.diff_of(&file("a.txt", 20, 200)).is_identical());
         }
     }
 
