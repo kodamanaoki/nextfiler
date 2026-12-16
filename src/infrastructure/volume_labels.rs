@@ -1,8 +1,9 @@
-//! Enumeration of the volume labels of local drives (the `/$label` of #1461).
+//! Volume information of local drives: the enumeration of their labels (the `/$label` of #1461)
+//! and the file system name of one drive ([`local_file_system_name`], #3378).
 //!
-//! For each drive letter of `GetLogicalDrives`, it looks at the type and fetches the label with
-//! `GetVolumeInformationW` for local ones only. It is called on the UI thread when `/$` is
-//! committed, and not on every keystroke.
+//! For each drive letter of `GetLogicalDrives`, the enumeration looks at the type and fetches the
+//! label with `GetVolumeInformationW` for local ones only. It is called on the UI thread when
+//! `/$` is committed, and not on every keystroke.
 //!
 //! - **Network drives are excluded.** Getting the label touches the share, and on an unreachable
 //!   NAS it stops the UI thread for tens of seconds (47 seconds at worst on the development
@@ -63,6 +64,60 @@ fn volume_label(root: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&name[..len]))
 }
 
+/// The file system name (`NTFS`, `exFAT`, `FAT32`, ...) of the local drive `root` (in the `"E:\\"`
+/// form) (#3378). `None` for a network drive and when the name cannot be obtained.
+///
+/// **It is a synchronous call that touches the drive**, so call it on a background thread and
+/// inside [`with_fail_critical_errors`](super::drives_root_filesystem::with_fail_critical_errors).
+///
+/// Network drives are excluded because the name is only what the server claims, which can differ
+/// from the file system that really holds the files. A subst drive returns the name of the
+/// underlying volume, which is the right answer here (unlike the labels above).
+pub(crate) fn local_file_system_name(root: &str) -> Option<String> {
+    local_file_system_name_with(
+        root,
+        |root| {
+            let root = HSTRING::from(root);
+            // SAFETY: `root` is null-terminated UTF-16. Even on failure it only returns a type
+            // value.
+            unsafe { GetDriveTypeW(&root) }
+        },
+        file_system_name,
+    )
+}
+
+/// The rules of [`local_file_system_name`], with the queries to the OS received as arguments. The
+/// type is looked at **before the name**, because it involves no I/O.
+fn local_file_system_name_with(
+    root: &str,
+    drive_type: impl Fn(&str) -> u32,
+    name: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if !is_local_drive_type(drive_type(root)) {
+        return None;
+    }
+    name(root).filter(|name| !name.is_empty())
+}
+
+/// The file system name of the volume at `root`. `None` if it cannot be obtained.
+fn file_system_name(root: &str) -> Option<String> {
+    let root = HSTRING::from(root);
+    let mut name = [0u16; 261];
+    // SAFETY: `root` is null-terminated UTF-16, and `name` is a MAX_PATH+1 destination. The other
+    //         outputs are not needed.
+    unsafe { GetVolumeInformationW(&root, None, None, None, None, Some(&mut name)) }.ok()?;
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..len]))
+}
+
+/// Whether a `GetDriveTypeW` value is a drive of this machine (not a network drive, not unknown).
+fn is_local_drive_type(drive_type: u32) -> bool {
+    matches!(
+        drive_type,
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    )
+}
+
 /// The enumeration rules. The queries to the OS are received as arguments so that the rules alone
 /// can be tested (CI has neither network drives nor subst drives, and a test with the real API
 /// cannot pass through the exclusion branches).
@@ -80,11 +135,7 @@ fn select_volumes(
         .filter_map(|i| {
             let letter = char::from(b'A' + i);
             let root = format!("{letter}:\\");
-            if !matches!(
-                drive_type(&root),
-                DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
-            ) || is_subst(letter)
-            {
+            if !is_local_drive_type(drive_type(&root)) || is_subst(letter) {
                 return None;
             }
             let label = label(&root)?;
@@ -136,6 +187,40 @@ mod tests {
         );
         // Network and subst drives do not go to fetch the label.
         assert_eq!(*asked.borrow(), vec!["C:\\", "D:\\", "E:\\"]);
+    }
+
+    #[test]
+    fn file_system_name_is_not_asked_of_a_network_drive() {
+        let asked = RefCell::new(Vec::new());
+        let name_of = |drive_type: u32, answer: Option<&str>| {
+            local_file_system_name_with(
+                "X:\\",
+                |_| drive_type,
+                |_| {
+                    asked.borrow_mut().push(drive_type);
+                    answer.map(str::to_string)
+                },
+            )
+        };
+
+        assert_eq!(name_of(4, Some("NTFS")), None); // DRIVE_REMOTE
+        assert_eq!(name_of(1, Some("NTFS")), None); // DRIVE_NO_ROOT_DIR
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        assert_eq!(
+            name_of(DRIVE_REMOVABLE, Some("exFAT")).as_deref(),
+            Some("exFAT")
+        );
+        // No media, and a driver that returns an empty name.
+        assert_eq!(name_of(DRIVE_CDROM, None), None);
+        assert_eq!(name_of(DRIVE_FIXED, Some("")), None);
+    }
+
+    #[test]
+    fn real_system_drive_has_a_file_system_name() {
+        let name = local_file_system_name("C:\\").expect("C: is a local drive");
+        // The name, not the label or the serial number: every Windows system drive is one of these.
+        assert!(matches!(name.as_str(), "NTFS" | "ReFS"), "{name}");
     }
 
     /// Goes through the real API. `C:`, which CI always has, is in the list, and network drives are

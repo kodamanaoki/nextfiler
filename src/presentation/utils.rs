@@ -455,11 +455,23 @@ pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
 /// Calls [`disk_free_total`] on a background thread and passes the result to `on_done` (#881 /
 /// #1192). `false` if the thread could not be started (`on_done` is not called).
 ///
+/// Used by the status bar. The thread itself is started by [`spawn_disk_probe`].
+pub fn spawn_disk_free_total(
+    path: PathBuf,
+    on_done: impl FnOnce(Option<(u64, u64)>) + Send + 'static,
+) -> bool {
+    spawn_disk_probe(move || disk_free_total(&path), on_done)
+}
+
+/// Runs `query`, which touches a drive, on a background thread and passes the result to
+/// `on_done`. `false` if the thread could not be started (`on_done` is not called).
+///
 /// **The only entry for querying disk capacity from the UI thread.** `GetDiskFreeSpaceExW` is
 /// not necessarily fast; on a real mapped network drive it was measured at 5,841ms when
 /// connected and cold (1ms when warm, 0ms for a local fixed disk). Calling it synchronously
-/// freezes the app for that time, so both the drop-down of the drive bar (#881) and the status
-/// bar (#1192) go through here.
+/// freezes the app for that time, so both the drive bar (#881, which also asks for the file
+/// system name, #3378) and the status bar (#1192, through [`spawn_disk_free_total`]) go through
+/// here.
 ///
 /// This function takes on 3 promises in one place:
 ///
@@ -473,17 +485,15 @@ pub fn disk_free_total(path: &std::path::Path) -> Option<(u64, u64)> {
 ///   from the UI thread (wnd_proc) the whole process would go down.
 /// - The cut-off is left to the caller. This does not wait (whether to wait depends on the
 ///   caller's context, and only the drop-down waits, with a budget).
-pub fn spawn_disk_free_total(
-    path: PathBuf,
-    on_done: impl FnOnce(Option<(u64, u64)>) + Send + 'static,
+pub fn spawn_disk_probe<T>(
+    query: impl FnOnce() -> T + Send + 'static,
+    on_done: impl FnOnce(T) + Send + 'static,
 ) -> bool {
     std::thread::Builder::new()
         .name("nf-disk-probe".to_string())
         .spawn(move || {
             let probed =
-                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
-                    disk_free_total(&path)
-                });
+                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(query);
             on_done(probed);
         })
         .is_ok()

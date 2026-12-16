@@ -515,6 +515,8 @@ folder-size-with-allocated-dedup = { $links ->
 status-disk = Free {$free} / {$total}
 # Drive bar tooltip (#881). $capacity is the already-formatted status-disk text.
 drive-bar-tooltip = {$drive}  —  {$capacity}
+# The same tooltip for a local drive (#3378). $fs is the file system name (NTFS, exFAT, ...).
+drive-bar-tooltip-fs = {$drive}  —  {$fs}  —  {$capacity}
 omnibar-filter-placeholder = Filter (e.g. *.jpg size:>1MB m/…/)
 omnibar-tree-filter-placeholder = Filter tree (e.g. proj *.d m/…/)
 omnibar-command-placeholder = Command
