@@ -484,6 +484,14 @@ impl FileSystem for TagAggregateFileSystem {
         fs.try_exists(&target)
     }
 
+    /// Forwards to the item's own FS (#3386): the rows lie in folders of different file systems.
+    fn name_equivalence_in(&self, dir: &Path) -> crate::domain::file_system::NameEquivalence {
+        match self.delegate(dir) {
+            Ok((fs, target)) => fs.name_equivalence_in(&target),
+            Err(_) => self.name_equivalence(),
+        }
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }

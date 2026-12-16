@@ -6385,11 +6385,8 @@ impl SyncScanJob {
             let names = items.iter().map(|i| i.name.as_str());
             listed_folder_rule(fs.as_ref(), &dir.to_fs_path(), names)
         };
-        let case = rule(&self.source_fs, source, &source_items).stricter(rule(
-            &self.target_fs,
-            target,
-            &target_items,
-        ));
+        let target_rule = rule(&self.target_fs, target, &target_items);
+        let case = rule(&self.source_fs, source, &source_items).stricter(target_rule);
         let out = classify_level(
             source,
             target,
@@ -6411,18 +6408,20 @@ impl SyncScanJob {
                     entry.target_untrashable = !writable.can_move_to_trash(&target.to_fs_path());
                 }
             }
-            // The left row of a kind mismatch carries the mark of its right counterpart (see
-            // `SyncEntry::target_untrashable`): both rows sit in this level under the same name, matched
-            // by the same identity rule as the scan (`case`).
+            // A left row without a counterpart carries the mark of the right item that occupies its
+            // name (see `SyncEntry::target_untrashable`). That is a kind mismatch, or a name that
+            // differs only in case when the left folder distinguishes case and the right one does
+            // not (#3386), so it is matched by **the rule of the right folder**, where the copy
+            // would land.
             let kept: std::collections::HashSet<String> = entries
                 .iter()
-                .filter(|e| e.source.is_none() && e.kind_mismatch && e.target_untrashable)
-                .map(|e| case.name_key(&e.relative))
+                .filter(|e| e.source.is_none() && e.target_untrashable)
+                .map(|e| target_rule.name_key(&e.relative))
                 .collect();
             for entry in &mut entries {
                 if entry.source.is_some()
-                    && entry.kind_mismatch
-                    && kept.contains(&case.name_key(&entry.relative))
+                    && entry.target.is_none()
+                    && kept.contains(&target_rule.name_key(&entry.relative))
                 {
                     entry.target_untrashable = true;
                 }

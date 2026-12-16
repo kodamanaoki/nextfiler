@@ -1754,6 +1754,31 @@ fn sync_scan_decides_the_rule_for_each_subfolder() {
     }
 }
 
+/// Only the left folder distinguishes case, and the right `a.txt` cannot go to the Recycle Bin: the
+/// left `A.txt` would land on the kept file, so a mirror keeps both rows.
+///
+/// Fails when: the mark is carried by the stricter rule of the pair instead of the rule of the
+/// right folder, so the copy runs into an overwrite the preview did not show. With a right folder
+/// that distinguishes case too, the copy does not collide and must go ahead.
+#[test]
+fn sync_mirror_does_not_copy_onto_a_kept_case_variant() {
+    use crate::domain::file_system::NameEquivalence::Exact;
+    for (right_distinguishes, kept, copied) in [(false, 2, 0), (true, 1, 1)] {
+        let fs = case_variant_below_sub();
+        fs.set_name_equivalence_in(PathBuf::from(r"C:\src\sub"), Exact);
+        if right_distinguishes {
+            fs.set_name_equivalence_in(PathBuf::from(r"C:\dst\sub"), Exact);
+        }
+        fs.set_untrashable(PathBuf::from(r"C:\dst\sub\a.txt"));
+
+        let plan = SyncPlan::from_scan(&scan(&fs), SyncMode::Mirror);
+
+        assert_eq!(plan.kept_untrashable, kept, "{right_distinguishes}");
+        assert_eq!(plan.copies.len(), copied, "{right_distinguishes}");
+        assert!(plan.deletes.is_empty());
+    }
+}
+
 /// A network share cannot be asked for the attribute, so a listing that holds both spellings is the
 /// evidence.
 ///

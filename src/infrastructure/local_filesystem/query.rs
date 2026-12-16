@@ -1036,25 +1036,64 @@ pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIden
 ///    that does not answer would stall the UI thread, and a share cannot report the attribute
 ///    anyway (error 50 = `ERROR_NOT_SUPPORTED`). The caller can narrow it from the listing with
 ///    `NameEquivalence::refined_by_names`.
-/// 3. Otherwise the case-sensitivity attribute of the folder itself is read (links are followed).
-///    A folder that cannot be opened or read is `IgnoreCase`.
+/// 3. Otherwise the case-sensitivity attribute of the folder itself is read. A folder that cannot
+///    be opened or read is `IgnoreCase`.
+///
+/// Links on the way are followed, and 1 and 2 are decided by **where they lead**: opening a
+/// local-looking `C:\work\nas\dir` whose `nas` points at a NAS would wait for the NAS all the same.
 pub fn directory_name_equivalence(dir: &Path) -> NameEquivalence {
-    name_equivalence_of(dir, read_case_sensitive_attribute)
+    name_equivalence_of(
+        dir,
+        |link| std::fs::read_link(link).ok(),
+        read_case_sensitive_attribute,
+    )
+}
+
+/// Follows the links among the components of `dir` one at a time, reading only the links
+/// themselves, and **stops as soon as the location leaves the local volumes** (so that nothing
+/// across the network is touched). `None` when the links do not come to an end.
+fn follow_local_links(dir: &Path, read_link: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+    /// The same limit as Windows has for the reparse points in one path.
+    const MAX_LINKS: usize = 63;
+    let mut current = dir.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        if crate::infrastructure::network_path::is_network_path(&current) {
+            return Some(current);
+        }
+        // From the root down: a component is only reached after all above it are known to be local.
+        let mut above: Vec<&Path> = current.ancestors().collect();
+        above.reverse();
+        let next = above.into_iter().find_map(|prefix| {
+            let parent = prefix.parent()?;
+            let target = read_link(prefix)?;
+            let rest = current.strip_prefix(prefix).ok()?;
+            Some(parent.join(target).join(rest))
+        });
+        match next {
+            Some(next) => current = next,
+            None => return Some(current),
+        }
+    }
+    None
 }
 
 /// The body of [`directory_name_equivalence`], with the attribute read replaceable so that the
 /// order of the decisions can be tested without I/O (the same shape as `network_path::classify`).
 fn name_equivalence_of(
     dir: &Path,
+    read_link: impl Fn(&Path) -> Option<PathBuf>,
     case_sensitive: impl Fn(&Path) -> Option<bool>,
 ) -> NameEquivalence {
-    if is_under_wsl_share(dir) {
+    let Some(dir) = follow_local_links(dir, read_link) else {
+        return NameEquivalence::IgnoreCase;
+    };
+    if is_under_wsl_share(&dir) {
         return NameEquivalence::Exact;
     }
-    if crate::infrastructure::network_path::is_network_path(dir) {
+    if crate::infrastructure::network_path::is_network_path(&dir) {
         return NameEquivalence::IgnoreCase;
     }
-    if case_sensitive(dir) == Some(true) {
+    if case_sensitive(&dir) == Some(true) {
         NameEquivalence::Exact
     } else {
         NameEquivalence::IgnoreCase
@@ -1790,7 +1829,11 @@ mod tests {
     #[test]
     fn directory_name_equivalence_treats_a_wsl_share_as_exact_without_io() {
         for p in [r"\\wsl.localhost\Ubuntu", r"\\wsl$\Ubuntu\home\a"] {
-            let got = name_equivalence_of(Path::new(p), |_| panic!("must not read {p}"));
+            let got = name_equivalence_of(
+                Path::new(p),
+                |_| panic!("must not look for links in {p}"),
+                |_| panic!("must not read {p}"),
+            );
             assert_eq!(got, NameEquivalence::Exact, "{p}");
         }
     }
@@ -1799,9 +1842,70 @@ mod tests {
     /// stall the UI thread) or is not `IgnoreCase`.
     #[test]
     fn directory_name_equivalence_does_not_query_a_network_path() {
-        let got = name_equivalence_of(Path::new(r"\\server\share\dir"), |_| {
-            panic!("must not query a network path")
-        });
+        let got = name_equivalence_of(
+            Path::new(r"\\server\share\dir"),
+            |_| panic!("must not look for links in a network path"),
+            |_| panic!("must not query a network path"),
+        );
         assert_eq!(got, NameEquivalence::IgnoreCase);
+    }
+
+    /// Fails when: a local-looking path is decided by its spelling alone, so a link on the way to
+    /// a NAS is opened and the UI thread waits for the NAS, or anything below that link is touched.
+    #[test]
+    fn directory_name_equivalence_decides_by_where_a_link_leads() {
+        for (target, expected) in [
+            (r"\\nas\share", NameEquivalence::IgnoreCase),
+            (r"\\?\UNC\nas\share", NameEquivalence::IgnoreCase),
+            (r"\\wsl.localhost\Ubuntu", NameEquivalence::Exact),
+        ] {
+            let got = name_equivalence_of(
+                Path::new(r"C:\work\link\dir"),
+                |p| {
+                    assert_ne!(p, Path::new(r"C:\work\link\dir"), "below the link");
+                    // `hop` is reached through a relative link, so two links are followed.
+                    if p == Path::new(r"C:\work\link") {
+                        Some(PathBuf::from("hop"))
+                    } else if p == Path::new(r"C:\work\hop") {
+                        Some(PathBuf::from(target))
+                    } else {
+                        None
+                    }
+                },
+                |p| panic!("must not open {p:?}"),
+            );
+            assert_eq!(got, expected, "{target}");
+        }
+        // A loop comes to an end without opening anything.
+        let looped = name_equivalence_of(
+            Path::new(r"C:\a"),
+            |p| (p == Path::new(r"C:\a")).then(|| PathBuf::from("a")),
+            |p| panic!("must not open {p:?}"),
+        );
+        assert_eq!(looped, NameEquivalence::IgnoreCase);
+    }
+
+    /// Fails when: following the links loses a case-sensitive folder behind a local junction.
+    #[test]
+    fn directory_name_equivalence_reads_through_a_local_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marked = tmp.path().join("marked");
+        std::fs::create_dir(&marked).unwrap();
+        if !set_case_sensitive(&marked, true) {
+            eprintln!("skipped: cannot set the case-sensitivity attribute here");
+            return;
+        }
+        std::fs::create_dir(marked.join("child")).unwrap();
+        let junction = tmp.path().join("junction");
+        crate::tests::links::make_junction(&junction, &marked);
+        assert_eq!(
+            directory_name_equivalence(&junction),
+            NameEquivalence::Exact
+        );
+        assert_eq!(
+            directory_name_equivalence(&junction.join("child")),
+            NameEquivalence::Exact,
+            "a new child takes over the attribute"
+        );
     }
 }
