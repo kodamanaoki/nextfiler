@@ -39,9 +39,12 @@ use windows::core::PCWSTR;
 /// The reason the key stays UTF-16 instead of becoming a `String` is that **the key is the
 /// identity judgment itself** (#1563). Going through `String` would crush every name that is not
 /// valid UTF-16 into U+FFFD, and when several items that differ only in an unpaired surrogate are
-/// copied/moved/deleted at once, the `find` of [`build_outcomes`] / `build_trashed_items` returns
-/// the capture result of the first item also for the second — mixing up the destination of Undo
-/// and the path in the Recycle Bin.
+/// copied/moved/deleted at once, the capture result of the first item would also be taken for the
+/// second — mixing up the destination of Undo and the path in the Recycle Bin.
+///
+/// **It cannot tell apart two items whose names differ only in case**, which coexist in a
+/// case-sensitive folder. To match the results of an operation with the submitted items, use
+/// [`PairKey`] and [`pair_by_spelling`] instead (#3387).
 ///
 /// Lowercasing is done with `CharLowerBuffW` (which maps a UTF-16 buffer in place). The surrogate
 /// range is not touched, so an unpaired surrogate remains as it is.
@@ -56,6 +59,12 @@ use windows::core::PCWSTR;
 /// using `wide` (after conversion). Reusing the converted one would leave the prefix only in the
 /// key of a long path for which `GetLongPathNameW` failed.
 pub(crate) fn match_key(path: &Path) -> Vec<u16> {
+    fold_case(long_form(path))
+}
+
+/// The long form of `path`, in the spelling `GetLongPathNameW` returns (the unfolded half of
+/// [`match_key`]; the reasons for the prefix and the fallback are written there).
+fn long_form(path: &Path) -> Vec<u16> {
     let wide = win32_path::file_api_wide(path);
     // SAFETY: wide is already null-terminated. The first call gets the required length and
     // allocates, and the second call writes.
@@ -74,34 +83,115 @@ pub(crate) fn match_key(path: &Path) -> Vec<u16> {
             }
         }
     };
-    let mut key = key.unwrap_or_else(|| path.as_os_str().encode_wide().collect());
+    key.unwrap_or_else(|| path.as_os_str().encode_wide().collect())
+}
+
+/// Lowercases a UTF-16 path (see [`match_key`]). The length does not change.
+fn fold_case(mut key: Vec<u16>) -> Vec<u16> {
     // SAFETY: `key` is a mutable slice under borrow, and CharLowerBuffW rewrites in place only as
     // much as its length.
     unsafe { CharLowerBuffW(&mut key) };
     key
 }
 
-/// Builds `entries` into an index keyed by `key` (#2042).
+/// The key for matching the results of an operation with the submitted items (#3387).
 ///
-/// Originally the caller did a `find` over n captured items for each of the n intended items, and
-/// called `match_key` (= the `GetLongPathNameW` system call) on every comparison, which made
-/// n²/2 syscalls (measurement: 286 seconds for the after-transfer step alone in a copy of 2000
-/// items). Here each path is keyed **only once**, the index is built, and afterwards it is looked
-/// up with `get`.
-///
-/// If the same key comes twice, **the first wins** (`entry().or_insert()`) — keeping the same
-/// meaning as `find`. The keys are identical only for several items that differ only in an
-/// unpaired surrogate (#1563), and changing it so that the second item's result is returned would
-/// mix up the destination of Undo and the path in the Recycle Bin.
-pub(crate) fn index_by_key<'a, T>(
-    entries: impl IntoIterator<Item = (&'a Path, &'a T)>,
-    key: impl Fn(&Path) -> Vec<u16>,
-) -> std::collections::HashMap<Vec<u16>, &'a T> {
-    let mut index = std::collections::HashMap::new();
-    for (path, value) in entries {
-        index.entry(key(path)).or_insert(value);
+/// [`match_key`] alone is not enough: `a.txt` and `A.txt` are two items in a case-sensitive folder
+/// but fold to one key, and both would take the result of whichever was reported first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairKey {
+    /// The same value as [`match_key`].
+    folded: Vec<u16>,
+    /// The long form before folding.
+    spelled: Vec<u16>,
+}
+
+impl PairKey {
+    /// Like [`match_key`], make it **before** the operation for a path the operation removes.
+    pub(crate) fn of(path: &Path) -> Self {
+        Self::from_long_form(long_form(path))
     }
-    index
+
+    pub(crate) fn from_long_form(spelled: Vec<u16>) -> Self {
+        Self {
+            folded: fold_case(spelled.clone()),
+            spelled,
+        }
+    }
+
+    /// Whether the long forms are spelled identically.
+    pub(crate) fn same_spelling(&self, other: &Self) -> bool {
+        self.spelled == other.spelled
+    }
+
+    /// The number of components spelled identically. Only meaningful between keys whose folded
+    /// forms are equal (folding keeps the length, so the components line up).
+    fn closeness(&self, other: &Self) -> usize {
+        let is_sep = |c: &u16| *c == u16::from(b'\\');
+        self.spelled
+            .split(is_sep)
+            .zip(other.spelled.split(is_sep))
+            .filter(|(a, b)| a == b)
+            .count()
+    }
+}
+
+/// Which result [`pair_by_spelling`] keeps when several equally close ones belong to one item.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    First,
+    Last,
+}
+
+/// For each of `wanted` (the submitted items), the index of the `reported` result that belongs to
+/// it (#3387). `None` if there is none.
+///
+/// **Each result looks for its owner, not the other way round.** The owner is the item with the
+/// same folded key whose spelling is the closest, so
+///
+/// - a single item is found whatever the case or the 8.3 form it was submitted in
+/// - `a.txt` and `A.txt` each get their own result, also when the folder above them was submitted
+///   in another case (an exact comparison alone would match neither)
+/// - when both were submitted and only `a.txt` was processed, `A.txt` gets nothing. If an item
+///   looked up its result and fell back to the folded key, it would pick up the one of `a.txt` and
+///   be recorded as done
+///
+/// Every element is keyed only once by the caller and looked up in an index, because keying is a
+/// system call (`GetLongPathNameW`; #2042).
+pub(crate) fn pair_by_spelling<'a>(
+    wanted: impl IntoIterator<Item = &'a PairKey>,
+    reported: impl IntoIterator<Item = PairKey>,
+    keep: Keep,
+) -> Vec<Option<usize>> {
+    let wanted: Vec<&PairKey> = wanted.into_iter().collect();
+    let mut by_folded: std::collections::HashMap<&[u16], Vec<usize>> =
+        std::collections::HashMap::new();
+    for (at, key) in wanted.iter().enumerate() {
+        by_folded.entry(&key.folded).or_default().push(at);
+    }
+    // (closeness, index in `reported`) per wanted item.
+    let mut found: Vec<Option<(usize, usize)>> = vec![None; wanted.len()];
+    for (index, key) in reported.into_iter().enumerate() {
+        let Some(candidates) = by_folded.get(key.folded.as_slice()) else {
+            continue;
+        };
+        let scored = candidates
+            .iter()
+            .map(|&at| (wanted[at].closeness(&key), at));
+        let closest = scored.clone().map(|(score, _)| score).max();
+        // The same path submitted twice ties, and both get the result.
+        for (score, at) in scored.filter(|(score, _)| Some(*score) == closest) {
+            let replaces = found[at]
+                .is_none_or(|(kept, _)| score > kept || (score == kept && keep == Keep::Last));
+            if replaces {
+                found[at] = Some((score, index));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|found| found.map(|(_, index)| index))
+        .collect()
 }
 
 /// Information on one top-level item, snapshotted before execution (#560).
@@ -110,7 +200,7 @@ struct IntendedItem {
     src: PathBuf,
     /// The collation key matched against the captured src (computed before execution = made long
     /// form before it disappears in a move).
-    src_key: Vec<u16>,
+    src_key: PairKey,
     /// The fallback destination when a capture is missed (`dest_dir/src name`).
     intended_dest: PathBuf,
     /// The destination folder into which this item is queued. Usually the transfer destination
@@ -408,7 +498,7 @@ fn expand_colliding_folders(
                 None => continue,
             };
             stack.push(IntendedItem {
-                src_key: match_key(&child),
+                src_key: PairKey::of(&child),
                 dest_key: match_key(&child_dest),
                 dest_dir: item.intended_dest.clone(),
                 pre_existed: child_dest.exists(),
@@ -690,7 +780,7 @@ fn transfer_items(
             };
             let pre_existed = intended_dest.exists();
             IntendedItem {
-                src_key: match_key(src),
+                src_key: PairKey::of(src),
                 dest_key: match_key(&intended_dest),
                 src: src.clone(),
                 intended_dest,
@@ -1001,8 +1091,8 @@ fn transfer_items(
     // - `policy_skipped`: **intentionally removed** by the unattended-mode skip
     // - the sink's outcomes: the shell **tried to transfer** and skipped / failed
     //
-    // **Fold only once.** `match_key` calls `GetLongPathNameW` for every item, so building it twice
-    // in a transfer that skipped 900 items would add that many round trips.
+    // **Fold only once.** `PairKey::of` calls `GetLongPathNameW` for every item, so building it
+    // twice in a transfer that skipped 900 items would add that many round trips.
     let (folded, folded_keys) = fold_verdicts_keyed(&verdicts.borrow());
     let sink_unfinished = unfinished_from_verdicts(&folded, &top_levels, &dest);
     // The placement is derived from **the destination the shell actually created** (#2257;
@@ -1126,7 +1216,7 @@ fn transfer_items(
                 intended,
                 &captured,
                 Uncaptured::AssumeTransferred(&not_arrived),
-                match_key,
+                PairKey::of,
             );
             assumed = assumed_srcs;
             (dests, Ok(()))
@@ -1166,8 +1256,10 @@ fn transfer_items(
 /// The order keeps **the order of first appearance**. If the row order of the list does not match
 /// the order of the transfer, one cannot follow what happened where.
 ///
-/// The collation key is [`match_key`] (long form, lowercase). It is the same convention as
-/// `build_outcomes`, and absorbs short name ↔ long form and case differences.
+/// Events are of the same item when the **long forms are spelled identically**. The shell reports
+/// every event of an item in the same spelling, and folding the case here would merge `a.txt` and
+/// `A.txt` of a case-sensitive folder: the success of one would erase the failure of the other
+/// (#3387).
 pub(super) fn fold_verdicts(
     raw: &[(PathBuf, PostItemVerdict, u32)],
 ) -> Vec<(PathBuf, PostItemVerdict, u32)> {
@@ -1182,17 +1274,17 @@ type FoldedVerdict = (PathBuf, PostItemVerdict, u32);
 /// ([`not_arrived_keys`]) reuses them without rebuilding (#2502).
 fn fold_verdicts_keyed(
     raw: &[(PathBuf, PostItemVerdict, u32)],
-) -> (Vec<FoldedVerdict>, Vec<Vec<u16>>) {
+) -> (Vec<FoldedVerdict>, Vec<PairKey>) {
     let mut order: Vec<(PathBuf, PostItemVerdict, u32)> = Vec::new();
-    let mut keys: Vec<Vec<u16>> = Vec::new();
+    let mut keys: Vec<PairKey> = Vec::new();
     let mut index: std::collections::HashMap<Vec<u16>, usize> = std::collections::HashMap::new();
     for (src, verdict, hr) in raw {
-        let key = match_key(src);
-        match index.get(&key) {
+        let key = PairKey::of(src);
+        match index.get(&key.spelled) {
             // **Overwrite** with the event that arrives later (the last is the real result).
             Some(&at) => order[at] = (src.clone(), *verdict, *hr),
             None => {
-                index.insert(key.clone(), order.len());
+                index.insert(key.spelled.clone(), order.len());
                 order.push((src.clone(), *verdict, *hr));
                 keys.push(key);
             }
@@ -1269,8 +1361,8 @@ fn attribute_to_top_level(
 /// submission keep the spelling the user passed (8.3 short names and case differences are
 /// possible). Looking up by literal containment alone would fail to find the owner and fall to
 /// `from_path`, `top_src` would disagree with the submitted item, and **the retry would discard
-/// the row**. It is aligned to the same identity as [`build_outcomes`], which absorbs this
-/// difference with [`match_key`].
+/// the row**. The difference is absorbed with [`match_key`], which cannot tell apart two items whose
+/// names differ only in case (unlike [`build_outcomes`]; #3387).
 struct TopLevels {
     items: Vec<NamedSrc>,
     /// The collation keys in the same order as `items`. If the spellings agree they need not be
@@ -1729,21 +1821,21 @@ fn hresult_detail(hr: u32) -> String {
 /// Builds the `TransferDest` per top-level item from `intended` (the pre-execution snapshot) and
 /// `captured` (the src and actual destination of all Post events).
 ///
-/// The check is done with `match_key` (long form, lowercase), absorbing short name ↔ long form and
-/// case differences. Items beneath are naturally excluded because they match no intended
-/// `src_key`. Overwrite judgment = it pre-existed and the actual destination matches the expected
-/// destination (on an automatic rename it is a different path, so it is not an overwrite). Apart
-/// from keying `captured`, it is pure logic.
+/// The check is done with [`pair_by_spelling`], absorbing short name ↔ long form and case
+/// differences while keeping apart two items that differ only in case. Items beneath are naturally
+/// excluded because they match no intended `src_key`. Overwrite judgment = it pre-existed and the
+/// actual destination matches the expected destination (on an automatic rename it is a different
+/// path, so it is not an overwrite). Apart from keying `captured`, it is pure logic.
 ///
 /// The handling of a missed capture is decided by the caller ([`Uncaptured`]).
 ///
-/// The index is built once and then looked up (#2042) — see [`build_outcomes_keyed`].
+/// Each capture is keyed only once (#2042) — see [`build_outcomes_keyed`].
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
     uncaptured: Uncaptured<'_>,
 ) -> Vec<TransferDest> {
-    build_outcomes_keyed(intended, captured, uncaptured, match_key).0
+    build_outcomes_keyed(intended, captured, uncaptured, PairKey::of).0
 }
 
 /// The body of [`build_outcomes`]. `key` is taken as an argument for the test that counts the
@@ -1752,28 +1844,40 @@ fn build_outcomes_keyed(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
     uncaptured: Uncaptured<'_>,
-    key: impl Fn(&Path) -> Vec<u16>,
+    key: impl Fn(&Path) -> PairKey,
 ) -> (Vec<TransferDest>, Vec<PathBuf>) {
-    let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), &key);
+    let src_keys = || intended.iter().map(|item| &item.src_key);
+    let found = pair_by_spelling(
+        src_keys(),
+        captured.iter().map(|(s, _)| key(s)),
+        Keep::First,
+    );
+    let not_arrived = match uncaptured {
+        Uncaptured::AssumeTransferred(keys) => {
+            pair_by_spelling(src_keys(), keys.iter().cloned(), Keep::First)
+        }
+        Uncaptured::Drop => vec![None; intended.len()],
+    };
     // The sources of items inferred as "carried" because of a missed capture. The inference rule is
     // in this one place only — the caller does not copy the same judgment but receives it from
     // here (#1387; the material for reporting items that cannot be verified as "not verified").
     let mut assumed: Vec<PathBuf> = Vec::new();
     let dests = intended
         .into_iter()
-        .filter_map(|item| match index.get(&item.src_key) {
-            Some(actual_dest) => {
-                let overwrote = item.pre_existed && key(actual_dest) == item.dest_key;
+        .zip(found)
+        .zip(not_arrived)
+        .filter_map(|((item, found), not_arrived)| match found {
+            Some(at) => {
+                let actual_dest = &captured[at].1;
+                let overwrote = item.pre_existed && key(actual_dest).folded == item.dest_key;
                 Some(TransferDest {
                     src: item.src,
-                    dest: (*actual_dest).clone(),
+                    dest: actual_dest.clone(),
                     overwrote,
                 })
             }
             None => match uncaptured {
-                Uncaptured::AssumeTransferred(not_arrived)
-                    if !not_arrived.contains(&item.src_key) =>
-                {
+                Uncaptured::AssumeTransferred(_) if not_arrived.is_none() => {
                     assumed.push(item.src.clone());
                     Some(TransferDest {
                         src: item.src,
@@ -1799,10 +1903,7 @@ fn build_outcomes_keyed(
 /// `keys` are the collation keys in the same order and number as `folded`
 /// ([`fold_verdicts_keyed`]). They are not keyed again here — in a transfer that skipped 900 items
 /// the round trips of `GetLongPathNameW` would double.
-fn not_arrived_keys(
-    folded: &[(PathBuf, PostItemVerdict, u32)],
-    keys: &[Vec<u16>],
-) -> std::collections::HashSet<Vec<u16>> {
+fn not_arrived_keys(folded: &[(PathBuf, PostItemVerdict, u32)], keys: &[PairKey]) -> Vec<PairKey> {
     folded
         .iter()
         .zip(keys)
@@ -1830,7 +1931,7 @@ enum Uncaptured<'a> {
     /// was [Skip]ped in the Undo / Redo of a move would be put into the results as "carried", and
     /// the record would move to the stack on the other side and be discarded on the next
     /// operation.
-    AssumeTransferred(&'a std::collections::HashSet<Vec<u16>>),
+    AssumeTransferred(&'a [PairKey]),
     /// Drop from the results. On failure.
     ///
     /// A cancel is **the worst shape** that comes here (#2038) — the untransferred (n−k) items are
@@ -2241,7 +2342,6 @@ fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     /// The rename redone with the shell neither becomes another name on collision nor replaces
     /// silently, and leaves the need for elevation to the shell (#1450. `FOFX_REQUIREELEVATION`
@@ -2360,7 +2460,7 @@ mod tests {
         let src = PathBuf::from(src);
         let intended_dest = PathBuf::from(dest);
         IntendedItem {
-            src_key: match_key(&src),
+            src_key: PairKey::of(&src),
             dest_key: match_key(&intended_dest),
             dest_dir: intended_dest
                 .parent()
@@ -3199,11 +3299,7 @@ mod tests {
         // Did not pre-exist and the actual destination is as expected → overwrote=false.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(
-            items,
-            &captured,
-            Uncaptured::AssumeTransferred(&HashSet::new()),
-        );
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred(&[]));
         assert_eq!(out.len(), 1);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a.txt"));
@@ -3215,11 +3311,7 @@ mod tests {
         // OS replaced it). Case differences are ignored.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(
-            items,
-            &captured,
-            Uncaptured::AssumeTransferred(&HashSet::new()),
-        );
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred(&[]));
         assert!(out[0].overwrote);
     }
 
@@ -3232,11 +3324,7 @@ mod tests {
             PathBuf::from("C:\\s\\a.txt"),
             PathBuf::from("C:\\d\\a (2).txt"),
         )];
-        let out = build_outcomes(
-            items,
-            &captured,
-            Uncaptured::AssumeTransferred(&HashSet::new()),
-        );
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred(&[]));
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a (2).txt"));
     }
@@ -3246,7 +3334,7 @@ mod tests {
         // A missed capture (succeeded but the Post callback did not arrive) is overwrote=true on
         // the safe side.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
-        let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred(&HashSet::new()));
+        let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred(&[]));
         assert!(out[0].overwrote);
     }
 
@@ -3317,13 +3405,12 @@ mod tests {
             PathBuf::from("C:\\s\\captured.txt"),
             PathBuf::from("C:\\d\\captured.txt"),
         )];
-        let not_arrived: HashSet<Vec<u16>> =
-            HashSet::from([match_key(Path::new("C:\\s\\skipped.txt"))]);
+        let not_arrived = [PairKey::of(Path::new("C:\\s\\skipped.txt"))];
         let (dests, assumed) = build_outcomes_keyed(
             items,
             &captured,
             Uncaptured::AssumeTransferred(&not_arrived),
-            match_key,
+            PairKey::of,
         );
         assert_eq!(dests.len(), 2, "the captured part and the inferred part");
         assert_eq!(assumed, vec![PathBuf::from("C:\\s\\silent.txt")]);
@@ -3334,7 +3421,7 @@ mod tests {
     #[test]
     fn build_outcomes_assumes_nothing_on_failure() {
         let items = vec![intended("C:\\s\\silent.txt", "C:\\d\\silent.txt", false)];
-        let (dests, assumed) = build_outcomes_keyed(items, &[], Uncaptured::Drop, match_key);
+        let (dests, assumed) = build_outcomes_keyed(items, &[], Uncaptured::Drop, PairKey::of);
         assert!(dests.is_empty());
         assert!(assumed.is_empty());
     }
@@ -3376,39 +3463,108 @@ mod tests {
                 PathBuf::from("C:\\d\\dir\\child.txt"),
             ),
         ];
-        let out = build_outcomes(
-            items,
-            &captured,
-            Uncaptured::AssumeTransferred(&HashSet::new()),
-        );
+        let out = build_outcomes(items, &captured, Uncaptured::AssumeTransferred(&[]));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
     }
 
-    /// If the same key comes twice, **the first wins** (the same meaning as `find`). If the second
-    /// were returned, this would fail (#2042).
-    ///
-    /// `match_key` lowercases, so a case difference gives the same key.
+    fn pair(wanted: &[&str], reported: &[&str], keep: Keep) -> Vec<Option<usize>> {
+        let key = |p: &&str| PairKey::of(Path::new(p));
+        let wanted: Vec<PairKey> = wanted.iter().map(key).collect();
+        pair_by_spelling(&wanted, reported.iter().map(key), keep)
+    }
+
+    /// If several results are equally close, `keep` decides (#2042 / #2353).
     #[test]
-    fn index_by_key_keeps_the_first_entry_for_a_duplicate_key() {
-        let first = PathBuf::from("C:\\s\\a.txt");
-        let second = PathBuf::from("c:\\s\\A.TXT");
-        let first_value = 1;
-        let second_value = 2;
-        let entries = vec![
-            (first.as_path(), &first_value),
-            (second.as_path(), &second_value),
-        ];
-        let index = index_by_key(entries, match_key);
+    fn pairing_keeps_the_first_or_the_last_result_of_an_item() {
+        let reported = ["C:\\s\\a.txt", "C:\\s\\a.txt"];
+        assert_eq!(pair(&["C:\\s\\a.txt"], &reported, Keep::First), [Some(0)]);
+        assert_eq!(pair(&["C:\\s\\a.txt"], &reported, Keep::Last), [Some(1)]);
+    }
+
+    /// A single item is found in whatever case it was submitted.
+    ///
+    /// Fails when: the results are compared by the exact spelling only.
+    #[test]
+    fn pairing_absorbs_the_case_of_a_single_item() {
         assert_eq!(
-            index.len(),
-            1,
-            "the same key must be gathered into one entry"
+            pair(&["c:\\S\\A.TXT"], &["C:\\s\\a.txt"], Keep::First),
+            [Some(0)]
         );
+    }
+
+    /// Two items that differ only in case each get their own result (#3387), also when the folder
+    /// above them was submitted in another case than the shell reports.
+    ///
+    /// Fails when: the keys are folded (both get the first result), or the folded key is the only
+    /// fallback of an exact match (both get the first result in the second case).
+    #[test]
+    fn pairing_tells_case_variants_apart() {
+        let reported = ["C:\\Work\\A.txt", "C:\\Work\\a.txt"];
+        for folder in ["C:\\Work", "c:\\WORK"] {
+            let wanted = [format!("{folder}\\a.txt"), format!("{folder}\\A.txt")];
+            assert_eq!(
+                pair(&[&wanted[0], &wanted[1]], &reported, Keep::First),
+                [Some(1), Some(0)],
+                "{folder}"
+            );
+        }
+        // The folders themselves differ only in case.
         assert_eq!(
-            index.get(&match_key(&first)),
-            Some(&&first_value),
-            "the first must remain because the first wins"
+            pair(
+                &["C:\\dir\\x.txt", "C:\\DIR\\x.txt"],
+                &["C:\\DIR\\x.txt", "C:\\dir\\x.txt"],
+                Keep::First
+            ),
+            [Some(1), Some(0)]
+        );
+    }
+
+    /// An item that was not processed does not take the result of its case variant (#3387).
+    ///
+    /// Fails when: each item looks up its own result and falls back to the folded key.
+    #[test]
+    fn pairing_leaves_an_unprocessed_case_variant_without_a_result() {
+        assert_eq!(
+            pair(
+                &["C:\\s\\a.txt", "C:\\s\\A.txt"],
+                &["C:\\s\\a.txt"],
+                Keep::First
+            ),
+            [Some(0), None]
+        );
+    }
+
+    /// The declaration "did not arrive" belongs to one item only (#3387).
+    ///
+    /// Fails when: `A.txt` is skipped and `a.txt`, whose event was missed, is dropped with it.
+    #[test]
+    fn a_skip_does_not_cover_the_case_variant() {
+        let items = vec![
+            intended("C:\\s\\a.txt", "C:\\d\\a.txt", false),
+            intended("C:\\s\\A.txt", "C:\\d\\A.txt", false),
+        ];
+        let (folded, keys) =
+            fold_verdicts_keyed(&[ev("C:\\s\\A.txt", PostItemVerdict::Skipped, 0x0027_0005)]);
+        let not_arrived = not_arrived_keys(&folded, &keys);
+        let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred(&not_arrived));
+        let srcs: Vec<&Path> = out.iter().map(|d| d.src.as_path()).collect();
+        assert_eq!(srcs, [Path::new("C:\\s\\a.txt")]);
+    }
+
+    /// The success of one item does not erase the failure of its case variant (#3387).
+    ///
+    /// Fails when: the events are folded by the lowercase key.
+    #[test]
+    fn folding_keeps_the_failure_of_a_case_variant() {
+        let folded = fold_verdicts(&[
+            ev("C:\\s\\a.txt", PostItemVerdict::Failed, 0x8027_0028),
+            ev("C:\\s\\A.txt", PostItemVerdict::Transferred, 0),
+        ]);
+        let verdicts: Vec<PostItemVerdict> = folded.iter().map(|(_, v, _)| *v).collect();
+        assert_eq!(
+            verdicts,
+            [PostItemVerdict::Failed, PostItemVerdict::Transferred]
         );
     }
 
@@ -3439,12 +3595,12 @@ mod tests {
         let calls = std::cell::Cell::new(0usize);
         let counting_key = |p: &Path| {
             calls.set(calls.get() + 1);
-            match_key(p)
+            PairKey::of(p)
         };
         let (out, _) = build_outcomes_keyed(
             items,
             &captured,
-            Uncaptured::AssumeTransferred(&HashSet::new()),
+            Uncaptured::AssumeTransferred(&[]),
             counting_key,
         );
 
@@ -3497,7 +3653,7 @@ mod tests {
         let calls = std::cell::Cell::new(0usize);
         let counting_key = |p: &Path| {
             calls.set(calls.get() + 1);
-            match_key(p)
+            PairKey::of(p)
         };
         let (out, _) = build_outcomes_keyed(items, &captured, Uncaptured::Drop, counting_key);
 

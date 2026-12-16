@@ -581,7 +581,7 @@ pub fn rename_batch(
 ) -> RenameBatchOutcome {
     use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
     use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
-    use crate::infrastructure::local_filesystem::transfer::match_key;
+    use crate::infrastructure::local_filesystem::transfer::PairKey;
     use std::sync::atomic::Ordering;
 
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -715,13 +715,13 @@ pub fn rename_batch(
     // An item that could not be queued is recorded as a failure and the rest is queued (the reason
     // reaches the user from `failures`).
     //
-    // **The collation key is made at queueing time (before the rename).** `match_key` uses the
+    // **The collation key is made at queueing time (before the rename).** `PairKey::of` uses the
     // input string as it is for a path that does not exist, so if it were made after the rename is
     // done and the original path is gone, the key of an input containing an 8.3 short name
     // (`C:\PROGRA~1\…`) would not match the long form the shell returns, and an item that was
     // renamed would be reported as "not renamed" (self-review high. The same reason a transfer
     // makes `src_key` before execution).
-    let mut queued: Vec<(usize, Vec<u16>)> = Vec::new();
+    let mut queued: Vec<(usize, PairKey)> = Vec::new();
     for (index, target) in &shell_items {
         let path_wide = to_wide(target.as_os_str());
         let new_name_wide: Vec<u16> = items[*index]
@@ -738,7 +738,7 @@ pub fn rename_batch(
             .and_then(|item| file_op.RenameItem(&item, PCWSTR(new_name_wide.as_ptr()), None))
         };
         match queue_result {
-            Ok(()) => queued.push((*index, match_key(target))),
+            Ok(()) => queued.push((*index, PairKey::of(target))),
             Err(e) => failures.push((*index, AppError::Io(e.into()))),
         }
     }
@@ -752,9 +752,9 @@ pub fn rename_batch(
     };
     unadvise();
 
-    let queued_keys: Vec<Vec<u16>> = queued.iter().map(|(_, k)| k.clone()).collect();
+    let queued_keys: Vec<PairKey> = queued.iter().map(|(_, k)| k.clone()).collect();
     let (done, first_failed, any_not_transferred) =
-        rename_batch_indices(&queued_keys, &verdicts.borrow(), match_key);
+        rename_batch_indices(&queued_keys, &verdicts.borrow(), PairKey::of);
     renamed.extend(done.iter().map(|&q| queued[q].0));
     renamed.sort_unstable();
     if let Some((q, hr)) = first_failed {
@@ -790,7 +790,7 @@ pub fn rename_batch(
     };
     // Look up the actual name only for items that were renamed (`Transferred`). If there is no
     // capture, it is regarded as the plan.
-    for (q, name) in rename_batch_actual_names(&queued_keys, &captured.borrow(), match_key) {
+    for (q, name) in rename_batch_actual_names(&queued_keys, &captured.borrow(), PairKey::of) {
         if done.contains(&q) {
             let index = queued[q].0;
             actual_paths.insert(index, sibling(&items[index].0, &name));
@@ -824,22 +824,25 @@ fn sibling(target: &Path, name: &std::ffi::OsStr) -> PathBuf {
 /// caller regards them as the plan. If an item has several captures, the last one is used (aligned
 /// with how outcomes are folded).
 fn rename_batch_actual_names(
-    queued_keys: &[Vec<u16>],
+    queued_keys: &[super::transfer::PairKey],
     captured: &[(PathBuf, PathBuf)],
-    key: impl Fn(&Path) -> Vec<u16>,
+    key: impl Fn(&Path) -> super::transfer::PairKey,
 ) -> Vec<(usize, std::ffi::OsString)> {
-    let mut by_key: std::collections::HashMap<Vec<u16>, std::ffi::OsString> =
-        std::collections::HashMap::new();
-    for (src, dest) in captured {
-        if let Some(name) = dest.file_name() {
-            by_key.insert(key(src), name.to_os_string());
-        }
-    }
-    queued_keys
+    use super::transfer::{Keep, pair_by_spelling};
+
+    let named: Vec<(&PathBuf, &std::ffi::OsStr)> = captured
         .iter()
-        .enumerate()
-        .filter_map(|(q, k)| by_key.get(k).map(|name| (q, name.clone())))
-        .collect()
+        .filter_map(|(src, dest)| Some((src, dest.file_name()?)))
+        .collect();
+    pair_by_spelling(
+        queued_keys,
+        named.iter().map(|(src, _)| key(src)),
+        Keep::Last,
+    )
+    .into_iter()
+    .enumerate()
+    .filter_map(|(q, found)| Some((q, named[found?].1.to_os_string())))
+    .collect()
 }
 
 /// From the outcomes the sink captured, derives the result of a batch rename (#2346). A pure
@@ -852,30 +855,32 @@ fn rename_batch_actual_names(
 ///   (the real result follows `COPYENGINE_S_PENDING`), so they are folded into **the last event
 ///   per item** with the same [`fold_verdicts`](super::transfer::fold_verdicts) as a transfer
 ///   before judging (the convention is not copied to two places).
-/// - `key`: the collation key of the path on the outcome side (in production `match_key`; long
-///   form, lowercase).
+/// - `key`: the collation key of the path on the outcome side (in production `PairKey::of`).
 ///
 /// The return value is `(the indices in queued of the items that were renamed (ascending), the
 /// (index, hr) of the first item that failed (first in queued order), whether any item was not
 /// renamed)`. Only `Transferred` counts as renamed — `Skipped` (a success code but no new item),
 /// still `Pending`, and no event are not renamed.
 fn rename_batch_indices(
-    queued_keys: &[Vec<u16>],
+    queued_keys: &[super::transfer::PairKey],
     verdicts: &[(PathBuf, PostItemVerdict, u32)],
-    key: impl Fn(&Path) -> Vec<u16>,
+    key: impl Fn(&Path) -> super::transfer::PairKey,
 ) -> (Vec<usize>, Option<(usize, u32)>, bool) {
-    let last: std::collections::HashMap<Vec<u16>, (PostItemVerdict, u32)> =
-        super::transfer::fold_verdicts(verdicts)
-            .into_iter()
-            .map(|(src, verdict, hr)| (key(&src), (verdict, hr)))
-            .collect();
+    use super::transfer::{Keep, fold_verdicts, pair_by_spelling};
+
+    let last = fold_verdicts(verdicts);
+    let found = pair_by_spelling(
+        queued_keys,
+        last.iter().map(|(src, _, _)| key(src)),
+        Keep::Last,
+    );
     let mut renamed = Vec::new();
     let mut first_failed = None;
     let mut any_not_transferred = false;
-    for (i, queued_key) in queued_keys.iter().enumerate() {
-        match last.get(queued_key) {
-            Some((PostItemVerdict::Transferred, _)) => renamed.push(i),
-            Some((PostItemVerdict::Failed, hr)) => {
+    for (i, found) in found.into_iter().enumerate() {
+        match found.map(|at| &last[at]) {
+            Some((_, PostItemVerdict::Transferred, _)) => renamed.push(i),
+            Some((_, PostItemVerdict::Failed, hr)) => {
                 any_not_transferred = true;
                 first_failed.get_or_insert((i, *hr));
             }
@@ -1124,7 +1129,7 @@ enum ElevationRetry {
 }
 
 /// The `(original path, collation key)` of the top-level items snapshotted before the deletion.
-type DeleteSrcKeys = Vec<(PathBuf, Vec<u16>)>;
+type DeleteSrcKeys = Vec<(PathBuf, super::transfer::PairKey)>;
 
 /// The `(original path, path in the Recycle Bin)` captured by the ProgressSink. For a deletion
 /// that has no path in the Recycle Bin (permanent deletion, or a send to the Recycle Bin whose
@@ -1173,9 +1178,9 @@ impl DeleteReport {
 /// restoration" (#1764).
 ///
 /// **There are two criteria for dropping.** The capture also contains the events of the items
-/// beneath, so it is narrowed by the collation key of the top level (`match_key` = long form,
-/// lowercase), and on top of that **only those that have a path in the Recycle Bin** become
-/// material — permanent deletion gets no `psinewlycreated`, so the second element is empty.
+/// beneath, so it is narrowed by the collation key of the top level (`PairKey`), and on top of that
+/// **only those that have a path in the Recycle Bin** become material — permanent deletion gets no
+/// `psinewlycreated`, so the second element is empty.
 /// **If the criteria were written in separate functions, fixing only one would leave the other
 /// behind** ("count the pair, not the entry point" of #1727), so both are produced in a single
 /// scan.
@@ -1183,41 +1188,48 @@ impl DeleteReport {
 /// **What is dropped here is "what has no material", not "what was not deleted".** The fact of
 /// deletion remains even without material, so it goes into the identity.
 ///
-/// The index is built once and then looked up (#2042) — see [`resolve_captured_keyed`].
+/// Each capture is keyed only once (#2042) — see [`resolve_captured_keyed`].
 fn resolve_captured(
-    src_keys: &[(PathBuf, Vec<u16>)],
+    src_keys: &[(PathBuf, super::transfer::PairKey)],
     captured: &[(PathBuf, PathBuf)],
     deleted_without_shell: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<crate::domain::file_system::TrashedItem>) {
-    use crate::infrastructure::local_filesystem::transfer::match_key;
-
-    resolve_captured_keyed(src_keys, captured, deleted_without_shell, match_key)
+    resolve_captured_keyed(
+        src_keys,
+        captured,
+        deleted_without_shell,
+        super::transfer::PairKey::of,
+    )
 }
 
 /// The body of [`resolve_captured`]. `key` is taken as an argument for the test that counts the
 /// number of keying calls to show that the indexing is effective (#2042).
 fn resolve_captured_keyed(
-    src_keys: &[(PathBuf, Vec<u16>)],
+    src_keys: &[(PathBuf, super::transfer::PairKey)],
     captured: &[(PathBuf, PathBuf)],
     deleted_without_shell: &[PathBuf],
-    key: impl Fn(&Path) -> Vec<u16>,
+    key: impl Fn(&Path) -> super::transfer::PairKey,
 ) -> (Vec<PathBuf>, Vec<crate::domain::file_system::TrashedItem>) {
     use crate::domain::file_system::TrashedItem;
-    use crate::infrastructure::local_filesystem::transfer::index_by_key;
+    use crate::infrastructure::local_filesystem::transfer::{Keep, pair_by_spelling};
 
-    let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), key);
+    let found = pair_by_spelling(
+        src_keys.iter().map(|(_, key)| key),
+        captured.iter().map(|(src, _)| key(src)),
+        Keep::First,
+    );
 
     let mut deleted = deleted_without_shell.to_vec();
     let mut trashed = Vec::new();
-    for (src, key) in src_keys {
-        let Some(trash) = index.get(key) else {
+    for ((src, _), found) in src_keys.iter().zip(found) {
+        let Some(trash) = found.map(|at| &captured[at].1) else {
             continue;
         };
         deleted.push(src.clone());
         if !trash.as_os_str().is_empty() {
             trashed.push(TrashedItem {
                 src: src.clone(),
-                trash: (*trash).clone(),
+                trash: trash.clone(),
             });
         }
     }
@@ -1242,7 +1254,7 @@ fn run_delete(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     elevation: ElevationRetry,
 ) -> (DeleteReport, Result<(), AppError>) {
-    use crate::infrastructure::local_filesystem::transfer::match_key;
+    use crate::infrastructure::local_filesystem::transfer::PairKey;
 
     let normalized: Vec<PathBuf> = paths
         .iter()
@@ -1262,10 +1274,10 @@ fn run_delete(
     // and "it was deleted but the material cannot be named" = a reversible deletion would fall to
     // not undoable (#1764). It does not implicitly lean on the premise that normalization is the
     // identity.
-    let src_keys: Vec<(PathBuf, Vec<u16>)> = paths
+    let src_keys: DeleteSrcKeys = paths
         .iter()
         .zip(&normalized)
-        .map(|(original, norm)| (original.clone(), match_key(norm)))
+        .map(|(original, norm)| (original.clone(), PairKey::of(norm)))
         .collect();
     let mut report = DeleteReport::new(src_keys);
     let paths = normalized;
@@ -2216,14 +2228,17 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("a.txt")).unwrap(), b"keep");
     }
 
-    /// The collation key for tests: lowercasing only (`match_key` touches the file system).
-    fn lower_key(p: &Path) -> Vec<u16> {
-        p.to_string_lossy().to_lowercase().encode_utf16().collect()
+    /// The collation key for tests: the path as it is (`PairKey::of` touches the file system).
+    fn plain_key(p: &Path) -> crate::infrastructure::local_filesystem::transfer::PairKey {
+        use std::os::windows::ffi::OsStrExt;
+        crate::infrastructure::local_filesystem::transfer::PairKey::from_long_form(
+            p.as_os_str().encode_wide().collect(),
+        )
     }
 
-    /// The key of the queued side (in production it is made with `match_key` before the rename).
-    fn keys(paths: &[PathBuf]) -> Vec<Vec<u16>> {
-        paths.iter().map(|p| lower_key(p)).collect()
+    /// The key of the queued side (in production it is made with `PairKey::of` before the rename).
+    fn keys(paths: &[PathBuf]) -> Vec<crate::infrastructure::local_filesystem::transfer::PairKey> {
+        paths.iter().map(|p| plain_key(p)).collect()
     }
 
     /// On the real file system (a temporary folder that needs no elevation), 3 items are renamed in
@@ -2538,7 +2553,7 @@ mod tests {
             ),
             (PathBuf::from(r"C:\d\b.txt"), PathBuf::new()),
         ];
-        let got = rename_batch_actual_names(&queued, &captured, lower_key);
+        let got = rename_batch_actual_names(&queued, &captured, plain_key);
         assert_eq!(got, vec![(0, std::ffi::OsString::from("x (2).txt"))]);
     }
 
@@ -2559,7 +2574,7 @@ mod tests {
             ),
             (PathBuf::from("C:\\d\\a"), PostItemVerdict::Transferred, 0),
         ];
-        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, plain_key);
         assert_eq!(renamed, vec![0]);
         assert_eq!(failed, None);
         assert!(
@@ -2584,7 +2599,7 @@ mod tests {
             ),
             (PathBuf::from("C:\\d\\c"), PostItemVerdict::Transferred, 0),
         ];
-        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, plain_key);
         assert_eq!(renamed, vec![0, 2]);
         assert_eq!(failed, None);
         assert!(any_not);
@@ -2611,7 +2626,7 @@ mod tests {
             ),
             (PathBuf::from("C:\\d\\a"), PostItemVerdict::Transferred, 0),
         ];
-        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, plain_key);
         assert_eq!(renamed, vec![0]);
         assert_eq!(failed, Some((1, 0x8027_0002)));
         assert!(any_not);
@@ -2625,7 +2640,7 @@ mod tests {
             PostItemVerdict::Transferred,
             0,
         )];
-        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, lower_key);
+        let (renamed, failed, any_not) = rename_batch_indices(&keys(&queued), &verdicts, plain_key);
         assert_eq!(renamed, vec![0]);
         assert_eq!(failed, None);
         assert!(!any_not);
@@ -2825,14 +2840,14 @@ mod tests {
         ));
     }
 
-    // The collation key of a synthetic (nonexistent) path becomes match_key's fallback
-    // (lowercasing). The capture side also goes through the same match_key, so they match (the same
+    // The collation key of a synthetic (nonexistent) path becomes `PairKey::of`'s fallback
+    // (lowercasing). The capture side also goes through the same one, so they match (the same
     // policy as the tests of transfer::build_outcomes).
     #[test]
     fn resolve_captured_pairs_top_level_with_trash() {
         let src_keys = vec![(
             PathBuf::from("C:\\a.txt"),
-            crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
+            crate::infrastructure::local_filesystem::transfer::PairKey::of(&PathBuf::from(
                 "C:\\a.txt",
             )),
         )];
@@ -2885,7 +2900,7 @@ mod tests {
     fn resolve_captured_drops_uncaptured() {
         // If not even one event has arrived, it can be said neither that it was deleted nor that
         // there is material.
-        let key = crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
+        let key = crate::infrastructure::local_filesystem::transfer::PairKey::of(&PathBuf::from(
             "C:\\a.txt",
         ));
         let src_keys = vec![(PathBuf::from("C:\\a.txt"), key)];
@@ -2917,7 +2932,7 @@ mod tests {
     /// key needs to be made from the normalized form.
     #[test]
     fn resolve_captured_answers_in_the_callers_own_paths() {
-        use crate::infrastructure::local_filesystem::transfer::match_key;
+        use crate::infrastructure::local_filesystem::transfer::PairKey;
 
         // The caller passes a form containing `..`, and the capture side (the shell) returns the
         // folded form.
@@ -2928,7 +2943,7 @@ mod tests {
             "premise: normalization changes the spelling"
         );
 
-        let src_keys = vec![(requested.clone(), match_key(&normalized))];
+        let src_keys = vec![(requested.clone(), PairKey::of(&normalized))];
         let captured = vec![(normalized, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"))];
         let (deleted, trashed) = resolve_captured(&src_keys, &captured, &[]);
         assert_eq!(
@@ -2952,7 +2967,7 @@ mod tests {
     /// permanent deletion would vanish entirely.
     #[test]
     fn resolve_captured_keeps_identity_for_captures_without_a_trash_path() {
-        let key = crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
+        let key = crate::infrastructure::local_filesystem::transfer::PairKey::of(&PathBuf::from(
             "C:\\a.txt",
         ));
         let src_keys = vec![(PathBuf::from("C:\\a.txt"), key)];
@@ -2972,8 +2987,9 @@ mod tests {
     #[test]
     fn resolve_captured_ignores_descendants() {
         // The Post events of items beneath do not match the top-level src, so they are excluded.
-        let key =
-            crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from("C:\\dir"));
+        let key = crate::infrastructure::local_filesystem::transfer::PairKey::of(&PathBuf::from(
+            "C:\\dir",
+        ));
         let src_keys = vec![(PathBuf::from("C:\\dir"), key)];
         let captured = vec![
             (
@@ -3000,13 +3016,13 @@ mod tests {
     /// calls, so if it stayed that way this would fail with `calls == 64`.
     #[test]
     fn resolve_captured_keys_each_capture_once() {
-        use crate::infrastructure::local_filesystem::transfer::match_key;
+        use crate::infrastructure::local_filesystem::transfer::PairKey;
 
         let n = 64usize;
-        let src_keys: Vec<(PathBuf, Vec<u16>)> = (0..n)
+        let src_keys: DeleteSrcKeys = (0..n)
             .map(|i| {
                 let path = PathBuf::from(format!("C:\\a{i}.txt"));
-                let key = match_key(&path);
+                let key = PairKey::of(&path);
                 (path, key)
             })
             .collect();
@@ -3022,7 +3038,7 @@ mod tests {
         let calls = std::cell::Cell::new(0usize);
         let counting_key = |p: &Path| {
             calls.set(calls.get() + 1);
-            match_key(p)
+            PairKey::of(p)
         };
         let (deleted, trashed) = resolve_captured_keyed(&src_keys, &captured, &[], counting_key);
 

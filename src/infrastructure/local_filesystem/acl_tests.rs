@@ -1650,6 +1650,77 @@ fn undoing_a_reinherited_move_puts_the_permissions_back() {
     );
 }
 
+/// The access rights of one item are not written to its case variant (#3387).
+///
+/// `A.txt` moved back without a record of its own (it had no access rights to restore), while the
+/// record holds `a.txt`, which stayed behind or came back separately.
+///
+/// Fails when: the snapshot is looked up by the folded key alone.
+#[test]
+fn restore_does_not_write_to_a_case_variant() {
+    use crate::infrastructure::local_filesystem::query::set_case_sensitive;
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    if !set_case_sensitive(&fx.src, true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    let lower = fx.src_file("a.txt");
+    let upper = fx.src_file("A.txt");
+    let landed = |path: &Path| TransferDest {
+        src: fx.dest.join("moved.txt"),
+        dest: path.to_path_buf(),
+        overwrote: false,
+    };
+    let record = || {
+        vec![AclSnapshot {
+            path: lower.clone(),
+            // A valid ACL without entries, so that a wrong match would really be written.
+            acl: vec![0x0008_0002, 0],
+            protected: true,
+        }]
+    };
+
+    for present in [true, false] {
+        if !present {
+            std::fs::remove_file(&lower).expect("remove a.txt");
+        }
+        adjust(&[landed(&upper)], &AclAction::Restore(record()));
+        let after = read_security(&upper);
+        assert!(
+            !after.protected,
+            "a.txt present: {present}: {}",
+            after.dump()
+        );
+    }
+}
+
+/// The access rights come back when the record spells the same file in another case.
+///
+/// Fails when: only an identical spelling is accepted (or the identity of the file is never equal),
+/// so a move out of a folder typed in another case silently loses them on Undo.
+#[test]
+fn restore_accepts_another_spelling_of_the_same_file() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let file = fx.src_file("a.txt");
+    let record = vec![AclSnapshot {
+        path: fx.src.with_file_name("SRC").join("A.TXT"),
+        acl: vec![0x0008_0002, 0],
+        protected: true,
+    }];
+    let landed = TransferDest {
+        src: fx.dest.join("a.txt"),
+        dest: file.clone(),
+        overwrote: false,
+    };
+
+    adjust(&[landed], &AclAction::Restore(record));
+
+    let after = read_security(&file);
+    assert!(after.protected, "{}", after.dump());
+}
+
 /// The write-back touches only **the items this return transfer actually moved**.
 ///
 /// If it went to write at a path that is only on the record's side (for example, an item the

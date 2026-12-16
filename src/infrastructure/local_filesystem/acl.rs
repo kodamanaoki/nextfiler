@@ -53,7 +53,8 @@ use crate::domain::acl::{AclAction, AclCarry, AclSnapshot};
 use crate::domain::error::AppError;
 use crate::domain::file_system::TransferDest;
 use crate::domain::virtual_path::normalize_path_buf;
-use crate::infrastructure::local_filesystem::transfer::{index_by_key, match_key};
+use crate::infrastructure::local_filesystem::query::file_identity;
+use crate::infrastructure::local_filesystem::transfer::{Keep, PairKey, pair_by_spelling};
 use crate::infrastructure::win32_path;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -108,21 +109,16 @@ pub(crate) fn adjust_transfer_acl(
     let mut snapshots = Vec::new();
     let mut failed: Vec<PathBuf> = Vec::new();
 
-    // Only for `Restore`, build an index of the material to match against once (#2042). If
-    // `snapshots` were searched with `find` on every call of `apply_one`, `match_key` (= the
-    // syscall of `GetLongPathNameW`) would be called again on every match.
-    let restore_index = match action {
-        AclAction::Restore(snapshots) => Some(index_by_key(
-            snapshots.iter().map(|s| (s.path.as_path(), s)),
-            match_key,
-        )),
-        _ => None,
+    // Only for `Restore`, pair each destination with its snapshot once (#2042 / #3387).
+    let restores = match action {
+        AclAction::Restore(snapshots) => restore_targets(dests, snapshots),
+        _ => vec![None; dests.len()],
     };
 
     // Only for `Carry`, index the captured snapshots (and the unreadable sources) by the
     // **normalized path** (#2970). `TransferDest::src` is the source spelling that `transfer.rs`
     // passed through `normalize_path_buf`, so both sides go through the same normalization.
-    // `match_key` is not used: after a move the source no longer exists, so `GetLongPathNameW`
+    // `PairKey` is not used: after a move the source no longer exists, so `GetLongPathNameW`
     // would fail and the key's shape could differ from the one at capture time.
     let carry_index = match action {
         AclAction::Carry(carry) => Some(CarryIndex {
@@ -140,7 +136,7 @@ pub(crate) fn adjust_transfer_acl(
         _ => None,
     };
 
-    for dest in dests {
+    for (dest, restore) in dests.iter().zip(restores) {
         // An overwritten item is out of scope. It would rewrite the rights that the existing
         // object originally had, without the user's instruction (the destination can be called
         // "what this transfer created" only when it is not an overwrite).
@@ -154,7 +150,7 @@ pub(crate) fn adjust_transfer_acl(
         if !is_adjustable_pair(&dest.src, &dest.dest) {
             continue;
         }
-        match apply_one(dest, action, restore_index.as_ref(), carry_index.as_ref()) {
+        match apply_one(dest, action, restore, carry_index.as_ref()) {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
             Ok(None) => {}
             Err(()) => failed.push(dest.dest.clone()),
@@ -167,6 +163,34 @@ pub(crate) fn adjust_transfer_acl(
         Err(AppError::AclNotAdjusted(super::display_names(&failed)))
     };
     (snapshots, result)
+}
+
+/// The snapshot to write back to each of `dests`, in the same order.
+///
+/// When the spellings differ, the two paths must lead to **the same file**: an item without a
+/// snapshot (it had no access rights of its own) must not take the one of its case variant in a
+/// case-sensitive folder (#3387). The items are already back in place here, so it can be asked. If
+/// it cannot be told, nothing is written.
+fn restore_targets<'a>(
+    dests: &[TransferDest],
+    snapshots: &'a [AclSnapshot],
+) -> Vec<Option<&'a AclSnapshot>> {
+    if snapshots.is_empty() {
+        return vec![None; dests.len()];
+    }
+    let dest_keys: Vec<PairKey> = dests.iter().map(|d| PairKey::of(&d.dest)).collect();
+    let snapshot_keys: Vec<PairKey> = snapshots.iter().map(|s| PairKey::of(&s.path)).collect();
+    pair_by_spelling(&dest_keys, snapshot_keys.iter().cloned(), Keep::First)
+        .into_iter()
+        .enumerate()
+        .map(|(i, found)| {
+            let at = found?;
+            let same = dest_keys[i].same_spelling(&snapshot_keys[at])
+                || file_identity(&dests[i].dest)
+                    .is_some_and(|id| Some(id) == file_identity(&snapshots[at].path));
+            same.then_some(&snapshots[at])
+        })
+        .collect()
 }
 
 /// The lookup `Carry` uses in [`apply_one`]: both keyed by the normalized source path.
@@ -226,12 +250,12 @@ pub(crate) fn capture_transfer_acl(srcs: &[PathBuf], dest: &Path, copies: bool) 
 /// Adjusts one item. If it rewrote, it returns the snapshot from before the adjustment; **when
 /// adjusting would change nothing, it does not write and returns `None`**.
 ///
-/// `restore_index` is the index that `adjust_transfer_acl` built just once when `action` is
-/// `Restore` (#2042). It is `None` for anything other than `Restore`.
+/// `restore` is the snapshot that [`restore_targets`] found for this item when `action` is
+/// `Restore`. It is `None` for anything other than `Restore`.
 fn apply_one(
     dest: &TransferDest,
     action: &AclAction,
-    restore_index: Option<&std::collections::HashMap<Vec<u16>, &AclSnapshot>>,
+    restore: Option<&AclSnapshot>,
     carry_index: Option<&CarryIndex<'_>>,
 ) -> Result<Option<AclSnapshot>, ()> {
     match action {
@@ -297,8 +321,8 @@ fn apply_one(
             // against the source path recorded at the forward operation, and the write-back goes
             // **only to items that this return transfer actually moved**. This is a guard so that
             // someone else's path is not picked up, and an item that does not match is silently
-            // skipped. The index is built just once on the `adjust_transfer_acl` side (#2042).
-            let Some(found) = restore_index.and_then(|i| i.get(&match_key(&dest.dest))) else {
+            // skipped ([`restore_targets`]).
+            let Some(found) = restore else {
                 return Ok(None);
             };
             write_dacl(
