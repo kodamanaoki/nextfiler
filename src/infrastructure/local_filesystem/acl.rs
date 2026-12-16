@@ -169,7 +169,8 @@ pub(crate) fn adjust_transfer_acl(
 ///
 /// When the spellings differ, the two paths must lead to **the same file**: an item without a
 /// snapshot (it had no access rights of its own) must not take the one of its case variant in a
-/// case-sensitive folder (#3387). The items are already back in place here, so it can be asked.
+/// case-sensitive folder (#3387). The items are already back in place here, so it can be asked. If
+/// it cannot be told, nothing is written.
 fn restore_targets<'a>(
     dests: &[TransferDest],
     snapshots: &'a [AclSnapshot],
@@ -185,7 +186,8 @@ fn restore_targets<'a>(
         .map(|(i, found)| {
             let at = found?;
             let same = dest_keys[i].same_spelling(&snapshot_keys[at])
-                || file_identity(&dests[i].dest) == file_identity(&snapshots[at].path);
+                || file_identity(&dests[i].dest)
+                    .is_some_and(|id| Some(id) == file_identity(&snapshots[at].path));
             same.then_some(&snapshots[at])
         })
         .collect()

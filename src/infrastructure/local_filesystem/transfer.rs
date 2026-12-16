@@ -152,8 +152,9 @@ pub(crate) enum Keep {
 /// - a single item is found whatever the case or the 8.3 form it was submitted in
 /// - `a.txt` and `A.txt` each get their own result, also when the folder above them was submitted
 ///   in another case (an exact comparison alone would match neither)
-/// - when only `a.txt` was processed, `A.txt` gets nothing. If an item looked up its result and
-///   fell back to the folded key, it would pick up the one of `a.txt` and be recorded as done
+/// - when both were submitted and only `a.txt` was processed, `A.txt` gets nothing. If an item
+///   looked up its result and fell back to the folded key, it would pick up the one of `a.txt` and
+///   be recorded as done
 ///
 /// Every element is keyed only once by the caller and looked up in an index, because keying is a
 /// system call (`GetLongPathNameW`; #2042).
@@ -1360,8 +1361,8 @@ fn attribute_to_top_level(
 /// submission keep the spelling the user passed (8.3 short names and case differences are
 /// possible). Looking up by literal containment alone would fail to find the owner and fall to
 /// `from_path`, `top_src` would disagree with the submitted item, and **the retry would discard
-/// the row**. It is aligned to the same identity as [`build_outcomes`], which absorbs this
-/// difference with [`match_key`].
+/// the row**. The difference is absorbed with [`match_key`], which cannot tell apart two items whose
+/// names differ only in case (unlike [`build_outcomes`]; #3387).
 struct TopLevels {
     items: Vec<NamedSrc>,
     /// The collation keys in the same order as `items`. If the spellings agree they need not be
@@ -1822,9 +1823,9 @@ fn hresult_detail(hr: u32) -> String {
 ///
 /// The check is done with [`pair_by_spelling`], absorbing short name ↔ long form and case
 /// differences while keeping apart two items that differ only in case. Items beneath are naturally
-/// excluded because they match no intended `src_key`. Overwrite judgment = it pre-existed and the actual destination matches the expected
-/// destination (on an automatic rename it is a different path, so it is not an overwrite). Apart
-/// from keying `captured`, it is pure logic.
+/// excluded because they match no intended `src_key`. Overwrite judgment = it pre-existed and the
+/// actual destination matches the expected destination (on an automatic rename it is a different
+/// path, so it is not an overwrite). Apart from keying `captured`, it is pure logic.
 ///
 /// The handling of a missed capture is decided by the caller ([`Uncaptured`]).
 ///

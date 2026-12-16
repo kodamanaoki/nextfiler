@@ -1675,7 +1675,8 @@ fn restore_does_not_write_to_a_case_variant() {
     let record = || {
         vec![AclSnapshot {
             path: lower.clone(),
-            acl: Vec::new(),
+            // A valid ACL without entries, so that a wrong match would really be written.
+            acl: vec![0x0008_0002, 0],
             protected: true,
         }]
     };
@@ -1692,6 +1693,32 @@ fn restore_does_not_write_to_a_case_variant() {
             after.dump()
         );
     }
+}
+
+/// The access rights come back when the record spells the same file in another case.
+///
+/// Fails when: only an identical spelling is accepted (or the identity of the file is never equal),
+/// so a move out of a folder typed in another case silently loses them on Undo.
+#[test]
+fn restore_accepts_another_spelling_of_the_same_file() {
+    let _com = ComScope::new();
+    let fx = Fixture::new();
+    let file = fx.src_file("a.txt");
+    let record = vec![AclSnapshot {
+        path: fx.src.with_file_name("SRC").join("A.TXT"),
+        acl: vec![0x0008_0002, 0],
+        protected: true,
+    }];
+    let landed = TransferDest {
+        src: fx.dest.join("a.txt"),
+        dest: file.clone(),
+        overwrote: false,
+    };
+
+    adjust(&[landed], &AclAction::Restore(record));
+
+    let after = read_security(&file);
+    assert!(after.protected, "{}", after.dump());
 }
 
 /// The write-back touches only **the items this return transfer actually moved**.
