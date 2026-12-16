@@ -485,9 +485,13 @@ impl FileSystem for TagAggregateFileSystem {
     }
 
     /// Forwards to the item's own FS (#3386): the rows lie in folders of different file systems.
-    fn name_equivalence_in(&self, dir: &Path) -> crate::domain::file_system::NameEquivalence {
+    fn name_equivalence_in(
+        &self,
+        dir: &Path,
+        names: &[&str],
+    ) -> crate::domain::file_system::NameEquivalence {
         match self.delegate(dir) {
-            Ok((fs, target)) => fs.name_equivalence_in(&target),
+            Ok((fs, target)) => fs.name_equivalence_in(&target, names),
             Err(_) => self.name_equivalence(),
         }
     }

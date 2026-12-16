@@ -202,8 +202,12 @@ impl FileSystem for LocalFileSystem {
     }
 
     /// The case-sensitivity attribute of the folder itself, or the WSL / network rule (#3386).
-    fn name_equivalence_in(&self, dir: &Path) -> crate::domain::file_system::NameEquivalence {
-        query::directory_name_equivalence(dir)
+    fn name_equivalence_in(
+        &self,
+        dir: &Path,
+        names: &[&str],
+    ) -> crate::domain::file_system::NameEquivalence {
+        query::directory_name_equivalence(dir, names)
     }
 
     fn list_directory(

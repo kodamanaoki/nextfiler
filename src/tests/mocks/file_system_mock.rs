@@ -392,8 +392,9 @@ pub struct MockFileSystem {
     /// that "follows the stricter of the two panes' FS", such as copying marks to the opposite pane
     /// (`mark_copy_controller`).
     pub name_equivalence: Arc<Mutex<NameEquivalence>>,
-    /// The per-folder rules that `name_equivalence_in()` returns (#3386). A folder with no entry
-    /// gets `name_equivalence()`.
+    /// The per-folder rules that `name_equivalence_in()` returns (#3386): the folders whose rule is
+    /// known. A folder with no entry is one whose attribute cannot be read: an ASCII case pair in
+    /// the listing makes it `Exact`, otherwise it gets `name_equivalence()`.
     pub name_equivalence_in: Arc<Mutex<HashMap<PathBuf, NameEquivalence>>>,
     /// The return value of `filesystem_location()` (`from` -> `to`, #2299). Defaults to empty =
     /// all `None` (imitating a Shell location that does not resolve to a real folder). Only
@@ -1180,10 +1181,19 @@ impl FileSystem for MockFileSystem {
         *self.name_equivalence.lock().unwrap()
     }
 
-    fn name_equivalence_in(&self, dir: &Path) -> NameEquivalence {
-        match self.name_equivalence_in.lock().unwrap().get(dir) {
-            Some(value) => *value,
-            None => self.name_equivalence(),
+    fn name_equivalence_in(&self, dir: &Path, names: &[&str]) -> NameEquivalence {
+        if let Some(value) = self.name_equivalence_in.lock().unwrap().get(dir) {
+            return *value;
+        }
+        let pair = names.iter().enumerate().any(|(i, a)| {
+            names[i + 1..]
+                .iter()
+                .any(|b| a != b && a.eq_ignore_ascii_case(b))
+        });
+        if pair {
+            NameEquivalence::Exact
+        } else {
+            self.name_equivalence()
         }
     }
 

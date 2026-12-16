@@ -6326,7 +6326,7 @@ impl FileJob for ApplyViewPropsJob {
 use crate::application::folder_sync::{
     SyncCopy, SyncDirection, SyncPlan, SyncScan, classify_level, content_pairs, resolve_content,
 };
-use crate::domain::file_system::{VecSink, listed_folder_rule};
+use crate::domain::file_system::VecSink;
 use crate::domain::job_ui::NoopJobUiDelegate;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -6382,8 +6382,8 @@ impl SyncScanJob {
         // distinguishes them would pair `A.txt` with an unrelated `a.txt`, and the sync would
         // overwrite or delete the wrong file.
         let rule = |fs: &Arc<dyn FileSystem>, dir: &VirtualPath, items: &[FileItem]| {
-            let names = items.iter().map(|i| i.name.as_str());
-            listed_folder_rule(fs.as_ref(), &dir.to_fs_path(), names)
+            let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+            fs.name_equivalence_in(&dir.to_fs_path(), &names)
         };
         let target_rule = rule(&self.target_fs, target, &target_items);
         let case = rule(&self.source_fs, source, &source_items).stricter(target_rule);

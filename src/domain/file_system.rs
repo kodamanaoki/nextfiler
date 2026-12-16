@@ -199,37 +199,6 @@ impl NameEquivalence {
         }
     }
 
-    /// Narrows [`IgnoreCase`](Self::IgnoreCase) to [`Exact`](Self::Exact) when `names` (the
-    /// already-read listing of one folder) holds two spellings of one name (#3386).
-    ///
-    /// A network share cannot be asked for the attribute (measured: error 50 =
-    /// `ERROR_NOT_SUPPORTED` on a NAS and on `\\localhost\C$`), so a listing that has both `A.txt`
-    /// and `a.txt` is taken as the evidence that the folder distinguishes case. When only one of
-    /// them exists on one side, the two cannot be told apart.
-    ///
-    /// [`Exact`](Self::Exact) and [`IgnoreCaseAndAccents`](Self::IgnoreCaseAndAccents) are
-    /// returned as they are without looking at `names`. A repeat of the very same spelling is not
-    /// evidence.
-    pub fn refined_by_names<'a>(self, names: impl IntoIterator<Item = &'a str>) -> Self {
-        if self != Self::IgnoreCase {
-            return self;
-        }
-        let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-        for name in names {
-            match seen.entry(self.name_key(name)) {
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    if *e.get() != name {
-                        return Self::Exact;
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(name);
-                }
-            }
-        }
-        self
-    }
-
     /// Normalizes a path into a key for identity comparison.
     ///
     /// Aligns the separators to `/` and then folds with the same rule as
@@ -258,19 +227,6 @@ impl NameEquivalence {
             Self::IgnoreCaseAndAccents => strip_diacritics(name).to_lowercase(),
         }
     }
-}
-
-/// The rule for matching the names of one listed folder (#3386): what the FS answers for `dir`,
-/// narrowed by the listing itself ([`NameEquivalence::refined_by_names`]).
-///
-/// The single entry point of the sides that compare whole listings (folder sync, folder comparison,
-/// batch rename), so that the same folder never gets two different answers.
-pub fn listed_folder_rule<'a>(
-    fs: &dyn FileSystem,
-    dir: &Path,
-    names: impl IntoIterator<Item = &'a str>,
-) -> NameEquivalence {
-    fs.name_equivalence_in(dir).refined_by_names(names)
 }
 
 /// Expands to NFD and drops the combining diacritical marks (U+0300–U+036F) (#1162).
@@ -1356,8 +1312,12 @@ pub trait FileSystem: Send + Sync {
     /// spellings that differ only in case are the same file, and treating them as different
     /// would misjudge it.
     ///
+    /// `names` is the listing of `dir` the caller has already read (empty if it could not be read).
+    /// An FS that cannot find out the rule of a folder may take a listing that holds two spellings
+    /// of one name as evidence; it must not let the listing overrule a rule it does know.
+    ///
     /// The default is the rule of the whole FS.
-    fn name_equivalence_in(&self, _dir: &Path) -> NameEquivalence {
+    fn name_equivalence_in(&self, _dir: &Path, _names: &[&str]) -> NameEquivalence {
         self.name_equivalence()
     }
 
@@ -4930,26 +4890,6 @@ mod tests {
         fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
             unimplemented!()
         }
-    }
-
-    /// Fails when: a single name, a repeat of the same spelling or unrelated names narrow the
-    /// rule, two spellings of one name do not give `Exact`, or `Exact` / `IgnoreCaseAndAccents`
-    /// change.
-    #[test]
-    fn refined_by_names_needs_two_spellings_of_one_name() {
-        use NameEquivalence::*;
-        assert_eq!(IgnoreCase.refined_by_names(["A.txt"]), IgnoreCase);
-        assert_eq!(IgnoreCase.refined_by_names(["A.txt", "A.txt"]), IgnoreCase);
-        assert_eq!(IgnoreCase.refined_by_names(["A.txt", "b.txt"]), IgnoreCase);
-        assert_eq!(
-            IgnoreCase.refined_by_names(["A.txt", "b.txt", "a.TXT"]),
-            Exact
-        );
-        assert_eq!(Exact.refined_by_names(["A.txt", "a.txt"]), Exact);
-        assert_eq!(
-            IgnoreCaseAndAccents.refined_by_names(["A.txt", "a.txt"]),
-            IgnoreCaseAndAccents
-        );
     }
 
     #[test]

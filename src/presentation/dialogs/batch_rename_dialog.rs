@@ -72,7 +72,7 @@ use crate::domain::file_system::FileType;
 // The conventions of a named list (an empty name is not registered, the same name overwrites,
 // the order is the saved order) are held by `domain::named_presets` (extracted in #1487, when the
 // pattern-mark presets became its second user). Here only the names are aligned.
-use crate::domain::file_system::{NameEquivalence, listed_folder_rule};
+use crate::domain::file_system::NameEquivalence;
 use crate::domain::named_presets::{
     button_states as preset_button_states, find as find_preset,
     normalize_name as normalize_preset_name, sanitize as sanitize_presets, upsert as upsert_preset,
@@ -1191,7 +1191,7 @@ impl ExistingSnapshot {
 }
 
 /// Enumerates the parent folders of the targets **once each**, and builds the set of existing
-/// paths per parent (normalized by the name rule of that folder, [`listed_folder_rule`]).
+/// paths per parent (normalized by the name rule of that folder, [`FileSystem::name_equivalence_in`]).
 ///
 /// The parents are the deduplicated set of the `parent()` of `items`. A parent whose enumeration
 /// failed has no set, and the caller falls to sequential `fs.exists` queries for that parent only
@@ -1235,8 +1235,8 @@ fn collect_existing(fs: &Arc<dyn FileSystem>, items: &[(PathBuf, String)]) -> Ex
         .into_iter()
         .map(|parent| {
             let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok();
-            let names = entries.iter().flatten().map(|item| item.name.as_str());
-            let case = listed_folder_rule(fs.as_ref(), &parent, names);
+            let names: Vec<&str> = entries.iter().flatten().map(|i| i.name.as_str()).collect();
+            let case = fs.name_equivalence_in(&parent, &names);
             let existing =
                 entries.map(|items| items.iter().map(|item| case.key(&item.path)).collect());
             (parent, ParentSnapshot { case, existing })

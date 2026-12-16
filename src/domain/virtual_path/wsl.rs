@@ -58,10 +58,17 @@ pub fn is_wsl_distro_root(path: &Path) -> bool {
 
 /// Whether `path` is a WSL distribution share root or anything below it (#3386).
 ///
-/// The server name is matched case-insensitively and `/` is accepted as a separator. The prefix
-/// alone (no distribution name) is not under a share.
+/// The server name is matched case-insensitively and `/` is accepted as a separator. The extended
+/// form (`\\?\UNC\wsl.localhost\...`) is accepted too: `read_link` keeps it for a long target. The
+/// prefix alone (no distribution name) is not under a share.
 pub fn is_under_wsl_share(path: &Path) -> bool {
-    let s = path.to_string_lossy().replace('/', "\\");
+    const EXTENDED_UNC: &str = r"\\?\UNC\";
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if s.get(..EXTENDED_UNC.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(EXTENDED_UNC))
+    {
+        s = format!(r"\\{}", &s[EXTENDED_UNC.len()..]);
+    }
     [WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY]
         .iter()
         .any(|prefix| {
@@ -141,6 +148,11 @@ mod tests {
             (r"\\wsl$\Ubuntu\home", true),
             (r"\\WSL.LOCALHOST\Ubuntu\x", true),
             ("//wsl.localhost/Ubuntu/home", true),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\home", true),
+            (r"\\?\unc\wsl$\Ubuntu", true),
+            (r"\\?\UNC\wsl.localhost\", false),
+            (r"\\?\UNC\server\share", false),
+            (r"\\?\C:\wsl.localhost\Ubuntu", false),
             (r"\\wsl.localhost\", false),
             (r"\\wsl.localhost", false),
             (r"\\wsl$\", false),

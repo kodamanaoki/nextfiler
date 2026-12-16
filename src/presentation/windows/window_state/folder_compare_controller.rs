@@ -22,7 +22,7 @@ use crate::application::folder_compare::{
 use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileType, NameEquivalence, listed_folder_rule};
+use crate::domain::file_system::{FileType, NameEquivalence};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::dialogs::service::DialogService;
@@ -235,11 +235,9 @@ impl FolderCompareController {
         if let Some(view) = pane.active_tab().list_view.as_ref() {
             view.for_each_unfiltered_item(&mut |item| names.push(item.name.clone()));
         }
-        listed_folder_rule(
-            pane.get_current_fs().as_ref(),
-            &pane.get_current_path().to_fs_path(),
-            names.iter().map(String::as_str),
-        )
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        pane.get_current_fs()
+            .name_equivalence_in(&pane.get_current_path().to_fs_path(), &names)
     }
 
     /// The body of the folder comparison mark (the delivery target of

@@ -816,7 +816,7 @@ impl FileSystem for ShellFileSystem {
 
     /// An absolute physical path is asked as it is, a shell location only when it resolves to a
     /// real folder (#3386).
-    fn name_equivalence_in(&self, dir: &Path) -> NameEquivalence {
+    fn name_equivalence_in(&self, dir: &Path, names: &[&str]) -> NameEquivalence {
         let real = if dir.is_absolute() {
             Some(dir.to_path_buf())
         } else {
@@ -824,7 +824,9 @@ impl FileSystem for ShellFileSystem {
         };
         match real {
             Some(real) => {
-                crate::infrastructure::local_filesystem::query::directory_name_equivalence(&real)
+                crate::infrastructure::local_filesystem::query::directory_name_equivalence(
+                    &real, names,
+                )
             }
             None => self.name_equivalence(),
         }
