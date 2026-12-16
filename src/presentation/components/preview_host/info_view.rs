@@ -1410,6 +1410,12 @@ mod tests {
             send(hwnd, WM_MOUSEWHEEL, 120 << 16);
         }
         at(0, "wheel up");
+        // Over the scroll bar the wheel goes to the control, which hands it on to its parent.
+        let bar = unsafe { (*host.state).info_scroll_bar }.expect("scroll bar");
+        for _ in 0..30 {
+            send(bar, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
+        }
+        at(max, "wheel over the scroll bar");
 
         drop(host);
         let _ = unsafe { DestroyWindow(parent) };

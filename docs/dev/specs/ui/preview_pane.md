@@ -376,6 +376,7 @@ are never taken.
 | `Alt+Shift+arrows/Home/End` | Text shown (`WM_SYSKEYDOWN`) | Extend the block selection |
 | `[` / `]` | Image shown | Rotate left / right |
 | `←` `→` `Home` `End` `Enter` `Delete` | Details tab with tag chips | Chip navigation (#2611) |
+| `↑` `↓` `PageUp` `PageDown` | Details tab whose rows do not all fit | Scroll the rows (#3382) |
 | `Enter` / `Shift+Enter` / `Esc` / `Tab` | Search input | Next / previous / close |
 
 A key that would do nothing is not consumed (#1379). Keys handled earlier by `GlobalKeyHandler`
@@ -385,7 +386,8 @@ behave the same inside the preview: the focus-independent allow list (`F1`, `F3`
 `Ctrl+{Insert, F4, PageUp, PageDown}` (`Ctrl+Insert` opens a new tab, not a copy). The details are in
 [keyboard.md](../operations/keyboard.md).
 
-The mouse wheel goes to the pane under the cursor, not to the focused one.
+The mouse wheel goes to the pane under the cursor, not to the focused one. On the Details tab it
+scrolls the rows when they do not all fit (`Ctrl`+wheel does nothing there).
 
 ## 12. Theme, DPI and accessibility
 
