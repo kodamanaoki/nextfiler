@@ -203,7 +203,9 @@ pub struct FolderIndex {
     /// matched. If it were passed from the caller at every judgment, a state could be made in which
     /// `newer` and `older` are decided with different tolerances (= neither is set / both are set).
     tolerance: TimestampTolerance,
-    by_name: HashMap<String, Facts>,
+    /// The items by collation key. More than one only when the key folds names that really coexist
+    /// in the folder (#3386, see [`find`](Self::find)).
+    by_name: HashMap<String, Vec<Facts>>,
     /// **The own pane's real paths** that the content comparison job (#1349) judged as "content
     /// match" (the reason for not holding them by name is in the module doc).
     ///
@@ -242,16 +244,32 @@ impl FolderIndex {
         if item.file_type == FileType::ParentDir {
             return;
         }
-        self.by_name.insert(
-            self.key_of(&item.name),
-            Facts {
-                is_dir: item.file_type.is_dir(),
-                size: item.size,
-                modified: item.last_modified,
-                name: item.name.clone(),
-                path: item.path.clone(),
-            },
-        );
+        let key = self.key_of(&item.name);
+        self.by_name.entry(key).or_default().push(Facts {
+            is_dir: item.file_type.is_dir(),
+            size: item.size,
+            modified: item.last_modified,
+            name: item.name.clone(),
+            path: item.path.clone(),
+        });
+    }
+
+    /// The item matched with `name`: **the one spelled the same**, otherwise the last one added
+    /// under the same key.
+    ///
+    /// Lowercasing folds some names that an ordinary Windows folder keeps apart (`\u{130}.txt` and
+    /// `i\u{307}.txt`). If only one of them stayed in the index, the other would be matched with it
+    /// and a sync would overwrite an unrelated file (#3386).
+    ///
+    /// Google Drive allows several items of the very same name in one folder. The last one is taken
+    /// then too, because `classify_level` reads the size and the link state of the last one.
+    fn find(&self, name: &str) -> Option<&Facts> {
+        let same_key = self.by_name.get(&self.key_of(name))?;
+        same_key
+            .iter()
+            .rev()
+            .find(|f| f.name == name)
+            .or_else(|| same_key.last())
     }
 
     /// Records the result of the content comparison job (#1349) by the own pane's real path
@@ -275,7 +293,7 @@ impl FolderIndex {
         if item.file_type.is_dir() || item.file_type == FileType::ParentDir {
             return None;
         }
-        let facts = self.by_name.get(&self.key_of(&item.name))?;
+        let facts = self.find(&item.name)?;
         if facts.is_dir || facts.size != item.size {
             return None;
         }
@@ -296,7 +314,7 @@ impl FolderIndex {
     ///
     /// [`diff_of`]: Self::diff_of
     pub fn counterpart_of(&self, name: &str) -> Option<Counterpart<'_>> {
-        let facts = self.by_name.get(&self.key_of(name))?;
+        let facts = self.find(name)?;
         Some(Counterpart {
             name: &facts.name,
             path: &facts.path,
@@ -313,7 +331,7 @@ impl FolderIndex {
     /// with an increase or decrease of the entries directly under, and does not mean the content is
     /// newer).
     pub fn diff_of(&self, item: &FileItem) -> ItemDiff {
-        let Some(other) = self.by_name.get(&self.key_of(&item.name)) else {
+        let Some(other) = self.find(&item.name) else {
             return ItemDiff {
                 missing: true,
                 ..ItemDiff::default()
@@ -461,6 +479,40 @@ mod tests {
                 ..ItemDiff::default()
             }
         );
+    }
+
+    /// Fails when: of two names that share a key, only one stays in the index, so the other is
+    /// matched with an unrelated file although its own spelling exists (#3386).
+    #[test]
+    fn names_sharing_a_key_are_matched_by_their_own_spelling() {
+        let names = ["\u{130}.txt", "i\u{307}.txt"];
+        for order in [[0, 1], [1, 0]] {
+            let other = index(&order.map(|i| file(names[i], 10 + i as u64, 100)));
+            for (i, name) in names.iter().enumerate() {
+                let item = file(name, 10 + i as u64, 100);
+                assert_eq!(other.counterpart_of(name).unwrap().name, *name);
+                assert!(other.diff_of(&item).is_identical(), "{name:?}");
+                assert_eq!(other.content_counterpart(&item).unwrap().name, *name);
+            }
+        }
+    }
+
+    /// Fails when: of several items of the very same name (Google Drive), another one than the last
+    /// is matched.
+    #[test]
+    fn the_last_of_several_items_of_one_name_is_matched() {
+        for case in [NameEquivalence::Exact, NameEquivalence::IgnoreCase] {
+            let mut first = file("a.txt", 10, 100);
+            first.path = PathBuf::from("id-1");
+            let mut last = file("a.txt", 20, 200);
+            last.path = PathBuf::from("id-2");
+            let other = index_with(case, &[first, last]);
+            assert_eq!(
+                other.counterpart_of("a.txt").unwrap().path,
+                Path::new("id-2")
+            );
+            assert!(other.diff_of(&file("a.txt", 20, 200)).is_identical());
+        }
     }
 
     #[test]

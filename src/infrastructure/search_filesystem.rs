@@ -1546,6 +1546,11 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.name_equivalence()
     }
 
+    /// The per-folder rule is the base file system's too (#3386).
+    fn name_equivalence_in(&self, dir: &Path, names: &[&str]) -> NameEquivalence {
+        self.base_fs.name_equivalence_in(dir, names)
+    }
+
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         self.base_fs.as_writable()
     }
@@ -3386,6 +3391,34 @@ mod tests {
             fs.name_equivalence(),
             NameEquivalence::Exact,
             "the file system of a search result should return the name rule of the base as it is"
+        );
+    }
+
+    /// The per-folder rule is the base file system's (#3386).
+    /// Fails when: it falls to the default (`name_equivalence()` of the search file system), so a
+    /// folder the base declares `Exact` is treated as `IgnoreCase`, or the listing is dropped.
+    #[test]
+    fn name_equivalence_in_follows_the_base_fs() {
+        let base = Arc::new(MockFileSystem::new(vec![]));
+        base.set_name_equivalence_in(PathBuf::from("/base/cs"), NameEquivalence::Exact);
+        let fs = SearchFileSystem::new(
+            base,
+            VirtualPath::Physical(PathBuf::from("/base")),
+            SearchQuery::new("a"),
+        );
+        assert_eq!(fs.name_equivalence(), NameEquivalence::IgnoreCase);
+        assert_eq!(
+            fs.name_equivalence_in(Path::new("/base/cs"), &[]),
+            NameEquivalence::Exact
+        );
+        assert_eq!(
+            fs.name_equivalence_in(Path::new("/base/other"), &[]),
+            NameEquivalence::IgnoreCase
+        );
+        // The listing reaches the base as well.
+        assert_eq!(
+            fs.name_equivalence_in(Path::new("/base/other"), &["A.txt", "a.txt"]),
+            NameEquivalence::Exact
         );
     }
 

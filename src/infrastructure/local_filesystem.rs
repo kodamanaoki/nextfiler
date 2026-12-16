@@ -201,6 +201,15 @@ impl FileSystem for LocalFileSystem {
         Some(VirtualPath::Physical(path.to_path_buf()))
     }
 
+    /// The case-sensitivity attribute of the folder itself, or the WSL / network rule (#3386).
+    fn name_equivalence_in(
+        &self,
+        dir: &Path,
+        names: &[&str],
+    ) -> crate::domain::file_system::NameEquivalence {
+        query::directory_name_equivalence(dir, names)
+    }
+
     fn list_directory(
         &self,
         path: &Path,

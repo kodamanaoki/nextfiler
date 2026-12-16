@@ -35,7 +35,9 @@ pub use url_normalizer::{
 // (`domain::fs_boundary_path`) (#1804).
 pub use unc::{NETWORK_SHELL_PARSING_NAME, unc_server_root, unc_share_parts, unc_share_root};
 pub(crate) use url_normalizer::split_https_url_query;
-pub use wsl::{WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_wsl_distro_root, wsl_distro_name};
+pub use wsl::{
+    WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY, is_under_wsl_share, is_wsl_distro_root, wsl_distro_name,
+};
 
 /// The prefix of the `archive://` scheme. A single definition so that [`parser`], which
 /// interprets `!/` as the hierarchy boundary, and

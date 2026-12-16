@@ -3,8 +3,8 @@
 use crate::domain::{
     error::AppError,
     file_system::{
-        DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, RestoreOutcome,
-        SearchableFileSystem, ShellActionFileSystem,
+        DeleteOutcome, FileItem, FileSystem, FileType, ListingSink, NameEquivalence,
+        RestoreOutcome, SearchableFileSystem, ShellActionFileSystem,
     },
     virtual_path::{NETWORK_SHELL_PARSING_NAME, SearchQuery, is_recycle_bin_root_parsing_name},
 };
@@ -812,6 +812,24 @@ impl FileSystem for ShellFileSystem {
 
     fn filesystem_location(&self, path: &Path) -> Option<PathBuf> {
         shell_location_filesystem_path(path.to_str()?)
+    }
+
+    /// An absolute physical path is asked as it is, a shell location only when it resolves to a
+    /// real folder (#3386).
+    fn name_equivalence_in(&self, dir: &Path, names: &[&str]) -> NameEquivalence {
+        let real = if dir.is_absolute() {
+            Some(dir.to_path_buf())
+        } else {
+            self.filesystem_location(dir)
+        };
+        match real {
+            Some(real) => {
+                crate::infrastructure::local_filesystem::query::directory_name_equivalence(
+                    &real, names,
+                )
+            }
+            None => self.name_equivalence(),
+        }
     }
 
     fn namespace_parsing_name(&self, path: &Path) -> Option<PathBuf> {

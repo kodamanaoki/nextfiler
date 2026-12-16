@@ -22,7 +22,7 @@ use crate::application::folder_compare::{
 use crate::application::roles_updater::ViewId;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::FileType;
+use crate::domain::file_system::{FileType, NameEquivalence};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::dialogs::service::DialogService;
@@ -196,13 +196,11 @@ impl FolderCompareController {
         // does **not borrow** `WindowState`, so it can be held across the modal as it is.
         let other_pane = &state.ui.pane_manager.panes[other_index];
         let other_view = other_pane.active_tab().list_view.as_ref()?;
-        // The identity rule of the name matching is decided from the capabilities of both panes'
-        // file systems (following the convention of #970, the judging side does not lowercase on
-        // its own). Each pane may have a different file system open, so both are consulted.
-        let case = state.ui.pane_manager.panes[active_index]
-            .get_current_fs()
-            .name_equivalence()
-            .stricter(other_pane.get_current_fs().name_equivalence());
+        // The identity rule of the name matching is the stricter of the two folders' rules
+        // (following the convention of #970, the judging side does not lowercase on its own). It is
+        // asked per folder because a case-sensitive attribute belongs to a single folder (#3386).
+        let case =
+            Self::folder_rule(state, active_index).stricter(Self::folder_rule(state, other_index));
         let mut index = FolderIndex::new(case, Self::timestamp_tolerance(state));
         // The counterpart is indexed with **all items, ignoring the filter**. If the comparison ran
         // with `*.jpg` filtered in the opposite pane, an `a.txt` that is merely hidden would be
@@ -224,6 +222,22 @@ impl FolderCompareController {
             other_listing,
             own_listing,
         })
+    }
+
+    /// The name rule of the folder shown in a pane (#3386). It looks at **all items, ignoring the
+    /// filter**: a hidden case variant proves that the folder distinguishes case just the same.
+    ///
+    /// This runs on the UI thread. The local file system answers for a network path without
+    /// touching it, so an unresponsive NAS does not stall here.
+    fn folder_rule(state: &WindowState, pane_index: usize) -> NameEquivalence {
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        let mut names: Vec<String> = Vec::new();
+        if let Some(view) = pane.active_tab().list_view.as_ref() {
+            view.for_each_unfiltered_item(&mut |item| names.push(item.name.clone()));
+        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        pane.get_current_fs()
+            .name_equivalence_in(&pane.get_current_path().to_fs_path(), &names)
     }
 
     /// The body of the folder comparison mark (the delivery target of
@@ -574,5 +588,87 @@ mod tests {
             FolderCompareController::timestamp_tolerance(&state),
             TimestampTolerance::default()
         );
+    }
+
+    /// Two panes on `C:\l` / `C:\r`; the right one holds `right`.
+    fn compare_state(
+        left: &[&str],
+        right: &[&str],
+        fs: Arc<crate::tests::mocks::MockFileSystem>,
+    ) -> WindowState {
+        use crate::application::item_model::FileItemModel;
+        use crate::domain::file_system::FileItem;
+        use crate::presentation::components::specs::ListViewOperation;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            create_test_state_with_fs, push_second_pane,
+        };
+        use crate::tests::mocks::ui_mock::MockListView;
+        let mut state = create_test_state_with_fs(fs);
+        push_second_pane(&mut state);
+        for (pane, dir, names) in [(0, r"C:\l", left), (1, r"C:\r", right)] {
+            let items = names
+                .iter()
+                .map(|n| {
+                    FileItem::new(
+                        n.to_string(),
+                        std::path::Path::new(dir).join(n),
+                        FileType::File,
+                        1,
+                        None,
+                        0,
+                    )
+                })
+                .collect();
+            let view = Box::new(MockListView::new());
+            view.set_model(Box::new(FileItemModel::new(items)));
+            let tab = state.ui.pane_manager.panes[pane].active_tab_mut();
+            tab.list_view = Some(view);
+            tab.navigator
+                .set_current_path_for_test(VirtualPath::from_physical(dir.into()));
+        }
+        state
+    }
+
+    /// The name of the item in the right pane that `name` is matched with.
+    fn matched(state: &mut WindowState, name: &str) -> Option<String> {
+        let request = FolderCompareController::compare_request(state).expect("comparable panes");
+        request
+            .index
+            .counterpart_of(name)
+            .map(|c| c.name.to_string())
+    }
+
+    /// The comparison decides the name rule per folder (#3386).
+    ///
+    /// Fails when: the rule is taken from the whole file system (`a.txt` is matched with an
+    /// unrelated `A.txt`), only one of the panes is asked, or an ordinary folder stops folding.
+    #[test]
+    fn compare_tells_case_variants_apart_in_a_case_sensitive_folder() {
+        use crate::tests::mocks::MockFileSystem;
+        for (sensitive, expected) in [
+            (None, Some("A.txt".to_string())),
+            (Some(r"C:\l"), None),
+            (Some(r"C:\r"), None),
+        ] {
+            let fs = Arc::new(MockFileSystem::new(vec![]));
+            if let Some(dir) = sensitive {
+                fs.set_name_equivalence_in(dir.into(), NameEquivalence::Exact);
+            }
+            let mut state = compare_state(&["a.txt"], &["A.txt"], fs);
+            assert_eq!(matched(&mut state, "a.txt"), expected, "{sensitive:?}");
+            assert_eq!(matched(&mut state, "A.txt"), Some("A.txt".to_string()));
+        }
+    }
+
+    /// Where the attribute cannot be read, a listing with both spellings decides (#3386).
+    ///
+    /// Fails when: the listing is not looked at, so one of the two hides the other in the index.
+    #[test]
+    fn compare_takes_both_spellings_in_the_listing_as_evidence() {
+        use crate::tests::mocks::MockFileSystem;
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = compare_state(&["x.txt"], &["A.txt", "a.txt"], fs);
+        assert_eq!(matched(&mut state, "A.txt"), Some("A.txt".to_string()));
+        assert_eq!(matched(&mut state, "a.txt"), Some("a.txt".to_string()));
     }
 }

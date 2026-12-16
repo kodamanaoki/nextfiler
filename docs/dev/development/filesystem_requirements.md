@@ -170,6 +170,9 @@ attach the real attributes as they are: which bits come from the namespace side 
   (`resolve_existing`), hence `Exact`.
   **Do not tilt too far to the coarse side**: if folded coarser than reality, different things are read as conflicting, and a cloud transfer's overwrite
   deletes an unrelated file. A declaration that is too fine just stops with a 409 and no entity is lost.
+- `name_equivalence_in(dir, names)` — the rule for the names directly under `dir` (#3386). `names` is its listing, usable as evidence only when the rule cannot be read. The default returns `name_equivalence()`. Override it only when
+  the rule can differ between folders of one FS (`LocalFileSystem`: the case-sensitive attribute of NTFS, and WSL shares). **A wrapper FS forwards it**
+  to the FS it wraps. It is called on the UI thread, so do not wait for the network in it.
 - `get_display_name(path)` — the display name of this location (the tab caption). The default is
   `Path::file_name()`, and **only an FS where the last segment of the boundary path can be shown as is** may
   leave the default. Overriding is needed in two kinds of cases:

@@ -6326,7 +6326,7 @@ impl FileJob for ApplyViewPropsJob {
 use crate::application::folder_sync::{
     SyncCopy, SyncDirection, SyncPlan, SyncScan, classify_level, content_pairs, resolve_content,
 };
-use crate::domain::file_system::{NameEquivalence, VecSink};
+use crate::domain::file_system::VecSink;
 use crate::domain::job_ui::NoopJobUiDelegate;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -6364,7 +6364,6 @@ impl SyncScanJob {
         source: &VirtualPath,
         target: &VirtualPath,
         prefix: &str,
-        case: NameEquivalence,
         ctx: &JobContext,
         is_root: bool,
     ) -> Result<(), AppError> {
@@ -6377,6 +6376,17 @@ impl SyncScanJob {
         ) else {
             return Ok(());
         };
+        // The identity rule for names is decided **for each pair of folders**, as the stricter of
+        // the two sides (#3386). The case-sensitive attribute belongs to a single folder, so the
+        // rule of the parent says nothing about this one. Folding the names of a folder that
+        // distinguishes them would pair `A.txt` with an unrelated `a.txt`, and the sync would
+        // overwrite or delete the wrong file.
+        let rule = |fs: &Arc<dyn FileSystem>, dir: &VirtualPath, items: &[FileItem]| {
+            let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+            fs.name_equivalence_in(&dir.to_fs_path(), &names)
+        };
+        let target_rule = rule(&self.target_fs, target, &target_items);
+        let case = rule(&self.source_fs, source, &source_items).stricter(target_rule);
         let out = classify_level(
             source,
             target,
@@ -6398,18 +6408,20 @@ impl SyncScanJob {
                     entry.target_untrashable = !writable.can_move_to_trash(&target.to_fs_path());
                 }
             }
-            // The left row of a kind mismatch carries the mark of its right counterpart (see
-            // `SyncEntry::target_untrashable`): both rows sit in this level under the same name, matched
-            // by the same identity rule as the scan (`case`).
+            // A left row without a counterpart carries the mark of the right item that occupies its
+            // name (see `SyncEntry::target_untrashable`). That is a kind mismatch, or a name that
+            // differs only in case when the left folder distinguishes case and the right one does
+            // not (#3386), so it is matched by **the rule of the right folder**, where the copy
+            // would land.
             let kept: std::collections::HashSet<String> = entries
                 .iter()
-                .filter(|e| e.source.is_none() && e.kind_mismatch && e.target_untrashable)
-                .map(|e| case.name_key(&e.relative))
+                .filter(|e| e.source.is_none() && e.target_untrashable)
+                .map(|e| target_rule.name_key(&e.relative))
                 .collect();
             for entry in &mut entries {
                 if entry.source.is_some()
-                    && entry.kind_mismatch
-                    && kept.contains(&case.name_key(&entry.relative))
+                    && entry.target.is_none()
+                    && kept.contains(&target_rule.name_key(&entry.relative))
                 {
                     entry.target_untrashable = true;
                 }
@@ -6433,7 +6445,7 @@ impl SyncScanJob {
             byte_scope: ByteProgressScope::Item,
         });
         for (source_child, target_child, relative) in out.descend {
-            self.walk(&source_child, &target_child, &relative, case, ctx, false)?;
+            self.walk(&source_child, &target_child, &relative, ctx, false)?;
         }
         Ok(())
     }
@@ -6488,13 +6500,7 @@ impl FileJob for SyncScanJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // The identity rule for name matching is decided from the capabilities of the FSs on both
-        // sides (the same convention as #970 / #861).
-        let case = self
-            .source_fs
-            .name_equivalence()
-            .stricter(self.target_fs.name_equivalence());
-        self.walk(&self.source_root, &self.target_root, "", case, ctx, true)?;
+        self.walk(&self.source_root, &self.target_root, "", ctx, true)?;
         if !self.compare_content {
             return Ok(());
         }

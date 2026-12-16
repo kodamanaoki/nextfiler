@@ -226,7 +226,9 @@ pub struct SyncEntry {
     /// On a left row of a kind mismatch (`kind_mismatch` with a source) it means that **the
     /// same-named item of the other kind on the right** cannot go to the Recycle Bin: a mirror
     /// would delete it first and then place the left item, so with the right item kept the copy
-    /// would collide with it at execution time, which the preview never showed.
+    /// would collide with it at execution time, which the preview never showed. The same goes for
+    /// a left row whose name differs only in case from a kept right item, when only the left folder
+    /// distinguishes case (#3386).
     ///
     /// On a row with a same-kind counterpart on both sides it means that **the right counterpart**
     /// cannot go to the Recycle Bin. A mirror copies that version into the Virtual Trash before
@@ -776,15 +778,16 @@ pub fn row_action(
     }
 }
 
-/// Whether a left row is a kind mismatch whose right counterpart is kept because it cannot go to
-/// the Recycle Bin (#3072). Only in mirror: there the copy relies on the right item being deleted
+/// Whether the name of a left row without a counterpart is occupied by a right item that is kept
+/// because it cannot go to the Recycle Bin (a kind mismatch, #3072; a name that differs only in
+/// case, #3386). Only in mirror: there the copy relies on the right item being deleted
 /// first (`SyncApplyJob::execute`), so with the right item kept the copy is kept too instead of
 /// running into a collision the preview did not show. Update never deletes, so its rows are as
 /// before.
 fn blocked_by_kept_counterpart(entry: &SyncEntry, mode: SyncMode) -> bool {
     mode == SyncMode::Mirror
         && entry.source.is_some()
-        && entry.kind_mismatch
+        && entry.target.is_none()
         && entry.target_untrashable
 }
 

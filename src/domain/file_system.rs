@@ -1301,6 +1301,26 @@ pub trait FileSystem: Send + Sync {
         NameEquivalence::IgnoreCase
     }
 
+    /// The rule for the names directly under `dir` (#3386).
+    ///
+    /// A case-sensitivity attribute (a case-sensitive NTFS folder) belongs to **one folder** and
+    /// does not extend downward (it is only copied to a child folder when that is created), so it
+    /// has to be asked per folder. Folder sync, folder comparison and batch rename use this
+    /// instead of [`name_equivalence`](Self::name_equivalence).
+    ///
+    /// The whole FS is not made [`NameEquivalence::Exact`] because in an ordinary folder two
+    /// spellings that differ only in case are the same file, and treating them as different
+    /// would misjudge it.
+    ///
+    /// `names` is the listing of `dir` the caller has already read (empty if it could not be read).
+    /// An FS that cannot find out the rule of a folder may take a listing that holds two spellings
+    /// of one name as evidence; it must not let the listing overrule a rule it does know.
+    ///
+    /// The default is the rule of the whole FS.
+    fn name_equivalence_in(&self, _dir: &Path, _names: &[&str]) -> NameEquivalence {
+        self.name_equivalence()
+    }
+
     /// Open a path for reading bytes
     fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         Err(AppError::Io(

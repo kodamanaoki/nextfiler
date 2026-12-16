@@ -1,6 +1,8 @@
 use crate::domain::archive_provider::is_archive_extension;
 use crate::domain::error::AppError;
+use crate::domain::file_system::NameEquivalence;
 use crate::domain::file_system::{FileItem, FileType, ListingSink, is_transparent_reparse_tag};
+use crate::domain::virtual_path::is_under_wsl_share;
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
@@ -13,11 +15,14 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetDriveTypeW,
-    GetFileAttributesW, GetLogicalDrives, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
-    WIN32_FIND_DATAW,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileCaseSensitiveInfo, FindClose, FindFirstFileW, FindNextFileW, GetDriveTypeW,
+    GetFileAttributesW, GetFileInformationByHandleEx, GetLogicalDrives, GetLongPathNameW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
-use windows::core::PCWSTR;
+use windows::Win32::System::SystemServices::FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+use windows::core::{Owned, PCWSTR};
 
 /// Expands 8.3 short names to long names with Win32's GetLongPathNameW. The drive letter is
 /// aligned to uppercase. On failure, such as when the path does not exist, the input is
@@ -85,9 +90,10 @@ fn try_long_path_name(path: &Path) -> Option<PathBuf> {
 ///   succeeds, all components are confirmed to be names that exist, and those characters do not
 ///   appear in file names. On top of that, the replacement is made **only when the returned name
 ///   matches the original name apart from case**.
-/// - The answer when same names differing only in case coexist in a case-sensitive directory
-///   (`fsutil file setCaseSensitiveInfo`) has not been measured (creating one needs
-///   administrator rights and it could not be measured).
+/// - In a case-sensitive directory (`fsutil file setCaseSensitiveInfo`), where same names
+///   differing only in case coexist, each of the two spellings is returned as it is, and a
+///   spelling that does not exist is not corrected (measured in #3376; creating such a
+///   directory does not need administrator rights).
 /// - A component that could not be looked up (insufficient permissions and the like) is left in
 ///   its original spelling and processing moves on. The server name and share name of a UNC path
 ///   and the root of a drive are not touched.
@@ -1022,6 +1028,181 @@ pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIden
     }
 }
 
+/// The rule for the names directly under `dir` (#3386).
+///
+/// 1. A WSL share is [`Exact`](NameEquivalence::Exact) without any I/O (its attribute cannot be
+///    read, and the Linux side distinguishes case).
+/// 2. Another network path is not asked: a NAS that does not answer would stall the UI thread, and a
+///    share cannot report the attribute anyway (error 50 = `ERROR_NOT_SUPPORTED`).
+/// 3. Otherwise the case-sensitivity attribute of the folder itself is read, and **that answer is
+///    final**.
+///
+/// Only when the attribute is not known (2, or a folder that cannot be opened) does the listing
+/// `names` decide: two names that Windows would take for one prove that the folder distinguishes
+/// case ([`holds_case_variants`]). Without such a pair it is `IgnoreCase`.
+///
+/// Links on the way are followed, and 1 and 2 are decided by **where they lead**: opening a
+/// local-looking `C:\work\nas\dir` whose `nas` points at a NAS would wait for the NAS all the same.
+pub fn directory_name_equivalence(dir: &Path, names: &[&str]) -> NameEquivalence {
+    name_equivalence_of(
+        dir,
+        names,
+        |link| std::fs::read_link(link).ok(),
+        read_case_sensitive_attribute,
+    )
+}
+
+/// Whether `names` holds two different spellings that Windows takes for the same file name.
+///
+/// The decision is the OS's own ([`path_identity::same_wide`]), not Unicode lowercasing: lowercasing
+/// also folds pairs that an ordinary folder keeps apart (`İ` U+0130 and `i` + U+0307), and those
+/// prove nothing. Lowercasing only gathers the candidates, so a pair that it keeps apart is missed
+/// (the folder then stays `IgnoreCase`, as before #3386).
+///
+/// [`path_identity::same_wide`]: crate::infrastructure::path_identity::same_wide
+fn holds_case_variants(names: &[&str]) -> bool {
+    use std::collections::HashMap;
+    let mut candidates: HashMap<String, Vec<&str>> = HashMap::new();
+    for name in names {
+        candidates
+            .entry(name.to_lowercase())
+            .or_default()
+            .push(name);
+    }
+    let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+    candidates.into_values().any(|same| {
+        same.iter().enumerate().any(|(i, a)| {
+            same[i + 1..].iter().any(|b| {
+                a != b && crate::infrastructure::path_identity::same_wide(&wide(a), &wide(b))
+            })
+        })
+    })
+}
+
+/// Follows the links among the components of `dir` one at a time, reading only the links
+/// themselves, and **stops as soon as the location leaves the local volumes** (so that nothing
+/// across the network is touched). `None` when the links do not come to an end.
+fn follow_local_links(dir: &Path, read_link: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+    /// The same limit as Windows has for the reparse points in one path.
+    const MAX_LINKS: usize = 63;
+    let mut current = dir.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        if crate::infrastructure::network_path::is_network_path(&current) {
+            return Some(current);
+        }
+        // From the root down: a component is only reached after all above it are known to be local.
+        let mut above: Vec<&Path> = current.ancestors().collect();
+        above.reverse();
+        let next = above.into_iter().find_map(|prefix| {
+            let parent = prefix.parent()?;
+            let target = read_link(prefix)?;
+            let rest = current.strip_prefix(prefix).ok()?;
+            Some(parent.join(target).join(rest))
+        });
+        match next {
+            Some(next) => current = next,
+            None => return Some(current),
+        }
+    }
+    None
+}
+
+/// The body of [`directory_name_equivalence`], with the attribute read replaceable so that the
+/// order of the decisions can be tested without I/O (the same shape as `network_path::classify`).
+fn name_equivalence_of(
+    dir: &Path,
+    names: &[&str],
+    read_link: impl Fn(&Path) -> Option<PathBuf>,
+    case_sensitive: impl Fn(&Path) -> Option<bool>,
+) -> NameEquivalence {
+    let known = match follow_local_links(dir, read_link) {
+        Some(dir) if is_under_wsl_share(&dir) => Some(true),
+        Some(dir) if crate::infrastructure::network_path::is_network_path(&dir) => None,
+        Some(dir) => case_sensitive(&dir),
+        None => None,
+    };
+    if known.unwrap_or_else(|| holds_case_variants(names)) {
+        NameEquivalence::Exact
+    } else {
+        NameEquivalence::IgnoreCase
+    }
+}
+
+/// Opens `dir` for its attributes (following links) and reads whether it distinguishes case.
+/// `None` if it cannot be opened or the class is not supported.
+fn read_case_sensitive_attribute(dir: &Path) -> Option<bool> {
+    let wide = win32_path::existing_item_wide(dir);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, and the returned handle is owned by
+    // the wrapper alone.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map(|handle| Owned::new(handle))
+        .ok()?
+    };
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: the buffer is `info` itself and its exact size is passed, as the class requires.
+    unsafe {
+        GetFileInformationByHandleEx(
+            *handle,
+            FileCaseSensitiveInfo,
+            &mut info as *mut FILE_CASE_SENSITIVE_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    }
+    .ok()?;
+    Some(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
+}
+
+/// Test helper: turns the case-sensitivity attribute of `dir` on or off. `false` when the
+/// environment does not allow it (the caller skips its test).
+#[cfg(test)]
+pub(crate) fn set_case_sensitive(dir: &Path, on: bool) -> bool {
+    use windows::Win32::Storage::FileSystem::{FILE_WRITE_ATTRIBUTES, SetFileInformationByHandle};
+    let wide = win32_path::existing_item_wide(dir);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, and the returned handle is owned by
+    // the wrapper alone.
+    let Some(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map(|handle| Owned::new(handle))
+        .ok()
+    }) else {
+        return false;
+    };
+    let info = FILE_CASE_SENSITIVE_INFO {
+        Flags: if on {
+            FILE_CS_FLAG_CASE_SENSITIVE_DIR
+        } else {
+            0
+        },
+    };
+    // SAFETY: the buffer is `info` itself and its exact size is passed, as the class requires.
+    unsafe {
+        SetFileInformationByHandle(
+            *handle,
+            FileCaseSensitiveInfo,
+            &info as *const FILE_CASE_SENSITIVE_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1637,6 +1818,164 @@ mod tests {
             path_presence(path),
             PathPresence::Unknown,
             "path_presence should also fall to the exists side (Unknown)"
+        );
+    }
+
+    /// Fails when: the attribute is read from the wrong folder (the parent or a sibling instead of
+    /// the folder itself), an inherited look is assumed for a child, or a folder that is not
+    /// marked becomes `Exact`.
+    #[test]
+    fn directory_name_equivalence_reads_the_attribute_of_the_folder_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marked = tmp.path().join("marked");
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&marked).unwrap();
+        std::fs::create_dir(&plain).unwrap();
+        if !set_case_sensitive(&marked, true) {
+            eprintln!("skipped: cannot set the case-sensitivity attribute here");
+            return;
+        }
+        let child = marked.join("child");
+        std::fs::create_dir(&child).unwrap();
+        if !set_case_sensitive(&child, false) {
+            eprintln!("skipped: cannot clear the case-sensitivity attribute here");
+            return;
+        }
+        assert_eq!(
+            directory_name_equivalence(&marked, &[]),
+            NameEquivalence::Exact
+        );
+        assert_eq!(
+            directory_name_equivalence(&plain, &[]),
+            NameEquivalence::IgnoreCase
+        );
+        assert_eq!(
+            directory_name_equivalence(&child, &[]),
+            NameEquivalence::IgnoreCase
+        );
+    }
+
+    /// Fails when: a WSL share is decided by reading an attribute (the closure would panic) or is
+    /// not `Exact`.
+    #[test]
+    fn directory_name_equivalence_treats_a_wsl_share_as_exact_without_io() {
+        for p in [r"\\wsl.localhost\Ubuntu", r"\\wsl$\Ubuntu\home\a"] {
+            let got = name_equivalence_of(
+                Path::new(p),
+                &[],
+                |_| panic!("must not look for links in {p}"),
+                |_| panic!("must not read {p}"),
+            );
+            assert_eq!(got, NameEquivalence::Exact, "{p}");
+        }
+    }
+
+    /// Fails when: a network path is asked for its attribute (a NAS that does not answer would
+    /// stall the UI thread) or is not `IgnoreCase`.
+    #[test]
+    fn directory_name_equivalence_does_not_query_a_network_path() {
+        let got = name_equivalence_of(
+            Path::new(r"\\server\share\dir"),
+            &[],
+            |_| panic!("must not look for links in a network path"),
+            |_| panic!("must not query a network path"),
+        );
+        assert_eq!(got, NameEquivalence::IgnoreCase);
+    }
+
+    /// Fails when: a local-looking path is decided by its spelling alone, so a link on the way to
+    /// a NAS is opened and the UI thread waits for the NAS, or anything below that link is touched.
+    #[test]
+    fn directory_name_equivalence_decides_by_where_a_link_leads() {
+        for (target, expected) in [
+            (r"\\nas\share", NameEquivalence::IgnoreCase),
+            (r"\\?\UNC\nas\share", NameEquivalence::IgnoreCase),
+            (r"\\wsl.localhost\Ubuntu", NameEquivalence::Exact),
+            (r"\\?\UNC\wsl.localhost\Ubuntu", NameEquivalence::Exact),
+        ] {
+            let got = name_equivalence_of(
+                Path::new(r"C:\work\link\dir"),
+                &[],
+                |p| {
+                    assert_ne!(p, Path::new(r"C:\work\link\dir"), "below the link");
+                    // `hop` is reached through a relative link, so two links are followed.
+                    if p == Path::new(r"C:\work\link") {
+                        Some(PathBuf::from("hop"))
+                    } else if p == Path::new(r"C:\work\hop") {
+                        Some(PathBuf::from(target))
+                    } else {
+                        None
+                    }
+                },
+                |p| panic!("must not open {p:?}"),
+            );
+            assert_eq!(got, expected, "{target}");
+        }
+        // A loop comes to an end without opening anything.
+        let looped = name_equivalence_of(
+            Path::new(r"C:\a"),
+            &[],
+            |p| (p == Path::new(r"C:\a")).then(|| PathBuf::from("a")),
+            |p| panic!("must not open {p:?}"),
+        );
+        assert_eq!(looped, NameEquivalence::IgnoreCase);
+    }
+
+    /// Fails when: the listing overrules an attribute that was read, is not looked at where the
+    /// attribute is unknown (a network path, a folder that cannot be opened), or a pair that
+    /// Windows keeps apart in an ordinary folder counts as evidence.
+    #[test]
+    fn directory_name_equivalence_uses_the_listing_only_without_an_attribute() {
+        use NameEquivalence::{Exact, IgnoreCase};
+        const VARIANTS: &[&str] = &["x.txt", "Ä.txt", "ä.txt"];
+        // The same under Unicode lowercasing, different files in an ordinary NTFS folder.
+        const APART: &[&str] = &["\u{130}.txt", "i\u{307}.txt", "\u{212A}.txt", "k.txt"];
+        let local = Path::new(r"C:\work");
+        let share = Path::new(r"\\server\share");
+        for (dir, attribute, names, expected) in [
+            (local, Some(false), VARIANTS, IgnoreCase),
+            (local, Some(true), &["a.txt"][..], Exact),
+            (local, None, VARIANTS, Exact),
+            (share, None, VARIANTS, Exact),
+            (share, None, APART, IgnoreCase),
+            (share, None, &["a.txt", "a.txt", "b.txt"][..], IgnoreCase),
+        ] {
+            let got = name_equivalence_of(dir, names, |_| None, |_| attribute);
+            assert_eq!(got, expected, "{dir:?} {attribute:?} {names:?}");
+        }
+    }
+
+    /// The premise of the test above, on a real ordinary folder: the names coexist there.
+    #[test]
+    fn an_ordinary_folder_keeps_names_apart_that_lowercasing_folds() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["\u{130}.txt", "i\u{307}.txt", "\u{212A}.txt", "k.txt"] {
+            std::fs::write(tmp.path().join(name), b"").unwrap();
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 4);
+    }
+
+    /// Fails when: following the links loses a case-sensitive folder behind a local junction.
+    #[test]
+    fn directory_name_equivalence_reads_through_a_local_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marked = tmp.path().join("marked");
+        std::fs::create_dir(&marked).unwrap();
+        if !set_case_sensitive(&marked, true) {
+            eprintln!("skipped: cannot set the case-sensitivity attribute here");
+            return;
+        }
+        std::fs::create_dir(marked.join("child")).unwrap();
+        let junction = tmp.path().join("junction");
+        crate::tests::links::make_junction(&junction, &marked);
+        assert_eq!(
+            directory_name_equivalence(&junction, &[]),
+            NameEquivalence::Exact
+        );
+        assert_eq!(
+            directory_name_equivalence(&junction.join("child"), &[]),
+            NameEquivalence::Exact,
+            "a new child takes over the attribute"
         );
     }
 }

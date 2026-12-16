@@ -56,6 +56,34 @@ pub fn is_wsl_distro_root(path: &Path) -> bool {
     wsl_distro_name(path).is_some()
 }
 
+/// Whether `path` is a WSL distribution share root or anything below it (#3386).
+///
+/// The server name is matched case-insensitively and `/` is accepted as a separator. The extended
+/// form (`\\?\UNC\wsl.localhost\...`) is accepted too: `read_link` keeps it for a long target. The
+/// prefix alone (no distribution name) is not under a share.
+pub fn is_under_wsl_share(path: &Path) -> bool {
+    const EXTENDED_UNC: &str = r"\\?\UNC\";
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if s.get(..EXTENDED_UNC.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(EXTENDED_UNC))
+    {
+        s = format!(r"\\{}", &s[EXTENDED_UNC.len()..]);
+    }
+    [WSL_UNC_PREFIX, WSL_UNC_PREFIX_LEGACY]
+        .iter()
+        .any(|prefix| {
+            // `get`, not a slice: a non-ASCII server name must not panic (see `wsl_distro_name`).
+            let Some(head) = s.get(..prefix.len()) else {
+                return false;
+            };
+            head.eq_ignore_ascii_case(prefix)
+                && s[prefix.len()..]
+                    .split('\\')
+                    .next()
+                    .is_some_and(|distro| !distro.is_empty())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +135,33 @@ mod tests {
         ] {
             assert!(!is_wsl_distro_root(&PathBuf::from(p)), "{p}");
             assert_eq!(wsl_distro_name(&PathBuf::from(p)), None, "{p}");
+        }
+    }
+
+    /// Fails when: a share root or a path below it is not under the share, or the bare prefix, a
+    /// look-alike server name, a local path or a non-ASCII server name is.
+    #[test]
+    fn is_under_wsl_share_truth_table() {
+        for (p, expected) in [
+            (r"\\wsl.localhost\Ubuntu", true),
+            (r"\\wsl.localhost\Ubuntu\home\a", true),
+            (r"\\wsl$\Ubuntu\home", true),
+            (r"\\WSL.LOCALHOST\Ubuntu\x", true),
+            ("//wsl.localhost/Ubuntu/home", true),
+            (r"\\?\UNC\wsl.localhost\Ubuntu\home", true),
+            (r"\\?\unc\wsl$\Ubuntu", true),
+            (r"\\?\UNC\wsl.localhost\", false),
+            (r"\\?\UNC\server\share", false),
+            (r"\\?\C:\wsl.localhost\Ubuntu", false),
+            (r"\\wsl.localhost\", false),
+            (r"\\wsl.localhost", false),
+            (r"\\wsl$\", false),
+            (r"\\wsl.localhostx\a", false),
+            (r"\\server\share", false),
+            (r"\\サーバー\共有", false),
+            (r"C:\wsl.localhost\Ubuntu", false),
+        ] {
+            assert_eq!(is_under_wsl_share(Path::new(p)), expected, "{p}");
         }
     }
 }
