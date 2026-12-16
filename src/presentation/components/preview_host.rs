@@ -71,6 +71,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
+use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -85,6 +86,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WindowFromPoint,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SB_BOTTOM, SB_CTL, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
+    SB_THUMBTRACK, SB_TOP, SBS_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
+    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -128,6 +135,9 @@ pub const NFPV_CHIP_STEP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER
 pub const NFPV_CHIP_ACTIVATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12B;
 /// Presses the "×" of the selected chip (#2611, `Delete`). Does nothing for a chip without "×".
 pub const NFPV_CHIP_REMOVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12C;
+/// Scrolls the rows of the Details tab (#3382, `↑` `↓` `PageUp` `PageDown`). Carries an
+/// [`info_view::InfoScroll`] in `wparam`.
+pub const NFPV_INFO_SCROLL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12D;
 
 /// An operation applied to the image preview (#1488).
 ///
@@ -520,6 +530,16 @@ struct HostState {
     /// when the tab is switched and is kept by `set_info` (after a tag is removed, the frame stays
     /// at the same position = the next chip).
     chip_focus: usize,
+    /// How far the rows of the Details tab are scrolled (#3382), in physical pixels.
+    ///
+    /// **It is the position the user chose, and may be past the end of the rows.** It is limited
+    /// at each use ([`info_view::DetailsLayout::scroll`]) and not written back, so that the
+    /// position returns when rows that go away for a moment (metadata being read again) come back.
+    info_scroll: i32,
+    /// The scroll bar of the Details tab (#3382). It is a child control, not the `WS_VSCROLL` of
+    /// this window, so that the [Preview] tab keeps its whole width. `None` only when creation
+    /// fails.
+    info_scroll_bar: Option<HWND>,
     /// The wording of the tab headings (Details, Preview). The host is independent of i18n, so
     /// the caller passes them.
     tab_labels: (String, String),
@@ -643,6 +663,8 @@ impl PreviewHost {
             tab: SidePaneTab::Preview,
             info: None,
             chip_focus: 0,
+            info_scroll: 0,
+            info_scroll_bar: None,
             tab_labels: (String::new(), String::new()),
             last_a11y: crate::presentation::accessibility::bar::BarSignature::default(),
             docked: true,
@@ -690,6 +712,11 @@ impl PreviewHost {
                     find.apply_theme(s.colors.dark);
                 }
                 s.find = find;
+
+                s.info_scroll_bar = create_info_scroll_bar(hwnd);
+                if let Some(bar) = s.info_scroll_bar {
+                    text_body::apply_scroll_bar_theme(bar, s.colors.dark);
+                }
             }
         }
         Ok(Self {
@@ -836,6 +863,7 @@ impl PreviewHost {
                 block_selected: false,
                 chips: false,
                 chip_removable: false,
+                rows_overflow: false,
                 floating_window: None,
             };
         }
@@ -852,6 +880,8 @@ impl PreviewHost {
                 .is_some_and(|b| b.has_block_selection()),
             chips,
             chip_removable,
+            rows_overflow: unsafe { details_layout_of(self.hwnd, state) }
+                .is_some_and(|l| l.max_scroll > 0),
             floating_window: None,
         }
     }
@@ -1030,6 +1060,9 @@ impl PreviewHost {
             if let Some(find) = state.find.as_ref() {
                 find.apply_theme(colors.dark);
             }
+            if let Some(bar) = state.info_scroll_bar {
+                text_body::apply_scroll_bar_theme(bar, colors.dark);
+            }
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
@@ -1069,6 +1102,7 @@ impl PreviewHost {
                 find.set_font(state.fonts.ui);
             }
             layout_children(self.hwnd, state);
+            sync_info_scroll_bar(self.hwnd, state);
             // This is a child window, so the invalidation of the parent does not propagate
             // (#1109). Invalidate it explicitly.
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -1245,7 +1279,9 @@ impl PreviewHost {
             let state = &mut *self.state;
             state.tab = tab;
             state.chip_focus = 0;
+            state.info_scroll = 0;
             sync_children(self.hwnd, state);
+            sync_info_scroll_bar(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
         // Match the name of the pane to the tab as well (#2618). After releasing the borrow of the
@@ -1255,13 +1291,21 @@ impl PreviewHost {
 
     /// Replaces the content drawn on the Details tab (#1507). With `None`, neither the heading nor
     /// the rows are drawn.
-    pub fn set_info(&mut self, info: Option<InfoView>) {
+    ///
+    /// `same_target`: the content is about the same target as before (it was read again, or late
+    /// rows arrived), so the scroll position is kept. Otherwise it returns to the top (#3382).
+    pub fn set_info(&mut self, info: Option<InfoView>, same_target: bool) {
         if self.state.is_null() {
             return;
         }
         // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
-            (*self.state).info = info;
+            let state = &mut *self.state;
+            state.info = info;
+            if !same_target {
+                state.info_scroll = 0;
+            }
+            sync_info_scroll_bar(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
@@ -1482,6 +1526,7 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 // (#1362).
                 if let Some(state) = state_of(hwnd) {
                     layout_children(hwnd, state);
+                    sync_info_scroll_bar(hwnd, state);
                 }
                 // The whole drawing depends on the size (centering of the image, the underline of
                 // the tab strip, the position of the details strip). The class has no
@@ -1593,6 +1638,22 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => on_mouse_wheel(hwnd, wparam, lparam),
+            WM_VSCROLL => {
+                if let Some(state) = state_of(hwnd) {
+                    on_info_scroll_bar(hwnd, state, wparam);
+                }
+                LRESULT(0)
+            }
+            NFPV_INFO_SCROLL => {
+                if let Some(op) = info_view::InfoScroll::from_wparam(wparam.0)
+                    && let Some(state) = state_of(hwnd)
+                    && let Some(layout) = details_layout_of(hwnd, state)
+                {
+                    let to = layout.scroll + op.distance(state.dpi, layout.page());
+                    scroll_info_to(hwnd, state, &layout, to);
+                }
+                LRESULT(0)
+            }
             // The background / text color of the child controls. The brush returned is the single
             // one the state holds (if it were created here, it could not be released before the
             // EDIT finishes painting, and would leak every time).
@@ -2187,22 +2248,6 @@ unsafe fn chip_key_state(hwnd: HWND, state: &HostState) -> (bool, bool) {
         Some((_, remove)) => (true, remove.is_some()),
         None => (false, false),
     }
-}
-
-/// The y of the bottom edge where [`draw_details`] finished drawing the last row (the position
-/// before it when the rows did not fit in the area and were cut off). It is the source of the
-/// position where the Details tab places the tag section, and **must be the same arithmetic as
-/// the row advance of `draw_details`** (if it drifts, the tags overlap the rows).
-fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
-    let lh = line_height(dpi);
-    let mut y = area.top + lh + lh / 3;
-    for _ in 0..rows {
-        if y + lh > area.bottom {
-            break;
-        }
-        y += lh;
-    }
-    y
 }
 
 /// Draws the detail information (the heading + two columns of label / value) from the top left
@@ -2974,7 +3019,7 @@ unsafe fn find_step(hwnd: HWND, step: FindStep) {
     }
 }
 
-/// The wheel. For an image, `Ctrl` zooms and without it pans vertically; for the body, it is left
+/// The wheel. On the Details tab it scrolls the rows. For an image, `Ctrl` zooms and without it pans vertically; for the body, it is left
 /// to the scrolling of the EDIT itself.
 ///
 /// # Safety
@@ -2987,6 +3032,17 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     // than branching by the number of steps.
     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     let ctrl = (wparam.0 & MK_CONTROL.0 as usize) != 0;
+
+    // The Details tab scrolls its rows (#3382). It has no image and no body, so nothing below
+    // applies to it. `Ctrl`+wheel does nothing there.
+    if state.tab == SidePaneTab::Details {
+        if !ctrl && let Some(layout) = unsafe { details_layout_of(hwnd, state) } {
+            let notch = wheel_scroll_distance(state.dpi, layout.page());
+            let to = layout.scroll - delta * notch / WHEEL_DELTA as i32;
+            unsafe { scroll_info_to(hwnd, state, &layout, to) };
+        }
+        return LRESULT(0);
+    }
 
     // **The coordinates of the wheel are screen coordinates** (unlike the other mouse messages).
     let (sx, sy) = client_point(lparam);
@@ -3028,6 +3084,160 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
         }
     }
     LRESULT(0)
+}
+
+/// How far one notch of the wheel scrolls the rows of the Details tab: the number of lines (or the
+/// page) set in Windows.
+fn wheel_scroll_distance(dpi: u32, page: i32) -> i32 {
+    let mut lines: u32 = 3;
+    // SAFETY: the parameter points to the u32 this action writes.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(&mut lines as *mut u32 as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    let page = info_view::InfoScroll::PageDown.distance(dpi, page);
+    // `WHEEL_PAGESCROLL`, which the `windows` crate does not define.
+    if lines == u32::MAX {
+        return page;
+    }
+    // However many lines are set, a notch does not skip past a page.
+    (lines.min(100) as i32 * line_height(dpi)).min(page)
+}
+
+/// Creates the scroll bar of the Details tab, hidden.
+fn create_info_scroll_bar(parent: HWND) -> Option<HWND> {
+    // SAFETY: `parent` is the live host window, created on this thread.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("SCROLLBAR"),
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS | WINDOW_STYLE(SBS_VERT as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+    }
+    .inspect_err(|e| log::warn!("preview: failed to create the details scroll bar: {e}"))
+    .ok()
+}
+
+/// The placement of the body of the Details tab, for the current size of the window.
+///
+/// # Safety
+/// Same as [`state_of`] (on the UI thread only).
+unsafe fn details_layout_of(hwnd: HWND, state: &HostState) -> Option<info_view::DetailsLayout> {
+    let mut rc = RECT::default();
+    // SAFETY: A valid window handle and a RECT to write into.
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+        info_view::details_layout(hwnd, &rc, state)
+    }
+}
+
+/// Matches the scroll bar of the Details tab to the current placement: its position, its range and
+/// whether it is shown at all. Called whenever the content, the size, the DPI or the tab changes.
+///
+/// # Safety
+/// Same as [`state_of`] (on the UI thread only).
+unsafe fn sync_info_scroll_bar(hwnd: HWND, state: &HostState) {
+    let Some(bar) = state.info_scroll_bar else {
+        return;
+    };
+    unsafe {
+        let layout = details_layout_of(hwnd, state);
+        let Some((layout, rc)) = layout.and_then(|l| l.scroll_bar.map(|rc| (l, rc))) else {
+            let _ = ShowWindow(bar, SW_HIDE);
+            return;
+        };
+        let _ = MoveWindow(
+            bar,
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            true,
+        );
+        set_info_scroll_bar(bar, &layout, layout.scroll);
+        let _ = ShowWindow(bar, SW_SHOW);
+    }
+}
+
+/// Sets the range, the page and the position of the scroll bar.
+fn set_info_scroll_bar(bar: HWND, layout: &info_view::DetailsLayout, position: i32) {
+    let page = layout.page().max(0);
+    let info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: page + layout.max_scroll - 1,
+        nPage: page as u32,
+        nPos: position,
+        ..Default::default()
+    };
+    // SAFETY: `bar` is the live child control of the host.
+    unsafe {
+        SetScrollInfo(bar, SB_CTL, &info, true);
+    }
+}
+
+/// Scrolls the rows of the Details tab to `to`, limited to their range. **The wheel, the keys and
+/// the scroll bar all end up here.**
+///
+/// # Safety
+/// Same as [`state_of`] (on the UI thread only).
+unsafe fn scroll_info_to(
+    hwnd: HWND,
+    state: &mut HostState,
+    layout: &info_view::DetailsLayout,
+    to: i32,
+) {
+    let to = to.clamp(0, layout.max_scroll);
+    if to == layout.scroll {
+        return;
+    }
+    state.info_scroll = to;
+    if let Some(bar) = state.info_scroll_bar {
+        set_info_scroll_bar(bar, layout, to);
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), Some(&layout.rows_rect()), false);
+    }
+}
+
+/// `WM_VSCROLL` from the scroll bar of the Details tab.
+///
+/// # Safety
+/// Same as [`state_of`] (on the UI thread only).
+unsafe fn on_info_scroll_bar(hwnd: HWND, state: &mut HostState, wparam: WPARAM) {
+    use info_view::InfoScroll;
+    let Some(layout) = (unsafe { details_layout_of(hwnd, state) }) else {
+        return;
+    };
+    let code = (wparam.0 & 0xFFFF) as i32;
+    let dpi = state.dpi;
+    let step = |op: InfoScroll| layout.scroll + op.distance(dpi, layout.page());
+    let to = match code {
+        c if c == SB_LINEUP.0 => step(InfoScroll::LineUp),
+        c if c == SB_LINEDOWN.0 => step(InfoScroll::LineDown),
+        c if c == SB_PAGEUP.0 => step(InfoScroll::PageUp),
+        c if c == SB_PAGEDOWN.0 => step(InfoScroll::PageDown),
+        c if c == SB_TOP.0 => 0,
+        c if c == SB_BOTTOM.0 => layout.max_scroll,
+        // 16 bits are enough for the position: the rows are limited in number.
+        c if c == SB_THUMBTRACK.0 || c == SB_THUMBPOSITION.0 => (wparam.0 >> 16) as u16 as i32,
+        _ => return,
+    };
+    unsafe { scroll_info_to(hwnd, state, &layout, to) };
 }
 
 /// The height of the details strip (top and bottom padding + heading + rows × row height).

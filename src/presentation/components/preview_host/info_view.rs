@@ -7,14 +7,17 @@
 //! function** ([`tab_rects`]) for drawing and hit testing — computing them separately would make
 //! the visible tab and the responding tab drift apart.
 
-use super::{HostState, PaintCtx, details_end_y, draw_details, line_height, padding};
+use super::{HostState, PaintCtx, draw_details, line_height, padding};
 use crate::domain::config::SidePaneTab;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, Ellipse, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HGDIOBJ, NULL_PEN,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, Ellipse, FillRect, GetDC, GetStockObject, HBRUSH, HDC, HGDIOBJ,
+    IntersectClipRect, NULL_PEN, ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+use windows::Win32::UI::WindowsAndMessaging::SM_CXVSCROLL;
 
 /// What is drawn on the Details tab. It holds only strings that are already localized, and the
 /// host draws them as received (this keeps the component independent of i18n).
@@ -70,6 +73,9 @@ pub struct InfoTagSection {
     pub none_label: String,
     /// The display of the trailing add chip ("+").
     pub add_label: String,
+    /// The wording for the tags that did not fit ("3 more"), given their number. It is a
+    /// function because only the layout knows the number.
+    pub more_label: fn(usize) -> String,
     /// The tags to line up.
     pub tags: Vec<InfoTag>,
 }
@@ -139,7 +145,7 @@ fn chip_metrics(dpi: u32) -> ChipMetrics {
 /// - `chips`: per tag, (the drawn width of the name, whether to show the "×"). `add_text_w`: the
 ///   width of the "+" text.
 /// - It wraps when the width is insufficient. **Rows that do not fit at the bottom edge of the
-///   area are not returned** (not drawn, not hit; there is no scrolling). **The "+" is always
+///   area are not returned** (not drawn, not hit; the chips do not scroll). **The "+" is always
 ///   kept** — if it did not fit, it is placed at the end of the last row that fit (if it does not
 ///   fit there, the last chip of that row is dropped to make room). This prevents tags from
 ///   becoming impossible to add. Nothing is returned only when the area has not even one row.
@@ -266,6 +272,15 @@ pub(super) fn chip_stops(layout: &[ChipRect]) -> Vec<ChipRect> {
         .collect()
 }
 
+/// How many of the `total` tags have no chip in the placement.
+fn hidden_tags(total: usize, layout: &[ChipRect]) -> usize {
+    let shown = layout
+        .iter()
+        .filter(|c| matches!(c.kind, ChipKind::Open(_)))
+        .count();
+    total.saturating_sub(shown)
+}
+
 /// An operation that moves the chip selection one step (#2611). Carried in the `wparam` of
 /// `NFPV_CHIP_STEP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,6 +348,69 @@ fn info_area(client: &RECT, state: &HostState) -> RECT {
     }
 }
 
+/// How the area of the details is divided between the rows and the tag section (#3382).
+///
+/// Everything that depends on the division — the drawing, the hit test, the keys, the scroll bar
+/// and the positions given to assistive technology — goes through this one result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailsSplit {
+    /// The height in which the heading and the rows are shown.
+    rows_h: i32,
+    /// How far the heading and the rows can be scrolled. 0 when all of them fit.
+    max_scroll: i32,
+    /// The top edge of the tag section, measured from the top of the area. `None` if there is no
+    /// section or the area is too low for it.
+    tags_top: Option<i32>,
+}
+
+/// The height of the heading and the rows.
+fn rows_height(dpi: u32, rows: usize) -> i32 {
+    let lh = line_height(dpi);
+    lh + lh / 3 + rows as i32 * lh
+}
+
+/// Divides an area of height `area_h`. `content_h` is the height of the heading and the rows, and
+/// `chips_h` the height all the chips need (`None` = no tag section).
+///
+/// - Everything fits: the section directly follows the rows.
+/// - It does not: the section is fixed to the bottom, and the rows scroll above it. The section
+///   takes at most half of the area, or what the rows leave if that is more, so it never shows
+///   fewer chips than the rows leave room for.
+/// - No room for the heading, one row and one line of chips: no section; the rows use the whole
+///   area.
+fn split_details(dpi: u32, area_h: i32, content_h: i32, chips_h: Option<i32>) -> DetailsSplit {
+    let without_tags = DetailsSplit {
+        rows_h: content_h.min(area_h).max(0),
+        max_scroll: (content_h - area_h).max(0),
+        tags_top: None,
+    };
+    let Some(chips_h) = chips_h else {
+        return without_tags;
+    };
+    let lh = line_height(dpi);
+    let gap = lh / 2;
+    let m = chip_metrics(dpi);
+    // What the section needs besides the chips: the gap above it and its heading.
+    let frame = gap + lh;
+    let least_rows = content_h.min(rows_height(dpi, 1));
+    if least_rows + frame + m.height > area_h {
+        return without_tags;
+    }
+    let limit = (area_h / 2)
+        .max(area_h - content_h)
+        .max(frame + m.height)
+        .min(area_h - least_rows);
+    // Only whole lines of chips, so that no empty strip is left below them.
+    let lines = ((limit - frame + m.gap) / (m.height + m.gap)).max(1);
+    let tags_h = frame + chips_h.min(lines * (m.height + m.gap) - m.gap);
+    let rows_h = content_h.min(area_h - tags_h);
+    DetailsSplit {
+        rows_h,
+        max_scroll: content_h - rows_h,
+        tags_top: Some(rows_h + gap),
+    }
+}
+
 /// The placement of the tag section: the top edge of the heading, the rectangle of the "No tags"
 /// wording, and the chips.
 struct TagSectionLayout {
@@ -341,81 +419,198 @@ struct TagSectionLayout {
     chips: Vec<ChipRect>,
 }
 
-/// Computes the placement of the section. The font used for drawing must already be selected into
-/// `hdc`.
-unsafe fn tag_section_layout(
-    hdc: HDC,
-    area: &RECT,
-    state: &HostState,
-    info: &InfoView,
-    section: &InfoTagSection,
-) -> TagSectionLayout {
-    let lh = line_height(state.dpi);
-    let rows_end = details_end_y(area, state.dpi, info.rows.len());
-    let heading_top = rows_end + lh / 2;
-    let top = heading_top + lh;
-    // SAFETY: the caller passes a valid DC with the font already selected (the contract of this
-    // function).
-    let measure = |text: &str| unsafe { crate::presentation::text_draw::measure_width(hdc, text) };
-    let lead_w = if section.tags.is_empty() {
-        measure(&section.none_label)
-    } else {
-        0
-    };
-    let widths: Vec<(i32, bool)> = section
-        .tags
-        .iter()
-        .map(|t| (measure(&t.name), t.removable))
-        .collect();
-    let chips = tag_chip_layout(
-        area,
-        state.dpi,
-        top,
-        lead_w,
-        &widths,
-        measure(&section.add_label),
-    );
-    let none_rect = (lead_w > 0).then_some(RECT {
-        left: area.left,
-        top,
-        right: (area.left + lead_w).min(area.right),
-        bottom: top + chip_metrics(state.dpi).height,
-    });
-    TagSectionLayout {
-        heading_top,
-        none_rect,
-        chips,
+/// The placement of the whole body of the Details tab.
+pub(super) struct DetailsLayout {
+    /// Where the heading and the rows are shown.
+    rows: RECT,
+    /// How far they can be scrolled. 0 when all of them fit.
+    pub max_scroll: i32,
+    /// How far they are scrolled now, within [`Self::max_scroll`].
+    pub scroll: i32,
+    /// The rectangle of the scroll bar. `Some` only when there is something to scroll.
+    pub scroll_bar: Option<RECT>,
+    tags: Option<TagSectionLayout>,
+}
+
+impl DetailsLayout {
+    /// The height of one page of the rows.
+    pub fn page(&self) -> i32 {
+        self.rows.bottom - self.rows.top
+    }
+
+    /// The part of the window that changes when the rows are scrolled.
+    pub fn rows_rect(&self) -> RECT {
+        self.rows
     }
 }
 
-/// The placement of the tag chips on the Details tab (`Some` only when the Details tab has a tag
-/// section).
+/// Computes the placement of the body. The font used for drawing must already be selected into
+/// `hdc`.
+unsafe fn layout_details(
+    hdc: HDC,
+    client: &RECT,
+    state: &HostState,
+    info: &InfoView,
+) -> DetailsLayout {
+    let dpi = state.dpi;
+    let area = info_area(client, state);
+    // SAFETY: the caller passes a valid DC with the font already selected (the contract of this
+    // function).
+    let measure = |text: &str| unsafe { crate::presentation::text_draw::measure_width(hdc, text) };
+    let measured = info.tags.as_ref().map(|section| {
+        let lead_w = if section.tags.is_empty() {
+            measure(&section.none_label)
+        } else {
+            0
+        };
+        let widths: Vec<(i32, bool)> = section
+            .tags
+            .iter()
+            .map(|t| (measure(&t.name), t.removable))
+            .collect();
+        (lead_w, widths, measure(&section.add_label))
+    });
+    // The height all the chips need, from the same layout without a bottom edge.
+    let chips_h = measured.as_ref().map(|(lead_w, widths, add_w)| {
+        let endless = RECT {
+            top: 0,
+            bottom: i32::MAX / 2,
+            ..area
+        };
+        tag_chip_layout(&endless, dpi, 0, *lead_w, widths, *add_w)
+            .last()
+            .map_or(0, |c| c.rect.bottom)
+    });
+    let split = split_details(
+        dpi,
+        area.bottom - area.top,
+        rows_height(dpi, info.rows.len()),
+        chips_h,
+    );
+    let tags = split
+        .tags_top
+        .zip(measured)
+        .map(|(top, (lead_w, widths, add_w))| {
+            let heading_top = area.top + top;
+            let top = heading_top + line_height(dpi);
+            TagSectionLayout {
+                heading_top,
+                none_rect: (lead_w > 0).then_some(RECT {
+                    left: area.left,
+                    top,
+                    right: (area.left + lead_w).min(area.right),
+                    bottom: top + chip_metrics(dpi).height,
+                }),
+                chips: tag_chip_layout(&area, dpi, top, lead_w, &widths, add_w),
+            }
+        });
+    let mut rows = RECT {
+        bottom: area.top + split.rows_h,
+        ..area
+    };
+    // The bar stands at the right edge of the window, beside the rows only: the tag section does
+    // not scroll with them, and keeping its width avoids wrapping the chips differently.
+    let scroll_bar = (split.max_scroll > 0).then(|| {
+        // SAFETY: only reads a system metric.
+        let width = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+        let left = (client.right - width).max(area.left);
+        rows.right = rows.right.min(left - padding(dpi) / 2).max(rows.left);
+        RECT {
+            left,
+            right: client.right.max(left),
+            ..rows
+        }
+    });
+    DetailsLayout {
+        rows,
+        max_scroll: split.max_scroll,
+        scroll: state.info_scroll.clamp(0, split.max_scroll),
+        scroll_bar,
+        tags,
+    }
+}
+
+/// The placement of the body of the Details tab. `None` unless the tab is shown and has content.
 ///
-/// It goes through the same [`tag_section_layout`] as drawing. Measuring needs a DC, so one is
-/// obtained temporarily from `hwnd`. The common source for hit testing ([`chip_at`]) and keyboard
-/// operation ([`chip_stops`]).
-pub(super) unsafe fn chip_layout(
+/// It goes through the same [`layout_details`] as drawing. Measuring needs a DC, so one is
+/// obtained temporarily from `hwnd`.
+pub(super) unsafe fn details_layout(
     hwnd: HWND,
     client: &RECT,
     state: &HostState,
-) -> Option<Vec<ChipRect>> {
+) -> Option<DetailsLayout> {
     if state.tab != SidePaneTab::Details {
         return None;
     }
     let info = state.info.as_ref()?;
-    let section = info.tags.as_ref()?;
     unsafe {
         let hdc = GetDC(Some(hwnd));
         if hdc.is_invalid() {
             return None;
         }
         let old = state.fonts.ui.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
-        let layout = tag_section_layout(hdc, &info_area(client, state), state, info, section);
+        let layout = layout_details(hdc, client, state, info);
         if let Some(old) = old {
             SelectObject(hdc, old);
         }
         ReleaseDC(Some(hwnd), hdc);
-        Some(layout.chips)
+        Some(layout)
+    }
+}
+
+/// The placement of the tag chips on the Details tab (`Some` only while the tag section is shown).
+/// The common source for hit testing ([`chip_at`]) and keyboard operation ([`chip_stops`]).
+pub(super) unsafe fn chip_layout(
+    hwnd: HWND,
+    client: &RECT,
+    state: &HostState,
+) -> Option<Vec<ChipRect>> {
+    // Without a section there is nothing to measure.
+    state.info.as_ref()?.tags.as_ref()?;
+    let layout = unsafe { details_layout(hwnd, client, state) }?;
+    Some(layout.tags?.chips)
+}
+
+/// An operation that scrolls the rows from the keyboard (#3382). Carried in the `wparam` of
+/// `NFPV_INFO_SCROLL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoScroll {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+}
+
+impl InfoScroll {
+    /// The order in which values are put into `wparam`. Add new entries at the end (the same
+    /// practice as [`ChipStep`]).
+    const ALL: [InfoScroll; 4] = [
+        InfoScroll::LineUp,
+        InfoScroll::LineDown,
+        InfoScroll::PageUp,
+        InfoScroll::PageDown,
+    ];
+
+    /// The value put into the `wparam` of the private message.
+    pub fn to_wparam(self) -> usize {
+        Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    }
+
+    /// Restores it from `wparam`. `None` when out of range.
+    pub fn from_wparam(wparam: usize) -> Option<Self> {
+        Self::ALL.get(wparam).copied()
+    }
+
+    /// How far it scrolls (positive = down). A page keeps one line of the previous one.
+    pub(super) fn distance(self, dpi: u32, page: i32) -> i32 {
+        let line = line_height(dpi);
+        let page = (page - line).max(line);
+        match self {
+            InfoScroll::LineUp => -line,
+            InfoScroll::LineDown => line,
+            InfoScroll::PageUp => -page,
+            InfoScroll::PageDown => page,
+        }
     }
 }
 
@@ -551,12 +746,25 @@ pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState, focus
     let Some(info) = state.info.as_ref() else {
         return;
     };
-    let area = info_area(client, state);
     unsafe {
         SetBkMode(hdc, TRANSPARENT);
+        let old = state.fonts.ui.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
+        let layout = layout_details(hdc, client, state, info);
+        let rows = layout.rows;
+        // The rows are drawn at their full height and shifted up by the scroll position; a row cut
+        // by the edge is clipped.
+        let saved = SaveDC(hdc);
+        if layout.max_scroll > 0 {
+            IntersectClipRect(hdc, rows.left, rows.top, rows.right, rows.bottom);
+        }
+        let top = rows.top - layout.scroll;
         draw_details(
             hdc,
-            &area,
+            &RECT {
+                top,
+                bottom: top + rows_height(state.dpi, info.rows.len()),
+                ..rows
+            },
             &info.title,
             info.rows
                 .iter()
@@ -567,18 +775,18 @@ pub(super) unsafe fn draw_info(hdc: HDC, client: &RECT, state: &HostState, focus
                 dpi: state.dpi,
             },
         );
-        if let Some(section) = info.tags.as_ref() {
-            let old = state.fonts.ui.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
-            draw_tag_section(hdc, &area, state, info, section, focused);
-            if let Some(old) = old {
-                SelectObject(hdc, old);
-            }
+        let _ = RestoreDC(hdc, saved);
+        if let (Some(section), Some(tags)) = (info.tags.as_ref(), layout.tags.as_ref()) {
+            let area = info_area(client, state);
+            draw_tag_section(hdc, &area, state, tags, section, focused);
+        }
+        if let Some(old) = old {
+            SelectObject(hdc, old);
         }
     }
 }
 
-/// Draws the tag section (the heading and the chips). The placement is [`tag_section_layout`]
-/// (shared with hit testing).
+/// Draws the tag section (the heading and the chips) at `layout` (shared with hit testing).
 ///
 /// If `focused` is true, the outer edge of the chip selected by key (the `chip_focus`-th of
 /// [`chip_stops`]) is surrounded with 2px of `colors.text`. The normal frame is 1px of
@@ -588,18 +796,14 @@ unsafe fn draw_tag_section(
     hdc: HDC,
     area: &RECT,
     state: &HostState,
-    info: &InfoView,
+    layout: &TagSectionLayout,
     section: &InfoTagSection,
     focused: bool,
 ) {
     unsafe {
-        let layout = tag_section_layout(hdc, area, state, info, section);
         let lh = line_height(state.dpi);
         let m = chip_metrics(state.dpi);
         let colors = &state.colors;
-        if layout.heading_top + lh > area.bottom {
-            return;
-        }
         let text_at = |text: &str, rc: &RECT, color: COLORREF, align| {
             SetTextColor(hdc, color);
             let mut rc = *rc;
@@ -611,17 +815,20 @@ unsafe fn draw_tag_section(
             );
         };
         let left_align = windows::Win32::Graphics::Gdi::DT_LEFT;
-        text_at(
-            &section.heading,
-            &RECT {
-                left: area.left,
-                top: layout.heading_top,
-                right: area.right,
-                bottom: layout.heading_top + lh,
-            },
-            colors.muted,
-            left_align,
-        );
+        let heading_rc = RECT {
+            left: area.left,
+            top: layout.heading_top,
+            right: area.right,
+            bottom: layout.heading_top + lh,
+        };
+        text_at(&section.heading, &heading_rc, colors.muted, left_align);
+        // The tags that did not fit are counted at the right end of the heading; they can be seen
+        // and changed from "+".
+        let hidden = hidden_tags(section.tags.len(), &layout.chips);
+        if hidden > 0 {
+            let more = (section.more_label)(hidden);
+            text_at(&more, &heading_rc, colors.muted, DT_RIGHT);
+        }
         if let Some(rc) = layout.none_rect {
             text_at(&section.none_label, &rc, colors.muted, left_align);
         }
@@ -987,6 +1194,294 @@ mod tests {
             dark: false,
         };
 
+    /// The area height of a pane of height `pane_h` (given at 96 DPI).
+    fn area_h(dpi: u32, pane_h: i32) -> i32 {
+        pane_h * dpi as i32 / 96 - tab_strip_height(dpi) - 2 * padding(dpi)
+    }
+
+    /// The height of `lines` lines of chips.
+    fn chip_lines(dpi: u32, lines: i32) -> i32 {
+        let m = chip_metrics(dpi);
+        lines * (m.height + m.gap) - m.gap
+    }
+
+    /// When everything fits, the section directly follows the rows (half a line below them), and
+    /// nothing can be scrolled — the placement from before the rows could scroll.
+    #[test]
+    fn rows_that_fit_keep_the_old_layout() {
+        for dpi in [96, 144] {
+            for rows in 0..=9 {
+                let content = rows_height(dpi, rows);
+                let split = split_details(dpi, area_h(dpi, 335), content, Some(chip_lines(dpi, 1)));
+                assert_eq!(
+                    split,
+                    DetailsSplit {
+                        rows_h: content,
+                        max_scroll: 0,
+                        tags_top: Some(content + line_height(dpi) / 2),
+                    },
+                    "dpi={dpi} rows={rows}"
+                );
+            }
+            // Without a tag section as well.
+            let split = split_details(dpi, area_h(dpi, 335), rows_height(dpi, 12), None);
+            assert_eq!((split.max_scroll, split.tags_top), (0, None));
+        }
+    }
+
+    /// The rows do not fit in the first size of the floating window: the section stays, with its
+    /// bottom at the bottom of the area, and the last row can be brought into view.
+    #[test]
+    fn overflowing_rows_keep_the_tags_at_the_bottom() {
+        for dpi in [96, 144] {
+            let h = area_h(dpi, 335);
+            for rows in [10, 12, 60] {
+                let content = rows_height(dpi, rows);
+                let chips = chip_lines(dpi, 1);
+                let split = split_details(dpi, h, content, Some(chips));
+                let top = split.tags_top.expect("the tag section is shown");
+                assert_eq!(top + line_height(dpi) + chips, h, "dpi={dpi} rows={rows}");
+                assert!(split.rows_h < top, "the rows end above the section");
+                assert!(split.max_scroll > 0);
+                assert_eq!(
+                    split.rows_h + split.max_scroll,
+                    content,
+                    "scrolled to the end, the bottom of the last row is at the edge"
+                );
+            }
+        }
+    }
+
+    /// Many lines of chips take half of the area at most, but use what the rows leave when that is
+    /// more.
+    #[test]
+    fn tag_lines_stop_at_half_of_the_area() {
+        let dpi = 96;
+        let h = area_h(dpi, 335);
+        let section = |rows: usize, lines: i32| {
+            let split = split_details(dpi, h, rows_height(dpi, rows), Some(chip_lines(dpi, lines)));
+            (h - split.rows_h, split.max_scroll)
+        };
+        let (tags_h, scroll) = section(12, 20);
+        assert!(tags_h <= h / 2 && scroll > 0);
+        assert_eq!(tags_h, 30 + chip_lines(dpi, 4), "4 lines fit in the half");
+        assert_eq!(section(12, 4).0, tags_h, "exactly as many as fit");
+        assert_eq!(section(12, 2).0, 30 + chip_lines(dpi, 2));
+
+        // 2 rows leave more than half: nothing to scroll, and the chips use all of it.
+        let split = split_details(dpi, h, rows_height(dpi, 2), Some(chip_lines(dpi, 20)));
+        assert_eq!(split.max_scroll, 0);
+        assert_eq!(split.tags_top, Some(rows_height(dpi, 2) + 10));
+    }
+
+    /// Below the height for the heading, one row and one line of chips the section goes away and
+    /// the rows use the whole area; at that height it is there.
+    #[test]
+    fn a_pane_too_low_for_the_tags_shows_the_rows_only() {
+        for dpi in [96, 144] {
+            let chips = chip_lines(dpi, 1);
+            let least = rows_height(dpi, 1) + line_height(dpi) / 2 + line_height(dpi) + chips;
+            let content = rows_height(dpi, 12);
+            let split = split_details(dpi, least, content, Some(chips));
+            assert!(split.tags_top.is_some());
+            assert_eq!(split.rows_h, rows_height(dpi, 1));
+            let split = split_details(dpi, least - 1, content, Some(chips));
+            assert_eq!(
+                split,
+                DetailsSplit {
+                    rows_h: least - 1,
+                    max_scroll: content - (least - 1),
+                    tags_top: None,
+                }
+            );
+            let split = split_details(dpi, 0, content, Some(chips));
+            assert_eq!((split.rows_h, split.max_scroll), (0, content));
+        }
+    }
+
+    /// Gives the host `rows` rows and a client size, keeping its two tags.
+    fn fill_rows(
+        host: &mut crate::presentation::components::preview_host::PreviewHost,
+        rows: usize,
+        same_target: bool,
+    ) {
+        let mut info = unsafe { (*host.state).info.clone() }.expect("info");
+        info.rows = (0..rows)
+            .map(|i| InfoRow::text(format!("label {i}"), format!("value {i}")))
+            .collect();
+        host.set_info(Some(info), same_target);
+    }
+
+    fn resize(hwnd: HWND, width: i32, height: i32) {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::MoveWindow(hwnd, 0, 0, width, height, false)
+                .expect("resize");
+        }
+    }
+
+    fn layout_of_host(
+        host: &crate::presentation::components::preview_host::PreviewHost,
+    ) -> DetailsLayout {
+        let mut rc = RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetClientRect(host.hwnd, &mut rc)
+                .expect("client");
+            details_layout(host.hwnd, &rc, &*host.state).expect("layout")
+        }
+    }
+
+    fn send(hwnd: HWND, msg: u32, wparam: usize) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                msg,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    /// The style bit, because the parent of the test host is never visible.
+    fn bar_shown(host: &crate::presentation::components::preview_host::PreviewHost) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_VISIBLE};
+        let bar = unsafe { (*host.state).info_scroll_bar }.expect("scroll bar");
+        unsafe { GetWindowLongPtrW(bar, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
+    }
+
+    /// The wheel, the keys and the scroll bar move the rows within their range, and the chips stay
+    /// where they are at every position, so a click, a key and assistive technology act on the
+    /// chip that is drawn.
+    #[test]
+    fn chips_stay_under_the_pointer_at_any_scroll() {
+        use crate::presentation::components::preview_host::NFPV_INFO_SCROLL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, SB_BOTTOM, SB_THUMBTRACK, SB_TOP, WM_MOUSEWHEEL, WM_VSCROLL,
+        };
+        let (parent, mut host) = details_host_with_two_tags();
+        let hwnd = host.hwnd;
+        host.update_dpi(96);
+        resize(hwnd, 300, 335);
+        fill_rows(&mut host, 12, false);
+        let top = layout_of_host(&host);
+        assert!(top.max_scroll > 0 && bar_shown(&host));
+        let bar = top.scroll_bar.expect("bar");
+        assert!(
+            top.rows.right <= bar.left,
+            "the rows do not run under the bar"
+        );
+        let places = |l: &DetailsLayout| -> Vec<(ChipKind, RECT)> {
+            let tags = l.tags.as_ref().expect("tags");
+            tags.chips.iter().map(|c| (c.kind, c.rect)).collect()
+        };
+        let chips = places(&top);
+        assert_eq!(chips.last().map(|c| c.0), Some(ChipKind::Add));
+
+        let mut seen = vec![];
+        let mut at = |expected: i32, what: &str| {
+            let l = layout_of_host(&host);
+            assert_eq!(l.scroll, expected, "{what}");
+            assert_eq!(places(&l), chips, "{what}");
+            seen.push(l.scroll);
+        };
+        let max = top.max_scroll;
+        let key = |op: InfoScroll| send(hwnd, NFPV_INFO_SCROLL, op.to_wparam());
+        key(InfoScroll::LineUp);
+        at(0, "already at the top");
+        key(InfoScroll::LineDown);
+        at(line_height(96).min(max), "one line");
+        key(InfoScroll::PageDown);
+        key(InfoScroll::PageDown);
+        at(max, "the end");
+        key(InfoScroll::PageUp);
+        key(InfoScroll::PageUp);
+        at(0, "back to the top");
+        send(hwnd, WM_VSCROLL, SB_BOTTOM.0 as usize);
+        at(max, "scroll bar to the end");
+        send(hwnd, WM_VSCROLL, SB_THUMBTRACK.0 as usize | (3 << 16));
+        at(3, "dragging the thumb");
+        send(hwnd, WM_VSCROLL, SB_TOP.0 as usize);
+        at(0, "scroll bar to the top");
+        for _ in 0..30 {
+            send(hwnd, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
+        }
+        at(max, "wheel down");
+        for _ in 0..30 {
+            send(hwnd, WM_MOUSEWHEEL, 120 << 16);
+        }
+        at(0, "wheel up");
+
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// The position is kept for the same target, also when rows go away for a moment and come
+    /// back, and returns to the top for another target and on a tab switch.
+    #[test]
+    fn the_scroll_survives_a_reread_and_resets_on_another_item() {
+        use crate::presentation::components::preview_host::NFPV_INFO_SCROLL;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (parent, mut host) = details_host_with_two_tags();
+        let hwnd = host.hwnd;
+        host.update_dpi(96);
+        resize(hwnd, 300, 335);
+        fill_rows(&mut host, 20, false);
+        let down = || send(hwnd, NFPV_INFO_SCROLL, InfoScroll::PageDown.to_wparam());
+        down();
+        let moved = layout_of_host(&host).scroll;
+        assert!(moved > 0);
+
+        fill_rows(&mut host, 20, true);
+        assert_eq!(layout_of_host(&host).scroll, moved);
+        fill_rows(&mut host, 6, true);
+        assert_eq!(layout_of_host(&host).scroll, 0, "everything fits");
+        assert!(!bar_shown(&host));
+        fill_rows(&mut host, 20, true);
+        assert_eq!(layout_of_host(&host).scroll, moved, "the rows came back");
+
+        fill_rows(&mut host, 20, false);
+        assert_eq!(layout_of_host(&host).scroll, 0, "another target");
+        down();
+        host.set_tab(SidePaneTab::Preview);
+        assert!(!bar_shown(&host), "no bar on the Preview tab");
+        host.set_tab(SidePaneTab::Details);
+        assert!(bar_shown(&host));
+        assert_eq!(layout_of_host(&host).scroll, 0, "after a tab switch");
+
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// The Preview tab never shows the scroll bar of the Details tab, also after a resize.
+    #[test]
+    fn the_preview_tab_has_no_info_scroll_bar() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (parent, mut host) = details_host_with_two_tags();
+        host.update_dpi(96);
+        resize(host.hwnd, 300, 335);
+        fill_rows(&mut host, 20, false);
+        host.set_tab(SidePaneTab::Preview);
+        resize(host.hwnd, 300, 250);
+        assert!(!bar_shown(&host));
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// The count of "N more" is the tags without a chip.
+    #[test]
+    fn tags_without_a_chip_are_counted() {
+        let a = area(200, chip_lines(96, 1));
+        let chips = vec![(60, true); 10];
+        let layout = tag_chip_layout(&a, 96, a.top, 0, &chips, 10);
+        let shown = chip_stops(&layout).len() - 1;
+        assert!(shown < 10);
+        assert_eq!(hidden_tags(10, &layout), 10 - shown);
+        assert_eq!(
+            hidden_tags(0, &tag_chip_layout(&a, 96, a.top, 50, &[], 10)),
+            0
+        );
+    }
+
     /// A host that shows tags (the 1st with a "×", the 2nd without) and a "+" on the Details tab,
     /// and its parent window. The palette is given directly so that it does not pick up the OS's
     /// high contrast.
@@ -1024,16 +1519,20 @@ mod tests {
             color: None,
             removable,
         };
-        host.set_info(Some(InfoView {
-            title: "t".into(),
-            rows: vec![],
-            tags: Some(InfoTagSection {
-                heading: "Tags".into(),
-                none_label: "none".into(),
-                add_label: "+".into(),
-                tags: vec![tag("a", "alpha", true), tag("b", "beta", false)],
+        host.set_info(
+            Some(InfoView {
+                title: "t".into(),
+                rows: vec![],
+                tags: Some(InfoTagSection {
+                    heading: "Tags".into(),
+                    none_label: "none".into(),
+                    add_label: "+".into(),
+                    more_label: |n| format!("{n} more"),
+                    tags: vec![tag("a", "alpha", true), tag("b", "beta", false)],
+                }),
             }),
-        }));
+            false,
+        );
         host.set_tab(SidePaneTab::Details);
         (parent, host)
     }

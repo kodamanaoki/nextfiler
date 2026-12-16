@@ -271,7 +271,7 @@ impl PreviewController {
                 Self::clear_info_links(state);
                 state.ui.layout_state.info_metadata = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-                    host.set_info(None);
+                    host.set_info(None, false);
                     host.set_tab(SidePaneTab::Preview);
                 }
                 state.ui.layout_state.info_view = None;
@@ -1045,9 +1045,12 @@ impl PreviewController {
         view.tags = Self::build_info_tags(state, pane_index);
         Self::set_window_title(state, view.title.clone());
         state.ui.layout_state.info_view = Some(view.clone());
+        let target = Some(shown.target());
+        let same_target = state.ui.layout_state.info_target == target;
+        state.ui.layout_state.info_target = target;
         state.ui.layout_state.info_shown = Some(shown);
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            host.set_info(Some(view));
+            host.set_info(Some(view), same_target);
         }
     }
 
@@ -1073,6 +1076,7 @@ impl PreviewController {
             heading: crate::fl!("info-row-tags"),
             none_label: crate::fl!("info-tags-none"),
             add_label: crate::fl!("info-tag-add"),
+            more_label: |count| crate::fl!("info-other-names-more", count = count),
             tags,
         })
     }
@@ -4165,6 +4169,37 @@ mod tests {
             None,
             0,
         )
+    }
+
+    /// The scroll position of the details is kept while the target is the same (#3382): reading the
+    /// item again with another size, time or mark does not change the target; another item, another
+    /// folder and another kind of selection do.
+    #[test]
+    fn the_details_target_ignores_what_changes_on_a_reread() {
+        let shown = |folder: &str, shape: InfoShape| InfoShown {
+            pane: 0,
+            view_id: crate::application::roles_updater::ViewId(1),
+            folder_url: folder.into(),
+            shape,
+        };
+        let item = |name: &str, size: u64| InfoShape::Item {
+            path: name.into(),
+            size,
+            modified: (size > 1).then(std::time::SystemTime::now),
+            attributes: size as u32,
+            created: None,
+            mark_epoch: size,
+        };
+        let base = shown("C:/a", item("x", 1)).target();
+        assert_eq!(base, shown("C:/a", item("x", 2)).target());
+        for other in [
+            shown("C:/a", item("y", 1)),
+            shown("C:/b", item("x", 1)),
+            shown("C:/a", InfoShape::Folder),
+            shown("C:/a", InfoShape::Multi { mark_epoch: 1 }),
+        ] {
+            assert_ne!(base, other.target());
+        }
     }
 
     /// Selecting a real file on the Details tab submits a metadata read. Directories and virtual

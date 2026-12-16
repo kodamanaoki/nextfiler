@@ -445,6 +445,7 @@ mod tests {
             heading: "Tags".into(),
             none_label: "none".into(),
             add_label: "+".into(),
+            more_label: |n| format!("{n} more"),
             tags,
         }
     }
@@ -643,14 +644,17 @@ mod tests {
         .expect("parent window");
         let mut host = PreviewHost::create(parent, TEST_COLORS).expect("preview host");
         host.set_tab_labels("Details".into(), "Preview".into());
-        host.set_info(Some(InfoView {
-            title: "t".into(),
-            rows: vec![],
-            tags: Some(section(vec![
-                tag("a", "alpha", true),
-                tag("b", "beta", false),
-            ])),
-        }));
+        host.set_info(
+            Some(InfoView {
+                title: "t".into(),
+                rows: vec![],
+                tags: Some(section(vec![
+                    tag("a", "alpha", true),
+                    tag("b", "beta", false),
+                ])),
+            }),
+            false,
+        );
         host.set_tab(SidePaneTab::Details);
         let hwnd = host.hwnd;
         unsafe {
@@ -729,11 +733,14 @@ mod tests {
         let tags = (0..30)
             .map(|i| tag(&format!("t{i}"), &format!("tag-{i}"), i % 2 == 0))
             .collect();
-        host.set_info(Some(InfoView {
-            title: "t".into(),
-            rows: vec![],
-            tags: Some(section(tags)),
-        }));
+        host.set_info(
+            Some(InfoView {
+                title: "t".into(),
+                rows: vec![],
+                tags: Some(section(tags)),
+            }),
+            false,
+        );
         host.set_tab(SidePaneTab::Details);
         let hwnd = host.hwnd;
         let sig = || {

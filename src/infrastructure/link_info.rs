@@ -322,9 +322,11 @@ mod tests {
     #[test]
     fn other_names_stop_at_the_limit_and_report_the_rest() {
         let (_dir, root) = temp();
-        let first = hard_links(&root, 8);
+        // The name it is read by, the ones that are listed, and two more.
+        let count = HardLinks::MAX_OTHER_NAMES + 3;
+        let first = hard_links(&root, count);
         let links = read(&first).and_then(|i| i.hard_links).expect("hard links");
-        assert_eq!(links.count, 8);
+        assert_eq!(links.count as usize, count);
         assert_eq!(
             links.other_names.as_ref().map(Vec::len),
             Some(HardLinks::MAX_OTHER_NAMES)

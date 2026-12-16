@@ -138,6 +138,9 @@ pub struct LayoutState {
     /// (tag attach/detach, arrival of metadata, change of locale and theme, tab switch, closing
     /// the pane) drop it to `None` before calling.
     pub info_shown: Option<InfoShown>,
+    /// What the content handed to the host last is about (#3382). Unlike [`Self::info_shown`] it
+    /// is not dropped by a rebuild, because it tells whether the scroll position may be kept.
+    pub info_target: Option<InfoTargetId>,
     /// The real-entity path of the row where the preview advance (#1408) / slideshow (#2015)
     /// landed (#2430).
     ///
@@ -327,6 +330,39 @@ pub struct InfoShown {
     pub shape: InfoShape,
 }
 
+impl InfoShown {
+    /// What the content is about, without the values that change when the same target is read again
+    /// (size, times, marks).
+    pub fn target(&self) -> InfoTargetId {
+        InfoTargetId {
+            pane: self.pane,
+            view_id: self.view_id,
+            folder_url: self.folder_url.clone(),
+            subject: match &self.shape {
+                InfoShape::Folder => InfoSubject::Folder,
+                InfoShape::Item { path, .. } => InfoSubject::Item(path.clone()),
+                InfoShape::Multi { .. } => InfoSubject::Multi,
+            },
+        }
+    }
+}
+
+/// The target of the Details tab (#3382). The scroll position is kept only while it is the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoTargetId {
+    pane: usize,
+    view_id: crate::application::roles_updater::ViewId,
+    folder_url: String,
+    subject: InfoSubject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InfoSubject {
+    Folder,
+    Item(std::path::PathBuf),
+    Multi,
+}
+
 /// The shape of "what is being shown" of [`InfoShown`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InfoShape {
@@ -411,6 +447,7 @@ impl Default for LayoutState {
             info_links_stale: false,
             info_view: None,
             info_shown: None,
+            info_target: None,
             preview_advanced_to: None,
             preview_request: None,
             preview_deferred: None,

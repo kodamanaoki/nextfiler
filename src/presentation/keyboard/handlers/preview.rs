@@ -45,6 +45,9 @@
 //! pass through as before (#1379). Combinations with `Ctrl` / `Shift` are different chords, so
 //! they are not stolen (modifier combinations are not stolen).
 //!
+//! `↑` `↓` `PageUp` `PageDown` scroll the rows of that tab (#3382), and are consumed only while
+//! [`PreviewBodyState::rows_overflow`] is true (the rows do not all fit).
+//!
 //! # The find input is cut off before the global tier
 //!
 //! The input field is **a place to type text**, so `KeyEventFilter` handles it before the
@@ -55,17 +58,17 @@
 use super::KeyboardStateProvider;
 use crate::presentation::components::menu;
 use crate::presentation::components::preview_host::block_selection::BlockStep;
-use crate::presentation::components::preview_host::info_view::ChipStep;
+use crate::presentation::components::preview_host::info_view::{ChipStep, InfoScroll};
 use crate::presentation::components::preview_host::{
     ImageOp, NFPV_BLOCK_STEP, NFPV_CHIP_ACTIVATE, NFPV_CHIP_REMOVE, NFPV_CHIP_STEP,
     NFPV_CLEAR_BLOCK, NFPV_CLOSE_FIND, NFPV_FIND_NEXT, NFPV_FIND_PREV, NFPV_IMAGE_OP,
-    NFPV_OPEN_FIND, NFPV_SELECT_ALL,
+    NFPV_INFO_SCROLL, NFPV_OPEN_FIND, NFPV_SELECT_ALL,
 };
 use crate::presentation::keyboard::constants::{KEY_A, KEY_C, KEY_SLASH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_OEM_4, VK_OEM_6, VK_RETURN,
-    VK_RIGHT, VK_TAB, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_4, VK_OEM_6, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_COMMAND};
 
@@ -89,6 +92,9 @@ pub struct PreviewBodyState {
     pub chips: bool,
     /// Whether the selected chip has a "×" (i.e. whether it consumes `Delete`, #2611).
     pub chip_removable: bool,
+    /// Whether the rows of the Details tab do not all fit (i.e. whether it consumes `↑` `↓`
+    /// `PageUp` `PageDown`, #3382).
+    pub rows_overflow: bool,
     /// The window, if it is shown in a floating separate window (#1443). `←` `→` are used for
     /// advancing, and `Esc` when there is nothing to cancel is used for "close". `None` in the
     /// right dock (pass through as before). The host does not know the container, so
@@ -137,6 +143,27 @@ impl PreviewKeyHandler {
             };
             if let Some((msg, wparam)) = msg {
                 provider.send_message(host_hwnd, msg, WPARAM(wparam), LPARAM(0));
+                return true;
+            }
+        }
+        // The rows of the Details tab scroll (#3382). **When all of them fit it does not consume**
+        // (#1379), and a combination with a modifier is a different chord (`Ctrl+PageUp` switches
+        // the tab).
+        if !ctrl_pressed && !super::shift_pressed(provider) && state.rows_overflow {
+            let op = match vkey {
+                v if v == VK_UP.0 => Some(InfoScroll::LineUp),
+                v if v == VK_DOWN.0 => Some(InfoScroll::LineDown),
+                v if v == VK_PRIOR.0 => Some(InfoScroll::PageUp),
+                v if v == VK_NEXT.0 => Some(InfoScroll::PageDown),
+                _ => None,
+            };
+            if let Some(op) = op {
+                provider.send_message(
+                    host_hwnd,
+                    NFPV_INFO_SCROLL,
+                    WPARAM(op.to_wparam()),
+                    LPARAM(0),
+                );
                 return true;
             }
         }
@@ -388,6 +415,7 @@ mod tests {
                 block_selected: false,
                 chips: false,
                 chip_removable: false,
+                rows_overflow: false,
                 floating_window: None,
             },
         )
@@ -406,6 +434,7 @@ mod tests {
                 block_selected: false,
                 chips: false,
                 chip_removable: false,
+                rows_overflow: false,
                 floating_window: None,
             },
         )
@@ -424,6 +453,7 @@ mod tests {
                 block_selected: true,
                 chips: false,
                 chip_removable: false,
+                rows_overflow: false,
                 floating_window: None,
             },
         )
@@ -445,6 +475,7 @@ mod tests {
             block_selected: false,
             chips: false,
             chip_removable: false,
+            rows_overflow: false,
             floating_window: None,
         }
     }
@@ -618,6 +649,7 @@ mod tests {
             block_selected: false,
             chips: false,
             chip_removable: false,
+            rows_overflow: false,
             floating_window: None,
         };
         for vkey in [
@@ -706,6 +738,7 @@ mod tests {
             block_selected: false,
             chips: true,
             chip_removable,
+            rows_overflow: false,
             floating_window: None,
         }
     }
@@ -782,6 +815,47 @@ mod tests {
             );
             assert_eq!((consumed, p.take_sent()), (false, vec![]), "vkey={vkey:#x}");
         }
+    }
+
+    /// `↑` `↓` `PageUp` `PageDown` scroll only while the rows of the Details tab do not all fit
+    /// (#3382). When they fit, and with a modifier, they are not consumed; the chip keys work the
+    /// same in both states.
+    #[test]
+    fn scroll_keys_are_consumed_only_while_the_rows_overflow() {
+        let overflowing = PreviewBodyState {
+            rows_overflow: true,
+            ..chips_state(true)
+        };
+        for (vkey, op) in [
+            (VK_UP.0, InfoScroll::LineUp),
+            (VK_DOWN.0, InfoScroll::LineDown),
+            (VK_PRIOR.0, InfoScroll::PageUp),
+            (VK_NEXT.0, InfoScroll::PageDown),
+        ] {
+            for state in [overflowing, floating(overflowing)] {
+                assert_eq!(
+                    body_in(vkey, false, state),
+                    (true, vec![Sent::Other(NFPV_INFO_SCROLL, op.to_wparam())]),
+                    "vkey={vkey:#x}"
+                );
+            }
+            assert_eq!(InfoScroll::from_wparam(op.to_wparam()), Some(op));
+            assert_eq!(body_in(vkey, false, chips_state(true)), (false, vec![]));
+            assert_eq!(body_in(vkey, true, overflowing), (false, vec![]), "Ctrl");
+            let p = RecordingProvider::new();
+            p.press_shift();
+            let consumed =
+                PreviewKeyHandler::new(main()).handle_body(vkey, false, host(), overflowing, &p);
+            assert_eq!((consumed, p.take_sent()), (false, vec![]), "Shift");
+        }
+        assert_eq!(
+            body_in(VK_HOME.0, false, overflowing),
+            (
+                true,
+                vec![Sent::Other(NFPV_CHIP_STEP, ChipStep::First.to_wparam())]
+            )
+        );
+        assert_eq!(InfoScroll::from_wparam(usize::MAX), None);
     }
 
     #[test]
