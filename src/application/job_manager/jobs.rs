@@ -6411,8 +6411,9 @@ impl SyncScanJob {
             // A left row without a counterpart carries the mark of the right item that occupies its
             // name (see `SyncEntry::target_untrashable`). That is a kind mismatch, or a name that
             // differs only in case when the left folder distinguishes case and the right one does
-            // not (#3386), so it is matched by **the rule of the right folder**, where the copy
-            // would land.
+            // not (#3386), or a name that only a cloud on the right takes for the same while the
+            // local left folder keeps the two apart (#3391). So it is matched by **the rule of the
+            // right folder**, where the copy would land.
             let mut kept: HashMap<String, Vec<String>> = HashMap::new();
             for e in &entries {
                 if e.source.is_none() && e.target_untrashable {

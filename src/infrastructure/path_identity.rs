@@ -66,6 +66,10 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 /// Equal keys ([`NameEquivalence::name_key`]) are enough for every rule except
 /// [`NameEquivalence::IgnoreCaseAsWindows`], where Windows has the last word: some names with the
 /// same lowercase form coexist in an ordinary folder (`\u{212B}` and `\u{E5}`).
+///
+/// The keys are compared first, so a pair that lowercasing keeps apart is missed although Windows
+/// takes it for one name. Measured over the BMP, that is only the Greek sigma, whose lowercase
+/// depends on its place in the word (`ΟΔΟΣ` and `οδοσ`); such a pair counts as two names, as before.
 pub fn same_name(rule: NameEquivalence, left: &str, right: &str) -> bool {
     if rule.name_key(left) != rule.name_key(right) {
         return false;

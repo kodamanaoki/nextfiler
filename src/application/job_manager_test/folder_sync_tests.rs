@@ -1877,12 +1877,17 @@ fn sync_scan_copies_a_file_whose_name_only_shares_a_lowercase_form() {
 #[test]
 fn sync_mirror_copies_next_to_a_kept_item_that_shares_a_lowercase_form() {
     use crate::domain::file_system::NameEquivalence::{Exact, IgnoreCase, IgnoreCaseAsWindows};
-    for (right_rule, kept, copied) in [(IgnoreCaseAsWindows, 1, 1), (IgnoreCase, 2, 0)] {
+    for (left_rule, right_rule, kept, copied) in [
+        (IgnoreCaseAsWindows, IgnoreCaseAsWindows, 1, 1),
+        (Exact, IgnoreCaseAsWindows, 1, 1),
+        // From a local folder to a cloud.
+        (IgnoreCaseAsWindows, IgnoreCase, 2, 0),
+    ] {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         for (side, name) in [(r"C:\src", "\u{212B}"), (r"C:\dst", "\u{E5}")] {
             fs.set_directory_listing(PathBuf::from(side), vec![file(name, side, 10, 100)]);
         }
-        fs.set_name_equivalence_in(PathBuf::from(r"C:\src"), Exact);
+        fs.set_name_equivalence_in(PathBuf::from(r"C:\src"), left_rule);
         fs.set_name_equivalence_in(PathBuf::from(r"C:\dst"), right_rule);
         fs.set_untrashable(PathBuf::from("C:\\dst\\\u{E5}"));
 
