@@ -25,7 +25,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo, FileStandardInfo,
     FindClose, FindFirstFileNameW, FindNextFileNameW, GETFINALPATHNAMEBYHANDLE_FLAGS,
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
-    VOLUME_NAME_NONE,
+    VOLUME_NAME_GUID, VOLUME_NAME_NONE,
 };
 use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
 use windows::core::{Owned, PCWSTR, PWSTR};
@@ -113,7 +113,7 @@ fn read_pointer(handle: HANDLE, path: &Path) -> Option<LinkPointer> {
     })
 }
 
-/// Drops the `\\?\` that std puts on an absolute target. The target of a mounted volume
+/// Drops the `\\?\` of an absolute path, as std and Windows return it. A path on a volume GUID
 /// (`\\?\Volume{GUID}\`) has no other spelling and stays as it is.
 fn displayed_target(target: PathBuf) -> PathBuf {
     use std::path::{Component, Prefix};
@@ -159,18 +159,18 @@ fn read_other_names(handle: HANDLE, path: &Path) -> Option<Vec<PathBuf>> {
 
     // The names are relative to the volume. Where the volume is and which of the names is our own
     // both come from the path Windows resolves for the open item, because the path we hold may go
-    // through a `subst` drive or a junction.
+    // through a `subst` drive or a junction. A volume without a DOS path (no drive letter) is
+    // spelled by its GUID.
     let own = final_path(handle, VOLUME_NAME_NONE)?;
-    let full = final_path(handle, VOLUME_NAME_DOS)?;
-    let volume = win32_path::strip_verbatim_prefix(full.strip_suffix(own.as_slice())?);
+    let full =
+        final_path(handle, VOLUME_NAME_DOS).or_else(|| final_path(handle, VOLUME_NAME_GUID))?;
+    let volume = full.strip_suffix(own.as_slice())?;
 
     let mut names = Vec::new();
     loop {
         let name = until_nul(&buffer);
         if name != own {
-            let mut units = volume.clone();
-            units.extend_from_slice(name);
-            names.push(PathBuf::from(OsString::from_wide(&units)));
+            names.push(name_on_volume(volume, name));
             if names.len() == HardLinks::MAX_OTHER_NAMES {
                 break;
             }
@@ -183,6 +183,11 @@ fn read_other_names(handle: HANDLE, path: &Path) -> Option<Vec<PathBuf>> {
         }
     }
     Some(names)
+}
+
+/// The full path of `name` (relative to the volume) on `volume` (in the `\\?\` form).
+fn name_on_volume(volume: &[u16], name: &[u16]) -> PathBuf {
+    displayed_target(PathBuf::from(OsString::from_wide(&[volume, name].concat())))
 }
 
 /// Closes a search handle (`FindClose`, not `CloseHandle`).
@@ -307,6 +312,24 @@ mod tests {
             assert_eq!(pointer.kind, PointerKind::Symbolic);
             assert_eq!(pointer.target, target);
         }
+    }
+
+    /// A volume without a drive letter has only the GUID form, where `\\?\` is part of the path.
+    #[test]
+    fn a_name_on_a_volume_guid_is_a_path_that_opens() {
+        let (_dir, root) = temp();
+        let first = hard_links(&root, 2);
+        let handle = open(&first, FILE_FLAG_OPEN_REPARSE_POINT).expect("open");
+        let own = final_path(*handle, VOLUME_NAME_NONE).expect("own name");
+        let full = final_path(*handle, VOLUME_NAME_GUID).expect("GUID form");
+        let volume = full.strip_suffix(own.as_slice()).expect("volume");
+        let path = name_on_volume(volume, &own);
+        assert!(
+            path.to_string_lossy().starts_with(r"\\?\Volume{"),
+            "{}",
+            path.display()
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), b"x");
     }
 
     #[test]
