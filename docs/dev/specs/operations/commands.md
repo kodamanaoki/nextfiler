@@ -2329,6 +2329,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     drawn in red, and while there is a conflict, or while the number of items to change is 0, the execute
     button is disabled. An invalid regular expression and an invalid token format likewise suppress
     execution.
+    Whether a new name that differs only in case is a conflict is decided by the folder that holds the
+    item, by the same rule as [Synchronize Folders](#synchronize-folders) (#3386): in a folder that
+    distinguishes case, `a.txt` → `A.txt` is a conflict while `A.txt` exists.
   - `..` (the parent directory) is excluded from the target at the entry point.
   - When the tree has focus, the target is the one selected tree node, and pseudo nodes (section
     headings, drives, cloud roots, pinned items) do nothing with the same gatekeeper as
@@ -4735,8 +4738,14 @@ local side is passed as it is.
     the same and is not descended into (#2732; if descended into, the mirror would delete or write files at
     the link target — outside the sync destination). Something whose contents can be read transparently,
     like a deduplicated file, is synchronized as an entity.
-  - Whether name matching is case-sensitive is decided from the capabilities of the file systems of both
-    panes.
+  - Whether name matching is case-sensitive is decided **for each pair of folders**, as the stricter of the
+    two sides (#3386; `FileSystem::name_equivalence_in`). In Windows the case-sensitive attribute belongs to
+    a single folder, so it is asked again for every subfolder; a WSL share always distinguishes case. A
+    network share cannot be asked for the attribute, so a folder there counts as case-sensitive when its
+    listing holds two names that differ only in case (if each side holds just one of them, they are still
+    treated as the same name). When only one side distinguishes case, names that differ only in case are
+    different names: a mirror deletes the right one and copies the left one, and an update asks before
+    overwriting if the right folder treats the two as the same file.
   - **Newer/older of the modified date-time is assigned only for a difference exceeding the tolerance**
     (`[file_operations]` `timestamp_tolerance_secs`; default 2 seconds; #1485). FAT/exFAT and the inside of
     an archive can hold date-times only in 2-second steps, and sub-seconds are also rounded in a round trip
@@ -5628,8 +5637,8 @@ local side is passed as it is.
   - On the own-pane side, **only the rows visible through the filter** are marked, whereas the opposite
     pane is matched against **all items, ignoring its filter**. This is so that an item that is merely
     narrowed out in the opposite pane is not misjudged as "missing in the other pane".
-  - Whether name matching is case-sensitive is decided from the capabilities of the file systems of both
-    panes.
+  - Whether name matching is case-sensitive is decided from the two folders shown, by the same rule as
+    [Synchronize Folders](#synchronize-folders) (#3386).
   - **Newer / older by modification time is judged only by a difference beyond the tolerance**
     (`[file_operations]` `timestamp_tolerance_secs`; default 2 seconds; #1485). FAT/exFAT and the inside
     of an archive can hold timestamps only in 2-second steps, and a round trip through the cloud also

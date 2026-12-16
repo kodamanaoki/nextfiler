@@ -339,6 +339,14 @@ The decision of whether something is a pseudo root is published as `is_pseudo_ro
 NTFS is case-insensitive, but string comparison by Rust's `PathBuf` is case-sensitive, so the side that compares names needs normalization.
 This normalization is done not by `LocalFileSystem` itself but by **the comparing side**, following the `FileSystem::name_equivalence()` that the FS declares
 (#970). The default is `NameEquivalence::IgnoreCase` (the behavior of the Windows local FS), and `LocalFileSystem` stays at the default.
+
+NTFS can also make a single folder case-sensitive, where `A.txt` and `a.txt` are different files. Folder sync, folder comparison and batch rename
+therefore ask per folder with `FileSystem::name_equivalence_in(dir)` (#3386), through `listed_folder_rule()`. `LocalFileSystem` answers in this order:
+a WSL share is `Exact` by its location; any other network path is `IgnoreCase` without I/O, because the query is not supported over a share
+(`ERROR_NOT_SUPPORTED`, measured on a NAS and on `\\localhost\C$`) and an unresponsive NAS must not stall the UI thread; otherwise the attribute of the folder
+(`FileCaseSensitiveInfo`) is read. `listed_folder_rule()` then raises `IgnoreCase` to `Exact` when the listing holds two names that differ only in case,
+which is the only evidence available on a share. The whole local file system is not declared `Exact`, because in an ordinary folder the two spellings are the same file.
+
 The comparison key is made by `NameEquivalence::key`, and for `IgnoreCase` it lowercases after aligning the separators. File systems that distinguish case
 (archives, Google Drive, etc.) declare `Exact`, and Box declares `IgnoreCaseAndAccents` (see
 [Requirements for an FS implementation](../../development/filesystem_requirements.md) for the list of declarations).
