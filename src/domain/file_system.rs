@@ -260,6 +260,19 @@ impl NameEquivalence {
     }
 }
 
+/// The rule for matching the names of one listed folder (#3386): what the FS answers for `dir`,
+/// narrowed by the listing itself ([`NameEquivalence::refined_by_names`]).
+///
+/// The single entry point of the sides that compare whole listings (folder sync, folder comparison,
+/// batch rename), so that the same folder never gets two different answers.
+pub fn listed_folder_rule<'a>(
+    fs: &dyn FileSystem,
+    dir: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> NameEquivalence {
+    fs.name_equivalence_in(dir).refined_by_names(names)
+}
+
 /// Expands to NFD and drops the combining diacritical marks (U+0300–U+036F) (#1162).
 ///
 /// **Dropping only this one block is intentional.** This follows Box's "accent-insensitive"

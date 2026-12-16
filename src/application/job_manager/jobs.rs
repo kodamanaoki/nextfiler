@@ -6326,7 +6326,7 @@ impl FileJob for ApplyViewPropsJob {
 use crate::application::folder_sync::{
     SyncCopy, SyncDirection, SyncPlan, SyncScan, classify_level, content_pairs, resolve_content,
 };
-use crate::domain::file_system::{NameEquivalence, VecSink};
+use crate::domain::file_system::{VecSink, listed_folder_rule};
 use crate::domain::job_ui::NoopJobUiDelegate;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -6364,7 +6364,6 @@ impl SyncScanJob {
         source: &VirtualPath,
         target: &VirtualPath,
         prefix: &str,
-        case: NameEquivalence,
         ctx: &JobContext,
         is_root: bool,
     ) -> Result<(), AppError> {
@@ -6377,6 +6376,20 @@ impl SyncScanJob {
         ) else {
             return Ok(());
         };
+        // The identity rule for names is decided **for each pair of folders**, as the stricter of
+        // the two sides (#3386). The case-sensitive attribute belongs to a single folder, so the
+        // rule of the parent says nothing about this one. Folding the names of a folder that
+        // distinguishes them would pair `A.txt` with an unrelated `a.txt`, and the sync would
+        // overwrite or delete the wrong file.
+        let rule = |fs: &Arc<dyn FileSystem>, dir: &VirtualPath, items: &[FileItem]| {
+            let names = items.iter().map(|i| i.name.as_str());
+            listed_folder_rule(fs.as_ref(), &dir.to_fs_path(), names)
+        };
+        let case = rule(&self.source_fs, source, &source_items).stricter(rule(
+            &self.target_fs,
+            target,
+            &target_items,
+        ));
         let out = classify_level(
             source,
             target,
@@ -6433,7 +6446,7 @@ impl SyncScanJob {
             byte_scope: ByteProgressScope::Item,
         });
         for (source_child, target_child, relative) in out.descend {
-            self.walk(&source_child, &target_child, &relative, case, ctx, false)?;
+            self.walk(&source_child, &target_child, &relative, ctx, false)?;
         }
         Ok(())
     }
@@ -6488,13 +6501,7 @@ impl FileJob for SyncScanJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // The identity rule for name matching is decided from the capabilities of the FSs on both
-        // sides (the same convention as #970 / #861).
-        let case = self
-            .source_fs
-            .name_equivalence()
-            .stricter(self.target_fs.name_equivalence());
-        self.walk(&self.source_root, &self.target_root, "", case, ctx, true)?;
+        self.walk(&self.source_root, &self.target_root, "", ctx, true)?;
         if !self.compare_content {
             return Ok(());
         }

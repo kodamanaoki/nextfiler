@@ -1033,9 +1033,9 @@ pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIden
 /// 1. A WSL share is [`Exact`](NameEquivalence::Exact) without any I/O (its attribute cannot be
 ///    read, and the Linux side distinguishes case).
 /// 2. Another network path is [`IgnoreCase`](NameEquivalence::IgnoreCase) without asking: a NAS
-///    that does not answer would stall the UI thread, and a share
-///    cannot report the attribute anyway (error 50 = `ERROR_NOT_SUPPORTED`). The caller can
-///    narrow it from the listing with `NameEquivalence::refined_by_names`.
+///    that does not answer would stall the UI thread, and a share cannot report the attribute
+///    anyway (error 50 = `ERROR_NOT_SUPPORTED`). The caller can narrow it from the listing with
+///    `NameEquivalence::refined_by_names`.
 /// 3. Otherwise the case-sensitivity attribute of the folder itself is read (links are followed).
 ///    A folder that cannot be opened or read is `IgnoreCase`.
 pub fn directory_name_equivalence(dir: &Path) -> NameEquivalence {

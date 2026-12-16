@@ -1616,3 +1616,163 @@ fn sync_apply_without_rejected_names_still_succeeds() {
     assert!(result.is_ok(), "{result:?}");
     assert!(tmp.path().join("plain.txt").is_file());
 }
+
+// ---- Names that differ only in case (#3386) ----
+
+/// Real left and right folders that distinguish case. `None` where the attribute cannot be set.
+fn case_sensitive_sides() -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
+    use crate::infrastructure::local_filesystem::query::set_case_sensitive;
+    let (root, left, right) = local_sides();
+    if !set_case_sensitive(&left, true) || !set_case_sensitive(&right, true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return None;
+    }
+    Some((root, left, right))
+}
+
+/// Update: the left `A.txt` is older than the right `A.txt`, and an unrelated `a.txt` (older than
+/// both) sits next to it.
+///
+/// Fails when: names are folded in a folder that distinguishes them — `a.txt` hides `A.txt`, the
+/// left one looks newer, and the newer right `A.txt` would be overwritten.
+#[test]
+fn sync_scan_update_keeps_the_newer_file_next_to_a_case_variant() {
+    let Some((_root, left, right)) = case_sensitive_sides() else {
+        return;
+    };
+    write_with_mtime(&left, "A.txt", b"old", 1_000_000);
+    write_with_mtime(&right, "A.txt", b"new", 2_000_000);
+    write_with_mtime(&right, "a.txt", b"other", 500_000);
+
+    let scan = local_scan(&left, &right, false);
+
+    let (copies, deletes) = relatives(&scan, SyncMode::Update);
+    assert!(copies.is_empty(), "nothing is copied: {copies:?}");
+    assert!(deletes.is_empty(), "{deletes:?}");
+}
+
+/// Mirror: both sides hold the same `DIR\x.txt` and `dir\keep.txt`.
+///
+/// Fails when: `DIR` is paired with `dir`, so the contents of one of them look "only on the right"
+/// and are deleted.
+#[test]
+fn sync_scan_mirror_does_not_delete_from_a_case_variant_folder() {
+    let Some((_root, left, right)) = case_sensitive_sides() else {
+        return;
+    };
+    for side in [&left, &right] {
+        for (dir, name) in [("DIR", "x.txt"), ("dir", "keep.txt")] {
+            std::fs::create_dir(side.join(dir)).unwrap();
+            write_with_mtime(&side.join(dir), name, b"same", 1_000_000);
+        }
+    }
+
+    let scan = local_scan(&left, &right, false);
+
+    assert_eq!(
+        relatives(&scan, SyncMode::Mirror),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+}
+
+/// Mirror: the version set aside before an overwrite is the one that is overwritten.
+///
+/// Fails when: the counterpart of `A.txt` is looked up with the folded name, so `a.txt` is copied
+/// into the Virtual Trash while the contents of `A.txt` are lost.
+#[test]
+fn sync_mirror_sets_aside_the_file_it_overwrites() {
+    let Some((_root, left, right)) = case_sensitive_sides() else {
+        return;
+    };
+    for (name, left_data) in [("A.txt", "new-A"), ("a.txt", "same-a")] {
+        write_with_mtime(&left, name, left_data.as_bytes(), 2_000_000);
+    }
+    write_with_mtime(&right, "A.txt", b"old", 1_000_000);
+    write_with_mtime(&right, "a.txt", b"same-a", 2_000_000);
+
+    let plan = SyncPlan::from_scan(&local_scan(&left, &right, false), SyncMode::Mirror);
+
+    let names = |paths: Vec<&VirtualPath>| -> Vec<String> {
+        paths.iter().filter_map(|p| p.file_name()).collect()
+    };
+    assert_eq!(
+        names(plan.copies.iter().map(|c| &c.source).collect()),
+        ["A.txt"]
+    );
+    assert_eq!(
+        names(plan.set_asides.iter().map(|d| &d.target).collect()),
+        ["A.txt"]
+    );
+    assert!(plan.deletes.is_empty());
+}
+
+/// `sub` on both sides, where the left holds an old `A.txt` and the right a newer `a.txt`.
+fn case_variant_below_sub() -> Arc<MockFileSystem> {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    for (side, name, mtime) in [(r"C:\src", "A.txt", 100), (r"C:\dst", "a.txt", 500)] {
+        let sub = format!(r"{side}\sub");
+        fs.set_directory_listing(PathBuf::from(side), vec![dir("sub", side)]);
+        fs.set_directory_listing(PathBuf::from(&sub), vec![file(name, &sub, 10, mtime)]);
+    }
+    fs
+}
+
+/// The rule is decided again for each pair of folders, and the stricter side wins.
+///
+/// Fails when: the rule of the root is carried down (in either direction), or only one side is
+/// asked.
+#[test]
+fn sync_scan_decides_the_rule_for_each_subfolder() {
+    use crate::domain::file_system::NameEquivalence::{Exact, IgnoreCase};
+    let apart = (vec!["sub/A.txt".to_string()], vec!["sub/a.txt".to_string()]);
+    let paired = (vec!["sub/A.txt".to_string()], Vec::new());
+    for (rules, expected) in [
+        (vec![], &paired),
+        // The root distinguishes, `sub` does not.
+        (
+            vec![
+                (r"C:\src", Exact),
+                (r"C:\dst", Exact),
+                (r"C:\src\sub", IgnoreCase),
+                (r"C:\dst\sub", IgnoreCase),
+            ],
+            &paired,
+        ),
+        // Only `sub` distinguishes, on one of the sides.
+        (vec![(r"C:\src\sub", Exact)], &apart),
+        (vec![(r"C:\dst\sub", Exact)], &apart),
+    ] {
+        let fs = case_variant_below_sub();
+        for (dir, rule) in &rules {
+            fs.set_name_equivalence_in(PathBuf::from(dir), *rule);
+        }
+        assert_eq!(
+            &relatives(&scan(&fs), SyncMode::Mirror),
+            expected,
+            "{rules:?}"
+        );
+    }
+}
+
+/// A network share cannot be asked for the attribute, so a listing that holds both spellings is the
+/// evidence.
+///
+/// Fails when: the listing is not looked at and the newer right `A.txt` is overwritten because
+/// `a.txt` hides it.
+#[test]
+fn sync_scan_uses_the_listing_when_the_attribute_is_unavailable() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\src"),
+        vec![file("A.txt", r"C:\src", 10, 300)],
+    );
+    fs.set_directory_listing(
+        PathBuf::from(r"C:\dst"),
+        vec![
+            file("A.txt", r"C:\dst", 10, 500),
+            file("a.txt", r"C:\dst", 10, 100),
+        ],
+    );
+
+    assert!(relatives(&scan(&fs), SyncMode::Update).0.is_empty());
+}
