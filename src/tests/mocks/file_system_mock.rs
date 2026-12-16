@@ -392,6 +392,9 @@ pub struct MockFileSystem {
     /// that "follows the stricter of the two panes' FS", such as copying marks to the opposite pane
     /// (`mark_copy_controller`).
     pub name_equivalence: Arc<Mutex<NameEquivalence>>,
+    /// The per-folder rules that `name_equivalence_in()` returns (#3386). A folder with no entry
+    /// gets `name_equivalence()`.
+    pub name_equivalence_in: Arc<Mutex<HashMap<PathBuf, NameEquivalence>>>,
     /// The return value of `filesystem_location()` (`from` -> `to`, #2299). Defaults to empty =
     /// all `None` (imitating a Shell location that does not resolve to a real folder). Only
     /// paths registered with `with_filesystem_location` return `Some`.
@@ -648,6 +651,7 @@ impl MockFileSystem {
             cancel_inside_duplicate_leaving_partial: Arc::new(Mutex::new(false)),
             link_creation_supported: Arc::new(Mutex::new(true)),
             name_equivalence: Arc::new(Mutex::new(NameEquivalence::IgnoreCase)),
+            name_equivalence_in: Arc::new(Mutex::new(HashMap::new())),
             filesystem_locations: Arc::new(Mutex::new(HashMap::new())),
             namespace_parsing_names: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -678,6 +682,11 @@ impl MockFileSystem {
     /// Swaps in the return value of [`FileSystem::name_equivalence`] (#1459 self-review).
     pub fn set_name_equivalence(&self, value: NameEquivalence) {
         *self.name_equivalence.lock().unwrap() = value;
+    }
+
+    /// Sets the rule `name_equivalence_in(dir)` returns (#3386).
+    pub fn set_name_equivalence_in(&self, dir: PathBuf, value: NameEquivalence) {
+        self.name_equivalence_in.lock().unwrap().insert(dir, value);
     }
 
     /// Makes `remove_empty_dir` declare that this folder is not empty (#2029).
@@ -1169,6 +1178,13 @@ impl FileSystem for MockFileSystem {
 
     fn name_equivalence(&self) -> NameEquivalence {
         *self.name_equivalence.lock().unwrap()
+    }
+
+    fn name_equivalence_in(&self, dir: &Path) -> NameEquivalence {
+        match self.name_equivalence_in.lock().unwrap().get(dir) {
+            Some(value) => *value,
+            None => self.name_equivalence(),
+        }
     }
 
     fn filesystem_location(&self, path: &Path) -> Option<PathBuf> {

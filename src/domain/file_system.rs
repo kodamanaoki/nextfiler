@@ -199,6 +199,37 @@ impl NameEquivalence {
         }
     }
 
+    /// Narrows [`IgnoreCase`](Self::IgnoreCase) to [`Exact`](Self::Exact) when `names` (the
+    /// already-read listing of one folder) holds two spellings of one name (#3386).
+    ///
+    /// A network share cannot be asked for the attribute (measured: error 50 =
+    /// `ERROR_NOT_SUPPORTED` on a NAS and on `\\localhost\C$`), so a listing that has both `A.txt`
+    /// and `a.txt` is taken as the evidence that the folder distinguishes case. When only one of
+    /// them exists on one side, the two cannot be told apart.
+    ///
+    /// [`Exact`](Self::Exact) and [`IgnoreCaseAndAccents`](Self::IgnoreCaseAndAccents) are
+    /// returned as they are without looking at `names`. A repeat of the very same spelling is not
+    /// evidence.
+    pub fn refined_by_names<'a>(self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        if self != Self::IgnoreCase {
+            return self;
+        }
+        let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+        for name in names {
+            match seen.entry(self.name_key(name)) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    if *e.get() != name {
+                        return Self::Exact;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(name);
+                }
+            }
+        }
+        self
+    }
+
     /// Normalizes a path into a key for identity comparison.
     ///
     /// Aligns the separators to `/` and then folds with the same rule as
@@ -1299,6 +1330,22 @@ pub trait FileSystem: Send + Sync {
     /// returns [`NameEquivalence::Exact`], which does not fold.
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::IgnoreCase
+    }
+
+    /// The rule for the names directly under `dir` (#3386).
+    ///
+    /// A case-sensitivity attribute (a case-sensitive NTFS folder) belongs to **one folder** and
+    /// does not extend downward (it is only copied to a child folder when that is created), so it
+    /// has to be asked per folder. Folder sync, folder comparison and batch rename use this
+    /// instead of [`name_equivalence`](Self::name_equivalence).
+    ///
+    /// The whole FS is not made [`NameEquivalence::Exact`] because in an ordinary folder two
+    /// spellings that differ only in case are the same file, and treating them as different
+    /// would misjudge it.
+    ///
+    /// The default is the rule of the whole FS.
+    fn name_equivalence_in(&self, _dir: &Path) -> NameEquivalence {
+        self.name_equivalence()
     }
 
     /// Open a path for reading bytes
@@ -4870,6 +4917,26 @@ mod tests {
         fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
             unimplemented!()
         }
+    }
+
+    /// Fails when: a single name, a repeat of the same spelling or unrelated names narrow the
+    /// rule, two spellings of one name do not give `Exact`, or `Exact` / `IgnoreCaseAndAccents`
+    /// change.
+    #[test]
+    fn refined_by_names_needs_two_spellings_of_one_name() {
+        use NameEquivalence::*;
+        assert_eq!(IgnoreCase.refined_by_names(["A.txt"]), IgnoreCase);
+        assert_eq!(IgnoreCase.refined_by_names(["A.txt", "A.txt"]), IgnoreCase);
+        assert_eq!(IgnoreCase.refined_by_names(["A.txt", "b.txt"]), IgnoreCase);
+        assert_eq!(
+            IgnoreCase.refined_by_names(["A.txt", "b.txt", "a.TXT"]),
+            Exact
+        );
+        assert_eq!(Exact.refined_by_names(["A.txt", "a.txt"]), Exact);
+        assert_eq!(
+            IgnoreCaseAndAccents.refined_by_names(["A.txt", "a.txt"]),
+            IgnoreCaseAndAccents
+        );
     }
 
     #[test]

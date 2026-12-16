@@ -1,6 +1,8 @@
 use crate::domain::archive_provider::is_archive_extension;
 use crate::domain::error::AppError;
+use crate::domain::file_system::NameEquivalence;
 use crate::domain::file_system::{FileItem, FileType, ListingSink, is_transparent_reparse_tag};
+use crate::domain::virtual_path::is_under_wsl_share;
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
@@ -13,11 +15,14 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetDriveTypeW,
-    GetFileAttributesW, GetLogicalDrives, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
-    WIN32_FIND_DATAW,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileCaseSensitiveInfo, FindClose, FindFirstFileW, FindNextFileW, GetDriveTypeW,
+    GetFileAttributesW, GetFileInformationByHandleEx, GetLogicalDrives, GetLongPathNameW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
-use windows::core::PCWSTR;
+use windows::Win32::System::SystemServices::FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+use windows::core::{Owned, PCWSTR};
 
 /// Expands 8.3 short names to long names with Win32's GetLongPathNameW. The drive letter is
 /// aligned to uppercase. On failure, such as when the path does not exist, the input is
@@ -85,9 +90,10 @@ fn try_long_path_name(path: &Path) -> Option<PathBuf> {
 ///   succeeds, all components are confirmed to be names that exist, and those characters do not
 ///   appear in file names. On top of that, the replacement is made **only when the returned name
 ///   matches the original name apart from case**.
-/// - The answer when same names differing only in case coexist in a case-sensitive directory
-///   (`fsutil file setCaseSensitiveInfo`) has not been measured (creating one needs
-///   administrator rights and it could not be measured).
+/// - In a case-sensitive directory (`fsutil file setCaseSensitiveInfo`), where same names
+///   differing only in case coexist, each of the two spellings is returned as it is, and a
+///   spelling that does not exist is not corrected (measured in #3376; creating such a
+///   directory does not need administrator rights).
 /// - A component that could not be looked up (insufficient permissions and the like) is left in
 ///   its original spelling and processing moves on. The server name and share name of a UNC path
 ///   and the root of a drive are not touched.
@@ -1022,6 +1028,114 @@ pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIden
     }
 }
 
+/// The rule for the names directly under `dir` (#3386).
+///
+/// 1. A WSL share is [`Exact`](NameEquivalence::Exact) without any I/O (its attribute cannot be
+///    read, and the Linux side distinguishes case).
+/// 2. Another network path is [`IgnoreCase`](NameEquivalence::IgnoreCase) without asking: a NAS
+///    that does not answer would stall the UI thread, and a share
+///    cannot report the attribute anyway (error 50 = `ERROR_NOT_SUPPORTED`). The caller can
+///    narrow it from the listing with `NameEquivalence::refined_by_names`.
+/// 3. Otherwise the case-sensitivity attribute of the folder itself is read (links are followed).
+///    A folder that cannot be opened or read is `IgnoreCase`.
+pub fn directory_name_equivalence(dir: &Path) -> NameEquivalence {
+    name_equivalence_of(dir, read_case_sensitive_attribute)
+}
+
+/// The body of [`directory_name_equivalence`], with the attribute read replaceable so that the
+/// order of the decisions can be tested without I/O (the same shape as `network_path::classify`).
+fn name_equivalence_of(
+    dir: &Path,
+    case_sensitive: impl Fn(&Path) -> Option<bool>,
+) -> NameEquivalence {
+    if is_under_wsl_share(dir) {
+        return NameEquivalence::Exact;
+    }
+    if crate::infrastructure::network_path::is_network_path(dir) {
+        return NameEquivalence::IgnoreCase;
+    }
+    if case_sensitive(dir) == Some(true) {
+        NameEquivalence::Exact
+    } else {
+        NameEquivalence::IgnoreCase
+    }
+}
+
+/// Opens `dir` for its attributes (following links) and reads whether it distinguishes case.
+/// `None` if it cannot be opened or the class is not supported.
+fn read_case_sensitive_attribute(dir: &Path) -> Option<bool> {
+    let wide = win32_path::existing_item_wide(dir);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, and the returned handle is owned by
+    // the wrapper alone.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map(|handle| Owned::new(handle))
+        .ok()?
+    };
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: the buffer is `info` itself and its exact size is passed, as the class requires.
+    unsafe {
+        GetFileInformationByHandleEx(
+            *handle,
+            FileCaseSensitiveInfo,
+            &mut info as *mut FILE_CASE_SENSITIVE_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    }
+    .ok()?;
+    Some(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
+}
+
+/// Test helper: turns the case-sensitivity attribute of `dir` on or off. `false` when the
+/// environment does not allow it (the caller skips its test).
+#[cfg(test)]
+pub(crate) fn set_case_sensitive(dir: &Path, on: bool) -> bool {
+    use windows::Win32::Storage::FileSystem::{FILE_WRITE_ATTRIBUTES, SetFileInformationByHandle};
+    let wide = win32_path::existing_item_wide(dir);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, and the returned handle is owned by
+    // the wrapper alone.
+    let Some(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map(|handle| Owned::new(handle))
+        .ok()
+    }) else {
+        return false;
+    };
+    let info = FILE_CASE_SENSITIVE_INFO {
+        Flags: if on {
+            FILE_CS_FLAG_CASE_SENSITIVE_DIR
+        } else {
+            0
+        },
+    };
+    // SAFETY: the buffer is `info` itself and its exact size is passed, as the class requires.
+    unsafe {
+        SetFileInformationByHandle(
+            *handle,
+            FileCaseSensitiveInfo,
+            &info as *const FILE_CASE_SENSITIVE_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1638,5 +1752,56 @@ mod tests {
             PathPresence::Unknown,
             "path_presence should also fall to the exists side (Unknown)"
         );
+    }
+
+    /// Fails when: the attribute is read from the wrong folder (the parent or a sibling instead of
+    /// the folder itself), an inherited look is assumed for a child, or a folder that is not
+    /// marked becomes `Exact`.
+    #[test]
+    fn directory_name_equivalence_reads_the_attribute_of_the_folder_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marked = tmp.path().join("marked");
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&marked).unwrap();
+        std::fs::create_dir(&plain).unwrap();
+        if !set_case_sensitive(&marked, true) {
+            eprintln!("skipped: cannot set the case-sensitivity attribute here");
+            return;
+        }
+        let child = marked.join("child");
+        std::fs::create_dir(&child).unwrap();
+        if !set_case_sensitive(&child, false) {
+            eprintln!("skipped: cannot clear the case-sensitivity attribute here");
+            return;
+        }
+        assert_eq!(directory_name_equivalence(&marked), NameEquivalence::Exact);
+        assert_eq!(
+            directory_name_equivalence(&plain),
+            NameEquivalence::IgnoreCase
+        );
+        assert_eq!(
+            directory_name_equivalence(&child),
+            NameEquivalence::IgnoreCase
+        );
+    }
+
+    /// Fails when: a WSL share is decided by reading an attribute (the closure would panic) or is
+    /// not `Exact`.
+    #[test]
+    fn directory_name_equivalence_treats_a_wsl_share_as_exact_without_io() {
+        for p in [r"\\wsl.localhost\Ubuntu", r"\\wsl$\Ubuntu\home\a"] {
+            let got = name_equivalence_of(Path::new(p), |_| panic!("must not read {p}"));
+            assert_eq!(got, NameEquivalence::Exact, "{p}");
+        }
+    }
+
+    /// Fails when: a network path is asked for its attribute (a NAS that does not answer would
+    /// stall the UI thread) or is not `IgnoreCase`.
+    #[test]
+    fn directory_name_equivalence_does_not_query_a_network_path() {
+        let got = name_equivalence_of(Path::new(r"\\server\share\dir"), |_| {
+            panic!("must not query a network path")
+        });
+        assert_eq!(got, NameEquivalence::IgnoreCase);
     }
 }
