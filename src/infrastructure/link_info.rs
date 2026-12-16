@@ -1,4 +1,5 @@
-//! Reads where a link points and the other names of a hard link, for the Details tab (#3373).
+//! Reads where a link points, the other names of a hard link (#3373) and the named streams (#3374),
+//! for the Details tab.
 //!
 //! # Measurements (2026-12, Windows 11, NTFS)
 //!
@@ -10,9 +11,13 @@
 //!   placeholder.
 //! - Following a link to a server that does not answer took 21 seconds, so it is a separate step
 //!   ([`LinkInfoReader::target_state`]).
+//! - `FindFirstStreamW` reads the streams of a link itself, not those of its target. It works over
+//!   SMB and on a file another program holds exclusively, and does not download a OneDrive
+//!   placeholder. A folder without streams fails with `ERROR_HANDLE_EOF`.
 
 use crate::domain::link::{
-    HardLinks, LinkInfo, LinkInfoReader, LinkPointer, LinkTargetState, PointerKind,
+    HardLinks, LinkInfo, LinkInfoReader, LinkPointer, LinkTargetState, NamedStream, NamedStreams,
+    PointerKind,
 };
 use crate::infrastructure::win32_path;
 use std::ffi::OsString;
@@ -23,9 +28,10 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo, FileStandardInfo,
-    FindClose, FindFirstFileNameW, FindNextFileNameW, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID, VOLUME_NAME_NONE,
+    FindClose, FindFirstFileNameW, FindFirstStreamW, FindNextFileNameW, FindNextStreamW,
+    FindStreamInfoStandard, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NONE,
+    WIN32_FIND_STREAM_DATA,
 };
 use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
 use windows::core::{Owned, PCWSTR, PWSTR};
@@ -42,6 +48,7 @@ impl LinkInfoReader for NativeLinkInfoReader {
         let info = LinkInfo {
             pointer: read_pointer(*handle, path),
             hard_links: read_hard_links(*handle, path),
+            streams: read_streams(path),
         };
         (info != LinkInfo::default()).then_some(info)
     }
@@ -185,6 +192,46 @@ fn read_other_names(handle: HANDLE, path: &Path) -> Option<Vec<PathBuf>> {
     Some(names)
 }
 
+/// The named streams of an item. `None` if it has none, or if the file system cannot list them.
+fn read_streams(path: &Path) -> Option<NamedStreams> {
+    let wide = win32_path::existing_item_wide(path);
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let buffer = &mut data as *mut WIN32_FIND_STREAM_DATA as *mut core::ffi::c_void;
+    // SAFETY: `wide` is NUL-terminated, and `buffer` is the structure this information level fills.
+    let search =
+        unsafe { FindFirstStreamW(PCWSTR(wide.as_ptr()), FindStreamInfoStandard, buffer, None) }
+            .ok()?;
+    let search = FindHandle(search);
+
+    let mut streams = NamedStreams {
+        count: 0,
+        listed: Vec::new(),
+    };
+    loop {
+        if let Some(name) = stream_name(until_nul(&data.cStreamName)) {
+            streams.count += 1;
+            if streams.listed.len() < NamedStreams::MAX_LISTED {
+                streams.listed.push(NamedStream {
+                    name,
+                    size: data.StreamSize.max(0) as u64,
+                });
+            }
+        }
+        let buffer = &mut data as *mut WIN32_FIND_STREAM_DATA as *mut core::ffi::c_void;
+        // SAFETY: as above, and `search` is still open.
+        if unsafe { FindNextStreamW(search.0, buffer) }.is_err() {
+            break;
+        }
+    }
+    (streams.count > 0).then_some(streams)
+}
+
+/// The name in `:name:$DATA`. `None` for the unnamed main stream (`::$DATA`).
+fn stream_name(spelled: &[u16]) -> Option<String> {
+    let name = spelled.split(|&u| u == u16::from(b':')).nth(1)?;
+    (!name.is_empty()).then(|| String::from_utf16_lossy(name))
+}
+
 /// The full path of `name` (relative to the volume) on `volume` (in the `\\?\` form).
 fn name_on_volume(volume: &[u16], name: &[u16]) -> PathBuf {
     displayed_target(PathBuf::from(OsString::from_wide(&[volume, name].concat())))
@@ -195,7 +242,8 @@ struct FindHandle(HANDLE);
 
 impl Drop for FindHandle {
     fn drop(&mut self) {
-        // SAFETY: the handle comes from `FindFirstFileNameW` and is closed only here.
+        // SAFETY: the handle comes from `FindFirstFileNameW` or `FindFirstStreamW` and is closed only
+        // here.
         let _ = unsafe { FindClose(self.0) };
     }
 }
@@ -362,6 +410,77 @@ mod tests {
         let looped = root.join("loop");
         if links::try_file_symlink(&looped, &looped) {
             assert_eq!(state(&looped), LinkTargetState::Unchecked);
+        }
+    }
+
+    fn write_stream(item: &Path, name: &str, body: &[u8]) {
+        std::fs::write(format!("{}:{name}", item.display()), body).expect("write stream");
+    }
+
+    /// The listed streams as (name, size), sorted.
+    fn listed(path: &Path) -> Vec<(String, u64)> {
+        let streams = read(path).and_then(|i| i.streams).expect("streams");
+        let mut listed: Vec<_> = streams
+            .listed
+            .into_iter()
+            .map(|s| (s.name, s.size))
+            .collect();
+        listed.sort();
+        listed
+    }
+
+    #[test]
+    fn reads_the_named_streams_of_a_file_and_a_folder() {
+        let (_dir, root) = temp();
+        let deep = crate::tests::long_paths::deep_dir(&root);
+        for parent in [&root, &deep] {
+            let file = hard_links(parent, 1);
+            write_stream(&file, "empty", b"");
+            write_stream(&file, "note", b"hello");
+            let expected = [("empty".to_string(), 0), ("note".to_string(), 5)];
+            assert_eq!(listed(&file), expected, "the main stream is left out");
+        }
+
+        let folder = root.join("folder");
+        std::fs::create_dir(&folder).expect("dir");
+        write_stream(&folder, "on folder", b"abc");
+        assert_eq!(listed(&folder), [("on folder".to_string(), 3)]);
+    }
+
+    #[test]
+    fn streams_stop_at_the_limit_and_report_the_rest() {
+        let (_dir, root) = temp();
+        let file = hard_links(&root, 1);
+        for i in 0..NamedStreams::MAX_LISTED {
+            write_stream(&file, &format!("s{i}"), b"x");
+        }
+        let streams = || read(&file).and_then(|i| i.streams).expect("streams");
+        assert_eq!(streams().listed.len(), NamedStreams::MAX_LISTED);
+        assert_eq!(streams().unlisted(), 0);
+        write_stream(&file, "more1", b"x");
+        write_stream(&file, "more2", b"x");
+        assert_eq!(streams().count, NamedStreams::MAX_LISTED + 2);
+        assert_eq!(streams().listed.len(), NamedStreams::MAX_LISTED);
+        assert_eq!(streams().unlisted(), 2);
+    }
+
+    #[test]
+    fn a_link_tells_its_own_streams_not_those_of_the_target() {
+        let (_dir, root) = temp();
+        let real = root.join("real");
+        std::fs::create_dir(&real).expect("dir");
+        write_stream(&real, "note", b"hello");
+        let junction = root.join("j");
+        links::make_junction(&junction, &real);
+        let info = read(&junction).expect("a junction");
+        assert!(info.pointer.is_some());
+        assert_eq!(info.streams, None);
+
+        let file = hard_links(&root, 1);
+        write_stream(&file, "note", b"hello");
+        let link = root.join("link");
+        if links::try_file_symlink(&link, &file) {
+            assert_eq!(read(&link).expect("a link").streams, None);
         }
     }
 
