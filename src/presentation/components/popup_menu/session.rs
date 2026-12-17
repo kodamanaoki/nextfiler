@@ -1087,7 +1087,7 @@ mod tests {
         };
         let state = unsafe { window::state_of(hwnd) }.expect("popup state");
         let notch = state.metrics.item_height * 3;
-        assert!(state.layout.max_scroll > notch);
+        assert!(state.layout.max_scroll > 2 * notch);
         crate::presentation::wheel::test_support::assert_parts_add_up(
             notch,
             || state.scroll.get(),
