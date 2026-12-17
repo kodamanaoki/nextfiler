@@ -273,7 +273,9 @@ The view settings per folder and the global default. Both `folder_views` (per fo
 
 Each field is an `Option`, and unspecified leaves it to the upper fallback. The resolution order is
 **per folder (`folder_views[canonical_url]`) -> global default (`view_defaults`) ->
-hard-coded default**. `AppConfig` has resolve / update helpers for each item.
+hard-coded default**. Search results (`search://`) get no `folder_views` entry; what the user
+changes there is held by the tab only (`Tab.search_view`, #3411) and wins over this resolution
+while the tab shows the same search. `AppConfig` has resolve / update helpers for each item.
 
 | Use | Methods |
 | --- | --- |
