@@ -178,9 +178,11 @@ pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
 
 /// Reads the metadata of the real path `path`. `Ok(None)` if no field has a value.
 ///
-/// While another program has the file open for writing, opening the property store fails with a
-/// sharing violation whatever that program shares (measured on a JPEG, 2026-12, #3384). Only that
-/// failure is [`FileInUse`]; a broken file fails with other codes and has no value.
+/// While another program has the file open for writing, opening the property store fails with
+/// `ERROR_SHARING_VIOLATION` whatever that program shares (measured on JPEG and DOC, 2026-12,
+/// #3384; DOCX can be read). Only that failure is [`FileInUse`]; a broken file fails with other
+/// codes and has no value. The other way around, a program that opens the file for writing while
+/// the store is open waits until it is released; it does not fail (measured on JPEG).
 ///
 /// The property store is opened only once and the 7 keys are read together. It involves I/O that
 /// starts a handler for each item, so do not call it directly from the UI thread; call it from the

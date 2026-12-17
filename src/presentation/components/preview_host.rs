@@ -60,13 +60,14 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DIBSECTION, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_TOP,
-    DT_VCENTER, DeleteDC, DeleteObject, EndPaint, FF_MODERN, FIXED_PITCH, FW_NORMAL, FillRect,
-    FrameRect, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, IntersectClipRect,
-    InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC, SaveDC, SelectObject,
-    SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DIBSECTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
+    DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteDC, DeleteObject, EndPaint, FF_MODERN,
+    FIXED_PITCH, FW_NORMAL, FillRect, FrameRect, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, IntersectClipRect, InvalidateRect, OUT_TT_PRECIS, PAINTSTRUCT, RGBQUAD, RestoreDC,
+    SRCCOPY, SaveDC, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
@@ -1510,7 +1511,12 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if !state_ptr.is_null() && !hdc.is_invalid() {
-                    paint_host(hwnd, hdc, &*state_ptr);
+                    let state = &*state_ptr;
+                    if state.tab == SidePaneTab::Details {
+                        paint_details_at_once(hwnd, hdc, state);
+                    } else {
+                        paint_host(hwnd, hdc, state);
+                    }
                 }
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
@@ -1851,6 +1857,29 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+/// Paints the Details tab off screen and copies it in one step (#3384). It is rebuilt on every write
+/// to the file it shows, and painting straight to the window let the screen show the moment after
+/// the background was filled, without the rows (measured: 5 of 708 captured frames). Falls back to
+/// painting directly if the bitmap cannot be created.
+unsafe fn paint_details_at_once(hwnd: HWND, hdc: HDC, state: &HostState) {
+    unsafe {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let mem = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, rc.right.max(1), rc.bottom.max(1));
+        if mem.is_invalid() || bmp.is_invalid() {
+            paint_host(hwnd, hdc, state);
+        } else {
+            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+            paint_host(hwnd, mem, state);
+            let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+        }
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
     }
 }
 

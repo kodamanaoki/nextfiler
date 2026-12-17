@@ -118,6 +118,9 @@ pub struct LayoutState {
     /// The target whose metadata could not be read because another program had it open (#3384). It
     /// is read again on the next listing or watch diff.
     pub info_metadata_retry: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
+    /// The list changed while the metadata was being read, so a read that finds the file in use is
+    /// already out of date and runs once more (#3384).
+    pub info_metadata_stale: bool,
     /// The generation of the link information reading of the Details tab (#3373). Independent of
     /// `info_generation`: the two jobs are submitted and re-read separately.
     pub info_links_generation: PreviewTarget,
@@ -458,6 +461,7 @@ impl Default for LayoutState {
             info_pending: None,
             info_metadata: None,
             info_metadata_retry: None,
+            info_metadata_stale: false,
             info_links_generation: PreviewTarget(0),
             info_links_in_flight: None,
             info_links: None,

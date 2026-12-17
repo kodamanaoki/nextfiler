@@ -1187,6 +1187,7 @@ impl PreviewController {
     ) {
         let layout = &mut state.ui.layout_state;
         layout.info_metadata_retry = None;
+        layout.info_metadata_stale = false;
         layout.info_generation.0 = layout.info_generation.0.wrapping_add(1);
         layout.info_pending = Some((key, role.clone()));
         let generation = layout.info_generation;
@@ -1203,10 +1204,10 @@ impl PreviewController {
 
     /// Cancels the Details tab's metadata read. It stops the job and advances the generation to
     /// discard late-arriving results. If nothing was submitted, it does nothing. A value kept from
-    /// before a failed read is dropped, so that showing the item again reads it.
+    /// before a failed or unfinished read is dropped, so that showing the item again reads it.
     fn cancel_info(state: &mut WindowState) {
         let layout = &mut state.ui.layout_state;
-        if layout.info_metadata_retry.take().is_some() {
+        if layout.info_metadata_retry.take().is_some() || layout.info_pending.is_some() {
             layout.info_metadata = None;
         }
         let in_flight = layout.info_in_flight.take();
@@ -1223,8 +1224,8 @@ impl PreviewController {
     }
 
     /// Receipt of `AppMessage::InfoMetadataReady` (#1507). Only a result whose generation matches
-    /// is adopted, and if the Details tab is shown it is redrawn. The redraw (`show_info`) does not
-    /// resubmit because the key matches.
+    /// is adopted, and if the Details tab is shown it is redrawn. The redraw (`show_info`) submits
+    /// another read only if the size or the time changed in the meantime (#3384).
     pub fn handle_info_metadata_ready(
         state: &mut WindowState,
         payload: crate::application::job_manager::InfoMetadataPayload,
@@ -1247,7 +1248,11 @@ impl PreviewController {
                 .map_or_else(Default::default, |(_, value)| value);
             layout.info_metadata = Some((key.clone(), kept));
             layout.info_metadata_retry = Some((key, role));
+            let stale = std::mem::take(&mut layout.info_metadata_stale);
             Self::refresh_info(state);
+            if stale {
+                Self::retry_info_metadata(state);
+            }
             return;
         }
         // Even when there was no value (`None`), hold an empty value as "finished reading". Without
@@ -1327,11 +1332,12 @@ impl PreviewController {
         }
     }
 
-    /// The listing changed, so the link information held from before it can be out of date (#3373).
-    /// Called before the selection is synchronized: a target submitted by that is read after the
-    /// change and needs no second read.
-    pub(super) fn mark_links_stale(state: &mut WindowState) {
+    /// The listing changed, so the link information held from before it (#3373), and a metadata read
+    /// that is still running (#3384), can be out of date. Called before the selection is
+    /// synchronized: a target submitted by that is read after the change and needs no second read.
+    pub(super) fn mark_info_stale(state: &mut WindowState) {
         let layout = &mut state.ui.layout_state;
+        layout.info_metadata_stale = layout.info_pending.is_some();
         layout.info_links_stale = layout.info_links.is_some();
     }
 
@@ -1341,7 +1347,7 @@ impl PreviewController {
     /// The links are marked because a name added to or removed from this folder changes the link
     /// information of the other names, whose own rows do not change (#3373).
     pub(super) fn sync_after_watch_diff(state: &mut WindowState, pane_index: usize) {
-        Self::mark_links_stale(state);
+        Self::mark_info_stale(state);
         if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
             Self::show_info(state, pane_index);
         }
@@ -1351,10 +1357,15 @@ impl PreviewController {
     /// Reads again what is out of date after the list changed: metadata that could not be read
     /// because the file was in use (#3384), and the link information.
     pub(super) fn reread_stale_info(state: &mut WindowState) {
+        Self::retry_info_metadata(state);
+        Self::reread_stale_links(state);
+    }
+
+    /// Reads the metadata again if the last read found the file in use (#3384).
+    fn retry_info_metadata(state: &mut WindowState) {
         if let Some((key, role)) = state.ui.layout_state.info_metadata_retry.take() {
             Self::submit_info_metadata(state, key, role);
         }
-        Self::reread_stale_links(state);
     }
 
     /// Reads the link information again if it is out of date (#3373), keeping the rows on screen
@@ -4925,6 +4936,37 @@ mod tests {
         navigate(&mut state, written(24), "b.jpg");
         navigate(&mut state, written(24), "a.jpg");
         assert!(!shows(&state, "after"));
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+    }
+
+    /// The other program closes the file while the read that will find it in use is still running.
+    /// No later change reports that, so the read runs once more, and only once.
+    #[test]
+    fn a_change_during_a_read_that_finds_the_file_in_use_is_not_lost() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        PreviewController::sync_after_watch_diff(&mut state, 0);
+        deliver_title(&mut state, None);
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+        deliver_title(&mut state, None);
+        assert_eq!(state.ui.layout_state.info_in_flight, None);
+    }
+
+    /// A listing again (`F5`) retries a file that was in use, and closing the pane during that read
+    /// does not leave the old value behind as if it had been read.
+    #[test]
+    fn closing_the_pane_during_a_reread_does_not_keep_the_old_metadata() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        navigate(&mut state, written(23), "a.jpg");
+        deliver_title(&mut state, None);
+        navigate(&mut state, written(23), "a.jpg");
+        assert!(state.ui.layout_state.info_in_flight.is_some(), "relisted");
+
+        PreviewController::cancel_info(&mut state);
+        PreviewController::refresh_info(&mut state);
+        assert!(!shows(&state, "before"));
         assert!(state.ui.layout_state.info_in_flight.is_some());
     }
 
