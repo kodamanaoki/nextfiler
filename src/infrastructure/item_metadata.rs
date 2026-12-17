@@ -34,10 +34,11 @@ use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleVa
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileType;
 use crate::domain::item_metadata::{FileInUse, ItemMetadata};
+use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::win32_path;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, PROPERTYKEY};
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -104,22 +105,6 @@ fn store_flags_for(attributes: u32) -> GETPROPERTYSTOREFLAGS {
     }
 }
 
-/// Converts a `FILETIME` (the number of 100ns ticks since 1601-01-01 UTC) to a `SystemTime`. Before
-/// the UNIX epoch it is `None`.
-fn filetime_to_system_time(low: u32, high: u32) -> Option<SystemTime> {
-    /// The number of 100ns ticks from 1601-01-01 to 1970-01-01.
-    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
-    let ticks = (u64::from(high) << 32) | u64::from(low);
-    let since_epoch = ticks.checked_sub(UNIX_EPOCH_TICKS)?;
-    Some(
-        SystemTime::UNIX_EPOCH
-            + Duration::new(
-                since_epoch / 10_000_000,
-                (since_epoch % 10_000_000) as u32 * 100,
-            ),
-    )
-}
-
 /// Turns a string or string-array value into a `Vec` without empty elements. A scalar is treated as
 /// one element.
 fn strings(value: &PROPVARIANT) -> Vec<String> {
@@ -167,7 +152,7 @@ fn date(value: &PROPVARIANT) -> Option<SystemTime> {
     }
     // SAFETY: `value` is a valid PROPVARIANT.
     let ft = unsafe { PropVariantToFileTime(value, PSTF_UTC) }.ok()?;
-    filetime_to_system_time(ft.dwLowDateTime, ft.dwHighDateTime)
+    filetime_to_system_time(ft)
 }
 
 /// Reads the metadata of the real path `path`. `None` if no field has a value, or if it cannot be
@@ -617,14 +602,24 @@ mod tests {
     }
 
     #[test]
-    fn filetime_conversion_matches_unix_epoch() {
+    fn a_date_value_beyond_system_time_is_no_date() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Com::StructuredStorage::InitPropVariantFromFileTime;
+        let date_of = |ticks: u64| {
+            let ft = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            // SAFETY: `ft` is valid for the call.
+            date(&unsafe { InitPropVariantFromFileTime(&ft) }.unwrap())
+        };
         // 1970-01-01 = 116444736000000000 ticks.
-        let ticks: u64 = 116_444_736_000_000_000;
         assert_eq!(
-            filetime_to_system_time(ticks as u32, (ticks >> 32) as u32),
+            date_of(116_444_736_000_000_000),
             Some(SystemTime::UNIX_EPOCH)
         );
-        assert_eq!(filetime_to_system_time(0, 0), None);
+        assert_eq!(date_of(0), None);
+        assert_eq!(date_of(u64::MAX), None);
     }
 
     /// Only a file another program has open for writing is in use; a broken one has no value. The

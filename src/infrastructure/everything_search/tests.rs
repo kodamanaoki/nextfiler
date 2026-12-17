@@ -745,6 +745,34 @@ fn reply_parser_reads_query2_items_in_request_flag_order() {
     assert!(file.created.is_some() && file.modified.is_none());
 }
 
+/// Right after an item is moved or deleted, Everything still returns it for a second or two, with
+/// all bits set as the creation time and as the size of a folder (measured, #3407). The row is read
+/// with no creation time; the other fields stay.
+#[test]
+fn reply_parser_reads_a_vanished_item_without_a_creation_time() {
+    let bytes = encode_reply(
+        1,
+        &[(
+            1,
+            "dirA",
+            r"C:\base\dirA",
+            u64::MAX,
+            u64::MAX,
+            ONE_SECOND_AFTER_EPOCH,
+            0x10,
+        )],
+    );
+    let reply = ipc::parse_reply(&bytes).unwrap();
+    let hit = &reply.hits[0];
+    assert_eq!(hit.full_path, r"C:\base\dirA");
+    assert_eq!(hit.created, None);
+    assert_eq!(hit.size, u64::MAX, "passed through");
+    assert_eq!(
+        hit.modified,
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+    );
+}
+
 #[test]
 fn reply_parser_rejects_a_truncated_buffer() {
     let bytes = encode_reply(1, &[(0, "x.txt", r"C:\x.txt", 1, 0, 0, 0x20)]);
