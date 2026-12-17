@@ -1282,6 +1282,17 @@ fn a_name_taken_by_a_conversion_is_separated() {
             group(first, &["report"]),
             group(&server, &["notes.txt", "report.docx"]),
         ];
+        // The name "Keep both" gives the export.
+        let numbered = vec![
+            group(first, &["report"]),
+            group(&server, &["notes.txt", "report~1.docx"]),
+        ];
+        let numbered = super::super::same_name::separate_repeats(numbered, &[], server.as_ref());
+        assert_eq!(
+            numbered.len(),
+            if separated { 3 } else { 2 },
+            "numbered, converting={separated}"
+        );
 
         let groups = super::super::same_name::separate_repeats(groups, &[], server.as_ref());
 
@@ -1360,6 +1371,50 @@ fn a_move_that_cannot_remove_folders_does_not_merge() {
                     assert_eq!(ran.left(), [""; 0], "{case}");
                 }
             }
+        }
+    }
+}
+
+/// With exclude patterns, `x/box` is taken apart and a folder `box` is created anyway. A whole `y/box`
+/// from a service that cannot remove an emptied folder then stays and is listed, instead of being
+/// taken apart and left behind (PR#3414 review P2).
+///
+/// Fails when: the created folder lets the whole folder be taken apart.
+#[test]
+fn a_whole_folder_stays_beside_a_taken_apart_one() {
+    for route in ROUTES {
+        for empty in [false, true] {
+            let f = Fixture::new();
+            f.put("x/box/a.txt", "x", 1);
+            f.put("x/box/ignored.tmp", "junk", 1);
+            if empty {
+                std::fs::create_dir_all(f.at("y/box")).unwrap();
+            } else {
+                f.put("y/box/b.txt", "y", 1);
+            }
+            let src = Arc::new(CloudLike {
+                disk: LocalFileSystem::new(),
+                native: route == Route::ServerSide,
+                rule: NameEquivalence::IgnoreCase,
+                reads: Mutex::default(),
+                removes_empty_dirs: false,
+            }) as Arc<dyn FileSystem>;
+            let dest = match route {
+                Route::Streaming => CloudLike::new(false) as Arc<dyn FileSystem>,
+                Route::ServerSide => src.clone(),
+            };
+            let items = f
+                .sources(&src, &["x/box", "y/box"])
+                .into_iter()
+                .map(excluding)
+                .collect();
+            let case = format!("{route:?} empty={empty}");
+
+            let ran = f.run(true, Some(Overwrite), &[], items, dest);
+
+            assert_eq!(f.tree("d"), ["box\\a.txt=x"], "{case}");
+            assert_eq!(ran.left(), ["y\\box"], "{case}");
+            assert!(f.at("y/box").exists(), "{case}");
         }
     }
 }

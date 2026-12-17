@@ -178,9 +178,11 @@ pub(super) fn separate_repeats(
             path.push(key.clone());
             let meets = !seen.insert((dir.clone(), key.clone())) || made.contains(&path);
             let meets_numbered = !numbered.insert((dir.clone(), base.clone())) && base != key;
-            let meets_exported = key
-                .rsplit_once('.')
-                .is_some_and(|(stem, _)| exported.contains(&(dir.clone(), stem.to_string())));
+            // Also under the number "Keep both" may give the export (`report~1.docx`).
+            let meets_exported = [&key, &base].into_iter().any(|name| {
+                name.rsplit_once('.')
+                    .is_some_and(|(stem, _)| exported.contains(&(dir.clone(), stem.to_string())))
+            });
             if !divides && group.fs.as_exportable().is_some() {
                 exported.insert((dir.clone(), key.clone()));
             }
@@ -683,15 +685,21 @@ impl Planner<'_> {
             let placeable = transfer_name_rule(self.names.dest_fs, self.names.dest)
                 .check(&first_name)
                 .is_ok();
-            // An implied folder is created anyway, so the folders are taken apart in any case.
-            let empties = implied
-                || !self.is_move
+            let empties = !self.is_move
                 || folders.iter().all(|(_, e)| {
                     e.source
                         .fs
                         .as_writable()
                         .is_some_and(|w| w.removes_empty_dirs())
                 });
+            // A folder is created under the name anyway (exclude patterns), so a whole folder could
+            // only be taken apart, and its source would stay behind emptied. It stays as it is.
+            if implied && !empties {
+                for (_, loser) in folders {
+                    self.displace(loser);
+                }
+                return Ok(false);
+            }
             if !alone && may_merge && placeable && empties {
                 let is_new = existing.is_none() && !implied;
                 return self.open(folders, existing.as_deref(), is_new, placed);
