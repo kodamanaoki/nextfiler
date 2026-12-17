@@ -165,6 +165,8 @@ which renames the second one.
   Access rights and folder times are restored through `NativeCopyOutcome::merged_folders`.
 - A transfer that left an item behind or took a folder apart cannot be undone, like a merge into an
   existing folder.
+- It sees the items of one call only. With exclude patterns the job makes one call per folder below
+  the destination, and a later call can still overwrite what an earlier one placed (#3404).
 - Whether a folder distinguishes case is decided per destination folder
   (`query::directory_name_equivalence`); a folder that does not exist yet takes over the rule of its
   parent. A share that cannot tell counts as ignoring case, so an item it could have held may be left
