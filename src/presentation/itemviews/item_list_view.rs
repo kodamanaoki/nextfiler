@@ -9134,8 +9134,8 @@ mod tests {
         view.set_model(Box::new(FileItemModel::new(files)));
         view.set_scroll_offset(1000);
         let state = || unsafe { state_mut(view.handle) }.expect("view state");
-        // Only the grid takes another distance; the tree goes through the list's arm.
-        for mode in [ViewMode::List, ViewMode::Grid] {
+        // Only the grid takes another distance.
+        for mode in [ViewMode::List, ViewMode::Tree, ViewMode::Grid] {
             state().mode = mode;
             let row = match mode {
                 ViewMode::Grid => (ROW_HEIGHT * state().dpi as i32 / 96).max(1),

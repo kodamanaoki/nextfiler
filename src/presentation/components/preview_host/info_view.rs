@@ -1418,7 +1418,7 @@ mod tests {
             send(hwnd, WM_MOUSEWHEEL, 120 << 16);
         }
         at(0, "wheel up");
-        // A notch in small parts goes as far as a whole one (#3382).
+        // A notch in small parts goes as far as a whole one (#3382, checked here since #3385).
         send(hwnd, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
         let notch = layout_of_host(&host).scroll;
         send(hwnd, WM_MOUSEWHEEL, 120 << 16);
