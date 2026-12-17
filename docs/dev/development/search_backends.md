@@ -708,6 +708,9 @@ When `EverythingIndex::supports_query` returns false, the registry moves on to t
   Only `;` and `[` go to the walk (the table above).
 - **Even an index with `index_attributes=0` returns `ATTRIBUTES` / `DATE_CREATED`** (Everything picks them up from
   disk. +0.3 seconds for 20000 items). Attributes and creation time are usable regardless of the index settings.
+- **An item that was just moved or deleted is still returned for about 1 to 2 seconds**, with
+  `0xFFFFFFFFFFFFFFFF` (unknown) as `DATE_CREATED`, and as `SIZE` for a folder; `DATE_MODIFIED` keeps its
+  value. `filetime_to_system_time` turns such a date into "no date" (#3407).
 - **Right after `subst`, Everything is indexing the new volume and replies are several seconds late**
   (7 seconds measured). The deadline of `covers` (3 seconds) just falls to a walk if it cannot wait it out here, so
   it is kept short to cut the situation where "walking is faster than waiting for Everything".
