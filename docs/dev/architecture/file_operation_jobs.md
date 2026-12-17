@@ -705,7 +705,7 @@ listed as `UnfinishedKind::SameNameInTransfer`.
 | `same_name::settle`, after the expansion and before the grouping | Unattended Overwrite / Skip / Keep newer: one item per name. The first one, or the newest; an item that already is in its place comes before both. Folders of the same name are taken apart into their children, which are settled the same way |
 | `transfer/collisions.rs` of the local FS | The items of one call to the shell (#3388). `settle` leaves them to it (`WritableFileSystem::settles_same_names`) unless another call places something in the same folder |
 | `copy_one_item` with `OwnItems` | What meets only while a folder is streamed, and the confirmation after "Overwrite all" |
-| `same_name::separate_repeats` | Server-side transfers: an item that may meet an earlier one, or a folder that the job creates by itself, gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver whether it does. No FS has to know about it |
+| `same_name::separate_repeats` | Server-side transfers: an item that may meet an earlier one (also under the name a streamed item takes when it is converted, such as `report.docx`), or a folder that the job creates by itself, gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver whether it does. No FS has to know about it |
 
 `OwnItems` is what the job has placed, by folder and name. Three things make it more than a set of
 paths: a folder is always entered by the spelling used first (`enter_dir` / `enter_child`); a folder
@@ -719,6 +719,9 @@ items that differ only in case, because they meet only when the second one's tur
 - Folders are merged only where carrying one folder would add to an existing one, or where there is none
   yet. A server-side transfer refuses an existing folder, and an ID-based destination would create a
   second one, so there the first is handed over as before and the others are listed.
+- In a move, folders are merged only where the source declares `WritableFileSystem::removes_empty_dirs`
+  (the owner's decision on PR#3414). Elsewhere the emptied sources would stay behind unlisted, so the
+  first folder is moved whole and the others are listed.
 - A folder taken apart uses the same parts as the exclusion (`OpenedSource`, `DescendedPlacement`,
   `ensure_dirs`). Unlike there, the record is `Opaque`: the transfer counts as a merge into an existing
   folder.

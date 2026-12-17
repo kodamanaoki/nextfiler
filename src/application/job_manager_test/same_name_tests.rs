@@ -36,6 +36,8 @@ struct CloudLike {
     rule: NameEquivalence,
     /// The paths that were asked for with `get_item` or listed.
     reads: Mutex<Vec<PathBuf>>,
+    /// Whether it can remove an empty folder, which Google Drive and WebDAV cannot.
+    removes_empty_dirs: bool,
 }
 
 impl CloudLike {
@@ -49,6 +51,7 @@ impl CloudLike {
             native,
             rule,
             reads: Mutex::default(),
+            removes_empty_dirs: true,
         })
     }
 
@@ -187,10 +190,16 @@ impl WritableFileSystem for CloudLike {
         }
         Ok(Vec::new())
     }
+    fn removes_empty_dirs(&self) -> bool {
+        self.removes_empty_dirs
+    }
     fn remove_empty_dir(
         &self,
         path: &Path,
     ) -> Result<crate::domain::file_system::EmptyDirRemoval, AppError> {
+        if !self.removes_empty_dirs {
+            return Ok(crate::domain::file_system::EmptyDirRemoval::Unsupported);
+        }
         self.disk
             .as_writable()
             .expect("writable")
@@ -1198,4 +1207,159 @@ fn empty_folders_stay_if_a_file_is_in_the_way() {
     assert!(ran.result.is_err());
     assert!(f.at("y/box").exists());
     assert_eq!(f.tree("d"), ["box=file"]);
+}
+
+/// A source whose items may be converted on the way, as Google Drive's documents are. Only its kind
+/// is looked at.
+struct Converting;
+
+impl FileSystem for Converting {
+    fn list_directory(
+        &self,
+        _: &Path,
+        _: &mut dyn ListingSink,
+        _: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        unreachable!()
+    }
+    fn exists(&self, _: &Path) -> bool {
+        unreachable!()
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        unreachable!()
+    }
+    fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+        unreachable!()
+    }
+    fn open_read(&self, _: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        unreachable!()
+    }
+    fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
+        Some(self)
+    }
+}
+
+impl crate::domain::file_system::ExportableFileSystem for Converting {
+    fn export_plan(
+        &self,
+        _: &str,
+        _: Option<crate::domain::file_system::ItemSubkind>,
+    ) -> Option<crate::domain::file_system::ExportPlan> {
+        unreachable!()
+    }
+    fn open_export(
+        &self,
+        _: &Path,
+        _: &crate::domain::file_system::ExportPlan,
+        _: &dyn Fn() -> bool,
+    ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
+        unreachable!()
+    }
+}
+
+/// A document streamed as `report` lands as `report.docx`, so a server-side item `report.docx` after it
+/// gets a call of its own, where the resolver can tell that it meets an item of the transfer (PR#3414
+/// review P2).
+///
+/// Fails when: only the names as submitted are compared.
+#[test]
+fn a_name_taken_by_a_conversion_is_separated() {
+    use super::super::jobs::TransferGroup;
+    let server: Arc<dyn FileSystem> = CloudLike::new(true);
+    let group = |fs: &Arc<dyn FileSystem>, names: &[&str]| TransferGroup {
+        fs: fs.clone(),
+        rel_dir: Vec::new(),
+        items: names
+            .iter()
+            .map(|name| (PathBuf::from(format!("/x/{name}")), name.to_string(), None))
+            .collect(),
+        repeats_own: false,
+    };
+    let converting: Arc<dyn FileSystem> = Arc::new(Converting);
+    let plain = CloudLike::new(false) as Arc<dyn FileSystem>;
+    for (first, separated) in [(&converting, true), (&plain, false)] {
+        let groups = vec![
+            group(first, &["report"]),
+            group(&server, &["notes.txt", "report.docx"]),
+        ];
+
+        let groups = super::super::same_name::separate_repeats(groups, &[], server.as_ref());
+
+        let calls: Vec<(Vec<&str>, bool)> = groups
+            .iter()
+            .map(|g| {
+                (
+                    g.items.iter().map(|i| i.1.as_str()).collect(),
+                    g.repeats_own,
+                )
+            })
+            .collect();
+        let expected = if separated {
+            vec![
+                (vec!["report"], false),
+                (vec!["notes.txt"], false),
+                (vec!["report.docx"], true),
+            ]
+        } else {
+            vec![
+                (vec!["report"], false),
+                (vec!["notes.txt", "report.docx"], false),
+            ]
+        };
+        assert_eq!(calls, expected, "converting={separated}");
+    }
+}
+
+/// A move from a service that cannot remove an empty folder does not merge: the first folder is moved
+/// whole and the other stays and is listed, instead of being left behind emptied and unlisted
+/// (PR#3414 review P2, the owner's decision). A copy still merges.
+///
+/// Fails when: the folders are taken apart although their emptied sources cannot be removed.
+#[test]
+fn a_move_that_cannot_remove_folders_does_not_merge() {
+    for route in ROUTES {
+        for is_move in [false, true] {
+            for empty in [false, true] {
+                let f = Fixture::new();
+                if empty {
+                    std::fs::create_dir_all(f.at("x/box")).unwrap();
+                    std::fs::create_dir_all(f.at("y/box")).unwrap();
+                } else {
+                    f.put("x/box/1.txt", "x", 1);
+                    f.put("y/box/2.txt", "y", 1);
+                }
+                let src = Arc::new(CloudLike {
+                    disk: LocalFileSystem::new(),
+                    native: route == Route::ServerSide,
+                    rule: NameEquivalence::IgnoreCase,
+                    reads: Mutex::default(),
+                    removes_empty_dirs: false,
+                }) as Arc<dyn FileSystem>;
+                let dest = match route {
+                    Route::Streaming => CloudLike::new(false) as Arc<dyn FileSystem>,
+                    Route::ServerSide => src.clone(),
+                };
+                let items = f.sources(&src, &["x/box", "y/box"]);
+                let case = format!("{route:?} move={is_move} empty={empty}");
+
+                let ran = f.run(is_move, Some(Overwrite), &[], items, dest);
+
+                let merged: &[&str] = if empty {
+                    &["box\\"]
+                } else {
+                    &["box\\1.txt=x", "box\\2.txt=y"]
+                };
+                if is_move {
+                    let first: &[&str] = if empty { &["box\\"] } else { &["box\\1.txt=x"] };
+                    assert_eq!(f.tree("d"), first, "{case}");
+                    assert_eq!(ran.left(), ["y\\box"], "{case}");
+                    assert!(!f.at("x/box").exists(), "{case}");
+                    assert!(f.at("y/box").exists(), "{case}");
+                } else {
+                    assert_eq!(f.tree("d"), merged, "{case}");
+                    assert_eq!(ran.left(), [""; 0], "{case}");
+                }
+            }
+        }
+    }
 }

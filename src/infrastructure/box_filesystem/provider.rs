@@ -968,6 +968,11 @@ impl CloudProvider for BoxProvider {
         Ok(EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     async fn copy_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,

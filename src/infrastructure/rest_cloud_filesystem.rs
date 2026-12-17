@@ -267,6 +267,12 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         std::future::ready(Ok(EmptyDirRemoval::Unsupported))
     }
 
+    /// Whether `remove_empty_dir` has a real primitive (#3404); see
+    /// `WritableFileSystem::removes_empty_dirs`.
+    fn removes_empty_dirs(&self) -> bool {
+        false
+    }
+
     /// Copies a single item under `dest_parent` (renaming it if `new_name` is given).
     ///
     /// `modified` is **the modification time of the source** (#1835). A server-side copy creates
@@ -2410,6 +2416,11 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             let http = self.http(&token);
             self.provider.remove_empty_dir(&http, path).await
         })?
+    }
+
+    /// Forwards the provider's declaration (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        self.provider.removes_empty_dirs()
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {

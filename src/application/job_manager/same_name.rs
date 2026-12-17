@@ -83,9 +83,14 @@ pub(super) fn is_item_itself(
 ///
 /// `policy` is `None` for the confirmation, which is left as it is, like "Keep both". It fails only
 /// with [`AppError::OperationCancelled`].
+///
+/// In a move, folders are merged only where the source can remove the folders that become empty
+/// (the owner's decision on PR#3414 review P2). Elsewhere the first one is carried whole and the
+/// others stay, instead of leaving emptied folders behind unlisted.
 pub(super) fn settle(
     expansion: &mut DescendExpansion,
     policy: Option<UnattendedPolicy>,
+    is_move: bool,
     dest_fs: &dyn FileSystem,
     dest: &Path,
     rows: &mut UnfinishedRows,
@@ -106,6 +111,7 @@ pub(super) fn settle(
         .collect();
     let mut planner = Planner {
         policy,
+        is_move,
         names: Names::new(dest_fs, dest),
         cancel,
         expansion,
@@ -130,7 +136,9 @@ pub(super) fn settle(
 /// - the same name, also where the file system claims to tell the two spellings apart,
 /// - a name that "Keep both" could have given to an earlier item (`a~1.txt` after `a.txt`),
 /// - anything placed in a folder that an earlier item may have brought along,
-/// - the name of a folder that the job creates by itself (`ensure_dirs` and the folders of the groups).
+/// - the name of a folder that the job creates by itself (`ensure_dirs` and the folders of the groups),
+/// - a name that a streamed item may take when it is converted on the way (`report` lands as
+///   `report.docx`; PR#3414 review P2). Whether it is converted is not asked here.
 ///
 /// The local FS keeps its own confirmation, so its groups stay as they are.
 pub(super) fn separate_repeats(
@@ -146,6 +154,8 @@ pub(super) fn separate_repeats(
     }
     let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
     let mut numbered: HashSet<(Vec<String>, String)> = HashSet::new();
+    // The names of streamed items that may gain an extension.
+    let mut exported: HashSet<(Vec<String>, String)> = HashSet::new();
     let folded =
         |dir: &[String]| -> Vec<String> { dir.iter().map(|s| OwnItems::fold(s)).collect() };
     let mut made: HashSet<Vec<String>> = HashSet::new();
@@ -168,7 +178,13 @@ pub(super) fn separate_repeats(
             path.push(key.clone());
             let meets = !seen.insert((dir.clone(), key.clone())) || made.contains(&path);
             let meets_numbered = !numbered.insert((dir.clone(), base.clone())) && base != key;
-            if (meets || meets_numbered || in_carried) && divides {
+            let meets_exported = key
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| exported.contains(&(dir.clone(), stem.to_string())));
+            if !divides && group.fs.as_exportable().is_some() {
+                exported.insert((dir.clone(), key.clone()));
+            }
+            if (meets || meets_numbered || meets_exported || in_carried) && divides {
                 repeats.push(TransferGroup {
                     fs: group.fs.clone(),
                     rel_dir: group.rel_dir.clone(),
@@ -521,6 +537,7 @@ impl<'a> Names<'a> {
 
 struct Planner<'a> {
     policy: UnattendedPolicy,
+    is_move: bool,
     names: Names<'a>,
     cancel: &'a AtomicBool,
     expansion: &'a mut DescendExpansion,
@@ -666,7 +683,16 @@ impl Planner<'_> {
             let placeable = transfer_name_rule(self.names.dest_fs, self.names.dest)
                 .check(&first_name)
                 .is_ok();
-            if !alone && may_merge && placeable {
+            // An implied folder is created anyway, so the folders are taken apart in any case.
+            let empties = implied
+                || !self.is_move
+                || folders.iter().all(|(_, e)| {
+                    e.source
+                        .fs
+                        .as_writable()
+                        .is_some_and(|w| w.removes_empty_dirs())
+                });
+            if !alone && may_merge && placeable && empties {
                 let is_new = existing.is_none() && !implied;
                 return self.open(folders, existing.as_deref(), is_new, placed);
             }

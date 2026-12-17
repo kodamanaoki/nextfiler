@@ -3550,6 +3550,7 @@ impl FileJob for CopyJob {
         let settled = super::same_name::settle(
             &mut expansion,
             self.unattended,
+            false,
             self.dest_fs.as_ref(),
             &self.dest,
             &mut unfinished,
@@ -4359,6 +4360,7 @@ impl FileJob for MoveJob {
         let settled = super::same_name::settle(
             &mut expansion,
             self.unattended,
+            true,
             self.dest_fs.as_ref(),
             &self.dest,
             &mut unfinished,

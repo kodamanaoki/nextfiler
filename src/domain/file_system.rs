@@ -3932,6 +3932,14 @@ pub trait WritableFileSystem: Send + Sync {
         Ok(EmptyDirRemoval::Unsupported)
     }
 
+    /// Whether `remove_empty_dir` has a real primitive here: it never returns
+    /// `EmptyDirRemoval::Unsupported`. Declared so that a caller can decide before a move (#3404).
+    /// An override of `remove_empty_dir` must declare it, and a wrapper that forwards
+    /// `remove_empty_dir` must forward this too.
+    fn removes_empty_dirs(&self) -> bool {
+        false
+    }
+
     /// duplicate item
     ///
     /// `dest_dir` is the folder where the duplicate is placed. A hierarchical-path FS can derive it

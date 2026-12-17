@@ -1084,7 +1084,9 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
   carried. Folders with the same name are merged into one. If the destination already has that folder
   and the service does not add to existing folders (usually a transfer within one account, and one to
   Google Drive, Box, pCloud or MEGA), the folders are not merged: only the first one is tried, and the
-  others are listed.
+  others are listed. A **move** from Google Drive, OneDrive, SharePoint, Dropbox, WebDAV or MEGA does
+  not merge either, because these services cannot remove the folders that would be left empty: the
+  first folder is moved whole, and the others stay and are listed.
 - **In the confirmation, *Overwrite all* does not cover the items you carry together either.** With the
   cloud, a connection target or an archive, once you have chosen it, an item that would replace an
   earlier one of the same copy / move stays where it was and is listed. If you are asked about such an

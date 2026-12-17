@@ -351,6 +351,11 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             .with_session_write(|s| self.pool.provider().remove_empty_dir(s, path))
     }
 
+    /// Forwards the provider's declaration (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        self.pool.provider().removes_empty_dirs()
+    }
+
     /// Connection file systems (SFTP / FTP) have no Recycle Bin, and deletion is always permanent
     /// (#862).
     fn supports_permanent_delete(&self) -> bool {
@@ -675,6 +680,15 @@ mod tests {
     ///
     /// Fails when: the provider's result is not used, or a failure turns into an empty path or the
     /// like and different things get treated as identical.
+    /// `ConnectionFileSystem` forwards the provider's `removes_empty_dirs` declaration (#3404); the
+    /// mock provider declares `true`. Fails when: the forwarding is missing (the trait default
+    /// `false` is returned).
+    #[test]
+    fn removes_empty_dirs_forwards_the_provider_declaration() {
+        let fs = fs_with(MockRemote::with_dirs(&["/"]));
+        assert!(WritableFileSystem::removes_empty_dirs(&fs));
+    }
+
     #[test]
     fn canonicalize_path_uses_the_provider_and_falls_back_to_the_input() {
         let remote = MockRemote::with_dirs(&["/"]);

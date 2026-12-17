@@ -1198,8 +1198,11 @@ fn live_items_of_one_job_do_not_overwrite_each_other() {
                 assert!(has("a") && has("a1"), "{label}: the first ones arrive");
                 assert_eq!(kept.contains(&"a"), !is_move, "{label}: the source");
                 assert!(!has("b") && !has("b1"), "{label}: the names are taken");
-                assert!(
-                    has("b2") || unattended.is_none(),
+                // An upload merges as it goes. On the server, folders are merged beforehand only
+                // when unattended, and not for a move: WebDAV cannot remove an emptied folder.
+                assert_eq!(
+                    has("b2"),
+                    upload || (unattended.is_some() && !is_move),
                     "{label}: folders are merged"
                 );
                 for (rel, text) in files {

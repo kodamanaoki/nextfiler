@@ -317,6 +317,12 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Ok(EmptyDirRemoval::Unsupported)
     }
 
+    /// Whether `remove_empty_dir` has a real primitive (#3404); see
+    /// `WritableFileSystem::removes_empty_dirs`.
+    fn removes_empty_dirs(&self) -> bool {
+        false
+    }
+
     /// Copies a single item under `dest_parent` (renaming it if `new_name` is given).
     ///
     /// Plain SFTP/FTP have no server-side copy, and many providers set

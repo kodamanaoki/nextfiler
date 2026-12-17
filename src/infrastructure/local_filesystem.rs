@@ -863,6 +863,11 @@ impl WritableFileSystem for LocalFileSystem {
         crud::remove_empty_dir(path).map(|()| crate::domain::file_system::EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     fn duplicate_item(
         &self,
         src: &Path,
