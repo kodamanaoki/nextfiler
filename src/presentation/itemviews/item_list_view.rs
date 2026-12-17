@@ -2035,6 +2035,16 @@ fn wheel_offset_delta(wheel_delta: i32, row_height: i32) -> i32 {
 /// An owner-draw child window that paints details through an `ItemModel`.
 pub struct ItemListView {
     handle: HWND,
+    /// The apartment of the test thread, held for as long as the view exists (#3408).
+    ///
+    /// The product creates views only on the UI thread, which `ui_thread::init` has made an STA. A
+    /// test thread has no apartment of its own, so while another thread keeps the process MTA alive
+    /// it runs in that one implicitly. Raising a UI Automation event registers the provider in the
+    /// apartment of the calling thread, and when the MTA goes away in the middle of that, the
+    /// process dies inside `combase.dll` (0xC0000005). A field is dropped after `Drop::drop`, so
+    /// the window is destroyed while the apartment still exists.
+    #[cfg(test)]
+    _com: Option<crate::infrastructure::com_scope::ComScope>,
 }
 
 impl ItemListView {
@@ -2056,6 +2066,9 @@ impl ItemListView {
         theme: &Theme,
         mode: ViewMode,
     ) -> Result<Self, windows::core::Error> {
+        // Before the window: `WM_NCCREATE` already raises a UI Automation event.
+        #[cfg(test)]
+        let com = crate::infrastructure::com_scope::ComScope::new();
         ensure_class_registered();
 
         let dpi = current_dpi(parent);
@@ -2183,7 +2196,11 @@ impl ItemListView {
             }
         }
 
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            #[cfg(test)]
+            _com: Some(com),
+        })
     }
 
     /// The child window handle.
@@ -5025,6 +5042,92 @@ impl ItemListView {
 mod tests {
     use super::*;
 
+    /// A view created in a test gives its thread an apartment of its own, from before the window
+    /// exists until after it is destroyed (#3408).
+    ///
+    /// Without it, the UI Automation events of a view created on a bare test thread run in the MTA
+    /// of some other thread and kill the whole test binary when that MTA goes away. The crash needs
+    /// a listening client and a race, so this pins the condition instead. The apartment is read
+    /// inside `WM_PARENTNOTIFY`, which the host receives while the view's window is being created
+    /// and destroyed: reading it only after `new` would miss an apartment taken too late.
+    #[test]
+    fn a_view_in_a_test_holds_an_apartment_until_it_is_dropped() {
+        use std::cell::RefCell;
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_WNDPROC, SetWindowLongPtrW,
+            WINDOW_EX_STYLE, WM_CREATE, WM_PARENTNOTIFY, WS_POPUP,
+        };
+
+        thread_local! {
+            /// The message of each `WM_PARENTNOTIFY`, and whether the thread was an STA then.
+            static SEEN: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn in_sta() -> bool {
+            let mut kind = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.is_ok()
+                && (kind == APTTYPE_STA || kind == APTTYPE_MAINSTA)
+        }
+
+        unsafe extern "system" fn host_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PARENTNOTIFY {
+                SEEN.with(|s| s.borrow_mut().push((wparam.0 as u32 & 0xFFFF, in_sta())));
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        // A thread of its own, so that nothing else has initialized COM on it.
+        std::thread::spawn(|| {
+            let host = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    600,
+                    400,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("failed to create the test window");
+            unsafe { SetWindowLongPtrW(host, GWLP_WNDPROC, host_proc as *const () as isize) };
+            assert!(
+                !in_sta(),
+                "the premise is broken: the thread already has an STA"
+            );
+
+            let view =
+                ItemListView::new(host, 1, &Theme::new(&None)).expect("failed to create the view");
+            assert!(in_sta(), "the thread has no STA while the view exists");
+            drop(view);
+            assert!(!in_sta(), "the dropped view left its apartment behind");
+            assert_eq!(
+                SEEN.with(|s| s.borrow().clone()),
+                [(WM_CREATE, true), (WM_DESTROY, true)],
+                "the view's window must be created and destroyed inside the STA"
+            );
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        })
+        .join()
+        .expect("the view thread panicked");
+    }
+
     /// #2238: Only a mode that cannot multi-select (tree) refuses an assistive technology's
     /// selection request.
     ///
@@ -7205,7 +7308,10 @@ mod tests {
             WM_CONTEXTMENU => {
                 let view = HWND(wparam.0 as *mut core::ffi::c_void);
                 // Borrow the window without owning it (dropping an `ItemListView` destroys it).
-                let borrowed = std::mem::ManuallyDrop::new(ItemListView { handle: view });
+                let borrowed = std::mem::ManuallyDrop::new(ItemListView {
+                    handle: view,
+                    _com: None,
+                });
                 let selected = unsafe { state_mut(view) }.and_then(|s| current_selected_node(s));
                 let committed = borrowed.selected_node();
                 let target = borrowed.menu_target_node();
