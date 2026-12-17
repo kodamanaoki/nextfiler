@@ -11,7 +11,7 @@ Implementation:
 
 | Layer | Files |
 | --- | --- |
-| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `sync_info_links`, `handle_info_links_ready`, `link_rows`, `stream_rows`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
+| presentation (control) | `presentation/windows/window_state/preview_controller.rs` (`show_info`, `build_info`, `sync_info_metadata`, `handle_info_metadata_ready`, `sync_after_watch_diff`, `sync_info_links`, `handle_info_links_ready`, `link_rows`, `stream_rows`, `refresh_info`, `select_tab` / `apply_tab`), `tag_controller.rs` (`details_targets`, `details_tags`, `handle_unassign_tag`, `open_tag`) |
 | presentation (component) | `presentation/components/preview_host/info_view.rs` (`InfoView`, tab band, `details_layout` / `split_details`, chip layout and drawing), `preview_host.rs` (`set_info`, `set_tab`, clicks, the wheel, the scroll bar, `NFPV_CHIP_*`, `NFPV_INFO_SCROLL`), `preview_host/accessible.rs` (#2612) |
 | state | `InfoShown` / `InfoShape` / `InfoKey` / `InfoTargetId` and the `info_*` fields in `window_state/layout_state.rs` |
 | job | `InfoMetadataJob` and `InfoLinksJob` in `application/job_manager/jobs.rs`, `JobManager::request_info_metadata` / `request_info_links` |
@@ -177,18 +177,24 @@ test: `info_rows_skip_missing_fields`). The label is the column heading (`label-
 value is the column's cell text (`metadata_cell_text`): `%Y/%m/%d %H:%M` for the date, `W × H`,
 artists joined with "; ", the page count as a number.
 
-**Submission and staleness.** `sync_info_metadata` is the only place that submits:
+**Submission and staleness.** `sync_info_metadata` decides what is read, and
+`submit_info_metadata` is the only place that submits:
 
 1. The identity is `InfoKey` (current folder URL, path, size, modified time). If the metadata held
    or the read in flight is for the same key, nothing is submitted (test:
    `same_item_does_not_resubmit_info_metadata`).
-2. Otherwise the job in flight is cancelled, `info_generation` is advanced, the key is recorded in
-   `info_pending`, and `request_info_metadata` submits an `InfoMetadataJob` on the Concurrent lane
-   (test: `details_tab_submits_info_metadata_for_local_file`).
-3. With no target, the job in flight is cancelled and the held metadata is dropped.
+2. If only the size or the modified time differs, it is the same item, changed on disk (#3384). The
+   rows read before stay until the new result arrives, and a read in flight is not cancelled: one
+   more read runs after it, so a file that is written continuously neither flickers nor piles up
+   reads (tests: `a_changed_file_keeps_its_rows_until_they_are_read_again`,
+   `repeated_writes_do_not_stack_metadata_reads`).
+3. Otherwise it is another item: the held metadata is dropped, the job in flight is cancelled,
+   `info_generation` is advanced, the key is recorded in `info_pending`, and
+   `request_info_metadata` submits an `InfoMetadataJob` on the Concurrent lane (test: `details_tab_submits_info_metadata_for_local_file`).
+4. With no target, the job in flight is cancelled and the held metadata is dropped.
 
 The job checks its cancellation token before and after the read and then posts
-`AppMessage::InfoMetadataReady { job_id, target, metadata }`. Its completion route is **Dedicated**
+`AppMessage::InfoMetadataReady { job_id, target, metadata, in_use }`. Its completion route is **Dedicated**
 (test: `info_metadata_completion_route_is_dedicated`): on the generic route each completion would
 re-fetch the list, reset the selection and submit again. A panic in the job is released as the same
 message with `metadata: None` (`release_info_metadata`; test: `panic_releases_info_metadata`).
@@ -199,7 +205,27 @@ message with `metadata: None` (`release_info_metadata`; test: `panic_releases_in
 and submit again. Adopting calls `refresh_info`. Leaving the Details tab or closing the pane cancels
 the read (test: `leaving_details_cancels_info_metadata`).
 
-Until the result arrives, the rows up to Attributes are shown without the metadata rows.
+**A file in use** (#3384). While another program has the file open for writing, the property store
+of some formats cannot be opened (a sharing violation, whatever the writer shares; measured on JPEG
+and DOC, while DOCX can be read). `RoleResolver::read_metadata` reports only that failure as
+`FileInUse`. The rows read before then stay, and the file is read again on the next watch diff or
+re-listing, or when the cursor comes back to it (`info_metadata_retry`, `reread_stale_info`; test:
+`a_file_in_use_keeps_the_metadata_and_is_read_again`). If the list changed while that read was
+running, it runs once more right away (`info_metadata_stale`; test:
+`a_change_during_a_read_that_finds_the_file_in_use_is_not_lost`). Any other failure, such as a
+broken image, means "no value" and removes the rows.
+
+Two results of a file that is being written do not count as its metadata (#3384). If a read finds
+nothing and the list changed during it, that version is already gone: the rows stay and the file is
+read once more (test: `an_empty_result_of_an_older_version_does_not_remove_the_rows`). If another
+file took the place of the one that was read (an added or renamed file under the same name,
+`note_replaced_file`), it is read even if its size and time are the same. The old rows stay only
+until that read ends, and are dropped even if it finds the new file in use (tests:
+`a_replaced_file_does_not_lend_its_metadata_to_the_new_one`,
+`both_routes_report_a_replaced_file_to_the_details`).
+
+Until the first result for an item arrives, the rows up to Attributes are shown without the metadata
+rows.
 
 ### 5.1 Links
 
@@ -232,11 +258,12 @@ virtual path (`RoleItem::is_virtual`) is out of scope, and so are `Multi` and `F
 that does not answer) is "could not be checked". Every target and name goes through `display_safe`.
 
 **Staleness.** A new name, or a target that came back, changes neither the size nor the modified
-time that make up `InfoKey`. Re-listing the folder, and a file-watch diff (`mark_links_stale`),
+time that make up `InfoKey`. Re-listing the folder, and a file-watch diff (`mark_info_stale`),
 therefore mark the held result stale, and `reread_stale_links` reads it again — **one read at a
 time** for the same item, waiting for the one in flight, so repeated listings do not pile up readings
 of a server that does not answer. Moving to another item cancels the read and starts the next one; a
 cancelled read that already waits for a server ends by itself and its result is discarded.
+A change of the size or the modified time of the same item is handled the same way (#3384).
 The previous rows stay on screen until the new result arrives (a pointer that is read again keeps
 the state shown so far until its target is checked). Leaving the Details tab or closing the pane
 cancels the read. A panic releases the wait as "no link information" (`release_info_links`; test:
@@ -284,6 +311,16 @@ pane index, the view id of its active tab, the current folder URL and the shape:
 - `Multi`: the mark generation only, so moving the cursor while several items are marked neither
   scans the marked rows nor recomputes the common tags.
 - `Folder`: nothing more.
+
+The Details tab is painted off screen and copied in one step (`paint_details_at_once`), so a rebuild
+never shows the pane without its rows.
+
+After a file-watch diff, in a folder listing and in a search result listing,
+`PreviewController::sync_after_watch_diff` calls `show_info`, so the size, the modified time and the
+attributes follow the list without moving the cursor (#3384; tests:
+`watcher_diff_rebuilds_the_details`, `search_diff_rebuilds_the_details`). It does this only on the
+Details tab: the Preview tab does not load the file again after every write (test:
+`watcher_diff_leaves_the_preview_tab_alone`).
 
 When the content changes while the selection does not, the caller goes through
 `PreviewController::refresh_info`, which drops `info_shown` and rebuilds if the Details tab is
@@ -411,6 +448,12 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
   metadata and no common values other than the count, total size and tags.
 - A name added or removed in **another folder** shows up only on re-listing this one or moving the
   cursor away and back; metadata is still not re-read then (§5.1).
+- A program that opens the file for writing while its metadata is being read waits until the read
+  ends (tens of milliseconds for a local JPEG); it does not fail. Since a write makes the pane read
+  the file again, a program that writes over and over can meet this.
+- If a program keeps the file open after its last write, the metadata rows can stay out of date, or
+  missing if they were never read, until the next change in the folder, `F5`, or moving the cursor
+  away and back (§5).
 - A stream **removed** by another program changes neither the modification time nor anything the
   folder watcher reports, so its row stays until the folder is listed again (`F5`) or the cursor
   moves away and back. A stream added does reach the watcher.
@@ -428,6 +471,7 @@ thickness even in high contrast. Pressing by key and by mouse both end in `post_
 | Open / close rule, no preview job on Details, target shapes, rows, identity, advance landing, search base | `presentation/windows/window_state/preview_controller.rs` tests (`side_pane_command_table`, `details_tab_does_not_submit_preview_job`, `info_view_shapes_follow_the_target`, `info_rows_omit_missing_created`, `info_rows_skip_missing_fields`, `info_pane_skips_rebuild_when_nothing_changed`, `details_tab_follows_advance_landing`, `search_result_details_show_the_base_not_the_search_url`) |
 | Metadata submission and staleness | `preview_controller.rs` (`details_tab_submits_info_metadata_for_local_file`, `same_item_does_not_resubmit_info_metadata`, `stale_info_metadata_is_discarded`, `leaving_details_cancels_info_metadata`), `application/job_manager_test/metadata_scan_tests.rs` (`info_metadata_job_notifies_with_generation`, `info_metadata_completion_route_is_dedicated`, `a_cancelled_info_metadata_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_metadata`) |
 | Link rows and staleness | `preview_controller.rs` (`link_rows_follow_the_kind_and_state`, `hard_link_rows_list_the_names_and_the_rest`, `stream_rows_show_the_name_and_the_size`, `files_and_folders_submit_info_links_but_virtual_paths_do_not`, `stale_info_links_are_discarded`, `leaving_details_cancels_info_links`, `relisting_rereads_links_and_keeps_the_shown_rows`, `relisting_does_not_stack_reads`), `application/job_manager_test/metadata_scan_tests.rs` (`info_links_job_reports_the_target_before_checking_it`, `info_links_job_without_a_target_notifies_once`, `a_cancelled_info_links_job_notifies_nothing`), `file_operation_controller/dedicated_panic.rs` (`panic_releases_info_links`), `infrastructure/link_info.rs` tests |
+| The same item changed on disk (#3384) | `dir_watcher_controller.rs` (`watcher_diff_rebuilds_the_details`, `search_diff_rebuilds_the_details`, `watcher_diff_leaves_the_preview_tab_alone`), `preview_controller.rs` (`a_changed_file_keeps_its_rows_until_they_are_read_again`, `another_file_drops_the_rows`, `repeated_writes_do_not_stack_metadata_reads`, `a_file_in_use_keeps_the_metadata_and_is_read_again`, `a_change_during_a_read_that_finds_the_file_in_use_is_not_lost`, `closing_the_pane_during_a_reread_does_not_keep_the_old_metadata`), `infrastructure/item_metadata.rs` (`a_file_open_for_writing_is_reported_as_in_use`) |
 | Tag targets and actions | `preview_controller.rs` (`multi_selection_shows_common_tags_only`, `rule_only_tag_has_no_remove_button`, `tag_change_refreshes_info_pane`, `tag_change_still_refreshes_info_pane`, `remove_tag_unassigns_from_all_targets`, `advance_landing_does_not_show_or_touch_the_marks_tags`, `single_mark_away_from_the_cursor_hides_the_tag_section`, `open_tag_navigates_to_tag_query`) |
 | Tab band and chip layout, hit testing, key stops, focus frame | `preview_host/info_view.rs` tests |
 | Scrolling and the split (#3382) | `preview_host/info_view.rs` (`rows_that_fit_keep_the_old_layout`, `overflowing_rows_keep_the_tags_at_the_bottom`, `tag_lines_stop_at_half_of_the_area`, `a_pane_too_low_for_the_tags_shows_the_rows_only`, `chips_stay_under_the_pointer_at_any_scroll`, `tags_without_a_chip_are_counted`, `the_scroll_survives_a_reread_and_resets_on_another_item`, `the_preview_tab_has_no_info_scroll_bar`), `preview_controller.rs` (`the_details_target_ignores_what_changes_on_a_reread`, `the_details_scroll_survives_a_listing_in_parts`), `preview_host.rs` (`the_details_wheel_follows_the_setting_and_keeps_small_rotations`) |

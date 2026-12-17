@@ -33,12 +33,12 @@
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileType;
-use crate::domain::item_metadata::ItemMetadata;
+use crate::domain::item_metadata::{FileInUse, ItemMetadata};
 use crate::infrastructure::win32_path;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, PROPERTYKEY};
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::{
@@ -170,12 +170,24 @@ fn date(value: &PROPVARIANT) -> Option<SystemTime> {
     filetime_to_system_time(ft.dwLowDateTime, ft.dwHighDateTime)
 }
 
-/// Reads the metadata of the real path `path`. `None` if no field has a value.
+/// Reads the metadata of the real path `path`. `None` if no field has a value, or if it cannot be
+/// read. See [`try_read_item_metadata`].
+pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
+    try_read_item_metadata(path).unwrap_or(None)
+}
+
+/// Reads the metadata of the real path `path`. `Ok(None)` if no field has a value.
+///
+/// While another program has the file open for writing, opening the property store fails with
+/// `ERROR_SHARING_VIOLATION` whatever that program shares (measured on JPEG and DOC, 2026-12,
+/// #3384; DOCX can be read). Only that failure is [`FileInUse`]; a broken file fails with other
+/// codes and has no value. The other way around, a program that opens the file for writing while
+/// the store is open waits until it is released; it does not fail (measured on JPEG).
 ///
 /// The property store is opened only once and the 7 keys are read together. It involves I/O that
 /// starts a handler for each item, so do not call it directly from the UI thread; call it from the
 /// role resolution job (Concurrent lane).
-pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
+fn try_read_item_metadata(path: &Path) -> Result<Option<ItemMetadata>, FileInUse> {
     // Read the attributes first to decide the flags (see "Do not open Cloud Files placeholders" in
     // the module doc). It is a premise that an abnormal name the shell cannot point to (a trailing
     // period / space, #1706) has already been excluded as virtual by the caller
@@ -185,7 +197,7 @@ pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
     // SAFETY: `wide` lives as null-terminated UTF-16 during the call.
     let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attributes == INVALID_FILE_ATTRIBUTES {
-        return None;
+        return Ok(None);
     }
     let flags = store_flags_for(attributes);
 
@@ -193,8 +205,12 @@ pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
     let path_hstring = HSTRING::from(path.as_os_str());
     // SAFETY: `path_hstring` lives as null-terminated UTF-16 during the call. COM is already
     // STA-initialized on the worker thread. `IPropertyStore` / `PROPVARIANT` are released by RAII.
-    let store: IPropertyStore = unsafe {
-        SHGetPropertyStoreFromParsingName(PCWSTR(path_hstring.as_ptr()), None, flags).ok()?
+    let opened: windows::core::Result<IPropertyStore> =
+        unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(path_hstring.as_ptr()), None, flags) };
+    let store = match opened {
+        Ok(store) => store,
+        Err(e) if e.code() == ERROR_SHARING_VIOLATION.to_hresult() => return Err(FileInUse),
+        Err(_) => return Ok(None),
     };
     let get = |index: usize| -> Option<PROPVARIANT> {
         let key = keys[index].as_ref()?;
@@ -211,11 +227,7 @@ pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
         album: get(I_ALBUM).and_then(|v| first_string(&v)),
         page_count: get(I_PAGE_COUNT).and_then(|v| number(&v)),
     };
-    if metadata.is_empty() {
-        None
-    } else {
-        Some(metadata)
-    }
+    Ok((!metadata.is_empty()).then_some(metadata))
 }
 
 /// The resolution backend of `RoleKind::Metadata` (#1385).
@@ -226,18 +238,23 @@ impl RoleResolver for MetadataResolver {
         if kind != RoleKind::Metadata {
             return Ok(RoleValue::Metadata(None));
         }
-        Ok(RoleValue::Metadata(metadata_for(item).map(Arc::new)))
+        let metadata = self.read_metadata(item).unwrap_or(None);
+        Ok(RoleValue::Metadata(metadata.map(Arc::new)))
+    }
+
+    fn read_metadata(&self, item: &RoleItem) -> Result<Option<ItemMetadata>, FileInUse> {
+        metadata_for(item)
     }
 }
 
 /// The metadata of one item. For the same reason as `sync_status_for` in `sync_status.rs`, virtual
 /// paths (the real entity is not local, or touching it has side effects) and `..` are excluded. A
 /// directory has no body either.
-fn metadata_for(item: &RoleItem) -> Option<ItemMetadata> {
+fn metadata_for(item: &RoleItem) -> Result<Option<ItemMetadata>, FileInUse> {
     if item.is_virtual || item.file_type == FileType::ParentDir || item.file_type.is_dir() {
-        return None;
+        return Ok(None);
     }
-    read_item_metadata(&item.path)
+    try_read_item_metadata(&item.path)
 }
 
 /// Fixtures for tests that read metadata from real files (shared with the search file system tests,
@@ -608,6 +625,30 @@ mod tests {
             Some(SystemTime::UNIX_EPOCH)
         );
         assert_eq!(filetime_to_system_time(0, 0), None);
+    }
+
+    /// Only a file another program has open for writing is in use; a broken one has no value. The
+    /// columns see no value either way.
+    #[test]
+    fn a_file_open_for_writing_is_reported_as_in_use() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let dir = tempfile::tempdir().unwrap();
+        let jpg = dir.path().join("photo.jpg");
+        std::fs::write(&jpg, jpeg_bytes()).unwrap();
+        if !handler_registered(".jpg") {
+            return;
+        }
+        let item = role_item(jpg.clone(), FileType::File, false);
+        let writer = std::fs::OpenOptions::new().append(true).open(&jpg).unwrap();
+        assert_eq!(MetadataResolver.read_metadata(&item), Err(FileInUse));
+        assert!(matches!(
+            MetadataResolver.resolve(&item, RoleKind::Metadata),
+            Ok(RoleValue::Metadata(None))
+        ));
+        drop(writer);
+        assert!(matches!(MetadataResolver.read_metadata(&item), Ok(Some(_))));
+        std::fs::write(&jpg, b"broken").unwrap();
+        assert_eq!(MetadataResolver.read_metadata(&item), Ok(None));
     }
 
     #[test]

@@ -34,6 +34,11 @@ impl ItemMetadata {
     }
 }
 
+/// The metadata could not be read because another program has the file open for writing (#3384).
+/// It says nothing about whether the file has metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileInUse;
+
 /// One field that a metadata column represents. It corresponds one to one with a column.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum MetadataField {

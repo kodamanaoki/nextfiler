@@ -50,6 +50,20 @@ impl RoleResolver for ScriptedResolver {
         };
         Ok(RoleValue::Metadata(Some(Arc::new(meta))))
     }
+
+    /// `busy` is in use by another program (#3384); anything else is the default.
+    fn read_metadata(
+        &self,
+        item: &RoleItem,
+    ) -> Result<Option<ItemMetadata>, crate::domain::item_metadata::FileInUse> {
+        if item.name == "busy" {
+            return Err(crate::domain::item_metadata::FileInUse);
+        }
+        Ok(match self.resolve(item, RoleKind::Metadata) {
+            Ok(RoleValue::Metadata(value)) => value.map(|m| (*m).clone()),
+            _ => None,
+        })
+    }
 }
 
 fn target(stable_id: usize, name: &str) -> MetadataScanTarget {
@@ -267,7 +281,12 @@ fn info_metadata_job_notifies_with_generation() {
         1,
         "notifies even on failure (the details do not remain in the pre-load state)"
     );
-    assert!(seen[0].metadata.is_none());
+    assert!(seen[0].metadata.is_none() && !seen[0].in_use);
+
+    let (job, notifier) = info_job(&token, None, "busy");
+    assert!(run(&job, &token).is_ok());
+    let seen = notifier.seen.lock().unwrap();
+    assert!(seen[0].metadata.is_none() && seen[0].in_use);
 }
 
 /// Completion of the Details tab job uses the dedicated route. On the generic route, completion

@@ -1064,6 +1064,8 @@ impl DirWatcherController {
             return;
         }
 
+        super::PreviewController::note_replaced_file(state, pane_index, &dir, &events);
+
         // From here on, dir == watch_path is certain. The selection-following name (#546) for when
         // it falls back to a full re-listing on overflow / stat failure. A full re-listing
         // restores the selection by index by default, so if a rename moves a name, the same index
@@ -1296,10 +1298,7 @@ impl DirWatcherController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
-            // A name added to or removed from this folder changes the link information of the
-            // other names, whose own rows do not change (#3373).
-            super::PreviewController::mark_links_stale(state);
-            super::PreviewController::reread_stale_links(state);
+            super::PreviewController::sync_after_watch_diff(state, pane_index);
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
@@ -1427,6 +1426,9 @@ impl DirWatcherController {
         }
         if per_root.is_empty() {
             return; // The ticket is dropped here and the mark is cleared.
+        }
+        for (root, events) in &per_root {
+            super::PreviewController::note_replaced_file(state, pane_index, root, events);
         }
 
         // Overflow (information lost) and a batch too large to apply as a diff fall to a full
@@ -1690,10 +1692,7 @@ impl DirWatcherController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index() {
-            // A name added to or removed from this folder changes the link information of the
-            // other names, whose own rows do not change (#3373).
-            super::PreviewController::mark_links_stale(state);
-            super::PreviewController::reread_stale_links(state);
+            super::PreviewController::sync_after_watch_diff(state, pane_index);
             StatusUiController::update_ui_state(state);
             StatusUiController::update_status_bar(state);
         }
@@ -2873,6 +2872,163 @@ mod tests {
             None,
         ));
         layout.info_links_in_flight = None;
+    }
+
+    /// `a.txt` as it is after a write by another program: 23 bytes, a time and an attribute.
+    fn rewritten() -> crate::domain::FileItem {
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        let mut item = mk_item("a.txt");
+        item.size = 23;
+        item.last_modified = Some(std::time::SystemTime::now());
+        item.attributes = 1;
+        item
+    }
+
+    /// Puts the cursor of pane 0 on its first row.
+    fn focus_first(state: &WindowState) {
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        tab.list_view.as_ref().expect("list").set_selected_item(0);
+    }
+
+    /// Applies a write to `a.txt` as a watch diff of the folder.
+    fn apply_write(state: &mut WindowState) {
+        let dir = std::path::Path::new("C:\\");
+        let stats = crate::presentation::windows::window_state::fs_event_stat::FsEventStats::of(
+            rewritten(),
+        );
+        let events = vec![FsEvent::Modified("a.txt".into())];
+        DirWatcherController::apply_list_events(state, 0, dir, events, &stats);
+    }
+
+    /// The Details tab has the size, the time and the attribute of [`rewritten`].
+    fn assert_details_rewritten(state: &WindowState) {
+        use crate::presentation::windows::window_state::layout_state::InfoShape;
+        let layout = &state.ui.layout_state;
+        let view = layout.info_view.as_ref().expect("details");
+        let size = crate::presentation::utils::format_size(23);
+        assert!(view.rows.iter().any(|row| row.value == size), "{view:?}");
+        let shown = layout.info_shown.as_ref().expect("shown");
+        assert!(
+            matches!(
+                shown.shape,
+                InfoShape::Item {
+                    size: 23,
+                    modified: Some(_),
+                    attributes: 1,
+                    ..
+                }
+            ),
+            "{shown:?}"
+        );
+    }
+
+    /// Another program writes to the file under the cursor (#3384).
+    #[test]
+    fn watcher_diff_rebuilds_the_details() {
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, _fs) = watchable_state();
+        let host = attach_real_list_view(&mut state, vec![mk_item("a.txt")]);
+        focus_first(&state);
+        show_read_links(&mut state);
+        apply_write(&mut state);
+        assert_details_rewritten(&state);
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// The same for the diff of a search result listing, which is applied by another function.
+    #[test]
+    fn search_diff_rebuilds_the_details() {
+        use crate::domain::live_search::LiveSearchChange;
+        use crate::presentation::windows::window_state::pane_test_support::mk_item;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, fs) = watchable_state();
+        let window = HWND(std::ptr::null_mut());
+        let base = PathBuf::from(r"C:\base");
+        let listing = show_search_listing(&mut state, fs.clone(), base, r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        let host = attach_real_list_view(&mut state, vec![mk_item("a.txt")]);
+        focus_first(&state);
+        show_read_links(&mut state);
+        let changes = vec![LiveSearchChange::Upsert(rewritten())];
+        let result = search_rematch_result(&state, listing, changes);
+        DirWatcherController::handle_search_events_rematched(&mut state, window, result);
+        assert_details_rewritten(&state);
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// Both routes tell the Details tab that a file was replaced, before the diff is applied.
+    #[test]
+    fn both_routes_report_a_replaced_file_to_the_details() {
+        use crate::presentation::windows::window_state::layout_state::InfoKey;
+        let hold = |state: &mut WindowState, path: &str| {
+            let key = InfoKey {
+                folder_url: String::new(),
+                path: PathBuf::from(path),
+                size: 0,
+                modified: None,
+            };
+            state.ui.layout_state.info_metadata = Some((key, Default::default()));
+        };
+        let events = || {
+            vec![FsEvent::Renamed {
+                old_name: "new.tmp".into(),
+                new_name: "a.txt".into(),
+            }]
+        };
+        let window = HWND(std::ptr::null_mut());
+
+        let (mut state, _fs) = watchable_state();
+        attach_watcher(&mut state, events());
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Physical(PathBuf::from("C:\\")));
+        hold(&mut state, r"C:\a.txt");
+        DirWatcherController::apply_fs_events(&mut state, window, 0);
+        assert!(state.ui.layout_state.info_metadata_replaced, "folder");
+
+        let (mut state, fs) = watchable_state();
+        let base = PathBuf::from(r"C:\base");
+        show_search_listing(&mut state, fs, base, r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        *state.ui.search_watchers[0].as_ref().unwrap().roots[0]
+            .events
+            .lock()
+            .unwrap() = events();
+        hold(&mut state, r"C:\root1\a.txt");
+        DirWatcherController::apply_fs_events(&mut state, window, 0);
+        assert!(state.ui.layout_state.info_metadata_replaced, "search");
+    }
+
+    /// The Preview tab does not load the file again after every write (#3384).
+    #[test]
+    fn watcher_diff_leaves_the_preview_tab_alone() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            enable_role_resolve_jobs, mk_item,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (mut state, _fs) = watchable_state();
+        let host = attach_real_list_view(&mut state, vec![mk_item("a.txt")]);
+        focus_first(&state);
+        enable_role_resolve_jobs(&mut state);
+        state.ui.layout_state.preview_visible = true;
+        state.ui.layout_state.side_pane_tab = crate::domain::config::SidePaneTab::Preview;
+        let generation = state.ui.layout_state.preview_generation;
+        apply_write(&mut state);
+        let layout = &state.ui.layout_state;
+        assert_eq!(layout.preview_generation, generation);
+        assert!(layout.preview_shown.is_none() && layout.info_view.is_none());
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 
     /// A name added to the folder changes neither the size nor the time of the other names, so a

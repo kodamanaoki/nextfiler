@@ -192,6 +192,22 @@ pub enum RoleValue {
 pub trait RoleResolver: Send + Sync {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError>;
 
+    /// Reads [`RoleKind::Metadata`], telling a file in use from one without metadata (#3384).
+    /// [`resolve`](Self::resolve) reports both as "no value", which is enough for the columns. The
+    /// default cannot tell them apart.
+    fn read_metadata(
+        &self,
+        item: &RoleItem,
+    ) -> Result<
+        Option<crate::domain::item_metadata::ItemMetadata>,
+        crate::domain::item_metadata::FileInUse,
+    > {
+        Ok(match self.resolve(item, RoleKind::Metadata) {
+            Ok(RoleValue::Metadata(value)) => value.map(|m| (*m).clone()),
+            _ => None,
+        })
+    }
+
     /// The entry point that lets a resolution with long I/O receive a job cancellation midway
     /// (#1445). The default is [`resolve`](Self::resolve), which does not look at cancellation.
     fn resolve_cancellable(

@@ -5611,12 +5611,7 @@ impl FileJob for InfoMetadataJob {
         if cancelled() {
             return Ok(());
         }
-        let metadata = match self.resolver.resolve(&self.item, RoleKind::Metadata) {
-            Ok(crate::application::roles_updater::RoleValue::Metadata(value)) => {
-                value.map(|m| (*m).clone())
-            }
-            _ => None,
-        };
+        let read = self.resolver.read_metadata(&self.item);
         // The second cancellation check after reading.
         if cancelled() {
             return Ok(());
@@ -5625,7 +5620,8 @@ impl FileJob for InfoMetadataJob {
             .notify_info_metadata(super::InfoMetadataPayload {
                 job_id: ctx.job_id,
                 target: self.target,
-                metadata,
+                in_use: read.is_err(),
+                metadata: read.unwrap_or(None),
             });
         Ok(())
     }
