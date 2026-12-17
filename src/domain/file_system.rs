@@ -1314,8 +1314,8 @@ pub trait FileSystem: Send + Sync {
     ///
     /// A case-sensitivity attribute (a case-sensitive NTFS folder) belongs to **one folder** and
     /// does not extend downward (it is only copied to a child folder when that is created), so it
-    /// has to be asked per folder. Folder sync, folder comparison and batch rename use this
-    /// instead of [`name_equivalence`](Self::name_equivalence).
+    /// has to be asked per folder. Folder sync, folder comparison, copying marks between the
+    /// panes and batch rename use this instead of [`name_equivalence`](Self::name_equivalence).
     ///
     /// The whole FS is not made [`NameEquivalence::Exact`] because in an ordinary folder two
     /// spellings that differ only in case are the same file, and treating them as different

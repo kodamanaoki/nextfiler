@@ -387,15 +387,11 @@ pub trait ListViewOperation {
     fn checked_names(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Checks additively the displayed rows whose name key is listed in `keys` (#1459 M3, the
-    /// mark transcription to the opposite pane). Existing checks are kept. `..` is never checked.
-    /// The return value is the number of matching rows (including rows already checked). The
-    /// default is 0 (a no-op).
-    fn mark_by_names(
-        &self,
-        _keys: &std::collections::HashSet<String>,
-        _case: NameEquivalence,
-    ) -> usize {
+    /// Checks additively the displayed rows whose name is one of `names` by the rule `case`
+    /// (#1459 M3, the mark transcription to the opposite pane). Existing checks are kept. `..` is never
+    /// checked. The return value is the number of matching rows (including rows already checked).
+    /// The default is 0 (a no-op).
+    fn mark_by_names(&self, _names: &[String], _case: NameEquivalence) -> usize {
         0
     }
     /// Checks additively the rows at the **display-order indices** listed in `indices` (#2293,

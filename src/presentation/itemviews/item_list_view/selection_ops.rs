@@ -236,12 +236,12 @@ impl ItemListView {
         ItemListController::checked_names(&state.selection, model)
     }
 
-    /// Additively checks the displayed rows whose name key is in `keys` (#1459 M3, copying marks
-    /// over to the opposite pane). The existing checks are kept. The return value is the number of
-    /// rows that matched.
+    /// Additively checks the displayed rows whose name is one of `names` by the rule `case`
+    /// (#1459 M3, copying marks over to the opposite pane). The existing checks are kept. The
+    /// return value is the number of rows that matched.
     pub fn mark_by_names(
         &self,
-        keys: &std::collections::HashSet<String>,
+        names: &[String],
         case: crate::domain::file_system::NameEquivalence,
     ) -> usize {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -250,7 +250,8 @@ impl ItemListView {
         let Some(model) = state.model.as_deref() else {
             return 0;
         };
-        let matched = ItemListController::on_mark_by_names(&mut state.selection, model, keys, case);
+        let matched =
+            ItemListController::on_mark_by_names(&mut state.selection, model, names, case);
         if matched > 0 {
             self.invalidate();
         }

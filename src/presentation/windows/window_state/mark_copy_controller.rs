@@ -5,19 +5,21 @@
 //! same-named displayed rows of the opposite pane (the reverse direction is handled by the same
 //! route). The check key is the name — between panes the real entity the path points at differs,
 //! and in Google Drive / Box the path is an item ID, so it cannot be the check key. The identity of
-//! names follows the stricter of the two panes' FS ([`NameEquivalence::stricter`]), and the key
-//! goes through [`NameEquivalence::name_key`] (the deciding side does not fold case on its own,
-//! the convention of #970).
+//! names follows the stricter of the two **folders'** rules, as in folder comparison
+//! ([`FolderCompareController::folder_rule`], #3392), and the view decides with
+//! [`path_identity::same_name`] (the deciding side does not fold case on its own, the convention of
+//! #970).
 //!
 //! The destination is **additive** (existing marks are not removed; the same semantics as the other
 //! mark commands). Rows hidden by the instant filter at the destination and `..` are not marked
 //! (only displayed rows). Checks hidden at the source are not included either (only the checks the
 //! model currently holds).
+//!
+//! [`path_identity::same_name`]: crate::infrastructure::path_identity::same_name
 
-use super::{StatusUiController, WindowState};
+use super::{FolderCompareController, StatusUiController, WindowState};
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::utils::is_non_folder_listing;
-use std::collections::HashSet;
 
 /// The direction in which marks are copied.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -87,17 +89,12 @@ impl MarkCopyController {
             return;
         }
 
-        // The identity rule for name checking is decided from both panes' FS capabilities (#970).
-        // Each pane may have a different FS open, so both are looked at.
-        let case = state.ui.pane_manager.panes[active_index]
-            .get_current_fs()
-            .name_equivalence()
-            .stricter(
-                state.ui.pane_manager.panes[other_index]
-                    .get_current_fs()
-                    .name_equivalence(),
-            );
-        let keys: HashSet<String> = names.iter().map(|name| case.name_key(name)).collect();
+        // The stricter rule of the two folders shown. It is asked per folder because a
+        // case-sensitive attribute belongs to a single folder (#3392): by the rule of the whole
+        // file system, `a.txt` would also mark an unrelated `A.txt`, and a following delete or
+        // move would include it.
+        let case = FolderCompareController::folder_rule(state, src_index)
+            .stricter(FolderCompareController::folder_rule(state, dst_index));
 
         let matched = state
             .ui
@@ -105,7 +102,7 @@ impl MarkCopyController {
             .panes
             .get(dst_index)
             .and_then(|pane| pane.active_tab().list_view.as_ref())
-            .map(|view| view.mark_by_names(&keys, case))
+            .map(|view| view.mark_by_names(&names, case))
             .unwrap_or(0);
 
         Self::toast(
@@ -330,9 +327,10 @@ mod tests {
         assert_eq!(dst_names, vec!["b.txt".to_string()]);
     }
 
-    /// It follows the stricter of the two panes' FS ([`NameEquivalence::stricter`]) (#970). When
-    /// the opposite pane has an FS that distinguishes case (`Exact`) open, `A.TXT` → `a.txt` is not
-    /// matched (with `MockFileSystem`'s default `IgnoreCase` as it is, both would match).
+    /// Where a folder has no rule of its own, that of its FS counts, and the stricter side wins
+    /// ([`NameEquivalence::stricter`], #970). When the opposite pane has an FS that distinguishes
+    /// case (`Exact`) open, `A.TXT` → `a.txt` is not matched (with `MockFileSystem`'s default
+    /// `IgnoreCase` as it is, both would match).
     #[test]
     fn copies_under_the_stricter_equivalence() {
         let mut state = dual_pane_state();
@@ -365,5 +363,104 @@ mod tests {
             dst_names.is_empty(),
             "the stricter one (Exact) wins, so `A.TXT` and `a.txt` do not match"
         );
+    }
+
+    /// Two panes on `C:\l` and `C:\r`. The marked rows are those of the left pane when the
+    /// direction is `ToOther`, and those of the right pane when it is `FromOther`.
+    fn copy_between(
+        fs: Arc<MockFileSystem>,
+        direction: MarkCopyDirection,
+        src: &[&str],
+        checked: &[usize],
+        dst: &[&str],
+        dst_hidden: &[&str],
+    ) -> Vec<String> {
+        let mut state = create_test_state_with_fs(fs);
+        push_second_pane(&mut state);
+        let (src_index, dst_index) = match direction {
+            MarkCopyDirection::ToOther => (0, 1),
+            MarkCopyDirection::FromOther => (1, 0),
+        };
+        let dst_view = lv_with_names(dst, &[]);
+        for name in dst_hidden {
+            let path = PathBuf::from(format!("C:\\dir\\{name}"));
+            dst_view
+                .unfiltered_items
+                .lock()
+                .unwrap()
+                .push(FileItem::new(
+                    (*name).to_string(),
+                    path,
+                    FileType::File,
+                    0,
+                    None,
+                    0,
+                ));
+        }
+        for (index, view) in [
+            (src_index, lv_with_names(src, checked)),
+            (dst_index, dst_view),
+        ] {
+            let tab = state.ui.pane_manager.panes[index].active_tab_mut();
+            tab.list_view = Some(view);
+            let dir = if index == 0 { r"C:\l" } else { r"C:\r" };
+            tab.navigator
+                .set_current_path_for_test(VirtualPath::from_physical(dir.into()));
+        }
+        MarkCopyController::copy_marks(&mut state, direction);
+        state.ui.pane_manager.panes[dst_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .unwrap()
+            .checked_names()
+    }
+
+    /// The name rule is the stricter one of the two folders shown (#3392).
+    ///
+    /// Fails when: the rule is taken from the whole file system (`a.txt` also marks an unrelated
+    /// `A.txt`), only one of the panes is asked, or an ordinary folder stops folding case.
+    #[test]
+    fn tells_case_variants_apart_in_a_case_sensitive_folder() {
+        for direction in [MarkCopyDirection::ToOther, MarkCopyDirection::FromOther] {
+            for (sensitive, expected) in [
+                (None, vec!["A.txt".to_string()]),
+                (Some(r"C:\l"), vec![]),
+                (Some(r"C:\r"), vec![]),
+            ] {
+                let fs = Arc::new(MockFileSystem::new(vec![]));
+                if let Some(dir) = sensitive {
+                    fs.set_name_equivalence_in(dir.into(), NameEquivalence::Exact);
+                }
+                let marked =
+                    copy_between(fs, direction, &["a.txt"], &[0], &["A.txt", "b.txt"], &[]);
+                assert_eq!(marked, expected, "{direction:?} {sensitive:?}");
+            }
+        }
+    }
+
+    /// Where the attribute cannot be read, a listing with both spellings decides, even if one of
+    /// them is hidden by the filter (#3392).
+    ///
+    /// Fails when: the listing is not handed over, or only the displayed rows are, or
+    /// only the destination is asked.
+    #[test]
+    fn takes_both_spellings_in_the_listing_as_evidence() {
+        for (dst, hidden) in [
+            (&["A.txt", "a.txt"][..], &[][..]),
+            (&["a.txt"][..], &["A.txt"][..]),
+        ] {
+            for (src, expected) in [("a.txt", vec!["a.txt".to_string()]), ("A.TXT", vec![])] {
+                let fs = Arc::new(MockFileSystem::new(vec![]));
+                let marked =
+                    copy_between(fs, MarkCopyDirection::ToOther, &[src], &[0], dst, hidden);
+                assert_eq!(marked, expected, "{src} {dst:?} {hidden:?}");
+            }
+        }
+        // The source side is evidence too: only `a.txt` is marked there.
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let (src, dst) = (&["A.txt", "a.txt"], &["A.txt"]);
+        let marked = copy_between(fs, MarkCopyDirection::ToOther, src, &[1], dst, &[]);
+        assert!(marked.is_empty(), "{marked:?}");
     }
 }
