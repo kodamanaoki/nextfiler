@@ -2320,6 +2320,11 @@ impl DirectoryListingController {
             // taken out.
             prepared.items
         } else {
+            // #3411: The move is committed here, before anything reads the remembered view.
+            forget_search_view_on_move(
+                &mut state.ui.pane_manager.panes[pane_idx].tabs[tab_idx],
+                prepared.kind,
+            );
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .navigator
                 .commit_navigation(prepared)
@@ -2782,6 +2787,14 @@ impl DirectoryListingController {
                     .get_current_path()
                     .clone(),
             };
+            // #3411: A committed move elsewhere forgets the remembered view first, so that a Push
+            // to the same search URL starts from the defaults in this batch too.
+            if let Some(commit) = nav.as_ref() {
+                forget_search_view_on_move(
+                    &mut state.ui.pane_manager.panes[pane_idx].tabs[tab_idx],
+                    commit.kind,
+                );
+            }
             // #3411: The view remembered for a search wins over the config.
             let search_memory =
                 state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].search_view_for(&path_for_sort);
@@ -3144,6 +3157,21 @@ fn find_row(
 /// is saturated here so as not to depend on that premise.
 fn clamp_index(index: i32, len: usize) -> i32 {
     index.clamp(0, len.saturating_sub(1) as i32)
+}
+
+/// Forgets the view remembered for a search (#3411) once a move elsewhere is **committed**.
+///
+/// It is done where the listing lands (the first streaming batch or the completion), not when the
+/// navigation is requested: a navigation that fails or is cancelled leaves the tab on the search
+/// with its changed view still displayed, and forgetting early would let the next sort fall back
+/// to the defaults. A same-path re-listing (`Replace`: sort, refresh, automatic updates) keeps it.
+fn forget_search_view_on_move(
+    tab: &mut super::tab::Tab,
+    kind: crate::application::navigator::NavKind,
+) {
+    if kind != crate::application::navigator::NavKind::Replace {
+        tab.search_view = None;
+    }
 }
 
 #[cfg(test)]

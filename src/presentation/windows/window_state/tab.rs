@@ -125,8 +125,9 @@ pub struct Tab {
     pub show_hidden_override: Option<(String, bool)>,
     /// The view settings remembered for the search this tab is showing (#3411). Like
     /// `show_hidden_override` it is keyed by the canonical URL, but it is also discarded
-    /// explicitly when the tab navigates elsewhere (anything but a refresh), so that a new search
-    /// starts with the default view. Never saved to the config.
+    /// explicitly when a move elsewhere (anything but a refresh) is committed, i.e. when the
+    /// listing lands, so that a new search starts with the default view. A move that fails or is
+    /// cancelled leaves the tab on the search and keeps it. Never saved to the config.
     pub search_view: Option<SearchViewMemory>,
     /// The name to put the cursor on after the next re-listing (#1049). On a rename commit, the
     /// **name after the rename** is pushed, and the re-listing right after (`navigate_refresh`)

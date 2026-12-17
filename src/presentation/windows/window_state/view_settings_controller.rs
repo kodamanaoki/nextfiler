@@ -2623,54 +2623,186 @@ mod tests {
         assert_columns_changed(&state);
     }
 
-    /// Moving elsewhere (a new search, or the same search run again) forgets the remembered view,
-    /// while a refresh keeps it.
+    /// Lands a listing of `path` for the active tab through the real completion route.
+    fn land_listing(
+        state: &mut WindowState,
+        path: &str,
+        kind: crate::application::navigator::NavKind,
+    ) {
+        use crate::application::job_manager::{JobId, ListDirCompletion};
+        use crate::application::navigator::PreparedListing;
+        let job = JobId::from_raw(77);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        let path = VirtualPath::from_string(path);
+        let fs = state.services.file_system.clone();
+        DirectoryListingController::handle_list_dir_complete(
+            state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: path.clone(),
+                result: Ok(PreparedListing {
+                    path,
+                    fs,
+                    items: search_items(),
+                    kind,
+                    target_name: None,
+                    target_path: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+    }
+
+    fn search_view_remembered(state: &WindowState) -> bool {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .search_view
+            .is_some()
+    }
+
+    /// A move elsewhere forgets the remembered view when its listing lands (not when it is
+    /// requested), whatever the kind (a new search, the same search run again, Back, Jump), while
+    /// a refresh keeps it.
     #[test]
     fn a_new_search_starts_with_the_default_view() {
         use crate::application::navigator::{NavKind, NavigationRequest};
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
         let (mut state, _calls) = search_state();
         let _requested = attach_listing_job_manager(&mut state);
-        let request = |state: &WindowState, url: &str, kind: NavKind| NavigationRequest {
-            path: VirtualPath::from_string(url),
+        change_search_columns_and_sort(&mut state);
+        assert!(search_view_remembered(&state));
+
+        // Requesting a move does not forget it: the tab still shows the search.
+        let req = NavigationRequest {
+            path: VirtualPath::from_string(SEARCH_URL),
             fs: state.services.file_system.clone(),
-            kind,
+            kind: NavKind::Push,
             target_name: None,
-            visibility: DirectoryListingController::tab_visibility_source(state, 0),
+            visibility: DirectoryListingController::tab_visibility_source(&state, 0),
             file_opens_parent: false,
         };
-        let remembered = |state: &WindowState| {
-            state.ui.pane_manager.panes[0]
-                .active_tab()
-                .search_view
-                .is_some()
-        };
-        change_search_columns_and_sort(&mut state);
-        assert!(remembered(&state));
-
-        // A refresh keeps it.
-        let req = request(&state, SEARCH_URL, NavKind::Replace);
         NavigationController::request_navigation(&mut state, 0, req);
-        assert!(remembered(&state), "a refresh keeps the remembered view");
+        assert!(
+            search_view_remembered(&state),
+            "a request alone forgets nothing"
+        );
 
-        // The same search run again (Push) forgets it.
-        let req = request(&state, SEARCH_URL, NavKind::Push);
-        NavigationController::request_navigation(&mut state, 0, req);
-        assert!(!remembered(&state), "the same search again starts fresh");
-        DirectoryListingController::apply_items_to_pane(&mut state, 0, search_items(), None, true)
-            .expect("apply");
+        // A refresh landing keeps it.
+        land_listing(&mut state, SEARCH_URL, NavKind::Replace);
+        assert!(
+            search_view_remembered(&state),
+            "a refresh keeps the remembered view"
+        );
+
+        // The same search run again (Push) forgets it, and the columns start from the defaults.
+        land_listing(&mut state, SEARCH_URL, NavKind::Push);
+        assert!(
+            !search_view_remembered(&state),
+            "the same search again starts fresh"
+        );
         assert_eq!(
             lv_of(&state).visible_columns(),
             columns::default_columns().collect::<Vec<_>>()
         );
         assert_eq!(lv_of(&state).current_sort().primary().0, SortRole::Name);
 
-        // A different search forgets it too.
+        // A different search, Back and Jump forget it too.
+        for (url, kind) in [
+            ("search://file:///C:/other?q=x", NavKind::Push),
+            (SEARCH_URL, NavKind::Back),
+            (SEARCH_URL, NavKind::Jump(0)),
+        ] {
+            change_search_columns_and_sort(&mut state);
+            assert!(search_view_remembered(&state));
+            land_listing(&mut state, url, kind);
+            assert!(
+                !search_view_remembered(&state),
+                "{kind:?} to {url} starts fresh"
+            );
+            // Back to the search the memory belongs to.
+            land_listing(&mut state, SEARCH_URL, NavKind::Replace);
+        }
+    }
+
+    /// The first streaming batch of a move elsewhere forgets the remembered view before it is read,
+    /// so the first batch already shows the defaults (no flicker).
+    #[test]
+    fn the_first_batch_of_a_new_search_uses_the_default_view() {
+        use crate::application::job_manager::{JobId, ListDirPartial};
+        use crate::application::navigator::{NavCommit, NavKind};
+        let (mut state, _calls) = search_state();
         change_search_columns_and_sort(&mut state);
-        assert!(remembered(&state));
-        let req = request(&state, "search://file:///C:/other?q=x", NavKind::Push);
+        let job = JobId::from_raw(78);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        let fs = state.services.file_system.clone();
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: search_items(),
+                nav: Some(NavCommit {
+                    path: VirtualPath::from_string(SEARCH_URL),
+                    fs,
+                    kind: NavKind::Push,
+                    target_name: None,
+                }),
+            },
+        );
+        assert!(!search_view_remembered(&state));
+        assert_eq!(
+            lv_of(&state).visible_columns(),
+            columns::default_columns().collect::<Vec<_>>()
+        );
+    }
+
+    /// A move that fails leaves the tab on the search, so the remembered view stays and a later
+    /// sort keeps the changed columns.
+    #[test]
+    fn a_failed_move_keeps_the_remembered_search_view() {
+        use crate::application::job_manager::ListDirCompletion;
+        use crate::application::navigator::{NavKind, NavigationRequest};
+        use crate::domain::error::AppError;
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        let (mut state, _calls) = search_state();
+        let _requested = attach_listing_job_manager(&mut state);
+        change_search_columns_and_sort(&mut state);
+        let elsewhere = "search://file:///C:/other?q=x";
+        let req = NavigationRequest {
+            path: VirtualPath::from_string(elsewhere),
+            fs: state.services.file_system.clone(),
+            kind: NavKind::Push,
+            target_name: None,
+            visibility: DirectoryListingController::tab_visibility_source(&state, 0),
+            file_opens_parent: false,
+        };
         NavigationController::request_navigation(&mut state, 0, req);
-        assert!(!remembered(&state), "another search starts fresh");
+        let job = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .in_flight_listing
+            .expect("the move is in flight");
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: VirtualPath::from_string(elsewhere),
+                result: Err(AppError::OperationCancelled),
+            },
+        );
+        assert!(
+            search_view_remembered(&state),
+            "the failed move keeps the memory"
+        );
+        ViewSettingsController::request_sort(&mut state, 0, SortSpec::single(SortRole::Name, true));
+        assert_columns_changed(&state);
     }
 
     /// The reset command drops the remembered view and re-lists.

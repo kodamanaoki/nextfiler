@@ -2111,14 +2111,6 @@ impl NavigationController {
         {
             NavigationController::remember_tab_cursor(state, pane_index, active_tab_index);
         }
-        // #3411: The view remembered for a search lasts only while the tab keeps showing that
-        // search. Any move elsewhere — including Back/Forward and re-running the same search —
-        // forgets it, so the next search starts with the default view. A same-path re-listing
-        // (`Replace`: sort, refresh, automatic updates) keeps it. Done before the `job_manager`
-        // check below, since it does not depend on a job.
-        if moves_elsewhere && let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            pane.active_tab_mut().search_view = None;
-        }
         // #3046 (PR#3143 review): discard the drive-cycle request still waiting for its worker's
         // answer. The answer was computed from the place this pane is leaving, and until the new
         // listing completes the pane still reports that place, so the check in
