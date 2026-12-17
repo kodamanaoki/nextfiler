@@ -7,8 +7,14 @@ use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 /// than a pixel would never move anything.
 ///
 /// The rest is always less than a pixel, so it may stay when the view scrolls another way or when
-/// `notch` changes.
+/// `notch` changes. It is dropped when the wheel turns the other way: the division rounds toward
+/// zero, so a rest of the other sign would take a pixel off a whole notch (60 px became 59).
 pub(crate) fn wheel_pixels(delta: i32, notch: i32, rest: i32) -> (i32, i32) {
+    let rest = if rest.signum() * delta.signum() < 0 {
+        0
+    } else {
+        rest
+    };
     let total = rest + delta * notch;
     let pixels = total / WHEEL_DELTA as i32;
     (pixels, total - pixels * WHEEL_DELTA as i32)
@@ -57,6 +63,12 @@ pub(crate) mod test_support {
                 assert_eq!(position(), expected, "parts of {part}, direction {sign}");
             }
         }
+        // A whole notch right after a small turn the other way still goes the whole distance.
+        for (first, expected) in [(1, start + notch), (-1, start)] {
+            send(first);
+            send(-first * WHEEL_DELTA as i32);
+            assert_eq!(position(), expected, "a notch after a turn of {first}");
+        }
     }
 }
 
@@ -64,13 +76,24 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
+    /// After a small turn the other way, a whole notch is not a pixel short (review of PR#3416).
+    #[test]
+    fn a_whole_notch_after_a_reversal_keeps_its_distance() {
+        for sign in [1, -1] {
+            let (pixels, rest) = wheel_pixels(sign, 60, 0);
+            assert_eq!((pixels, rest), (0, sign * 60));
+            assert_eq!(wheel_pixels(-sign * 120, 60, rest), (-sign * 60, 0));
+        }
+    }
+
     /// The rest never reaches a pixel, so it can be kept when the distance of a notch changes.
     #[test]
     fn the_rest_is_less_than_a_pixel() {
         for delta in [-250, -120, -7, -1, 0, 1, 7, 120, 250] {
             for rest in [-119, 0, 119] {
                 let (pixels, next) = wheel_pixels(delta, 57, rest);
-                assert_eq!(pixels * WHEEL_DELTA as i32 + next, delta * 57 + rest);
+                let kept = if rest * delta < 0 { 0 } else { rest };
+                assert_eq!(pixels * WHEEL_DELTA as i32 + next, delta * 57 + kept);
                 assert!(next.abs() < WHEEL_DELTA as i32);
             }
         }
