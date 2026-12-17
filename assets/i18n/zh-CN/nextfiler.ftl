@@ -2774,6 +2774,7 @@ transfer-report-summary-verify = 有 { $count } 个项目出现问题。请勾�
 transfer-report-summary-verify-move = 有 { $count } 个项目出现问题，其源已保留（文件夹内有一个文件出现问题时，会保留整个文件夹）。请勾选要重试的项目。
 transfer-report-retry = 重试(&R)
 transfer-report-detail-not-queued = 无法开始传输
+transfer-report-detail-same-name = 与同一次传输中的其他项目同名
 transfer-report-detail-in-use = {$reason}（正在以下应用中打开：{$apps}）
 op-export-list-title = 导出文件列表
 progress-operation-export-list = 导出文件列表

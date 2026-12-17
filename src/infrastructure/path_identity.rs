@@ -56,6 +56,17 @@ pub fn same_wide(left: &[u16], right: &[u16]) -> bool {
     result == CSTR_EQUAL
 }
 
+/// The order in which [`same_wide`] names are equal, for sorting. It is not meant for display.
+pub fn order_wide(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
+    use windows::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal};
+    // SAFETY: Both are valid slices, and the lengths are their real lengths.
+    match unsafe { CompareStringOrdinal(left, right, true) } {
+        CSTR_LESS_THAN => std::cmp::Ordering::Less,
+        CSTR_GREATER_THAN => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
 /// Whether two paths point at the same file.
 pub fn same_path(left: &Path, right: &Path) -> bool {
     same_wide(&wide(left), &wide(right))

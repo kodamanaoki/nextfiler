@@ -28,6 +28,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
 
+mod collisions;
+
 /// Normalizes a path into a collation key (long form, lowercase).
 ///
 /// The shell's `SIGDN_FILESYSPATH` always returns a long-form path, but `tempfile` and the like
@@ -797,9 +799,17 @@ fn transfer_items(
     // transferred just as the user chose, and are not a target of `ItemsNotTransferred` (#1720),
     // which reports "it is not at the destination". Only what was meant to be carried but could
     // not be handed over is returned as the second return value.
-    let (intended, undeliverable, opened_sources, policy_skipped) =
-        expand_colliding_folders(handling, intended);
+    //
+    // Before that, the items of this transfer that would land on each other (#3388).
+    let settled = match collisions::settle(handling, mode, &dest, intended, cancellation_token) {
+        Ok(settled) => settled,
+        Err(e) => return (NativeCopyOutcome::default(), Err(e)),
+    };
+    unresolved.extend(settled.unresolved);
+    let (intended, undeliverable, mut opened_sources, policy_skipped) =
+        expand_colliding_folders(handling, settled.kept);
     unresolved.extend(undeliverable);
+    opened_sources.extend(settled.opened);
     // The src handed to the shell is derived from `intended`. If the two lists were made
     // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
     let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
@@ -918,6 +928,13 @@ fn transfer_items(
             {
                 log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
                 return (NativeCopyOutcome::default(), Err(AppError::Io(e)));
+            }
+            // The folders whose children are queued one by one (#3388). If one cannot be created,
+            // resolving it below fails and its children are reported.
+            for (src, folder) in &settled.create {
+                if let Err(e) = collisions::create_folder_like(src, folder) {
+                    log::warn!("cannot create the destination folder {folder:?}: {e}");
+                }
             }
 
             // The `IShellItem` of the destination folder. **It can differ per item** — when merging
@@ -1083,12 +1100,13 @@ fn transfer_items(
     // The shell's own failures (`PerformOperations`, a cancel) take priority because they can
     // explain what happened (the same as `crud::run_delete` returning `shell_failure` first).
     //
-    // The items that did not arrive (#1904) are bundled into one from 3 sources. **The meaning
+    // The items that did not arrive (#1904) are bundled into one from 4 sources. **The meaning
     // differs by source:**
     //
     // - `unresolved`: meant to be carried but **could not be handed to the shell** (abnormal name,
     //   entity gone, queue failure)
     // - `policy_skipped`: **intentionally removed** by the unattended-mode skip
+    // - `settled.displaced`: left at the source because another item of this transfer took the name
     // - the sink's outcomes: the shell **tried to transfer** and skipped / failed
     //
     // **Fold only once.** `PairKey::of` calls `GetLongPathNameW` for every item, so building it
@@ -1122,6 +1140,14 @@ fn transfer_items(
         })
         .chain(policy_skipped.into_iter().map(|src| {
             attribute_to_top_level(&top_levels, &placements, src, UnfinishedKind::Skipped)
+        }))
+        .chain(settled.displaced.into_iter().map(|src| {
+            attribute_to_top_level(
+                &top_levels,
+                &placements,
+                src,
+                UnfinishedKind::SameNameInTransfer,
+            )
         }))
         .collect();
     unfinished.extend(

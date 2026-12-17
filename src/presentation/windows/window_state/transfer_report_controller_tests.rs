@@ -191,6 +191,19 @@ fn only_failures_carry_a_detail() {
     assert_eq!(rows[1].detail, "プロセスが使用中です");
 }
 
+/// An item left because of another one in the same transfer (#3388) is a skip with an explanation.
+///
+/// Fails when: the row looks like an ordinary skip, which the user may not have chosen.
+#[test]
+fn an_item_with_the_name_of_another_one_explains_the_skip() {
+    let rows = rows_of(&[UnfinishedItem::from_path(
+        PathBuf::from(r"C:\src\a.txt"),
+        UnfinishedKind::SameNameInTransfer,
+    )]);
+    assert_eq!(rows[0].reason, "スキップ");
+    assert_eq!(rows[0].detail, RESOLVED);
+}
+
 /// **A reason that can be translated goes through the resolver.** If it were collapsed with
 /// `to_string()` here, the `Display` of `AppError` (a developer-facing string fixed in English)
 /// would appear as it is on the ja screen (#1652).

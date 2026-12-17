@@ -70,7 +70,7 @@ pub struct ReportRow {
     pub location: String,
     /// The reason's heading (the kind).
     pub reason: String,
-    /// The reason's detail (only for failed items; empty if there is none).
+    /// The reason's detail (empty if there is none).
     pub detail: String,
     // The source path is not held (#2648). Rows with the same path but different source FSs can
     // sit side by side, so the chosen rows are mapped back to the report's rows by the index the
@@ -148,6 +148,13 @@ pub fn report_rows(
         .map(|item| {
             let (reason, detail) = match &item.kind {
                 UnfinishedKind::Skipped => (labels.skipped.to_string(), String::new()),
+                UnfinishedKind::SameNameInTransfer => (
+                    labels.skipped.to_string(),
+                    detail_of(&FailureDetail::Localized {
+                        key: "transfer-report-detail-same-name",
+                        args: Vec::new(),
+                    }),
+                ),
                 UnfinishedKind::Failed { detail } => (labels.failed.to_string(), detail_of(detail)),
                 UnfinishedKind::Unknown => (labels.unknown.to_string(), String::new()),
                 UnfinishedKind::NotAttempted => (labels.not_attempted.to_string(), String::new()),

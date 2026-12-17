@@ -1841,6 +1841,10 @@ pub enum UnfinishedKind {
     /// an item whose existing one was newer under "Keep the newer one", and an item for which the
     /// user chose skip in the confirmation dialog.
     Skipped,
+    /// Not carried in unattended mode, because another item of the same transfer has the same name
+    /// at the destination (#3388). Told apart from [`Skipped`](Self::Skipped) because the user may
+    /// have chosen to overwrite, and nothing at the destination explains the row.
+    SameNameInTransfer,
     /// Meant to carry but could not. `detail` is the cause (see [`FailureDetail`]).
     Failed { detail: FailureDetail },
     /// It is **unknown** whether it was carried. Used when the capture itself was missed.
