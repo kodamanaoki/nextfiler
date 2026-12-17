@@ -9134,9 +9134,14 @@ mod tests {
         view.set_model(Box::new(FileItemModel::new(files)));
         view.set_scroll_offset(1000);
         let state = || unsafe { state_mut(view.handle) }.expect("view state");
-        for mode in [ViewMode::List, ViewMode::Tree] {
+        // Only the grid takes another distance; the tree goes through the list's arm.
+        for mode in [ViewMode::List, ViewMode::Grid] {
             state().mode = mode;
-            let notch = state().metrics.row_height * WHEEL_ROWS_PER_NOTCH;
+            let row = match mode {
+                ViewMode::Grid => (ROW_HEIGHT * state().dpi as i32 / 96).max(1),
+                _ => state().metrics.row_height,
+            };
+            let notch = row * WHEEL_ROWS_PER_NOTCH;
             test_support::assert_small_rotations_add_up(view.handle, notch, || {
                 state().layouter.scroll_offset()
             });

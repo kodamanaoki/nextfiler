@@ -3918,7 +3918,7 @@ mod tests {
         host.set_tab(SidePaneTab::Preview);
         host.set_content(PreviewContent::Image(Box::new(Tall)));
         let geo = unsafe { image_geometry(host.hwnd, &*host.state) }.expect("geometry");
-        // Actual size and away from both ends, so that there is room in both directions.
+        // Larger than the frame and away from both ends, so that it can pan both ways.
         let state = host.state;
         unsafe {
             (*state).image.zoom_at(geo.view, geo.image, (0, 0), 10.0);
