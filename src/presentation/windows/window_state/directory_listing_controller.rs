@@ -2,7 +2,7 @@ use super::WindowState;
 use super::file_operation_controller::FileOperationController;
 use super::popup_host;
 use super::preview_advance_controller::{AdvanceLanding, AdvanceOrigin};
-use super::tab::SelectionRestore;
+use super::tab::{SearchViewMemory, SelectionRestore};
 use super::{
     DirWatcherController, MetadataSortController, NavigationController, RolesController,
     StatusUiController,
@@ -471,7 +471,15 @@ impl DirectoryListingController {
     /// A pure helper that resolves the saved group reference of `path` from `repo` (#880).
     /// Like [`Self::resolve_sort_from_repo`], it is shaped not to borrow `state`, so that it can be
     /// called from a route that holds the pane mutably borrowed.
-    fn resolve_group_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortRole> {
+    fn resolve_group_from_repo(
+        repo: &dyn ConfigStore,
+        path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
+    ) -> Option<SortRole> {
+        // #3411: The remembered grouping of a search wins (including "turned off").
+        if let Some(group) = memory.and_then(|m| m.group_role) {
+            return group;
+        }
         if path.search_base().is_some() {
             return None;
         }
@@ -482,15 +490,30 @@ impl DirectoryListingController {
 
     /// Resolves the saved sort of this folder `path` (#478). Falls back in the order per-folder →
     /// global default, and returns `None` if neither has one (or if `config_repository` is unset).
-    fn resolve_saved_sort(state: &WindowState, path: &VirtualPath) -> Option<SortSpec> {
+    fn resolve_saved_sort(
+        state: &WindowState,
+        path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
+    ) -> Option<SortSpec> {
+        if let Some(spec) = memory.and_then(|m| m.sort) {
+            return Some(spec);
+        }
         let repo = state.services.config_repository.as_ref()?;
-        DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), path)
+        DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), path, None)
     }
 
     /// A pure helper that resolves the saved sort of `path` from `repo` (it does not borrow
     /// `state`, so it can be called through an Arc clone of `config_repository` from a route that
     /// holds the pane mutably borrowed (`apply_items_to_pane`)).
-    fn resolve_sort_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortSpec> {
+    fn resolve_sort_from_repo(
+        repo: &dyn ConfigStore,
+        path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
+    ) -> Option<SortSpec> {
+        // #3411: The remembered sort of a search wins.
+        if let Some(spec) = memory.and_then(|m| m.sort) {
+            return Some(spec);
+        }
         let config = repo.load();
         let (role_str, descending, then) = config.resolved_sort(&path.to_canonical_url())?;
         SortRole::from_config_str(&role_str)
@@ -505,7 +528,12 @@ impl DirectoryListingController {
     pub(crate) fn resolve_saved_view_mode(
         state: &WindowState,
         path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
     ) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
+        // #3411: The view mode the user chose in this search is remembered in the tab.
+        if let Some(mode) = memory.and_then(|m| m.view_mode) {
+            return Some(mode);
+        }
         // Search results (`search://`) are a temporary view and not saved
         // (`persist_view_mode_for_pane` also returns early). If `resolved_view_mode` were called
         // here, then with `view_defaults.view_mode = "grid"` set the global default Grid would be
@@ -529,7 +557,11 @@ impl DirectoryListingController {
     pub(crate) fn resolve_saved_group_role(
         state: &WindowState,
         path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
     ) -> Option<SortRole> {
+        if let Some(group) = memory.and_then(|m| m.group_role) {
+            return group;
+        }
         if path.search_base().is_some() {
             return None;
         }
@@ -547,7 +579,11 @@ impl DirectoryListingController {
     pub(crate) fn resolve_saved_icon_size(
         state: &WindowState,
         path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
     ) -> Option<crate::presentation::itemviews::item_list_view::IconSize> {
+        if let Some(size) = memory.and_then(|m| m.icon_size) {
+            return Some(size);
+        }
         if path.search_base().is_some() {
             return None;
         }
@@ -609,8 +645,13 @@ impl DirectoryListingController {
     pub(crate) fn resolve_saved_visible_columns(
         state: &WindowState,
         path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
     ) -> Vec<crate::presentation::itemviews::columns::ColumnId> {
         use crate::presentation::itemviews::columns;
+        // #3411: The columns the user chose in this search are remembered in the tab.
+        if let Some(cols) = memory.and_then(|m| m.visible_columns.as_ref()) {
+            return cols.clone();
+        }
         // Default = the registry's default displayed columns (Name/Size/Type/Modified) in
         // canonical order.
         let defaults = || columns::default_columns().collect::<Vec<_>>();
@@ -642,7 +683,11 @@ impl DirectoryListingController {
     pub(crate) fn resolve_saved_column_widths(
         state: &WindowState,
         path: &VirtualPath,
+        memory: Option<&SearchViewMemory>,
     ) -> Option<std::collections::BTreeMap<String, i32>> {
+        if let Some(widths) = memory.and_then(|m| m.column_widths.as_ref()) {
+            return Some(widths.clone());
+        }
         if path.search_base().is_some() {
             return None;
         }
@@ -655,23 +700,26 @@ impl DirectoryListingController {
     /// the key changes with every search, so they are not saved. A no-op if `config_repository` is
     /// unset (tests). `Tree` has no mapping, so it is not saved.
     pub(crate) fn persist_view_mode_for_pane(
-        state: &WindowState,
+        state: &mut WindowState,
         pane_index: usize,
         mode: crate::presentation::itemviews::item_list_view::ViewMode,
     ) {
         let Some(mode_str) = mode.as_config_str() else {
             return;
         };
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        // #3411: A search is not saved to the config; the tab remembers the value while it shows
+        // the same search.
+        if path.search_base().is_some() {
+            pane.active_tab_mut().search_view_mut_for(&path).view_mode = Some(mode);
+            return;
+        }
         let Some(repo) = &state.services.config_repository else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let path = pane.active_tab().navigator.get_current_path();
-        if path.search_base().is_some() {
-            return;
-        }
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_view_mode(key, mode_str.to_string());
@@ -683,20 +731,23 @@ impl DirectoryListingController {
     /// saved because the key changes with every search. A no-op if `config_repository` is unset
     /// (tests).
     pub(crate) fn persist_icon_size_for_pane(
-        state: &WindowState,
+        state: &mut WindowState,
         pane_index: usize,
         size: crate::presentation::itemviews::item_list_view::IconSize,
     ) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        // #3411: A search is not saved to the config; the tab remembers the value while it shows
+        // the same search.
+        if path.search_base().is_some() {
+            pane.active_tab_mut().search_view_mut_for(&path).icon_size = Some(size);
+            return;
+        }
         let Some(repo) = &state.services.config_repository else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let path = pane.active_tab().navigator.get_current_path();
-        if path.search_base().is_some() {
-            return;
-        }
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_icon_size(key, size.as_config_str().to_string());
@@ -709,20 +760,23 @@ impl DirectoryListingController {
     /// let the user turn grouping off). Search results (`search://`) are not saved because the key
     /// changes with every search. A no-op if `config_repository` is unset (tests).
     pub(crate) fn persist_group_role_for_pane(
-        state: &WindowState,
+        state: &mut WindowState,
         pane_index: usize,
         role: Option<SortRole>,
     ) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        // #3411: A search is not saved to the config; the tab remembers the value while it shows
+        // the same search.
+        if path.search_base().is_some() {
+            pane.active_tab_mut().search_view_mut_for(&path).group_role = Some(role);
+            return;
+        }
         let Some(repo) = &state.services.config_repository else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let path = pane.active_tab().navigator.get_current_path();
-        if path.search_base().is_some() {
-            return;
-        }
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_group_role(key, role.map(|r| r.as_config_str().to_string()));
@@ -756,20 +810,25 @@ impl DirectoryListingController {
     /// `config_repository` is unset (tests). `columns` is the set of base columns, and is mapped to
     /// stable strings (`ColumnId::as_str`) for saving.
     pub(crate) fn persist_visible_columns_for_pane(
-        state: &WindowState,
+        state: &mut WindowState,
         pane_index: usize,
         columns: &[crate::presentation::itemviews::columns::ColumnId],
     ) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        // #3411: A search is not saved to the config; the tab remembers the value while it shows
+        // the same search.
+        if path.search_base().is_some() {
+            pane.active_tab_mut()
+                .search_view_mut_for(&path)
+                .visible_columns = Some(columns.to_vec());
+            return;
+        }
         let Some(repo) = &state.services.config_repository else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let path = pane.active_tab().navigator.get_current_path();
-        if path.search_base().is_some() {
-            return;
-        }
         let key = path.to_canonical_url();
         let names: Vec<String> = columns.iter().map(|c| c.as_str().to_string()).collect();
         let mut config = repo.load();
@@ -781,18 +840,24 @@ impl DirectoryListingController {
     /// same immediate-save policy as Pinned and others, for crash resilience). Search results
     /// (`search://`) are not folders and the key changes with every search, which would bloat the
     /// config, so they are not saved. A no-op if `config_repository` is unset (tests).
-    pub(crate) fn persist_sort_for_pane(state: &WindowState, pane_index: usize, spec: SortSpec) {
+    pub(crate) fn persist_sort_for_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        spec: SortSpec,
+    ) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        // #3411: A search is not saved to the config; the tab remembers the value while it shows
+        // the same search.
+        if path.search_base().is_some() {
+            pane.active_tab_mut().search_view_mut_for(&path).sort = Some(spec);
+            return;
+        }
         let Some(repo) = &state.services.config_repository else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let path = pane.active_tab().navigator.get_current_path();
-        // Search results are a temporary view, so they are not persisted.
-        if path.search_base().is_some() {
-            return;
-        }
         let key = path.to_canonical_url();
         let mut config = repo.load();
         let (role, descending) = spec.primary();
@@ -812,20 +877,25 @@ impl DirectoryListingController {
     /// It is `pub(crate)` because `listview_notify_handler` calls it on receiving
     /// `ILVN_COLUMN_RESIZED`.
     pub(crate) fn persist_column_widths_for_pane(
-        state: &WindowState,
+        state: &mut WindowState,
         pane_index: usize,
         widths: std::collections::BTreeMap<String, i32>,
     ) {
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let path = pane.active_tab().navigator.get_current_path().clone();
+        // #3411: A search is not saved to the config; the tab remembers the value while it shows
+        // the same search.
+        if path.search_base().is_some() {
+            pane.active_tab_mut()
+                .search_view_mut_for(&path)
+                .column_widths = Some(widths);
+            return;
+        }
         let Some(repo) = &state.services.config_repository else {
             return;
         };
-        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            return;
-        };
-        let path = pane.active_tab().navigator.get_current_path();
-        if path.search_base().is_some() {
-            return;
-        }
         let key = path.to_canonical_url();
         let mut config = repo.load();
         config.set_folder_column_widths(key, widths);
@@ -1109,16 +1179,28 @@ impl DirectoryListingController {
                 let current_path = tab.navigator.get_current_path().clone();
                 // #478: Resolve the saved sort of this folder and apply it initially (Name
                 // ascending if there is none).
-                let saved_sort = config_repo.as_ref().and_then(|repo| {
-                    DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), &current_path)
+                // #3411: The view the user changed in a search is remembered in the tab and wins.
+                let search_memory = tab.search_view_for(&current_path);
+                let saved_sort = search_memory.and_then(|m| m.sort).or_else(|| {
+                    config_repo.as_ref().and_then(|repo| {
+                        DirectoryListingController::resolve_sort_from_repo(
+                            repo.as_ref(),
+                            &current_path,
+                            None,
+                        )
+                    })
                 });
                 // #880: The group display reference is also restored by the same route.
-                let saved_group = config_repo.as_ref().and_then(|repo| {
-                    DirectoryListingController::resolve_group_from_repo(
-                        repo.as_ref(),
-                        &current_path,
-                    )
-                });
+                let saved_group = match search_memory.and_then(|m| m.group_role) {
+                    Some(group) => group,
+                    None => config_repo.as_ref().and_then(|repo| {
+                        DirectoryListingController::resolve_group_from_repo(
+                            repo.as_ref(),
+                            &current_path,
+                            None,
+                        )
+                    }),
+                };
                 // #897: The listing is settled, so dismiss "Loading…" and, if there are 0 items, show
                 // the reason. Decide before items is moved into the model.
                 lv.set_placeholder(placeholder_for_listing(&items, &current_path));
@@ -2385,9 +2467,16 @@ impl DirectoryListingController {
                 .navigator
                 .get_current_path()
                 .clone();
-            let saved_sort = DirectoryListingController::resolve_saved_sort(state, &current_path);
-            let saved_group =
-                DirectoryListingController::resolve_saved_group_role(state, &current_path);
+            // #3411: The view remembered for a search wins over the config.
+            let search_memory =
+                state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].search_view_for(&current_path);
+            let saved_sort =
+                DirectoryListingController::resolve_saved_sort(state, &current_path, search_memory);
+            let saved_group = DirectoryListingController::resolve_saved_group_role(
+                state,
+                &current_path,
+                search_memory,
+            );
             let decorators = RowDecorators::collect(state);
             // #1771: The color table of the row icons. Apply it in a hidden tab too — no
             // re-listing runs when the user switches back, so if it is not applied here they remain
@@ -2693,22 +2782,43 @@ impl DirectoryListingController {
                     .get_current_path()
                     .clone(),
             };
-            let sort = DirectoryListingController::resolve_saved_sort(state, &path_for_sort);
+            // #3411: The view remembered for a search wins over the config.
+            let search_memory =
+                state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].search_view_for(&path_for_sort);
+            let sort = DirectoryListingController::resolve_saved_sort(
+                state,
+                &path_for_sort,
+                search_memory,
+            );
             // #880: The group reference is also applied from the first batch. If we waited until
             // completion, the rows would be arranged without groups only during the listing, and at
             // the moment of completion all rows would appear to be rearranged.
-            let group = DirectoryListingController::resolve_saved_group_role(state, &path_for_sort);
+            let group = DirectoryListingController::resolve_saved_group_role(
+                state,
+                &path_for_sort,
+                search_memory,
+            );
             // If nothing is saved, the default = details (List). For search:// the resolve side
             // always returns None = details.
-            let mode = DirectoryListingController::resolve_saved_view_mode(state, &path_for_sort)
-                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
+            let mode = DirectoryListingController::resolve_saved_view_mode(
+                state,
+                &path_for_sort,
+                search_memory,
+            )
+            .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
             // If nothing is saved, the default = all columns (#836).
-            let columns =
-                DirectoryListingController::resolve_saved_visible_columns(state, &path_for_sort);
+            let columns = DirectoryListingController::resolve_saved_visible_columns(
+                state,
+                &path_for_sort,
+                search_memory,
+            );
             // #834: The saved column widths are also applied in the first batch, so drawing starts
             // with the correct column widths without waiting for the listing to complete.
-            let widths =
-                DirectoryListingController::resolve_saved_column_widths(state, &path_for_sort);
+            let widths = DirectoryListingController::resolve_saved_column_widths(
+                state,
+                &path_for_sort,
+                search_memory,
+            );
             (sort, group, Some(mode), Some(columns), widths)
         } else {
             (None, None, None, None, None)
@@ -5281,7 +5391,7 @@ mod tests {
         // An ordinary folder receives the global default Grid.
         let folder = VirtualPath::from_physical(PathBuf::from("C:\\pics"));
         assert_eq!(
-            DirectoryListingController::resolve_saved_view_mode(&state, &folder),
+            DirectoryListingController::resolve_saved_view_mode(&state, &folder, None),
             Some(ViewMode::Grid)
         );
         // search:// is a temporary view, so the default Grid is not applied and it is always None
@@ -5292,7 +5402,7 @@ mod tests {
             "search:// must be constructed"
         );
         assert_eq!(
-            DirectoryListingController::resolve_saved_view_mode(&state, &search),
+            DirectoryListingController::resolve_saved_view_mode(&state, &search, None),
             None
         );
     }
@@ -6649,19 +6759,19 @@ mod tests {
         };
         let path = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         assert_eq!(
-            DirectoryListingController::resolve_group_from_repo(&mk("artist"), &path),
+            DirectoryListingController::resolve_group_from_repo(&mk("artist"), &path, None),
             Some(SortRole::Metadata(
                 crate::domain::item_metadata::MetadataField::Artist
             ))
         );
         assert_eq!(
-            DirectoryListingController::resolve_group_from_repo(&mk("type"), &path),
+            DirectoryListingController::resolve_group_from_repo(&mk("type"), &path, None),
             Some(SortRole::Type)
         );
         let mut state = create_test_state();
         state.services.config_repository = Some(Arc::new(mk("artist")));
         assert_eq!(
-            DirectoryListingController::resolve_saved_group_role(&state, &path),
+            DirectoryListingController::resolve_saved_group_role(&state, &path, None),
             Some(SortRole::Metadata(
                 crate::domain::item_metadata::MetadataField::Artist
             ))
@@ -6686,8 +6796,11 @@ mod tests {
         };
         let path = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
 
-        let saved =
-            DirectoryListingController::resolve_sort_from_repo(&FixedConfigStore(config), &path);
+        let saved = DirectoryListingController::resolve_sort_from_repo(
+            &FixedConfigStore(config),
+            &path,
+            None,
+        );
         let model = DirectoryListingController::build_list_model(
             vec![mk_item("a.txt"), mk_item("b.txt")],
             &path,

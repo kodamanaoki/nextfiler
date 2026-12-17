@@ -134,11 +134,12 @@ impl ViewSettingsController {
             for tab in &pane.tabs {
                 let Some(lv) = &tab.list_view else { continue };
                 let path = tab.navigator.get_current_path();
-                // Search results (`search://`) are a temporary view and are not saved, i.e. they
-                // return to the hard-coded default (the same convention as
-                // `resolve_saved_column_widths`).
+                // Search results (`search://`) are a temporary view and are not saved; they use the
+                // widths remembered in the tab (#3411), or else the hard-coded default (the same
+                // convention as `resolve_saved_column_widths`).
                 let widths = if path.search_base().is_some() {
-                    None
+                    tab.search_view_for(path)
+                        .and_then(|m| m.column_widths.clone())
                 } else {
                     config.resolved_column_widths(&path.to_canonical_url())
                 };
@@ -687,13 +688,21 @@ impl ViewSettingsController {
                 .panes
                 .get_mut(pane_index)
                 .map(|p| p.active_tab_mut())
-                .filter(|tab| {
-                    tab.show_hidden_override
+                .is_some_and(|tab| {
+                    let hidden = tab
+                        .show_hidden_override
                         .as_ref()
-                        .is_some_and(|(k, _)| *k == url)
-                })
-                .and_then(|tab| tab.show_hidden_override.take())
-                .is_some();
+                        .is_some_and(|(k, _)| *k == url);
+                    if hidden {
+                        tab.show_hidden_override = None;
+                    }
+                    // #3411: The remembered view of this search goes too.
+                    let remembered = tab.search_view_for(&path).is_some();
+                    if remembered {
+                        tab.search_view = None;
+                    }
+                    hidden || remembered
+                });
             if cleared {
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
@@ -2403,6 +2412,285 @@ mod tests {
             "the temporary toggle is dropped"
         );
         assert!(listing_in_flight(&state), "re-list with the dropped value");
+        let _ = requested.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
+    }
+
+    // ─── The view of a search result tab (#3411) ───────────────────────────
+
+    const SEARCH_URL: &str = "search://file:///C:/pics?q=report";
+
+    /// A state whose active tab shows a search, with a mock list view whose call log is returned.
+    fn search_state() -> (WindowState, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::tests::mocks::ui_mock::MockListView;
+        let mut state = create_test_state();
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::from_string(SEARCH_URL));
+        let mock = MockListView::new();
+        mock.set_viewport(0, 5);
+        let calls = mock.calls.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        enable_role_resolve_jobs(&mut state);
+        let items: Vec<crate::domain::FileItem> =
+            (0..20).map(|i| mk_item(&format!("f{i}.txt"))).collect();
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
+            .expect("apply_items_to_pane should succeed");
+        (state, calls)
+    }
+
+    fn lv_of(
+        state: &WindowState,
+    ) -> &dyn crate::presentation::components::specs::ListViewOperation {
+        state.ui.pane_manager.panes[0]
+            .active_tab()
+            .list_view
+            .as_deref()
+            .expect("list view")
+    }
+
+    fn search_items() -> Vec<crate::domain::FileItem> {
+        (0..20).map(|i| mk_item(&format!("g{i}.txt"))).collect()
+    }
+
+    /// Adds Created, removes Type and sorts by Size in the search tab.
+    fn change_search_columns_and_sort(state: &mut WindowState) {
+        ViewSettingsController::toggle_column(state, columns::CREATED);
+        ViewSettingsController::toggle_column(state, columns::TYPE);
+        ViewSettingsController::request_sort(state, 0, SortSpec::single(SortRole::Size, false));
+    }
+
+    fn assert_columns_changed(state: &WindowState) {
+        let cols = lv_of(state).visible_columns();
+        assert!(cols.contains(&columns::CREATED), "columns: {cols:?}");
+        assert!(!cols.contains(&columns::TYPE), "columns: {cols:?}");
+    }
+
+    /// Sorting must not put the default columns back (the sort re-seeds the view from the config,
+    /// where a search has nothing saved).
+    #[test]
+    fn sorting_search_results_keeps_the_changed_columns() {
+        let (mut state, _calls) = search_state();
+        ViewSettingsController::toggle_column(&mut state, columns::CREATED);
+        ViewSettingsController::toggle_column(&mut state, columns::TYPE);
+        ViewSettingsController::request_sort(
+            &mut state,
+            0,
+            SortSpec::single(SortRole::Size, false),
+        );
+        assert_columns_changed(&state);
+        assert_eq!(lv_of(&state).current_sort().primary().0, SortRole::Size);
+    }
+
+    /// A refresh (`apply_items_to_pane`) must keep the columns and the sort of the search.
+    #[test]
+    fn refreshing_search_results_keeps_columns_and_sort() {
+        let (mut state, _calls) = search_state();
+        change_search_columns_and_sort(&mut state);
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, search_items(), None, true)
+            .expect("apply");
+        assert_columns_changed(&state);
+        assert_eq!(lv_of(&state).current_sort().primary().0, SortRole::Size);
+    }
+
+    /// The first streaming batch of a refresh builds a new model and re-applies the columns; it
+    /// must use the remembered view too.
+    #[test]
+    fn the_first_batch_of_a_search_refresh_keeps_columns_and_sort() {
+        use crate::application::job_manager::{JobId, ListDirPartial};
+        let (mut state, _calls) = search_state();
+        change_search_columns_and_sort(&mut state);
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+        DirectoryListingController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: search_items(),
+                nav: None,
+            },
+        );
+        assert_columns_changed(&state);
+        assert_eq!(lv_of(&state).current_sort().primary().0, SortRole::Size);
+    }
+
+    /// Widths, grouping, the grid mode and the icon size survive a refresh.
+    #[test]
+    fn refreshing_search_results_keeps_widths_grouping_and_view_mode() {
+        use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
+        let (mut state, calls) = search_state();
+        let widths: std::collections::BTreeMap<String, i32> =
+            [("name".to_string(), 321)].into_iter().collect();
+        DirectoryListingController::persist_column_widths_for_pane(&mut state, 0, widths.clone());
+        ViewSettingsController::set_group_role(&mut state, Some(SortRole::Size));
+        assert!(ViewSettingsController::set_icon_size(
+            &mut state,
+            IconSize::Large
+        ));
+        calls.lock().unwrap().clear();
+
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, search_items(), None, true)
+            .expect("apply");
+
+        let lv = lv_of(&state);
+        assert_eq!(lv.view_mode(), Some(ViewMode::Grid));
+        assert_eq!(lv.icon_size(), Some(IconSize::Large));
+        assert_eq!(lv.group_role(), Some(SortRole::Size));
+        let last_widths = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|c| c.starts_with("apply_saved_column_widths("))
+            .cloned()
+            .expect("the widths are applied again");
+        assert_eq!(
+            last_widths,
+            format!("apply_saved_column_widths({widths:?})")
+        );
+    }
+
+    /// The listing completion of a tab that is not shown builds its model from the remembered sort.
+    #[test]
+    fn a_hidden_search_tab_keeps_its_sort_after_refresh() {
+        use crate::application::job_manager::{JobId, ListDirCompletion};
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::tests::mocks::ui_mock::MockListView;
+        let mut state = create_test_state();
+        let search = VirtualPath::from_string(SEARCH_URL);
+        let hidden = state.ui.pane_manager.panes[0].add_tab(search.clone());
+        assert_ne!(state.ui.pane_manager.panes[0].active_tab_index(), hidden);
+        {
+            let tab = &mut state.ui.pane_manager.panes[0].tabs[hidden];
+            tab.list_view = Some(Box::new(MockListView::new()));
+            tab.search_view_mut_for(&search).sort = Some(SortSpec::single(SortRole::Size, true));
+            tab.in_flight_listing = Some(JobId::from_raw(3));
+        }
+        let fs = state.services.file_system.clone();
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: JobId::from_raw(3),
+                pane_index: 0,
+                path: search.clone(),
+                result: Ok(PreparedListing {
+                    path: search,
+                    fs,
+                    items: search_items(),
+                    kind: NavKind::Replace,
+                    target_name: None,
+                    target_path: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+        let lv = state.ui.pane_manager.panes[0].tabs[hidden]
+            .list_view
+            .as_deref()
+            .expect("list view");
+        assert_eq!(lv.current_sort().primary(), (SortRole::Size, true));
+    }
+
+    /// The remembered view lives only in the tab: nothing about a search reaches the config.
+    #[test]
+    fn search_view_changes_are_not_saved_to_the_config() {
+        use crate::domain::config::ConfigStore;
+        use crate::presentation::itemviews::item_list_view::IconSize;
+        use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
+        let (mut state, _calls) = search_state();
+        let store = std::sync::Arc::new(RecordingConfigStore::new());
+        state.services.config_repository = Some(store.clone());
+        change_search_columns_and_sort(&mut state);
+        ViewSettingsController::set_group_role(&mut state, Some(SortRole::Size));
+        ViewSettingsController::set_icon_size(&mut state, IconSize::Large);
+        DirectoryListingController::persist_column_widths_for_pane(
+            &mut state,
+            0,
+            [("name".to_string(), 200)].into_iter().collect(),
+        );
+        let saved = store.load().folder_views.unwrap_or_default();
+        assert!(
+            saved.keys().all(|k| !k.starts_with("search://")),
+            "saved keys: {:?}",
+            saved.keys().collect::<Vec<_>>()
+        );
+        assert!(saved.is_empty(), "nothing was saved: {saved:?}");
+        // The memory itself works even though a config store is present.
+        assert_columns_changed(&state);
+    }
+
+    /// Moving elsewhere (a new search, or the same search run again) forgets the remembered view,
+    /// while a refresh keeps it.
+    #[test]
+    fn a_new_search_starts_with_the_default_view() {
+        use crate::application::navigator::{NavKind, NavigationRequest};
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        let (mut state, _calls) = search_state();
+        let _requested = attach_listing_job_manager(&mut state);
+        let request = |state: &WindowState, url: &str, kind: NavKind| NavigationRequest {
+            path: VirtualPath::from_string(url),
+            fs: state.services.file_system.clone(),
+            kind,
+            target_name: None,
+            visibility: DirectoryListingController::tab_visibility_source(state, 0),
+            file_opens_parent: false,
+        };
+        let remembered = |state: &WindowState| {
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .search_view
+                .is_some()
+        };
+        change_search_columns_and_sort(&mut state);
+        assert!(remembered(&state));
+
+        // A refresh keeps it.
+        let req = request(&state, SEARCH_URL, NavKind::Replace);
+        NavigationController::request_navigation(&mut state, 0, req);
+        assert!(remembered(&state), "a refresh keeps the remembered view");
+
+        // The same search run again (Push) forgets it.
+        let req = request(&state, SEARCH_URL, NavKind::Push);
+        NavigationController::request_navigation(&mut state, 0, req);
+        assert!(!remembered(&state), "the same search again starts fresh");
+        DirectoryListingController::apply_items_to_pane(&mut state, 0, search_items(), None, true)
+            .expect("apply");
+        assert_eq!(
+            lv_of(&state).visible_columns(),
+            columns::default_columns().collect::<Vec<_>>()
+        );
+        assert_eq!(lv_of(&state).current_sort().primary().0, SortRole::Name);
+
+        // A different search forgets it too.
+        change_search_columns_and_sort(&mut state);
+        assert!(remembered(&state));
+        let req = request(&state, "search://file:///C:/other?q=x", NavKind::Push);
+        NavigationController::request_navigation(&mut state, 0, req);
+        assert!(!remembered(&state), "another search starts fresh");
+    }
+
+    /// The reset command drops the remembered view and re-lists.
+    #[test]
+    fn resetting_a_search_view_drops_the_remembered_view() {
+        use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
+        let (mut state, _calls) = search_state();
+        let requested = attach_listing_job_manager(&mut state);
+        change_search_columns_and_sort(&mut state);
+        assert!(!listing_in_flight(&state));
+
+        assert!(ViewSettingsController::reset_folder_view(&mut state));
+        assert!(
+            state.ui.pane_manager.panes[0]
+                .active_tab()
+                .search_view
+                .is_none(),
+            "the remembered view is dropped"
+        );
+        assert!(listing_in_flight(&state), "re-list with the default view");
         let _ = requested.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
     }
 }

@@ -328,19 +328,29 @@ impl RolesController {
                 .panes
                 .get(pane_index)
                 .map(|p| p.active_tab().navigator.get_current_path().clone());
+            // #3411: The view the user changed in a search is remembered in the tab and wins.
+            let memory = path.as_ref().and_then(|p| {
+                state
+                    .ui
+                    .pane_manager
+                    .panes
+                    .get(pane_index)
+                    .and_then(|pane| pane.active_tab().search_view_for(p))
+            });
             let mode = path
                 .as_ref()
-                .and_then(|p| DirectoryListingController::resolve_saved_view_mode(state, p))
+                .and_then(|p| DirectoryListingController::resolve_saved_view_mode(state, p, memory))
                 .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
-            let columns = path
-                .as_ref()
-                .map(|p| DirectoryListingController::resolve_saved_visible_columns(state, p));
+            let columns = path.as_ref().map(|p| {
+                DirectoryListingController::resolve_saved_visible_columns(state, p, memory)
+            });
             let icon_size = path
                 .as_ref()
-                .and_then(|p| DirectoryListingController::resolve_saved_icon_size(state, p))
+                .and_then(|p| DirectoryListingController::resolve_saved_icon_size(state, p, memory))
                 .unwrap_or_default();
-            let widths = path
-                .and_then(|p| DirectoryListingController::resolve_saved_column_widths(state, &p));
+            let widths = path.as_ref().and_then(|p| {
+                DirectoryListingController::resolve_saved_column_widths(state, p, memory)
+            });
             (mode, columns, widths, icon_size)
         };
 

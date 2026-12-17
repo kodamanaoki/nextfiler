@@ -749,7 +749,13 @@ impl FsInvalidationController {
         if let Some((key, _)) = tab.show_hidden_override.as_mut()
             && *key == before
         {
-            *key = after;
+            *key = after.clone();
+        }
+        // #3411: The remembered view of the search follows in the same way.
+        if let Some(memory) = tab.search_view.as_mut()
+            && memory.key == before
+        {
+            memory.key = after;
         }
         true
     }
@@ -2586,6 +2592,53 @@ mod tests {
         assert_eq!(
             tab.show_hidden_override,
             Some((search_on("bob").to_canonical_url(), true))
+        );
+    }
+
+    /// The view remembered for a search (#3411) follows the new current location like the hidden
+    /// override does; if its key stayed the old URL it would lapse at the rewrite.
+    #[test]
+    fn a_reconnected_search_keeps_its_remembered_view() {
+        use crate::domain::virtual_path::SearchQuery;
+        use crate::presentation::windows::window_state::tab::SearchViewMemory;
+
+        let mut state = create_test_state();
+        let search_on = |user: &str| VirtualPath::Search {
+            base: Box::new(sftp_as("nas.local", user, "/home")),
+            query: Box::new(SearchQuery::new("report")),
+        };
+        let background = state.ui.pane_manager.panes[0].add_tab(search_on("alice"));
+        open_tab_on(
+            &mut state,
+            background,
+            search_on("alice"),
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+        state.ui.pane_manager.panes[0].tabs[background].search_view = Some(SearchViewMemory {
+            key: search_on("alice").to_canonical_url(),
+            view_mode: Some(crate::presentation::itemviews::item_list_view::ViewMode::Grid),
+            ..SearchViewMemory::default()
+        });
+        reconnect(
+            &mut state,
+            "nas.local",
+            22,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            HWND::default(),
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        let tab = &state.ui.pane_manager.panes[0].tabs[background];
+        let memory = tab
+            .search_view_for(&search_on("bob"))
+            .expect("memory follows");
+        assert_eq!(
+            memory.view_mode,
+            Some(crate::presentation::itemviews::item_list_view::ViewMode::Grid)
         );
     }
 
