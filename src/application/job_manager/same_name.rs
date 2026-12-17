@@ -129,11 +129,13 @@ pub(super) fn settle(
 ///
 /// - the same name, also where the file system claims to tell the two spellings apart,
 /// - a name that "Keep both" could have given to an earlier item (`a~1.txt` after `a.txt`),
-/// - anything placed in a folder that an earlier item may have brought along.
+/// - anything placed in a folder that an earlier item may have brought along,
+/// - the name of a folder that the job creates by itself (`ensure_dirs` and the folders of the groups).
 ///
 /// The local FS keeps its own confirmation, so its groups stay as they are.
 pub(super) fn separate_repeats(
     groups: Vec<TransferGroup>,
+    ensure_dirs: &[Vec<String>],
     dest_fs: &dyn FileSystem,
 ) -> Vec<TransferGroup> {
     if dest_fs
@@ -144,9 +146,15 @@ pub(super) fn separate_repeats(
     }
     let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
     let mut numbered: HashSet<(Vec<String>, String)> = HashSet::new();
+    let folded =
+        |dir: &[String]| -> Vec<String> { dir.iter().map(|s| OwnItems::fold(s)).collect() };
+    let mut made: HashSet<Vec<String>> = HashSet::new();
+    for dir in ensure_dirs.iter().chain(groups.iter().map(|g| &g.rel_dir)) {
+        note_prefixes(&mut made, &folded(dir));
+    }
     let mut separated = Vec::with_capacity(groups.len());
     for mut group in groups {
-        let dir: Vec<String> = group.rel_dir.iter().map(|s| OwnItems::fold(s)).collect();
+        let dir = folded(&group.rel_dir);
         let in_carried =
             (0..dir.len()).any(|at| seen.contains(&(dir[..at].to_vec(), dir[at].clone())));
         let divides = use_native_transfer(group.fs.as_ref(), dest_fs);
@@ -156,7 +164,9 @@ pub(super) fn separate_repeats(
             let name = item.2.as_deref().unwrap_or(&item.1);
             let key = OwnItems::fold(name);
             let base = without_number(&key);
-            let meets = !seen.insert((dir.clone(), key.clone()));
+            let mut path = dir.clone();
+            path.push(key.clone());
+            let meets = !seen.insert((dir.clone(), key.clone())) || made.contains(&path);
             let meets_numbered = !numbered.insert((dir.clone(), base.clone())) && base != key;
             if (meets || meets_numbered || in_carried) && divides {
                 repeats.push(TransferGroup {

@@ -705,7 +705,7 @@ listed as `UnfinishedKind::SameNameInTransfer`.
 | `same_name::settle`, after the expansion and before the grouping | Unattended Overwrite / Skip / Keep newer: one item per name. The first one, or the newest; an item that already is in its place comes before both. Folders of the same name are taken apart into their children, which are settled the same way |
 | `transfer/collisions.rs` of the local FS | The items of one call to the shell (#3388). `settle` leaves them to it (`WritableFileSystem::settles_same_names`) unless another call places something in the same folder |
 | `copy_one_item` with `OwnItems` | What meets only while a folder is streamed, and the confirmation after "Overwrite all" |
-| `same_name::separate_repeats` | Server-side transfers: an item that may meet an earlier one gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver whether it does. No FS has to know about it |
+| `same_name::separate_repeats` | Server-side transfers: an item that may meet an earlier one, or a folder that the job creates by itself, gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver whether it does. No FS has to know about it |
 
 `OwnItems` is what the job has placed, by folder and name. Three things make it more than a set of
 paths: a folder is always entered by the spelling used first (`enter_dir` / `enter_child`); a folder

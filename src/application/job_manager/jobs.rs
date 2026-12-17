@@ -3587,8 +3587,9 @@ impl FileJob for CopyJob {
         undo.note_descended(placements);
         undo.note_settled(&settled);
         let mut groups = group_transfer_items(&items);
-        if conflict.tracks_own_items() && items.len() > 1 {
-            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref());
+        if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
+            groups =
+                super::same_name::separate_repeats(groups, &ensure_dirs, self.dest_fs.as_ref());
         }
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // The cache of creation destinations for the intermediate folders made by the
@@ -3625,7 +3626,17 @@ impl FileJob for CopyJob {
             // items to carry, so only the container is created at the destination ahead of the
             // groups (the creation destinations are shared with the same cache as the groups).
             for rel_dir in &ensure_dirs {
-                ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
+                let made =
+                    ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
+                // An item with the name of this folder must not replace it (#3404).
+                super::same_name::enter_dir(
+                    &mut conflict,
+                    self.dest_fs.as_ref(),
+                    &self.dest,
+                    rel_dir,
+                    made,
+                    &dir_cache,
+                );
             }
             confirm_merged_dirs(self.dest_fs.as_ref(), &settled, &dir_cache)?;
             dirs_ensured.set(true);
@@ -4377,8 +4388,9 @@ impl FileJob for MoveJob {
         undo.note_descended(placements);
         undo.note_settled(&settled);
         let mut groups = group_transfer_items(&items);
-        if conflict.tracks_own_items() && items.len() > 1 {
-            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref());
+        if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
+            groups =
+                super::same_name::separate_repeats(groups, &ensure_dirs, self.dest_fs.as_ref());
         }
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // The cache of creation destinations for the intermediate folders made by the
@@ -4406,7 +4418,17 @@ impl FileJob for MoveJob {
             // items to carry, so only the container is created at the destination ahead of the
             // groups (the creation destinations are shared with the same cache as the groups).
             for rel_dir in &ensure_dirs {
-                ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
+                let made =
+                    ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
+                // An item with the name of this folder must not replace it (#3404).
+                super::same_name::enter_dir(
+                    &mut conflict,
+                    self.dest_fs.as_ref(),
+                    &self.dest,
+                    rel_dir,
+                    made,
+                    &dir_cache,
+                );
             }
             confirm_merged_dirs(self.dest_fs.as_ref(), &settled, &dir_cache)?;
             dirs_ensured.set(true);

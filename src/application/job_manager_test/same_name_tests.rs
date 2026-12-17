@@ -1002,6 +1002,71 @@ fn a_server_that_ignores_case_silently_is_asked() {
     }
 }
 
+/// Such a server also meets a folder that the transfer has merged: `x/dir` and `y/dir` become one
+/// folder, and `z/Dir` is the same one although the server does not say so.
+///
+/// Fails when: a folder that the job creates by itself is not known as its own. `z/Dir` then replaces
+/// it with what was carried into it (WebDAV; here the server refuses), or is left out unlisted.
+#[test]
+fn a_merged_folder_is_not_replaced_by_another_spelling() {
+    for route in ROUTES {
+        for policy in SETTLED {
+            for is_move in [false, true] {
+                for before in [false, true] {
+                    let f = Fixture::new();
+                    f.put("x/top.txt", "top", 1);
+                    f.put("x/dir/1.txt", "x", 1);
+                    f.put("y/dir/2.txt", "y", 1);
+                    f.put("z/Dir/3.txt", "z", 1);
+                    let (src, dest) = pair(route, NameEquivalence::Exact);
+                    let mut rels = vec!["x/dir", "y/dir", "z/Dir"];
+                    // The folder then comes after a group that is placed in the destination itself.
+                    if before {
+                        rels.insert(0, "x/top.txt");
+                    }
+                    let items = f.sources(&src, &rels);
+                    let case = format!("{route:?} {policy:?} move={is_move} before={before}");
+
+                    let ran = f.run(is_move, Some(policy), &[], items, dest);
+
+                    let mut expected = vec!["dir\\1.txt=x", "dir\\2.txt=y"];
+                    if route == Route::Streaming {
+                        expected.push("dir\\3.txt=z");
+                        assert_eq!(ran.left(), [""; 0], "{case}");
+                    } else {
+                        assert_eq!(ran.left(), ["z\\Dir"], "{case}");
+                        assert!(f.at("z/Dir/3.txt").exists(), "{case}");
+                    }
+                    if before {
+                        expected.push("top.txt=top");
+                    }
+                    assert_eq!(f.tree("d"), expected, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The same with nothing in the first two folders, so that `z/Dir` is the only item to carry.
+///
+/// Fails when: the folders are looked at only if there are several items.
+#[test]
+fn a_merged_empty_folder_is_the_transfers_own() {
+    for policy in SETTLED {
+        let f = Fixture::new();
+        std::fs::create_dir_all(f.at("x/dir")).expect("folder");
+        std::fs::create_dir_all(f.at("y/dir")).expect("folder");
+        f.put("z/Dir/3.txt", "z", 1);
+        let (src, dest) = pair(Route::ServerSide, NameEquivalence::Exact);
+        let items = f.sources(&src, &["x/dir", "y/dir", "z/Dir"]);
+
+        let ran = f.run(false, Some(policy), &[], items, dest);
+
+        assert_eq!(ran.left(), ["z\\Dir"], "{policy:?}");
+        assert_eq!(f.tree("d"), ["dir\\"], "{policy:?}");
+    }
+}
+
 /// Where the server does tell the names apart, both arrive.
 ///
 /// Fails when: a name that is not there yet is taken for the one that is.

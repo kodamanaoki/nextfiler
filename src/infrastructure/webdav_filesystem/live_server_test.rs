@@ -1011,3 +1011,213 @@ fn live_public_https_certificate_needs_no_trust_record() {
     result.expect("a Strict client completes OPTIONS / without a trust record");
     assert!(store.get(PUBLIC_HOST, 443).is_none());
 }
+
+/// Answers every confirmation with "Overwrite all".
+struct OverwriteAll;
+
+impl crate::domain::job_ui::JobUiDelegate for OverwriteAll {
+    fn ask_overwrite(
+        &self,
+        _: &crate::domain::job_ui::ConflictInfo,
+        _multiple: bool,
+    ) -> crate::domain::job_ui::OverwriteChoice {
+        crate::domain::job_ui::OverwriteChoice::OverwriteAll
+    }
+}
+
+/// `path=content` of every file below `dir`, sorted. `path` is relative to `dir`.
+fn tree(fs: &dyn FileSystem, dir: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for item in collect_directory(fs, Path::new(dir)).expect("list") {
+        let path = format!("{dir}/{}", item.name);
+        if item.is_dir() {
+            let below = tree(fs, &path);
+            found.extend(below.iter().map(|row| format!("{}/{row}", item.name)));
+        } else {
+            let text = String::from_utf8(read_all(fs, Path::new(&path))).expect("text");
+            found.push(format!("{}={text}", item.name));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Items of one job with the same name, against a real server (#3404): the server-side COPY / MOVE
+/// and the streamed upload. The first one arrives, and the others stay and are listed.
+///
+/// Names that differ only in case are the same name on some servers (wsgidav on Windows) and two
+/// names on others. Both are accepted, as long as no content is lost.
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_items_of_one_job_do_not_overwrite_each_other() {
+    use crate::application::job_manager::{CopyJob, FileJob, JobContext, JobId, MoveJob};
+    use crate::domain::file_system::TransferSource;
+    use crate::domain::job_ui::UnattendedPolicy;
+
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let work = format!(
+        "{}/nextfiler-live-same-{}",
+        base.trim_end_matches('/'),
+        std::process::id()
+    );
+    let _guard = WorkDirGuard::create(&fs, PathBuf::from(&work));
+    // The shell deletes the local sources of a move.
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let disk: Arc<dyn FileSystem> =
+        Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+
+    let files = [
+        ("a/old.txt", "new"),
+        ("a/x.txt", "a"),
+        ("b/x.txt", "b"),
+        ("c/X.txt", "c"),
+        ("a/sub/one.txt", "a1"),
+        ("b/sub/one.txt", "b1"),
+        ("b/sub/two.txt", "b2"),
+        ("c/Sub/three.txt", "c3"),
+    ];
+    let tops = [
+        "a/old.txt",
+        "a/x.txt",
+        "b/x.txt",
+        "c/X.txt",
+        "a/sub",
+        "b/sub",
+        "c/Sub",
+    ];
+    // `None` is the dialog. "Overwrite all" is answered for `old.txt`, which was there before.
+    let policies = [
+        Some(UnattendedPolicy::Overwrite),
+        Some(UnattendedPolicy::Skip),
+        None,
+    ];
+
+    let mut case = 0;
+    for upload in [false, true] {
+        for is_move in [false, true] {
+            for unattended in policies {
+                case += 1;
+                let local = tempfile::tempdir().expect("temp dir");
+                let root = format!("{work}/{case}");
+                let dest = format!("{root}/d");
+                let from = if upload {
+                    local.path().display().to_string()
+                } else {
+                    root.clone()
+                };
+                let src_fs = if upload { &disk } else { &fs };
+                let writable = src_fs.as_writable().expect("writable");
+                let path = |rel: &str| {
+                    let full = format!("{from}/{rel}");
+                    PathBuf::from(if upload {
+                        full.replace('/', "\\")
+                    } else {
+                        full
+                    })
+                };
+                let on_server = fs.as_writable().expect("writable");
+                mkdir(on_server, Path::new(&root)).expect("MKCOL");
+                mkdir(on_server, Path::new(&dest)).expect("MKCOL");
+                for dir in ["a", "b", "c", "a/sub", "b/sub", "c/Sub"] {
+                    mkdir(writable, &path(dir)).expect("create a source folder");
+                }
+                let put = |w: &dyn WritableFileSystem, at: &Path, text: &str| {
+                    let mut writer = w
+                        .open_write(at, Some(text.len() as u64), None, None)
+                        .expect("open_write");
+                    writer.write_all(text.as_bytes()).expect("write");
+                    writer.flush().expect("flush");
+                };
+                for (rel, text) in files {
+                    put(writable, &path(rel), text);
+                }
+
+                put(on_server, Path::new(&format!("{dest}/old.txt")), "old");
+
+                let paths: Vec<PathBuf> = tops.iter().map(|rel| path(rel)).collect();
+                let names = tops
+                    .iter()
+                    .map(|rel| rel.rsplit('/').next().unwrap().to_string())
+                    .collect();
+                let items = TransferSource::all_from(paths, names, src_fs);
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let ctx = JobContext {
+                    job_id: JobId::from_raw(0),
+                    progress: &|_| {},
+                    cancellation_token: &cancel,
+                    ui: &OverwriteAll,
+                    archive_password: None,
+                    transfer_undo: Default::default(),
+                    transfer_report: Default::default(),
+                };
+                macro_rules! run {
+                    ($job:ident) => {
+                        $job {
+                            items,
+                            dest: PathBuf::from(&dest),
+                            dest_fs: fs.clone(),
+                            hwnd: None,
+                            acl: Default::default(),
+                            preserve_dir_timestamps: false,
+                            unattended,
+                            timestamp_tolerance: Default::default(),
+                            verify: false,
+                        }
+                        .execute(&ctx)
+                    };
+                }
+                let result = if is_move {
+                    run!(MoveJob)
+                } else {
+                    run!(CopyJob)
+                };
+                let label = format!("upload={upload} move={is_move} {unattended:?}");
+                let report = ctx.transfer_report.take().expect("a report");
+                let left: Vec<String> = report
+                    .unfinished
+                    .iter()
+                    .map(|row| row.src.display().to_string().replace('\\', "/"))
+                    .collect();
+                let arrived = tree(fs.as_ref(), &dest);
+                let kept: Vec<&str> = files
+                    .iter()
+                    .filter(|(rel, _)| src_fs.exists(&path(rel)))
+                    .map(|(_, text)| *text)
+                    .collect();
+                eprintln!(
+                    "{label}: {result:?}\n  arrived {arrived:?}\n  left {left:?}\n  kept {kept:?}"
+                );
+                result.unwrap_or_else(|e| panic!("{label}: {e}"));
+
+                let has = |text: &str| arrived.iter().any(|row| row.ends_with(&format!("={text}")));
+                let skips = unattended == Some(UnattendedPolicy::Skip);
+                assert_eq!(has("new"), !skips, "{label}: what was there before");
+                assert!(has("a") && has("a1"), "{label}: the first ones arrive");
+                assert_eq!(kept.contains(&"a"), !is_move, "{label}: the source");
+                assert!(!has("b") && !has("b1"), "{label}: the names are taken");
+                assert!(
+                    has("b2") || unattended.is_none(),
+                    "{label}: folders are merged"
+                );
+                for (rel, text) in files {
+                    // A folder that stays as a whole is one row.
+                    let listed = left.iter().any(|row| {
+                        let (_, row) = row.split_at(from.len() + 1);
+                        rel == row || rel.starts_with(&format!("{row}/"))
+                    });
+                    if text != "new" {
+                        assert_eq!(!has(text), listed, "{label}: {rel} is listed if it stays");
+                    }
+                    // A move keeps the whole source folder if something in it stays.
+                    assert!(
+                        kept.contains(&text) || (is_move && has(text)),
+                        "{label}: {rel} is lost"
+                    );
+                }
+            }
+        }
+    }
+}
