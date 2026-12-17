@@ -162,9 +162,11 @@ which renames the second one.
   destination) is not read.
 - A folder without a collision is handed over whole. One with a collision is taken apart: its
   destination is created with the attributes of the source, and the children are queued one by one.
-  Access rights and folder times are restored through `NativeCopyOutcome::merged_folders`.
-- A transfer that left an item behind or took a folder apart cannot be undone, like a merge into an
-  existing folder.
+  `copy_acl` / `move_acl` and folder times reach it through `NativeCopyOutcome::merged_folders`. In a
+  move within a local volume the folder also takes over the access rights of its source, as a renamed
+  one keeps them; if that fails, it is not carried.
+- A successful transfer that left an item behind or took a folder apart cannot be undone, like a merge
+  into an existing folder.
 - It sees the items of one call only. With exclude patterns the job makes one call per folder below
   the destination, and a later call can still overwrite what an earlier one placed (#3404).
 - Whether a folder distinguishes case is decided per destination folder

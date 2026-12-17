@@ -487,3 +487,24 @@ fn empty_folders_stay_when_the_destination_folder_cannot_be_created() {
     assert!(result.is_err());
     assert_eq!(outcome.unfinished.len(), 2, "{:?}", outcome.unfinished);
 }
+
+/// Fails when: an item is taken for another one because the destination was reached through a link, so
+/// that it is overwritten and listed as left at its place.
+#[test]
+fn an_item_already_at_the_destination_is_recognized_through_a_junction() {
+    let f = Fixture::new();
+    let here = f.put(r"d\a.txt", "here", 5);
+    let other = f.put(r"x\a.txt", "other", 1);
+    crate::tests::links::make_junction(&f.at("link"), &f.at("d"));
+    let _ = transfer::move_items_partial(
+        &[other, here],
+        None,
+        &f.at("link"),
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(Overwrite),
+    );
+    assert_eq!(f.tree("d"), ["a.txt=here"]);
+    assert_eq!(f.tree("x"), ["a.txt=other"]);
+}

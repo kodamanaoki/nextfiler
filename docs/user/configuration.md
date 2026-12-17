@@ -1078,12 +1078,12 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
   exists. The decision works on **each file with the same name**.
 - **Two items you carry together never overwrite each other.** This happens, for example, when you
   pick two files with the same name from different folders in search results. With `"overwrite"` and
-  `"skip"` the first one is carried, with `"newer"` the one with the newer modified time. If one of them already is in the destination
-  folder under that name, it stays and counts as the carried one. The other
-  one stays where it was and appears in the list at the end. `"keep-both"` carries both. This holds
-  for copy / move within the PC and to network shares; with the cloud or a connection target, a later
-  item can still overwrite an earlier one. The same exception applies to a copy / move with exclude
-  patterns when you carry several folders with the same name.
+  `"skip"` the first one is carried, with `"newer"` the one with the newer modified time. The other
+  one stays where it was and appears in the list at the end. `"keep-both"` carries both. If one of
+  them already is in the destination folder under that name, it stays there and the others are not
+  carried. This holds for copy / move within the PC and to network shares; with the cloud or a
+  connection target, a later item can still overwrite an earlier one. The same exception applies to a
+  copy / move with exclude patterns when you carry several folders with the same name.
 - **Undo (Ctrl+Z) asks regardless of this setting.** If something is in the place being restored to,
   the operation you want to undo had overwritten it, and handling that silently would make the Undo a
   second accident. "Redo (Ctrl+Y)" is a redo of a copy / move, so it follows this setting.

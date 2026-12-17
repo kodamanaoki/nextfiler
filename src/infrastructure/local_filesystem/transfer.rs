@@ -1176,6 +1176,11 @@ fn transfer_items(
             (!failed.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&failed)))
         });
 
+    // A cancelled transfer may have put nothing into a folder that was there before.
+    if matches!(failure, Some(AppError::OperationCancelled)) {
+        settled.merged.retain(|merged| !merged.overwrote);
+    }
+
     // Match the captured actual destinations against the pre-existence snapshot to build the
     // TransferDest. **Return the results even on failure** (#1720) — discarding the items already
     // transferred would leave nothing in the history, and the Undo right after would undo the

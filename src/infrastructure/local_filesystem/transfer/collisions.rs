@@ -10,9 +10,10 @@
 //!
 //! One of them is carried and **the others stay where they are and are listed**
 //! ([`UnfinishedKind::SameNameInTransfer`](crate::domain::file_system::UnfinishedKind)). The first
-//! one is carried; under "Keep the newer one", the newest. Only an item that already is at the destination under that
-//! name comes before them, since it cannot be moved out of the way. "Overwrite" is the permission to replace
-//! what was at the destination before, not another item of the same transfer.
+//! one is carried; under "Keep the newer one", the newest. Only an item that already is at the
+//! destination under that name comes before them, since it cannot be moved out of the way.
+//! "Overwrite" is the permission to replace what was at the destination before, not another item of
+//! the same transfer.
 //!
 //! Folders of the same name are merged, as with an existing folder, and the rule applies to the
 //! files in them. "Keep both", the confirmation and folder sync are left to the shell as before.
@@ -60,6 +61,8 @@ pub(super) struct NewFolder {
     pub dest: PathBuf,
     /// The source folders merged into it. It takes the attributes of the first.
     pub sources: Vec<PathBuf>,
+    /// Whether it also takes the access rights of the first: a move within a volume keeps them.
+    pub keeps_access: bool,
 }
 
 impl Settled {
@@ -70,7 +73,7 @@ impl Settled {
             let Some(first) = folder.sources.first() else {
                 continue;
             };
-            let Err(e) = create_folder_like(first, &folder.dest) else {
+            let Err(e) = create_folder_like(first, &folder.dest, folder.keeps_access) else {
                 continue;
             };
             if folder.dest.is_dir() {
@@ -137,13 +140,19 @@ pub(super) fn settle(
 ///
 /// Not with `CreateDirectoryExW`: it also copies the case-sensitivity of the template (measured), so
 /// the folder would not follow the rule the collisions were decided by.
-fn create_folder_like(src: &Path, dest: &Path) -> std::io::Result<()> {
+fn create_folder_like(src: &Path, dest: &Path, keeps_access: bool) -> std::io::Result<()> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
     };
     std::fs::create_dir(dest)?;
+    // While it is empty, so that nothing is placed under wider access rights. If they cannot be
+    // carried, neither is the folder: its source would be removed with them.
+    if keeps_access && acl::carry_access_rights(src, dest).is_err() {
+        std::fs::remove_dir(dest)?;
+        return Err(std::io::Error::other("cannot carry the access rights"));
+    }
     let carried = FILE_ATTRIBUTE_HIDDEN
         | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
         | FILE_ATTRIBUTE_READONLY
@@ -320,25 +329,14 @@ impl Planner<'_> {
     ) -> Option<Level> {
         let dest = folders.first()?.intended_dest.clone();
         let pre_existed = folders[0].pre_existed;
-        if !pre_existed {
-            self.result.create.push(NewFolder {
-                dest: dest.clone(),
-                sources: folders.iter().map(|f| f.src.clone()).collect(),
-            });
-        }
-        // "Skip" leaves a folder that was there before as it is.
-        if top && !(pre_existed && self.policy == UnattendedPolicy::Skip) {
-            let merged = folders.iter().enumerate().map(|(at, folder)| TransferDest {
-                src: folder.src.clone(),
-                dest: dest.clone(),
-                overwrote: pre_existed || at > 0,
-            });
-            self.result.merged.extend(merged);
-        }
+        let within_volume =
+            self.mode == TransferMode::Move && same_volume(&folders[0].src, &folders[0].dest_dir);
         let mut children = Vec::new();
+        let mut sources = Vec::new();
         for folder in folders {
             match std::fs::read_dir(&folder.src) {
                 Ok(entries) => {
+                    sources.push(folder.src.clone());
                     for entry in entries {
                         match entry {
                             Ok(entry) => children.push(entry.path()),
@@ -360,6 +358,22 @@ impl Planner<'_> {
                     self.result.unresolved.push(folder.src);
                 }
             }
+        }
+        // "Skip" leaves a folder that was there before as it is.
+        if top && !(pre_existed && self.policy == UnattendedPolicy::Skip) {
+            let merged = sources.iter().enumerate().map(|(at, src)| TransferDest {
+                src: src.clone(),
+                dest: dest.clone(),
+                overwrote: pre_existed || at > 0,
+            });
+            self.result.merged.extend(merged);
+        }
+        if !pre_existed && !sources.is_empty() {
+            self.result.create.push(NewFolder {
+                dest: dest.clone(),
+                sources,
+                keeps_access: within_volume,
+            });
         }
         let mut items = Vec::new();
         for child in children {
@@ -395,10 +409,9 @@ impl Planner<'_> {
         rule: NameEquivalence,
     ) -> Result<bool, AppError> {
         // A folder moved within its volume is only renamed, and what is in it is not touched.
-        let only_renamed = self.mode == TransferMode::Move && !folder.pre_existed && {
-            let volume = acl::volume_identity_of(&folder.src);
-            volume.is_some() && volume == acl::volume_identity_of(&folder.dest_dir)
-        };
+        let only_renamed = self.mode == TransferMode::Move
+            && !folder.pre_existed
+            && same_volume(&folder.src, &folder.dest_dir);
         if only_renamed {
             return Ok(false);
         }
@@ -499,19 +512,40 @@ fn same_name_groups(rule: NameEquivalence, names: &[Vec<u16>]) -> Vec<Vec<usize>
     groups
 }
 
-/// Whether the item already is what its destination names. If the identity cannot be read, the same
-/// path counts as the same item.
+/// Whether both are on one volume, so that a move between them only renames.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let volume = acl::volume_identity_of(a);
+    volume.is_some() && volume == acl::volume_identity_of(b)
+}
+
+/// Whether the item already is what its destination names, also when the two paths lead there by
+/// different ways (a junction, `subst`). If the identity cannot be read, the same path counts as the
+/// same item.
 fn is_in_place(item: &IntendedItem) -> bool {
-    if !item.pre_existed || match_key(&item.src) != item.dest_key {
+    if !item.pre_existed {
         return false;
     }
-    match (
+    let same_path = match_key(&item.src) == item.dest_key;
+    let ids = (
         query::file_identity(&item.src),
         query::file_identity(&item.intended_dest),
-    ) {
-        (Some(src), Some(dest)) => src == dest,
-        _ => true,
-    }
+    );
+    let (Some(src), Some(dest)) = ids else {
+        return same_path;
+    };
+    // A hard link elsewhere is the same file, but another item.
+    src == dest
+        && (same_path
+            || (path_identity::order_wide(
+                &path_identity::wide(Path::new(item.src.file_name().unwrap_or_default())),
+                &landing_name(item),
+            )
+            .is_eq()
+                && item
+                    .src
+                    .parent()
+                    .and_then(query::file_identity)
+                    .is_some_and(|dir| Some(dir) == query::file_identity(&item.dest_dir))))
 }
 
 /// [`is_plain_dir`] from what the enumeration already returned.

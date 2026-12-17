@@ -139,68 +139,154 @@ fn native_copy_restores_folder_modified_times() {
     assert_eq!(modified_of(&fs, &d_inner.join("a.txt")), fixed_time(100));
 }
 
-/// Two folders of the same name are taken apart and merged (#3388), so neither is a destination of
-/// its own. The folder made for them still gets the times and the access rights of the first one.
-///
-/// Fails when: `merged_folders` is not passed to what follows the transfer, or a time lands on the
-/// file that took the name of a folder.
-#[test]
-fn folders_merged_by_the_transfer_keep_times_and_access_rights() {
-    const GUESTS: &str = "*S-1-5-32-546";
-    let icacls = |path: &Path, args: &[&str]| {
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .args(args)
-            .output();
-        let out = out.expect("icacls");
-        assert!(out.status.success(), "{path:?} {args:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let _com = ComScope::new();
-    let temp = recycle_bin::temp_dir();
-    let fs = Arc::new(LocalFileSystem::new());
-    let dest = fs.create_dir(temp.path(), "dst", None).expect("dst");
-    let x = fs.create_dir(temp.path(), "x", None).expect("x");
-    let y = fs.create_dir(temp.path(), "y", None).expect("y");
-    let first = build_source_tree(&fs, &x);
+const GUESTS: &str = "*S-1-5-32-546";
+
+fn icacls(path: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output();
+    let out = out.expect("icacls");
+    assert!(out.status.success(), "{path:?} {args:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Whether the folder itself gives the Guests group rights (the folders around it do not).
+fn guests_may_enter(path: &Path) -> bool {
+    icacls(path, &["/findsid", GUESTS]).contains(&*path.to_string_lossy())
+}
+
+/// How [`merge_two_folders`] carries the folders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Merge {
+    Copy,
+    Move,
+    /// A move that compares before deleting, to `\\localhost\C$\…`, which counts as another volume.
+    VerifiedMove,
+}
+
+/// Carries two folders `top` together, which merges them into `dst\top` (#3388). Both `top` and
+/// `inner` of the first one have rights of their own. `n` is a file in the first and a folder in the
+/// second. Returns `None` where the administrative share cannot be reached.
+fn merge_two_folders(
+    fs: &Arc<LocalFileSystem>,
+    root: &Path,
+    how: Merge,
+    acl: crate::domain::acl::AclAction,
+) -> Option<PathBuf> {
+    let mut dest = root.join("dst");
+    let x = fs.create_dir(root, "x", None).expect("x");
+    let y = fs.create_dir(root, "y", None).expect("y");
+    let first = build_source_tree(fs, &x);
     std::fs::write(first.join("n"), b"file").expect("write");
-    let second = build_source_tree(&fs, &y);
+    let second = build_source_tree(fs, &y);
     for name in ["only", "n"] {
         std::fs::create_dir(second.join(name)).expect("folder");
         std::fs::write(second.join(name).join("b.txt"), b"b").expect("write");
         fs.update_timestamps(&second.join(name), None, Some(fixed_time(400)), None, None)
             .expect("stamp");
     }
-    icacls(&first, &["/grant", &format!("{GUESTS}:(R)")]);
+    for dir in [&first, &first.join("inner")] {
+        icacls(dir, &["/grant", &format!("{GUESTS}:(R)")]);
+    }
     for (dir, secs) in [(&first, 300), (&second, 500)] {
         fs.update_timestamps(dir, None, Some(fixed_time(secs)), None, None)
             .expect("stamp");
     }
+    if how == Merge::VerifiedMove {
+        let text = dest.to_str()?.to_owned();
+        let (drive, rest) = text.split_once(":\\")?;
+        dest = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+        if !dest.is_dir() {
+            eprintln!("skipped: the administrative share cannot be reached");
+            return None;
+        }
+    }
 
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
-    JobManager::new(notifier.clone()).request_copy_items(
-        sources(vec![first, second], &fs),
-        dest.clone(),
-        fs.clone(),
-        None,
-        crate::application::job_manager::TransferBehavior {
-            preserve_dir_timestamps: true,
-            acl: crate::domain::acl::AclAction::PreserveFromSource,
-            unattended: Some(crate::domain::job_ui::UnattendedPolicy::Overwrite),
-            ..Default::default()
-        },
-    );
-    notifier.wait_for_completion(file_op::COPY_ITEMS);
+    let service = JobManager::new(notifier.clone());
+    let items = sources(vec![first, second], fs);
+    let behavior = crate::application::job_manager::TransferBehavior {
+        preserve_dir_timestamps: true,
+        acl,
+        unattended: Some(crate::domain::job_ui::UnattendedPolicy::Overwrite),
+        verify: how == Merge::VerifiedMove,
+        ..Default::default()
+    };
+    if how == Merge::Copy {
+        service.request_copy_items(items, dest.clone(), fs.clone(), None, behavior);
+        notifier.wait_for_completion(file_op::COPY_ITEMS);
+    } else {
+        service.request_move_items(items, dest.clone(), fs.clone(), None, behavior);
+        notifier.wait_for_completion(file_op::MOVE_ITEMS);
+    }
+    assert!(dest.join(r"top\only\b.txt").exists());
+    Some(dest.join("top"))
+}
 
-    let top = dest.join("top");
-    assert!(top.join("only").join("b.txt").exists());
-    assert_eq!(modified_of(&fs, &top), fixed_time(300));
-    assert_eq!(modified_of(&fs, &top.join("inner")), fixed_time(200));
-    assert_eq!(modified_of(&fs, &top.join("only")), fixed_time(400));
-    assert!(top.join("n").is_file());
-    assert_ne!(modified_of(&fs, &top.join("n")), fixed_time(400));
-    let found = icacls(&top, &["/findsid", GUESTS]);
-    assert!(found.contains(&*top.to_string_lossy()), "{found}");
+/// The merged folders are not destinations of their own, but what follows a transfer reaches them.
+///
+/// Fails when: `merged_folders` is not passed on by one of the three routes, or a time lands on the
+/// file that took the name of a folder.
+#[test]
+fn folders_merged_by_the_transfer_keep_their_times() {
+    for how in [Merge::Copy, Merge::Move, Merge::VerifiedMove] {
+        let _com = ComScope::new();
+        let temp = recycle_bin::temp_dir();
+        let fs = Arc::new(LocalFileSystem::new());
+        fs.create_dir(temp.path(), "dst", None).expect("dst");
+        let acl = crate::domain::acl::AclAction::SystemDefault;
+        let Some(top) = merge_two_folders(&fs, temp.path(), how, acl) else {
+            continue;
+        };
+        assert_eq!(modified_of(&fs, &top), fixed_time(300), "{how:?}");
+        assert_eq!(modified_of(&fs, &top.join("inner")), fixed_time(200));
+        assert_eq!(modified_of(&fs, &top.join("only")), fixed_time(400));
+        assert!(top.join("n").is_file());
+        assert_ne!(modified_of(&fs, &top.join("n")), fixed_time(400));
+        // The first folder is empty after a move; the verified one keeps the source it took apart.
+        let kept = temp.path().join(r"x\top").exists();
+        assert_eq!(kept, how != Merge::Move, "{how:?}");
+    }
+}
+
+/// Fails when: a move within the volume leaves the access rights of a folder it takes apart behind
+/// (a renamed folder keeps them), at the top or below, or `copy_acl = "preserve"` misses the folder.
+#[test]
+fn folders_merged_by_the_transfer_keep_their_access_rights() {
+    use crate::domain::acl::AclAction;
+    for (how, acl, top_has, inner_has) in [
+        (Merge::Move, AclAction::SystemDefault, true, true),
+        (Merge::Move, AclAction::PreserveAcrossVolumes, true, true),
+        (Merge::Move, AclAction::ReinheritAtDest, false, true),
+        (Merge::Copy, AclAction::SystemDefault, false, false),
+        (Merge::Copy, AclAction::PreserveFromSource, true, false),
+    ] {
+        let _com = ComScope::new();
+        let temp = recycle_bin::temp_dir();
+        let fs = Arc::new(LocalFileSystem::new());
+        fs.create_dir(temp.path(), "dst", None).expect("dst");
+        let top = merge_two_folders(&fs, temp.path(), how, acl.clone()).expect("merged");
+        let got = (guests_may_enter(&top), guests_may_enter(&top.join("inner")));
+        assert_eq!(got, (top_has, inner_has), "{how:?} {acl:?}");
+    }
+}
+
+/// Fails when: the access rights of a folder that was at the destination before are rewritten.
+#[test]
+fn a_folder_that_was_there_before_the_merge_keeps_its_own_access_rights() {
+    use crate::domain::acl::AclAction;
+    for (how, acl) in [
+        (Merge::Copy, AclAction::PreserveFromSource),
+        (Merge::Move, AclAction::SystemDefault),
+    ] {
+        let _com = ComScope::new();
+        let temp = recycle_bin::temp_dir();
+        let fs = Arc::new(LocalFileSystem::new());
+        std::fs::create_dir_all(temp.path().join(r"dst\top")).expect("dst");
+        let top = merge_two_folders(&fs, temp.path(), how, acl).expect("merged");
+        assert!(!guests_may_enter(&top), "{how:?}");
+    }
 }
 
 /// Control. With the setting off, the time becomes the transfer time as before. **Without this
