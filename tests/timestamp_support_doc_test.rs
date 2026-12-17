@@ -96,9 +96,10 @@ const DELEGATING: [&str; 2] = ["ConnectionFileSystem", "RestCloudFileSystem"];
 /// [`every_declaring_impl_is_accounted_for`] fails when a new file system is added. For a double,
 /// adding one line is enough; for a real file system, updating the document and the table is
 /// forced.
-const TEST_DOUBLES: [&str; 16] = [
+const TEST_DOUBLES: [&str; 17] = [
     "ActualDestFs",
     "BusyDeviceFs",
+    "CloudLike",
     "FaultyLocalFs",
     "GdMockFs",
     "HandleMockFs",
