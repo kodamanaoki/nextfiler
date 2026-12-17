@@ -1030,6 +1030,8 @@ pub struct InfoMetadataPayload {
     /// The value that was read. `None` means "has no metadata / could not be read" (treated as a
     /// finished read).
     pub metadata: Option<crate::domain::item_metadata::ItemMetadata>,
+    /// It could not be read because another program has the file open for writing (#3384).
+    pub in_use: bool,
 }
 
 /// A no-op `InfoMetadataNotifier` for tests / headless use.

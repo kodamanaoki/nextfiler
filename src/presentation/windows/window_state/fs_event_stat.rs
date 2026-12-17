@@ -52,6 +52,12 @@ use std::sync::{Arc, Mutex};
 pub struct FsEventStats(HashMap<PathBuf, Option<FileItem>>);
 
 impl FsEventStats {
+    /// The stat result of one item, for the tests of the differential application.
+    #[cfg(test)]
+    pub fn of(item: FileItem) -> Self {
+        Self(HashMap::from([(item.path.clone(), Some(item))]))
+    }
+
     /// The stat result for `path`. `None` if it could not be taken (= cannot be applied
     /// differentially).
     pub fn get(&self, path: &Path) -> Option<&FileItem> {

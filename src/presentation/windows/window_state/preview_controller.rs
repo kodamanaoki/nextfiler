@@ -1147,13 +1147,16 @@ impl PreviewController {
         Some((key, role))
     }
 
-    /// Aligns the Details tab's metadata state with the target. **This is the only place that
-    /// submits** (it comes from `show_info`).
+    /// Aligns the Details tab's metadata state with the target (it comes from `show_info`).
     ///
     /// If it is the same as the target already read or the target awaiting a result, nothing
-    /// happens (it does not resubmit on every redraw). If it is a different target, it cancels the
+    /// happens (it does not resubmit on every redraw). If it is a different item, it cancels the
     /// old job, advances the generation and submits anew. If there is no target, the value that
     /// was read is discarded too.
+    ///
+    /// The same item with another size or time is read again with the previous value kept, so the
+    /// rows do not disappear while a file is being written (#3384). A read that is running is not
+    /// cancelled: its completion redraws, which comes back here and submits the next one.
     fn sync_info_metadata(
         state: &mut WindowState,
         target: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
@@ -1164,18 +1167,28 @@ impl PreviewController {
             return;
         };
         let layout = &state.ui.layout_state;
-        let loaded = layout
-            .info_metadata
-            .as_ref()
-            .is_some_and(|(k, _)| *k == key);
-        if loaded || layout.info_pending.as_ref() == Some(&key) {
+        let held = layout.info_metadata.as_ref().map(|(k, _)| k);
+        let pending = layout.info_pending.as_ref().map(|(k, _)| k);
+        if pending.map_or(held == Some(&key), |k| k.same_item(&key)) {
             return;
         }
-        Self::cancel_info(state);
+        if !held.is_some_and(|k| k.same_item(&key)) {
+            Self::cancel_info(state);
+            state.ui.layout_state.info_metadata = None;
+        }
+        Self::submit_info_metadata(state, key, role);
+    }
+
+    /// Submits the reading of the metadata. **The only place that submits it.**
+    fn submit_info_metadata(
+        state: &mut WindowState,
+        key: InfoKey,
+        role: crate::application::roles_updater::RoleItem,
+    ) {
         let layout = &mut state.ui.layout_state;
-        layout.info_metadata = None;
+        layout.info_metadata_retry = None;
         layout.info_generation.0 = layout.info_generation.0.wrapping_add(1);
-        layout.info_pending = Some(key);
+        layout.info_pending = Some((key, role.clone()));
         let generation = layout.info_generation;
         if let Some(jm) = state.services.job_manager.as_ref() {
             let job_id = jm.request_info_metadata(
@@ -1189,9 +1202,13 @@ impl PreviewController {
     }
 
     /// Cancels the Details tab's metadata read. It stops the job and advances the generation to
-    /// discard late-arriving results. If nothing was submitted, it does nothing.
+    /// discard late-arriving results. If nothing was submitted, it does nothing. A value kept from
+    /// before a failed read is dropped, so that showing the item again reads it.
     fn cancel_info(state: &mut WindowState) {
         let layout = &mut state.ui.layout_state;
+        if layout.info_metadata_retry.take().is_some() {
+            layout.info_metadata = None;
+        }
         let in_flight = layout.info_in_flight.take();
         if in_flight.is_none() && layout.info_pending.is_none() {
             return;
@@ -1219,9 +1236,20 @@ impl PreviewController {
         if layout.info_in_flight == Some(payload.job_id) {
             layout.info_in_flight = None;
         }
-        let Some(key) = layout.info_pending.take() else {
+        let Some((key, role)) = layout.info_pending.take() else {
             return;
         };
+        if payload.in_use {
+            // Keep what was read before the other program opened the file (#3384).
+            let kept = layout
+                .info_metadata
+                .take()
+                .map_or_else(Default::default, |(_, value)| value);
+            layout.info_metadata = Some((key.clone(), kept));
+            layout.info_metadata_retry = Some((key, role));
+            Self::refresh_info(state);
+            return;
+        }
         // Even when there was no value (`None`), hold an empty value as "finished reading". Without
         // it, the key would mismatch on every redraw and resubmission would continue.
         layout.info_metadata = Some((key, payload.metadata.unwrap_or_default()));
@@ -1246,10 +1274,19 @@ impl PreviewController {
     }
 
     /// Aligns the Details tab's link information with the target (#3373). A target that is the
-    /// same as the one read or being read is not submitted again.
+    /// same as the one read or being read is not submitted again. The same item with another size
+    /// or time is read again with the previous rows kept (#3384).
     fn sync_info_links(state: &mut WindowState, target: Option<InfoKey>) {
-        let current = state.ui.layout_state.info_links.as_ref().map(|(k, _)| k);
-        if current == target.as_ref() {
+        let layout = &mut state.ui.layout_state;
+        if layout.info_links.as_ref().map(|(k, _)| k) == target.as_ref() {
+            return;
+        }
+        if let Some((held, _)) = layout.info_links.as_mut()
+            && let Some(key) = target.as_ref().filter(|key| held.same_item(key))
+        {
+            *held = key.clone();
+            layout.info_links_stale = true;
+            Self::reread_stale_links(state);
             return;
         }
         Self::clear_info_links(state);
@@ -1298,10 +1335,32 @@ impl PreviewController {
         layout.info_links_stale = layout.info_links.is_some();
     }
 
+    /// Brings the Details tab in line with a list that a watch diff just changed (#3384). The
+    /// Preview tab is left alone: it would load the file again after every write.
+    ///
+    /// The links are marked because a name added to or removed from this folder changes the link
+    /// information of the other names, whose own rows do not change (#3373).
+    pub(super) fn sync_after_watch_diff(state: &mut WindowState, pane_index: usize) {
+        Self::mark_links_stale(state);
+        if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
+            Self::show_info(state, pane_index);
+        }
+        Self::reread_stale_info(state);
+    }
+
+    /// Reads again what is out of date after the list changed: metadata that could not be read
+    /// because the file was in use (#3384), and the link information.
+    pub(super) fn reread_stale_info(state: &mut WindowState) {
+        if let Some((key, role)) = state.ui.layout_state.info_metadata_retry.take() {
+            Self::submit_info_metadata(state, key, role);
+        }
+        Self::reread_stale_links(state);
+    }
+
     /// Reads the link information again if it is out of date (#3373), keeping the rows on screen
     /// until the new result. While a reading is running it waits for it to finish, so readings of
     /// a target that does not answer do not pile up.
-    pub(super) fn reread_stale_links(state: &mut WindowState) {
+    fn reread_stale_links(state: &mut WindowState) {
         let layout = &state.ui.layout_state;
         if !layout.info_links_stale || layout.info_links_in_flight.is_some() {
             return;
@@ -4374,6 +4433,7 @@ mod tests {
             job_id: job.expect("job"),
             target: generation,
             metadata: None,
+            in_use: false,
         };
         PreviewController::handle_info_metadata_ready(&mut state, payload);
         assert!(state.ui.layout_state.info_metadata.is_some());
@@ -4411,6 +4471,7 @@ mod tests {
                     title: Some("old".to_string()),
                     ..Default::default()
                 }),
+                in_use: false,
             },
         );
 
@@ -4751,6 +4812,120 @@ mod tests {
         assert!(second.is_some() && second != job);
         deliver_links(&mut state, None, true);
         assert_eq!(state.ui.layout_state.info_links_in_flight, None);
+    }
+
+    // ─── The same file, changed on disk (#3384) ───────────────────────────
+
+    /// `a.jpg` with `size`, as the list holds it after a write.
+    fn written(size: u64) -> Vec<FileItem> {
+        let mut item = mk_item("a.jpg");
+        item.size = size;
+        vec![item, mk_item("b.jpg")]
+    }
+
+    /// Completes the metadata read in flight: a title, or the file was in use.
+    fn deliver_title(state: &mut WindowState, title: Option<&str>) {
+        let layout = &state.ui.layout_state;
+        let payload = crate::application::job_manager::InfoMetadataPayload {
+            job_id: layout.info_in_flight.expect("job"),
+            target: layout.info_generation,
+            metadata: title.map(|title| crate::domain::item_metadata::ItemMetadata {
+                title: Some(title.to_string()),
+                ..Default::default()
+            }),
+            in_use: title.is_none(),
+        };
+        PreviewController::handle_info_metadata_ready(state, payload);
+    }
+
+    fn shown_values(state: &WindowState) -> Vec<String> {
+        let view = state.ui.layout_state.info_view.as_ref().expect("details");
+        view.rows.iter().map(|row| row.value.clone()).collect()
+    }
+
+    fn shows(state: &WindowState, value: &str) -> bool {
+        shown_values(state).iter().any(|shown| shown == value)
+    }
+
+    #[test]
+    fn a_changed_file_keeps_its_rows_until_they_are_read_again() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        deliver_links(&mut state, Some(pointer("C:/before", None)), true);
+        if state.ui.layout_state.info_links_in_flight.is_some() {
+            deliver_links(&mut state, Some(pointer("C:/before", None)), true);
+        }
+
+        navigate(&mut state, written(23), "a.jpg");
+        for value in [&format_size(23), "before", "C:/before"] {
+            assert!(shows(&state, value), "{value}: {:?}", shown_values(&state));
+        }
+        deliver_title(&mut state, Some("after"));
+        deliver_links(&mut state, Some(pointer("C:/after", None)), true);
+        for value in [&format_size(23), "after", "C:/after"] {
+            assert!(shows(&state, value), "{value}: {:?}", shown_values(&state));
+        }
+        assert!(!shows(&state, "before") && !shows(&state, "C:/before"));
+    }
+
+    #[test]
+    fn another_file_drops_the_rows() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        deliver_links(&mut state, Some(pointer("C:/before", None)), true);
+        navigate(&mut state, written(5), "b.jpg");
+        assert!(!shows(&state, "before") && !shows(&state, "C:/before"));
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+    }
+
+    /// The read in flight is neither cancelled nor joined by another one; one more runs after it.
+    #[test]
+    fn repeated_writes_do_not_stack_metadata_reads() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(1), "a.jpg");
+        let job = state.ui.layout_state.info_in_flight;
+        assert!(job.is_some());
+        for size in 2..5 {
+            navigate(&mut state, written(size), "a.jpg");
+            assert_eq!(state.ui.layout_state.info_in_flight, job);
+        }
+        deliver_title(&mut state, Some("first"));
+        assert!(shows(&state, "first"));
+        let second = state.ui.layout_state.info_in_flight;
+        assert!(second.is_some() && second != job);
+        deliver_title(&mut state, Some("second"));
+        assert!(shows(&state, "second"));
+        assert_eq!(state.ui.layout_state.info_in_flight, None);
+    }
+
+    #[test]
+    fn a_file_in_use_keeps_the_metadata_and_is_read_again() {
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        navigate(&mut state, written(23), "a.jpg");
+        deliver_title(&mut state, None);
+        assert!(shows(&state, "before"), "{:?}", shown_values(&state));
+        assert_eq!(
+            state.ui.layout_state.info_in_flight, None,
+            "it waits for the next change"
+        );
+
+        // The next change of the list reads it again although this file did not change.
+        PreviewController::sync_after_watch_diff(&mut state, 0);
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+        deliver_title(&mut state, Some("after"));
+        assert!(shows(&state, "after") && !shows(&state, "before"));
+
+        // Coming back to a file that was in use reads it again too.
+        navigate(&mut state, written(24), "a.jpg");
+        deliver_title(&mut state, None);
+        navigate(&mut state, written(24), "b.jpg");
+        navigate(&mut state, written(24), "a.jpg");
+        assert!(!shows(&state, "after"));
+        assert!(state.ui.layout_state.info_in_flight.is_some());
     }
 
     // ─── Details tab tags (#1507 M3) ──────────────────────────────────────

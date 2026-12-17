@@ -325,6 +325,7 @@ impl FileOperationController {
             job_id,
             target: layout.info_generation,
             metadata: None,
+            in_use: false,
         }))
     }
 

@@ -109,11 +109,15 @@ pub struct LayoutState {
     pub info_in_flight: Option<JobId>,
     /// The target that has been submitted (waiting for the result). Used to tie a key to the
     /// completed result and so as not to resubmit the same target.
-    pub info_pending: Option<InfoKey>,
+    pub info_pending: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
     /// The metadata that has been read. Even when `ItemMetadata` is empty it means "finished
     /// reading" (without holding the empty value, an item with no values would be resubmitted on
-    /// every redraw).
+    /// every redraw). While the same item is being read again after a change, or could not be read
+    /// because it was in use, the previous value stays here (#3384).
     pub info_metadata: Option<(InfoKey, crate::domain::item_metadata::ItemMetadata)>,
+    /// The target whose metadata could not be read because another program had it open (#3384). It
+    /// is read again on the next listing or watch diff.
+    pub info_metadata_retry: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
     /// The generation of the link information reading of the Details tab (#3373). Independent of
     /// `info_generation`: the two jobs are submitted and re-read separately.
     pub info_links_generation: PreviewTarget,
@@ -320,6 +324,13 @@ pub struct InfoKey {
     pub modified: Option<std::time::SystemTime>,
 }
 
+impl InfoKey {
+    /// Whether it is the same item, even if its size or time changed (#3384).
+    pub fn same_item(&self, other: &Self) -> bool {
+        self.folder_url == other.folder_url && self.path == other.path
+    }
+}
+
 /// The identity of "what the Details tab is showing right now" (#1507). Rows are not scanned at the
 /// stage of building the comparison key (the set of marks is looked at by the generation
 /// `check_epoch`).
@@ -446,6 +457,7 @@ impl Default for LayoutState {
             info_in_flight: None,
             info_pending: None,
             info_metadata: None,
+            info_metadata_retry: None,
             info_links_generation: PreviewTarget(0),
             info_links_in_flight: None,
             info_links: None,
