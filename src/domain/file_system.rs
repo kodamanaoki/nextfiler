@@ -2035,6 +2035,13 @@ pub struct NativeCopyOutcome {
     ///
     /// `Default` is `None`.
     pub server_copied: Option<Vec<PathBuf>>,
+    /// Submitted folders that were taken apart because items of the transfer collided in them, with
+    /// the folder they were merged into (#3388).
+    ///
+    /// They are not in `dests`, which holds the children carried one by one, but their access rights
+    /// and folder times are restored all the same. Several can have the same `dest`; `overwrote` is
+    /// false for the one that `dest` was created from. Only the local shell route fills it.
+    pub merged_folders: Vec<TransferDest>,
 }
 
 impl NativeCopyOutcome {
@@ -2046,6 +2053,7 @@ impl NativeCopyOutcome {
             unfinished: Vec::new(),
             verify_pairs: None,
             server_copied: None,
+            merged_folders: Vec::new(),
         }
     }
 }

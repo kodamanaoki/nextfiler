@@ -139,6 +139,70 @@ fn native_copy_restores_folder_modified_times() {
     assert_eq!(modified_of(&fs, &d_inner.join("a.txt")), fixed_time(100));
 }
 
+/// Two folders of the same name are taken apart and merged (#3388), so neither is a destination of
+/// its own. The folder made for them still gets the times and the access rights of the first one.
+///
+/// Fails when: `merged_folders` is not passed to what follows the transfer, or a time lands on the
+/// file that took the name of a folder.
+#[test]
+fn folders_merged_by_the_transfer_keep_times_and_access_rights() {
+    const GUESTS: &str = "*S-1-5-32-546";
+    let icacls = |path: &Path, args: &[&str]| {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output();
+        let out = out.expect("icacls");
+        assert!(out.status.success(), "{path:?} {args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let _com = ComScope::new();
+    let temp = recycle_bin::temp_dir();
+    let fs = Arc::new(LocalFileSystem::new());
+    let dest = fs.create_dir(temp.path(), "dst", None).expect("dst");
+    let x = fs.create_dir(temp.path(), "x", None).expect("x");
+    let y = fs.create_dir(temp.path(), "y", None).expect("y");
+    let first = build_source_tree(&fs, &x);
+    std::fs::write(first.join("n"), b"file").expect("write");
+    let second = build_source_tree(&fs, &y);
+    for name in ["only", "n"] {
+        std::fs::create_dir(second.join(name)).expect("folder");
+        std::fs::write(second.join(name).join("b.txt"), b"b").expect("write");
+        fs.update_timestamps(&second.join(name), None, Some(fixed_time(400)), None, None)
+            .expect("stamp");
+    }
+    icacls(&first, &["/grant", &format!("{GUESTS}:(R)")]);
+    for (dir, secs) in [(&first, 300), (&second, 500)] {
+        fs.update_timestamps(dir, None, Some(fixed_time(secs)), None, None)
+            .expect("stamp");
+    }
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    JobManager::new(notifier.clone()).request_copy_items(
+        sources(vec![first, second], &fs),
+        dest.clone(),
+        fs.clone(),
+        None,
+        crate::application::job_manager::TransferBehavior {
+            preserve_dir_timestamps: true,
+            acl: crate::domain::acl::AclAction::PreserveFromSource,
+            unattended: Some(crate::domain::job_ui::UnattendedPolicy::Overwrite),
+            ..Default::default()
+        },
+    );
+    notifier.wait_for_completion(file_op::COPY_ITEMS);
+
+    let top = dest.join("top");
+    assert!(top.join("only").join("b.txt").exists());
+    assert_eq!(modified_of(&fs, &top), fixed_time(300));
+    assert_eq!(modified_of(&fs, &top.join("inner")), fixed_time(200));
+    assert_eq!(modified_of(&fs, &top.join("only")), fixed_time(400));
+    assert!(top.join("n").is_file());
+    assert_ne!(modified_of(&fs, &top.join("n")), fixed_time(400));
+    let found = icacls(&top, &["/findsid", GUESTS]);
+    assert!(found.contains(&*top.to_string_lossy()), "{found}");
+}
+
 /// Control. With the setting off, the time becomes the transfer time as before. **Without this
 /// check, the test above would pass even if the implementation did nothing** (confirming that
 /// there is no route by which the source and the destination happen to get the same value).
@@ -1178,6 +1242,7 @@ mod reproduced_dirs {
                     unfinished: Vec::new(),
                     verify_pairs: None,
                     server_copied: None,
+                    merged_folders: Vec::new(),
                 },
                 Ok(()),
             )

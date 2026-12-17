@@ -801,15 +801,14 @@ fn transfer_items(
     // not be handed over is returned as the second return value.
     //
     // Before that, the items of this transfer that would land on each other (#3388).
-    let settled = match collisions::settle(handling, mode, &dest, intended, cancellation_token) {
+    let mut settled = match collisions::settle(handling, mode, &dest, intended, cancellation_token)
+    {
         Ok(settled) => settled,
         Err(e) => return (NativeCopyOutcome::default(), Err(e)),
     };
-    unresolved.extend(settled.unresolved);
     let (intended, undeliverable, mut opened_sources, policy_skipped) =
-        expand_colliding_folders(handling, settled.kept);
+        expand_colliding_folders(handling, std::mem::take(&mut settled.kept));
     unresolved.extend(undeliverable);
-    opened_sources.extend(settled.opened);
     // The src handed to the shell is derived from `intended`. If the two lists were made
     // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
     let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
@@ -834,8 +833,9 @@ fn transfer_items(
     // If there is nothing at all to hand to the shell, no `IFileOperation` is assembled. Calling
     // `PerformOperations()` empty gives `E_UNEXPECTED`(0x8000FFFF) = "Catastrophic failure" (the
     // Japanese OS message `致命的なエラーです。`), and the user gets only an error whose reason is
-    // unclear (measurement; the same as `crud::run_delete`).
-    if !shell_srcs.is_empty() {
+    // unclear (measurement; the same as `crud::run_delete`). Merged folders without any content
+    // still have to be created (#3388), and `queued` guards the call there.
+    if !shell_srcs.is_empty() || !settled.create.is_empty() {
         let transfer_capture = Some(TransferCapture {
             captured: captured.clone(),
             verdicts: verdicts.clone(),
@@ -929,13 +929,8 @@ fn transfer_items(
                 log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
                 return (NativeCopyOutcome::default(), Err(AppError::Io(e)));
             }
-            // The folders whose children are queued one by one (#3388). If one cannot be created,
-            // resolving it below fails and its children are reported.
-            for (src, folder) in &settled.create {
-                if let Err(e) = collisions::create_folder_like(src, folder) {
-                    log::warn!("cannot create the destination folder {folder:?}: {e}");
-                }
-            }
+            // The folders whose children are queued one by one (#3388).
+            settled.create_folders();
 
             // The `IShellItem` of the destination folder. **It can differ per item** — when merging
             // into an existing folder with the unattended-mode "skip" (#1448), the items beneath
@@ -1087,6 +1082,9 @@ fn transfer_items(
             }
         }
     }
+
+    unresolved.extend(settled.unresolved);
+    opened_sources.extend(settled.opened);
 
     // After transferring what could be transferred, **return the misses by name** (#1720). If this
     // were `Ok`, the caller would treat everything as transferred, and the user would be left with
@@ -1267,6 +1265,7 @@ fn transfer_items(
             unfinished,
             verify_pairs,
             server_copied: None,
+            merged_folders: settled.merged,
         },
         result,
     )

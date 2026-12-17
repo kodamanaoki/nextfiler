@@ -437,3 +437,53 @@ fn a_cancel_before_the_transfer_carries_nothing() {
     assert!(matches!(result, Err(AppError::OperationCancelled)));
     assert!(f.tree("d").is_empty());
 }
+
+/// Fails when: folders that hold nothing are removed at the source without having been created at the
+/// destination. `sub` is only opened, so nothing at all goes to the shell.
+#[test]
+fn empty_folders_of_the_same_name_are_not_lost() {
+    for mode in [Mode::Copy, Mode::Move] {
+        for policy in SETTLED {
+            let f = Fixture::new();
+            std::fs::create_dir_all(f.at(r"x\box\sub")).unwrap();
+            std::fs::create_dir_all(f.at(r"y\box\sub")).unwrap();
+            let outcome = f.run(mode, policy, &[f.at(r"x\box"), f.at(r"y\box")]);
+            assert_eq!(f.tree("d"), [r"box\sub\"], "{mode:?} {policy:?}");
+            assert!(left(&outcome).is_empty());
+            assert_eq!(f.at(r"x\box").exists(), mode == Mode::Copy);
+            assert_eq!(f.at(r"y\box").exists(), mode == Mode::Copy);
+        }
+    }
+}
+
+/// Fails when: a folder that could not be created at the destination is reported as carried, or is
+/// removed at the source.
+#[test]
+fn empty_folders_stay_when_the_destination_folder_cannot_be_created() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.at(r"x\box")).unwrap();
+    std::fs::create_dir_all(f.at(r"y\box")).unwrap();
+    let dest = f.at("d");
+    let icacls = |args: &[&str]| {
+        let out = std::process::Command::new("icacls")
+            .arg(&dest)
+            .args(args)
+            .output();
+        assert!(out.expect("icacls").status.success(), "{args:?}");
+    };
+    icacls(&["/deny", "*S-1-1-0:(AD,WD)"]);
+    let (outcome, result) = transfer::move_items_partial(
+        &[f.at(r"x\box"), f.at(r"y\box")],
+        None,
+        &dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::unattended(Overwrite),
+    );
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    assert!(f.tree("d").is_empty());
+    assert!(f.at(r"x\box").exists() && f.at(r"y\box").exists());
+    assert!(result.is_err());
+    assert_eq!(outcome.unfinished.len(), 2, "{:?}", outcome.unfinished);
+}

@@ -151,7 +151,8 @@ and Keep both (#1448):
 `transfer/collisions.rs` runs before that, for Overwrite, Skip and Keep newer (#3388). It looks for
 items of **the same transfer** that would land on the same name: two `a.txt` from different folders,
 or `a.txt` and `A.txt` of a case-sensitive folder going to an ordinary one. One is carried (the
-first; under Keep newer, the newest) and the others stay at the source and are listed as
+first; under Keep newer, the newest; before either, an item that already is at the destination under
+that name) and the others stay at the source and are listed as
 `UnfinishedKind::SameNameInTransfer`. Folders of the same name are merged and the rule applies to
 the files in them; a file and a folder never replace each other. Keep both is left to the shell,
 which renames the second one.
@@ -161,7 +162,9 @@ which renames the second one.
   destination) is not read.
 - A folder without a collision is handed over whole. One with a collision is taken apart: its
   destination is created with the attributes of the source, and the children are queued one by one.
-  Such a transfer cannot be undone, like a merge into an existing folder.
+  Access rights and folder times are restored through `NativeCopyOutcome::merged_folders`.
+- A transfer that left an item behind or took a folder apart cannot be undone, like a merge into an
+  existing folder.
 - Whether a folder distinguishes case is decided per destination folder
   (`query::directory_name_equivalence`); a folder that does not exist yet takes over the rule of its
   parent. A share that cannot tell counts as ignoring case, so an item it could have held may be left

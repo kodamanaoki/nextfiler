@@ -10,7 +10,8 @@
 //!
 //! One of them is carried and **the others stay where they are and are listed**
 //! ([`UnfinishedKind::SameNameInTransfer`](crate::domain::file_system::UnfinishedKind)). The first
-//! one is carried; under "Keep the newer one", the newest. "Overwrite" is the permission to replace
+//! one is carried; under "Keep the newer one", the newest. Only an item that already is at the destination under that
+//! name comes before them, since it cannot be moved out of the way. "Overwrite" is the permission to replace
 //! what was at the destination before, not another item of the same transfer.
 //!
 //! Folders of the same name are merged, as with an existing folder, and the rule applies to the
@@ -28,7 +29,7 @@
 
 use super::{ConflictHandling, IntendedItem, PairKey, TransferMode, is_plain_dir, match_key};
 use crate::domain::error::AppError;
-use crate::domain::file_system::NameEquivalence;
+use crate::domain::file_system::{NameEquivalence, TransferDest};
 use crate::domain::job_ui::UnattendedPolicy;
 use crate::infrastructure::local_filesystem::{acl, query};
 use crate::infrastructure::{path_identity, win32_path};
@@ -47,8 +48,43 @@ pub(super) struct Settled {
     pub unresolved: Vec<PathBuf>,
     /// The source folders taken apart (a move removes the ones that end up empty).
     pub opened: Vec<PathBuf>,
-    /// `(source, destination)` of the folders to create before queueing, parents first.
-    pub create: Vec<(PathBuf, PathBuf)>,
+    /// The folders to create before queueing, parents first.
+    pub create: Vec<NewFolder>,
+    /// The submitted folders that were taken apart, for what follows the transfer (access rights,
+    /// folder times). `overwrote` is false only for the one whose attributes the destination gets.
+    pub merged: Vec<TransferDest>,
+}
+
+/// A destination folder that has to exist before its children can be queued.
+pub(super) struct NewFolder {
+    pub dest: PathBuf,
+    /// The source folders merged into it. It takes the attributes of the first.
+    pub sources: Vec<PathBuf>,
+}
+
+impl Settled {
+    /// Creates the folders of [`Settled::create`]. The sources of one that cannot be created are
+    /// reported and kept: with no children, nothing else would tell that they were not carried.
+    pub(super) fn create_folders(&mut self) {
+        for folder in std::mem::take(&mut self.create) {
+            let Some(first) = folder.sources.first() else {
+                continue;
+            };
+            let Err(e) = create_folder_like(first, &folder.dest) else {
+                continue;
+            };
+            if folder.dest.is_dir() {
+                continue;
+            }
+            log::warn!(
+                "cannot create the destination folder {:?}: {e}",
+                folder.dest
+            );
+            self.opened.retain(|src| !folder.sources.contains(src));
+            self.merged.retain(|m| m.dest != folder.dest);
+            self.unresolved.extend(folder.sources);
+        }
+    }
 }
 
 /// Decides which items of one transfer are carried when several would land on the same name.
@@ -101,7 +137,7 @@ pub(super) fn settle(
 ///
 /// Not with `CreateDirectoryExW`: it also copies the case-sensitivity of the template (measured), so
 /// the folder would not follow the rule the collisions were decided by.
-pub(super) fn create_folder_like(src: &Path, dest: &Path) -> std::io::Result<()> {
+fn create_folder_like(src: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
@@ -179,7 +215,7 @@ impl Planner<'_> {
                 let needs_opening = folders.len() > 1 || self.holds_collision(first, level.rule)?;
                 let blocked = first.pre_existed && !first.intended_dest.is_dir();
                 if needs_opening && !blocked {
-                    below.extend(self.open(folders, level.rule));
+                    below.extend(self.open(folders, level.rule, level.top));
                 } else {
                     // Alone, or a file is in the way and the shell has to report that.
                     self.carry_one(folders, level.top);
@@ -276,12 +312,28 @@ impl Planner<'_> {
 
     /// Takes the folders apart that merge into one destination, so that their children are settled
     /// together.
-    fn open(&mut self, folders: Vec<IntendedItem>, parent_rule: NameEquivalence) -> Option<Level> {
+    fn open(
+        &mut self,
+        folders: Vec<IntendedItem>,
+        parent_rule: NameEquivalence,
+        top: bool,
+    ) -> Option<Level> {
         let dest = folders.first()?.intended_dest.clone();
-        if !folders[0].pre_existed {
-            self.result
-                .create
-                .push((folders[0].src.clone(), dest.clone()));
+        let pre_existed = folders[0].pre_existed;
+        if !pre_existed {
+            self.result.create.push(NewFolder {
+                dest: dest.clone(),
+                sources: folders.iter().map(|f| f.src.clone()).collect(),
+            });
+        }
+        // "Skip" leaves a folder that was there before as it is.
+        if top && !(pre_existed && self.policy == UnattendedPolicy::Skip) {
+            let merged = folders.iter().enumerate().map(|(at, folder)| TransferDest {
+                src: folder.src.clone(),
+                dest: dest.clone(),
+                overwrote: pre_existed || at > 0,
+            });
+            self.result.merged.extend(merged);
         }
         let mut children = Vec::new();
         for folder in folders {
