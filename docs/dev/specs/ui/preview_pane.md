@@ -300,7 +300,8 @@ right-click "Copy Selection", `preview-copy-text`) joins the rows with `\r\n`; w
 
 - **Zoom and pan** (`image_view.rs`, pure): `Ctrl+wheel` zooms around the cursor from 25% to 800%
   (`MIN_SCALE` / `MAX_SCALE`, step ×1.25); double-click toggles fit / actual size; once the image is
-  larger than the frame, dragging pans and the plain wheel pans vertically. "Fit" is stored as "no
+  larger than the frame, dragging pans and the plain wheel pans vertically (a notch sent in small
+  parts pans as far as a whole one, #3385). "Fit" is stored as "no
   scale" and recomputed from the frame, so it follows the pane width while dragging the divider. A
   new file returns to fit.
 - **Rotation and flip** (#1488, `orientation.rs`, pure): the state is "mirrored?" + "quarter turns

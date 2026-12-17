@@ -96,6 +96,8 @@ pub(crate) struct PopupWindowState {
     pub selected: Cell<Option<usize>>,
     /// The current scroll offset (0..=`layout.max_scroll`).
     pub scroll: Cell<i32>,
+    /// The part of the wheel rotation that was less than a pixel (#3385).
+    pub wheel_rest: Cell<i32>,
     /// Whether Acrylic (`DWMSBT_TRANSIENTWINDOW`) is in effect. If false, the background is
     /// painted opaque.
     pub acrylic: bool,
@@ -262,6 +264,7 @@ pub(crate) unsafe fn create(
         dpi: style.dpi,
         selected: Cell::new(None),
         scroll: Cell::new(0),
+        wheel_rest: Cell::new(0),
         acrylic,
         rounded,
         font,

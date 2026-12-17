@@ -9,6 +9,7 @@
 //! usual button etiquette: a mistaken press can be canceled by sliding off the card).
 
 use super::state::HomeViewState;
+use crate::presentation::wheel::wheel_pixels;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Controls::SetScrollInfo;
@@ -143,7 +144,8 @@ pub(crate) fn handle_lbutton_up(state: &HomeViewState, lparam: LPARAM) -> Option
 /// Wheel. Scrolls, apportioned in units of `WHEEL_DELTA`.
 pub(crate) fn handle_mouse_wheel(state: &HomeViewState, window: HWND, wparam: WPARAM) -> LRESULT {
     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    let step = scaled(state, WHEEL_STEP) * delta / 120;
+    let (step, rest) = wheel_pixels(delta, scaled(state, WHEEL_STEP), state.wheel_rest.get());
+    state.wheel_rest.set(rest);
     scroll_to(window, state, state.scroll_offset.get() - step);
     LRESULT(0)
 }

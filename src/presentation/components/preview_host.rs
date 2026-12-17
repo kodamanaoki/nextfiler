@@ -38,6 +38,7 @@ use crate::application::preview::PreviewBitmap;
 use crate::domain::config::SidePaneTab;
 use crate::presentation::theme::ColorTokens;
 use crate::presentation::theme::typography::TextStyle;
+use crate::presentation::wheel::wheel_pixels;
 use std::sync::Once;
 
 mod accessible;
@@ -539,6 +540,8 @@ struct HostState {
     info_scroll: i32,
     /// The part of the wheel rotation that was less than a pixel (see [`wheel_pixels`]).
     info_wheel_rest: i32,
+    /// The same for the vertical pan of the image (#3385).
+    image_wheel_rest: i32,
     /// The scroll bar of the Details tab (#3382). It is a child control, not the `WS_VSCROLL` of
     /// this window, so that the [Preview] tab keeps its whole width. `None` only when creation
     /// fails.
@@ -668,6 +671,7 @@ impl PreviewHost {
             chip_focus: 0,
             info_scroll: 0,
             info_wheel_rest: 0,
+            image_wheel_rest: 0,
             info_scroll_bar: None,
             tab_labels: (String::new(), String::new()),
             last_a11y: crate::presentation::accessibility::bar::BarSignature::default(),
@@ -3102,10 +3106,10 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
             let factor = image_view::ZOOM_STEP.powf(delta as f64 / WHEEL_DELTA as f64);
             state.image.zoom_at(geo.view, geo.image, cursor, factor);
         } else {
-            let step = wheel_pan_step(state.dpi);
-            state
-                .image
-                .pan(geo.view, geo.image, (0, delta * step / WHEEL_DELTA as i32));
+            let (pixels, rest) =
+                wheel_pixels(delta, wheel_pan_step(state.dpi), state.image_wheel_rest);
+            state.image_wheel_rest = rest;
+            state.image.pan(geo.view, geo.image, (0, pixels));
         }
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3147,15 +3151,6 @@ fn wheel_lines() -> u32 {
 fn wheel_scroll_distance(lines: u32, dpi: u32, page: i32) -> i32 {
     let page = info_view::InfoScroll::PageDown.distance(dpi, page);
     (lines.min(1000) as i32 * line_height(dpi)).min(page)
-}
-
-/// The pixels for a rotation of `delta` at `notch` pixels per notch, and the rest to pass in next
-/// time. A high-resolution wheel sends a notch in small parts, and without the rest parts of less
-/// than a pixel would never move anything.
-fn wheel_pixels(delta: i32, notch: i32, rest: i32) -> (i32, i32) {
-    let total = rest + delta * notch;
-    let pixels = total / WHEEL_DELTA as i32;
-    (pixels, total - pixels * WHEEL_DELTA as i32)
 }
 
 /// Creates the scroll bar of the Details tab, hidden.
@@ -3863,10 +3858,9 @@ mod tests {
 
     // ─── The destination of the wheel (#1362) ──────────────────────────────────────
 
-    /// The distance of a notch follows the Windows setting up to a page, and small rotations add up
-    /// to the same distance as a whole notch (#3382).
+    /// The distance of a notch follows the Windows setting up to a page (#3382).
     #[test]
-    fn the_details_wheel_follows_the_setting_and_keeps_small_rotations() {
+    fn the_details_wheel_follows_the_setting() {
         let line = line_height(96);
         let page = 10 * line;
         for (lines, expected) in [
@@ -3878,15 +3872,63 @@ mod tests {
         ] {
             assert_eq!(wheel_scroll_distance(lines, 96, page), expected, "{lines}");
         }
-        for sign in [1, -1] {
-            let (mut moved, mut rest) = (0, 0);
-            for _ in 0..WHEEL_DELTA {
-                let (pixels, next) = wheel_pixels(sign, line, rest);
-                moved += pixels;
-                rest = next;
+    }
+
+    /// A notch sent in small parts pans the image as far as a whole one (#3385).
+    #[test]
+    fn small_wheel_rotations_pan_the_image_by_a_notch() {
+        use crate::presentation::wheel::test_support;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
+
+        /// The wheel needs only the size of the image.
+        #[derive(Debug)]
+        struct Tall;
+        impl PreviewBitmap for Tall {
+            fn hbitmap(&self) -> isize {
+                0
             }
-            assert_eq!((moved, rest), (sign * line, 0));
+            fn width(&self) -> i32 {
+                100
+            }
+            fn height(&self) -> i32 {
+                1000
+            }
         }
+
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only parent window");
+        let mut host = PreviewHost::create(parent, light()).expect("preview host");
+        host.update_dpi(96);
+        unsafe { MoveWindow(host.hwnd, 0, 0, 300, 300, false) }.expect("resize");
+        host.set_tab(SidePaneTab::Preview);
+        host.set_content(PreviewContent::Image(Box::new(Tall)));
+        let geo = unsafe { image_geometry(host.hwnd, &*host.state) }.expect("geometry");
+        // Actual size and away from both ends, so that there is room in both directions.
+        let state = host.state;
+        unsafe {
+            (*state).image.zoom_at(geo.view, geo.image, (0, 0), 10.0);
+            (*state).image.pan(geo.view, geo.image, (0, -300));
+        }
+        test_support::assert_small_rotations_add_up(host.hwnd, wheel_pan_step(96), || {
+            -unsafe { (*state).image.dest_rect(geo.view, geo.image) }.1
+        });
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
     }
 
     /// The redirection of the wheel exists in **both directions**.
