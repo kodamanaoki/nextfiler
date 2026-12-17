@@ -28,6 +28,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
 
+mod collisions;
+
 /// Normalizes a path into a collation key (long form, lowercase).
 ///
 /// The shell's `SIGDN_FILESYSPATH` always returns a long-form path, but `tempfile` and the like
@@ -527,18 +529,25 @@ fn expand_colliding_folders(
 ///
 /// The deletion itself is delegated to the convention of crud::remove_empty_dir (#2029) — the
 /// judgment that excludes reparse points is also in that single place.
-fn remove_emptied_sources(opened: Vec<PathBuf>) {
+///
+/// Returns whether one was removed.
+fn remove_emptied_sources(opened: Vec<PathBuf>) -> bool {
+    let mut removed = false;
     let mut opened = opened;
     // Deepest first. Compared by the number of `components()` (by string length, `aaaaaa\b` with 8
     // characters and 2 levels would be taken before `a\b\c` with 5 characters and 3 levels).
     opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in opened {
         match super::crud::remove_empty_dir(&dir) {
-            Ok(()) => log::info!("deleted the source folder that became empty: {dir:?}"),
+            Ok(()) => {
+                removed = true;
+                log::info!("deleted the source folder that became empty: {dir:?}");
+            }
             // It fails if not empty. That is the correct behavior, so it is not a warning.
             Err(e) => log::debug!("keeping the non-empty source folder: {dir:?} ({e})"),
         }
     }
+    removed
 }
 
 /// Copies and returns the actual destinations of the top-level items and whether they were
@@ -797,8 +806,15 @@ fn transfer_items(
     // transferred just as the user chose, and are not a target of `ItemsNotTransferred` (#1720),
     // which reports "it is not at the destination". Only what was meant to be carried but could
     // not be handed over is returned as the second return value.
-    let (intended, undeliverable, opened_sources, policy_skipped) =
-        expand_colliding_folders(handling, intended);
+    //
+    // Before that, the items of this transfer that would land on each other (#3388).
+    let mut settled = match collisions::settle(handling, mode, &dest, intended, cancellation_token)
+    {
+        Ok(settled) => settled,
+        Err(e) => return (NativeCopyOutcome::default(), Err(e)),
+    };
+    let (intended, undeliverable, mut opened_sources, policy_skipped) =
+        expand_colliding_folders(handling, std::mem::take(&mut settled.kept));
     unresolved.extend(undeliverable);
     // The src handed to the shell is derived from `intended`. If the two lists were made
     // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
@@ -824,8 +840,9 @@ fn transfer_items(
     // If there is nothing at all to hand to the shell, no `IFileOperation` is assembled. Calling
     // `PerformOperations()` empty gives `E_UNEXPECTED`(0x8000FFFF) = "Catastrophic failure" (the
     // Japanese OS message `致命的なエラーです。`), and the user gets only an error whose reason is
-    // unclear (measurement; the same as `crud::run_delete`).
-    if !shell_srcs.is_empty() {
+    // unclear (measurement; the same as `crud::run_delete`). Merged folders without any content
+    // still have to be created (#3388), and `queued` guards the call there.
+    if !shell_srcs.is_empty() || !settled.create.is_empty() {
         let transfer_capture = Some(TransferCapture {
             captured: captured.clone(),
             verdicts: verdicts.clone(),
@@ -919,6 +936,8 @@ fn transfer_items(
                 log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
                 return (NativeCopyOutcome::default(), Err(AppError::Io(e)));
             }
+            // The folders whose children are queued one by one (#3388).
+            settled.create_folders();
 
             // The `IShellItem` of the destination folder. **It can differ per item** — when merging
             // into an existing folder with the unattended-mode "skip" (#1448), the items beneath
@@ -953,7 +972,11 @@ fn transfer_items(
                 let dst_item = match dst_item {
                     Ok(resolved) => resolved,
                     Err(e) if item.dest_dir == dest => {
-                        return (NativeCopyOutcome::default(), Err(AppError::Io(e.into())));
+                        let outcome = NativeCopyOutcome {
+                            changed_folders: settled.created_any,
+                            ..NativeCopyOutcome::default()
+                        };
+                        return (outcome, Err(AppError::Io(e.into())));
                     }
                     // Being unable to resolve the merge destination (an existing folder) is a
                     // problem of that branch only, so the other items are carried.
@@ -1071,6 +1094,9 @@ fn transfer_items(
         }
     }
 
+    unresolved.extend(settled.unresolved);
+    opened_sources.extend(settled.opened);
+
     // After transferring what could be transferred, **return the misses by name** (#1720). If this
     // were `Ok`, the caller would treat everything as transferred, and the user would be left with
     // only "it is not at the destination".
@@ -1083,12 +1109,13 @@ fn transfer_items(
     // The shell's own failures (`PerformOperations`, a cancel) take priority because they can
     // explain what happened (the same as `crud::run_delete` returning `shell_failure` first).
     //
-    // The items that did not arrive (#1904) are bundled into one from 3 sources. **The meaning
+    // The items that did not arrive (#1904) are bundled into one from 4 sources. **The meaning
     // differs by source:**
     //
     // - `unresolved`: meant to be carried but **could not be handed to the shell** (abnormal name,
     //   entity gone, queue failure)
     // - `policy_skipped`: **intentionally removed** by the unattended-mode skip
+    // - `settled.displaced`: left at the source because another item of this transfer took the name
     // - the sink's outcomes: the shell **tried to transfer** and skipped / failed
     //
     // **Fold only once.** `PairKey::of` calls `GetLongPathNameW` for every item, so building it
@@ -1123,6 +1150,14 @@ fn transfer_items(
         .chain(policy_skipped.into_iter().map(|src| {
             attribute_to_top_level(&top_levels, &placements, src, UnfinishedKind::Skipped)
         }))
+        .chain(settled.displaced.into_iter().map(|src| {
+            attribute_to_top_level(
+                &top_levels,
+                &placements,
+                src,
+                UnfinishedKind::SameNameInTransfer,
+            )
+        }))
         .collect();
     unfinished.extend(
         sink_unfinished
@@ -1152,6 +1187,11 @@ fn transfer_items(
             (!failed.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&failed)))
         });
 
+    // A cancelled transfer may have put nothing into a folder that was there before.
+    if matches!(failure, Some(AppError::OperationCancelled)) {
+        settled.merged.retain(|merged| !merged.overwrote);
+    }
+
     // Match the captured actual destinations against the pre-existence snapshot to build the
     // TransferDest. **Return the results even on failure** (#1720) — discarding the items already
     // transferred would leave nothing in the history, and the Undo right after would undo the
@@ -1162,9 +1202,7 @@ fn transfer_items(
     // right that the source remains. **It runs even on failure** (some may have become empty
     // thanks to the children that could be carried, and leaving them would pile up shells that
     // look like "it was only copied although it was moved"). A non-empty folder remains.
-    if mode == TransferMode::Move && !opened_sources.is_empty() {
-        remove_emptied_sources(opened_sources);
-    }
+    let removed_any = mode == TransferMode::Move && remove_emptied_sources(opened_sources);
 
     // The material for verification after a copy (#1387). All the pairs actually written, captured
     // through Post events (beneath and folders included; narrowing down to files is the
@@ -1241,6 +1279,8 @@ fn transfer_items(
             unfinished,
             verify_pairs,
             server_copied: None,
+            merged_folders: settled.merged,
+            changed_folders: settled.created_any || removed_any,
         },
         result,
     )

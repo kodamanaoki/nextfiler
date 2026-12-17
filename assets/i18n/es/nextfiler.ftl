@@ -2965,6 +2965,7 @@ transfer-report-summary-verify = Elementos con problemas: { $count }. Marque los
 transfer-report-summary-verify-move = Elementos con problemas: { $count }. Se conservaron sus orígenes (un problema en un archivo dentro de una carpeta conserva toda la carpeta). Marque los que desee reintentar.
 transfer-report-retry = Reintentar(&R)
 transfer-report-detail-not-queued = No se pudo iniciar la transferencia
+transfer-report-detail-same-name = Otro elemento de la misma transferencia tiene el mismo nombre
 transfer-report-detail-in-use = {$reason} (abierto en: {$apps})
 op-export-list-title = Exportar lista de archivos
 progress-operation-export-list = Exportando lista de archivos

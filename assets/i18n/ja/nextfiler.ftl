@@ -3076,6 +3076,7 @@ transfer-report-summary-verify-move = { $count } 件に問題がありました�
 transfer-report-retry = 再試行(&R)
 # シェルへ渡す前に外した／渡せなかった項目の理由。
 transfer-report-detail-not-queued = 転送を開始できませんでした
+transfer-report-detail-same-name = 同じ転送の別の項目と同じ名前です
 # 使用中コードの失敗で、Restart Manager が保持者を名指しできた場合（#1348）。
 transfer-report-detail-in-use = {$reason}（開いているアプリ: {$apps}）
 

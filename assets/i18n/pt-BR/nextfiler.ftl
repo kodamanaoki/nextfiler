@@ -3037,6 +3037,7 @@ transfer-report-summary-verify-move = { $count ->
 }
 transfer-report-retry = Tentar novamente(&R)
 transfer-report-detail-not-queued = Não foi possível iniciar a transferência
+transfer-report-detail-same-name = Outro item da mesma transferência tem o mesmo nome
 transfer-report-detail-in-use = {$reason} (aberto em: {$apps})
 op-export-list-title = Exportar lista de arquivos
 progress-operation-export-list = Exportar lista de arquivos

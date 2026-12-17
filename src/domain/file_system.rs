@@ -1841,6 +1841,10 @@ pub enum UnfinishedKind {
     /// an item whose existing one was newer under "Keep the newer one", and an item for which the
     /// user chose skip in the confirmation dialog.
     Skipped,
+    /// Not carried in unattended mode, because another item of the same transfer has the same name
+    /// at the destination (#3388). Told apart from [`Skipped`](Self::Skipped) because the user may
+    /// have chosen to overwrite, and nothing at the destination explains the row.
+    SameNameInTransfer,
     /// Meant to carry but could not. `detail` is the cause (see [`FailureDetail`]).
     Failed { detail: FailureDetail },
     /// It is **unknown** whether it was carried. Used when the capture itself was missed.
@@ -2031,6 +2035,17 @@ pub struct NativeCopyOutcome {
     ///
     /// `Default` is `None`.
     pub server_copied: Option<Vec<PathBuf>>,
+    /// Submitted folders that were taken apart because items of the transfer collided in them, with
+    /// the folder they were merged into (#3388).
+    ///
+    /// They are not in `dests`, which holds the children carried one by one, but their access rights
+    /// and folder times are restored all the same. Several can have the same `dest`; `overwrote` is
+    /// false for the one that `dest` was created from. Only the local shell route fills it.
+    pub merged_folders: Vec<TransferDest>,
+    /// Whether the transfer itself created a destination folder or removed an emptied source folder
+    /// (#3388). Neither is in `dests`, so that after a failure this can be the only sign of a change.
+    /// Only the local shell route sets it.
+    pub changed_folders: bool,
 }
 
 impl NativeCopyOutcome {
@@ -2042,6 +2057,8 @@ impl NativeCopyOutcome {
             unfinished: Vec::new(),
             verify_pairs: None,
             server_copied: None,
+            merged_folders: Vec::new(),
+            changed_folders: false,
         }
     }
 }

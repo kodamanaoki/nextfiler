@@ -2265,6 +2265,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     verify_pairs: None,
                     // Only the items actually sent (skipped items do not go in).
                     server_copied: Some(server_copied),
+                    merged_folders: Vec::new(),
+                    changed_folders: false,
                 },
                 result,
             ),

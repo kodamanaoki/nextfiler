@@ -124,7 +124,7 @@ other way, because the shell never calls back into `ConflictResolver`.
 | --- | --- | --- |
 | Ordinary copy / move | none | The shell's own confirmation (replace / skip / compare) and folder merge, as in Explorer (#576) |
 | Approved before execution (folder sync, #940) | `FOF_NOCONFIRMATION`, `FOF_NOCONFIRMMKDIR` | Overwrite without asking |
-| Unattended mode, Overwrite | `FOF_NOCONFIRMMKDIR`, `FOF_NOERRORUI`, `FOF_NOCONFIRMATION` | Overwrite |
+| Unattended mode, Overwrite | `FOF_NOCONFIRMMKDIR`, `FOF_NOERRORUI`, `FOF_NOCONFIRMATION` | Overwrite what was there before, but not another item of the same transfer (§2.3) |
 | Unattended mode, Keep newer | the same plus `FOFX_KEEPNEWERFILE` | Per file inside the merge |
 | Unattended mode, Keep both | the same plus `FOF_RENAMEONCOLLISION` | Renamed by the shell; the spelling of the new name belongs to the OS and the locale and is not promised |
 | Unattended mode, Skip | `FOF_NOCONFIRMMKDIR`, `FOF_NOERRORUI` | Colliding items are removed before handing over (§2.3) |
@@ -148,7 +148,33 @@ and Keep both (#1448):
   name, so colliding folders are opened and their children queued one by one; only files get
   renamed.
 
-It descends only where both sides are plain folders and never into a reparse point. In a move, a
+`transfer/collisions.rs` runs before that, for Overwrite, Skip and Keep newer (#3388). It looks for
+items of **the same transfer** that would land on the same name: two `a.txt` from different folders,
+or `a.txt` and `A.txt` of a case-sensitive folder going to an ordinary one. One is carried (the
+first; under Keep newer, the newest; before either, an item that already is at the destination under
+that name) and the others stay at the source and are listed as
+`UnfinishedKind::SameNameInTransfer`. Folders of the same name are merged and the rule applies to
+the files in them; a file and a folder never replace each other. Keep both is left to the shell,
+which renames the second one.
+
+- The content of a submitted folder is looked through too, which reads its whole tree before the
+  transfer. A folder that is only renamed (a move within the volume, with nothing of that name at the
+  destination) is not read.
+- A folder without a collision is handed over whole. One with a collision is taken apart: its
+  destination is created with the attributes of the source, and the children are queued one by one.
+  `copy_acl` / `move_acl` and folder times reach it through `NativeCopyOutcome::merged_folders`. In a
+  move within a local volume the folder also takes over the access rights of its source, as a renamed
+  one keeps them; if that fails, it is not carried.
+- A successful transfer that left an item behind or took a folder apart cannot be undone, like a merge
+  into an existing folder.
+- It sees the items of one call only. With exclude patterns the job makes one call per folder below
+  the destination, and a later call can still overwrite what an earlier one placed (#3404).
+- Whether a folder distinguishes case is decided per destination folder
+  (`query::directory_name_equivalence`); a folder that does not exist yet takes over the rule of its
+  parent. A share that cannot tell counts as ignoring case, so an item it could have held may be left
+  at the source and listed.
+
+`expand_colliding_folders` descends only where both sides are plain folders and never into a reparse point. In a move, a
 source folder that was opened this way is not itself moved; the folders that end up empty are
 removed afterwards, deepest first, with `crud::remove_empty_dir`.
 

@@ -2809,6 +2809,7 @@ transfer-report-summary-verify = 항목 { $count }개에 문제가 있습니다.
 transfer-report-summary-verify-move = 항목 { $count }개에 문제가 있습니다. 원본은 유지되었습니다(폴더 안의 파일 하나에 문제가 있으면 폴더 전체가 유지됩니다). 다시 시도할 항목을 체크하십시오.
 transfer-report-retry = 다시 시도(&R)
 transfer-report-detail-not-queued = 전송을 시작할 수 없었습니다
+transfer-report-detail-same-name = 같은 전송의 다른 항목과 이름이 같습니다
 transfer-report-detail-in-use = {$reason} (사용 중인 앱: {$apps})
 op-export-list-title = 파일 목록 내보내기
 progress-operation-export-list = 파일 목록 내보내기

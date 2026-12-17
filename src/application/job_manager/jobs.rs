@@ -68,7 +68,8 @@ struct TransferUndoAccumulator {
     retained_sources: Vec<(super::SourceFs, PathBuf)>,
     /// Whether there was a real change that does not appear in `items` (#2633). Set when an item
     /// that failed or was interrupted midway left what it created or wrote at the destination
-    /// (`ItemOutcomeKind::Failed { wrote: true }`).
+    /// (`ItemOutcomeKind::Failed { wrote: true }`), or when a native transfer created or removed a
+    /// folder itself ([`NativeCopyOutcome::changed_folders`], #3388).
     changed_any: bool,
     /// The source folders that the move's cleanup (#2029) actually removed (#2784).
     removed_sources: Vec<super::RemovedSource>,
@@ -468,9 +469,13 @@ pub(super) fn retained_after_marking_for_test(
 ///
 /// [`WritableFileSystem::adjust_transfer_acl`]:
 ///     crate::domain::file_system::WritableFileSystem::adjust_transfer_acl
+///
+/// `merged` is [`NativeCopyOutcome::merged_folders`]: a folder made for it is adjusted like any other
+/// destination.
 fn adjust_transfer_acl(
     dest_fs: &dyn FileSystem,
     dests: &[TransferDest],
+    merged: &[TransferDest],
     action: &crate::domain::acl::AclAction,
 ) -> (
     Vec<crate::domain::acl::AclSnapshot>,
@@ -479,9 +484,10 @@ fn adjust_transfer_acl(
     if action.is_noop() {
         return (Vec::new(), Ok(()));
     }
+    let dests: Vec<TransferDest> = merged.iter().chain(dests).cloned().collect();
     dest_fs
         .as_writable()
-        .map(|w| w.adjust_transfer_acl(dests, action))
+        .map(|w| w.adjust_transfer_acl(&dests, action))
         .unwrap_or_else(|| (Vec::new(), Ok(())))
 }
 
@@ -562,11 +568,16 @@ fn capture_native_dir_times(
 /// nothing for items that are absent. The index is built only once up front — scanning `paths`
 /// linearly for each item would turn a transfer with thousands of selected items into path
 /// comparisons quadratic in the item count.
+///
+/// `merged` is [`NativeCopyOutcome::merged_folders`]. Where several were merged into one folder, the
+/// first one decides its time. What one of them would have put there can have lost its name to
+/// another item, so only what is a folder at the destination is written to.
 fn restore_native_dir_times(
     dest_fs: &dyn FileSystem,
     paths: &[PathBuf],
     captured: &[Vec<super::transfer_timestamps::SourceDirTime>],
     dests: &[TransferDest],
+    merged: &[TransferDest],
 ) {
     if captured.is_empty() {
         return;
@@ -578,6 +589,18 @@ fn restore_native_dir_times(
             continue;
         };
         let pairs = super::transfer_timestamps::resolve_dest_paths(&d.dest, times);
+        super::transfer_timestamps::apply_modified(dest_fs, &pairs);
+    }
+    for m in merged.iter().rev() {
+        let Some(times) = index.get(&m.src).and_then(|i| captured.get(*i)) else {
+            continue;
+        };
+        let mut pairs = super::transfer_timestamps::resolve_dest_paths(&m.dest, times);
+        pairs.retain(|(path, _)| {
+            dest_fs
+                .get_item(path)
+                .is_ok_and(|item| item.is_dir() && !item.is_reparse_point())
+        });
         super::transfer_timestamps::apply_modified(dest_fs, &pairs);
     }
 }
@@ -3596,6 +3619,8 @@ impl FileJob for CopyJob {
                         unfinished: not_transferred,
                         verify_pairs,
                         server_copied,
+                        merged_folders,
+                        changed_folders,
                     } = outcome;
                     unfinished.extend(&src_fs, not_transferred);
                     // The targets of the post-copy verification (#1387). A transfer whose landing
@@ -3652,13 +3677,23 @@ impl FileJob for CopyJob {
                     // The access-rights adjustment (#1583) is done **on the results of the
                     // finished transfer**. Even if the transfer failed midway, the destinations of
                     // what could be carried already exist, so it is handled the same way.
-                    let (_snapshots, acl_res) =
-                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &self.acl);
+                    let (_snapshots, acl_res) = adjust_transfer_acl(
+                        self.dest_fs.as_ref(),
+                        &dests,
+                        &merged_folders,
+                        &self.acl,
+                    );
                     // Like the permissions, **on the results of what finished being carried**. A
                     // folder's modification time advances at the moment a child is written, so this
                     // point, after the shell has written everything, is the first position where it
                     // takes effect (#1486).
-                    restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
+                    restore_native_dir_times(
+                        self.dest_fs.as_ref(),
+                        &paths,
+                        &dir_times,
+                        &dests,
+                        &merged_folders,
+                    );
                     // The route where the destination FS reproduced the hierarchy (#1854). The
                     // cleanup of an overwrite (the rename from the temporary name) is also finished
                     // inside `copy_items_partial`, so the direction is that **this overwrites again
@@ -3669,6 +3704,7 @@ impl FileJob for CopyJob {
                         self.dest_fs.as_ref(),
                         &reproduced_dir_times,
                     );
+                    undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, &paths, dests);
                     // The transfer's error is propagated with priority. "It is not at the
                     // destination" is the matter to fix first, and a permission mismatch can be
@@ -3940,6 +3976,8 @@ impl MoveJob {
             dests,
             unfinished: not_transferred,
             verify_pairs,
+            merged_folders,
+            changed_folders,
             ..
         } = outcome;
 
@@ -3966,9 +4004,10 @@ impl MoveJob {
         let (copied, incomplete) = sources_cleared_by_verify(on_dest, &not_transferred, true);
         undo.mark_sources_retained(src_fs, &incomplete);
         // Top-level items that appear neither in the landings nor in the rows of items that were not
-        // carried. The unattended mode (skip, keep both) **descended** into the same-named folder at
-        // the destination and carried the children individually, and there is no landing of the
-        // top item itself (`expand_colliding_folders`). With a shell move the descended shell would
+        // carried. The unattended mode **descended** into the folder and carried the children
+        // individually, because one of that name is at the destination (skip, keep both;
+        // `expand_colliding_folders`) or comes from this transfer too (`merged_folders`), and there
+        // is no landing of the top item itself. With a shell move the descended shell would
         // also be cleaned up, but here it is a copy, so even after carrying the children the source
         // remains entirely. **Do not leave it silently** — mark that it was kept, and show it in the
         // list.
@@ -4006,9 +4045,17 @@ impl MoveJob {
         // Permissions and times are applied to the results of what finished being carried (the same
         // as copy). Adjust with the move's setting value and note the pre-adjustment state in the
         // history (the same as the native-move arm).
-        let (snapshots, acl_res) = adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &acl);
+        let (snapshots, acl_res) =
+            adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &merged_folders, &acl);
         undo.add_acl_snapshots(snapshots);
-        restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
+        restore_native_dir_times(
+            self.dest_fs.as_ref(),
+            &paths,
+            &dir_times,
+            &dests,
+            &merged_folders,
+        );
+        undo.changed_any |= changed_folders;
         undo.add_native(src_fs, &paths, dests);
 
         // If the pairs could not be noted, nothing can be compared — leave everything as
@@ -4315,6 +4362,8 @@ impl FileJob for MoveJob {
                     let NativeCopyOutcome {
                         dests,
                         unfinished: not_transferred,
+                        merged_folders,
+                        changed_folders,
                         ..
                     } = outcome;
                     unfinished.extend(&src_fs, not_transferred);
@@ -4322,12 +4371,19 @@ impl FileJob for MoveJob {
                     // object**, so the pre-adjustment state is noted and carried to the history —
                     // because the restoring transfer does not bring the permissions back.
                     let (snapshots, acl_res) =
-                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &acl);
+                        adjust_transfer_acl(self.dest_fs.as_ref(), &dests, &merged_folders, &acl);
                     undo.add_acl_snapshots(snapshots);
                     // A move within the same volume has the OS re-attach the object together with
                     // its times, so here it is a no-op that merely rewrites the same value. It
                     // takes effect across volumes (measured).
-                    restore_native_dir_times(self.dest_fs.as_ref(), &paths, &dir_times, &dests);
+                    restore_native_dir_times(
+                        self.dest_fs.as_ref(),
+                        &paths,
+                        &dir_times,
+                        &dests,
+                        &merged_folders,
+                    );
+                    undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, &paths, dests);
                     res.and(acl_res)?;
                 } else {
@@ -4662,7 +4718,7 @@ impl FileJob for DuplicateJob {
                 overwrote: false,
             })
             .collect();
-        let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &self.acl);
+        let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &[], &self.acl);
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),

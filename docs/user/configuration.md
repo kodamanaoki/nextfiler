@@ -1076,6 +1076,14 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
 - **When you carry a folder, the contents are merged into the same-named folder at the destination.**
   A folder is not skipped as a whole, or given another name, just because a folder of the same name
   exists. The decision works on **each file with the same name**.
+- **Two items you carry together never overwrite each other.** This happens, for example, when you
+  pick two files with the same name from different folders in search results. With `"overwrite"` and
+  `"skip"` the first one is carried, with `"newer"` the one with the newer modified time. The other
+  one stays where it was and appears in the list at the end. `"keep-both"` carries both. If one of
+  them already is in the destination folder under that name, it stays there and the others are not
+  carried. This holds for copy / move within the PC and to network shares; with the cloud or a
+  connection target, a later item can still overwrite an earlier one. The same exception applies to a
+  copy / move with exclude patterns when you carry several folders with the same name.
 - **Undo (Ctrl+Z) asks regardless of this setting.** If something is in the place being restored to,
   the operation you want to undo had overwritten it, and handling that silently would make the Undo a
   second accident. "Redo (Ctrl+Y)" is a redo of a copy / move, so it follows this setting.
@@ -1198,7 +1206,7 @@ The list shows "Name / Location / Reason". The reason is one of these:
 
 | Reason | Meaning |
 | --- | --- |
-| "Skipped" | Not carried, as decided |
+| "Skipped" | Not carried, as decided. If the cause is another item you carried together, an explanation is attached |
 | "Failed" | Tried to carry but could not; an explanation from Windows is attached |
 | "Unknown" | It could not be determined whether it was carried |
 | "Not attempted" | Not tried, because the transfer stopped at an earlier failure |

@@ -353,6 +353,21 @@ fn snapshot(dest: &TransferDest, before: Dacl) -> AclSnapshot {
     }
 }
 
+/// Gives the folder `dest` the access rights that `src` does not inherit (#3388). For a folder that
+/// is created in place of one a move within a volume would have renamed, which keeps them.
+///
+/// It stays out of the same places as [`adjust_transfer_acl`] ([`is_adjustable_pair`]).
+pub(crate) fn carry_access_rights(src: &Path, dest: &Path) -> Result<(), ()> {
+    if !is_adjustable_pair(src, dest) {
+        return Ok(());
+    }
+    let rights = read_dacl(src)?;
+    if rights.empty {
+        return Ok(());
+    }
+    write_dacl(dest, &rights)
+}
+
 /// Collects only the ACEs that are not inherited from the DACL of `path`.
 fn read_dacl(path: &Path) -> Result<Dacl, ()> {
     let wide = win32_path::file_api_wide(path);
