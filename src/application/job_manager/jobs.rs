@@ -68,7 +68,8 @@ struct TransferUndoAccumulator {
     retained_sources: Vec<(super::SourceFs, PathBuf)>,
     /// Whether there was a real change that does not appear in `items` (#2633). Set when an item
     /// that failed or was interrupted midway left what it created or wrote at the destination
-    /// (`ItemOutcomeKind::Failed { wrote: true }`).
+    /// (`ItemOutcomeKind::Failed { wrote: true }`), or when a native transfer created or removed a
+    /// folder itself ([`NativeCopyOutcome::changed_folders`], #3388).
     changed_any: bool,
     /// The source folders that the move's cleanup (#2029) actually removed (#2784).
     removed_sources: Vec<super::RemovedSource>,
@@ -3619,6 +3620,7 @@ impl FileJob for CopyJob {
                         verify_pairs,
                         server_copied,
                         merged_folders,
+                        changed_folders,
                     } = outcome;
                     unfinished.extend(&src_fs, not_transferred);
                     // The targets of the post-copy verification (#1387). A transfer whose landing
@@ -3702,6 +3704,7 @@ impl FileJob for CopyJob {
                         self.dest_fs.as_ref(),
                         &reproduced_dir_times,
                     );
+                    undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, &paths, dests);
                     // The transfer's error is propagated with priority. "It is not at the
                     // destination" is the matter to fix first, and a permission mismatch can be
@@ -3974,6 +3977,7 @@ impl MoveJob {
             unfinished: not_transferred,
             verify_pairs,
             merged_folders,
+            changed_folders,
             ..
         } = outcome;
 
@@ -4051,6 +4055,7 @@ impl MoveJob {
             &dests,
             &merged_folders,
         );
+        undo.changed_any |= changed_folders;
         undo.add_native(src_fs, &paths, dests);
 
         // If the pairs could not be noted, nothing can be compared — leave everything as
@@ -4358,6 +4363,7 @@ impl FileJob for MoveJob {
                         dests,
                         unfinished: not_transferred,
                         merged_folders,
+                        changed_folders,
                         ..
                     } = outcome;
                     unfinished.extend(&src_fs, not_transferred);
@@ -4377,6 +4383,7 @@ impl FileJob for MoveJob {
                         &dests,
                         &merged_folders,
                     );
+                    undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, &paths, dests);
                     res.and(acl_res)?;
                 } else {

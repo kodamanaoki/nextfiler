@@ -54,6 +54,8 @@ pub(super) struct Settled {
     /// The submitted folders that were taken apart, for what follows the transfer (access rights,
     /// folder times). `overwrote` is false only for the one whose attributes the destination gets.
     pub merged: Vec<TransferDest>,
+    /// Whether [`Settled::create_folders`] created one.
+    pub created_any: bool,
 }
 
 /// A destination folder that has to exist before its children can be queued.
@@ -74,6 +76,7 @@ impl Settled {
                 continue;
             };
             let Err(e) = create_folder_like(first, &folder.dest, folder.keeps_access) else {
+                self.created_any = true;
                 continue;
             };
             if folder.dest.is_dir() {
@@ -188,10 +191,12 @@ struct Planner<'a> {
     policy: UnattendedPolicy,
     mode: TransferMode,
     cancel: Option<&'a AtomicBool>,
-    /// The folders whose whole content [`Planner::scan`] has looked at.
-    scanned: HashSet<PathBuf>,
-    /// The folders that hold a collision, directly or further down.
-    to_open: HashSet<PathBuf>,
+    /// The folders whose whole content [`Planner::scan`] has looked at, as `(source, destination)`:
+    /// a folder and one above it can be submitted together, and then the same source goes to two
+    /// places that may tell names apart differently.
+    scanned: HashSet<(PathBuf, PathBuf)>,
+    /// The folders that hold a collision, directly or further down, keyed in the same way.
+    to_open: HashSet<(PathBuf, PathBuf)>,
     result: Settled,
 }
 
@@ -416,10 +421,11 @@ impl Planner<'_> {
             return Ok(false);
         }
         // Opening a folder must not make its subtree be read again at every level.
-        if !folder.src.ancestors().any(|a| self.scanned.contains(a)) {
+        if !pairs_above(&folder.src, &folder.intended_dest).any(|p| self.scanned.contains(&p)) {
             self.scan(&folder.src, &folder.intended_dest, rule)?;
         }
-        Ok(self.to_open.contains(&folder.src))
+        let pair = (folder.src.clone(), folder.intended_dest.clone());
+        Ok(self.to_open.contains(&pair))
     }
 
     /// Reads the whole tree under `root` and notes the folders that hold a collision.
@@ -429,18 +435,20 @@ impl Planner<'_> {
         dest: &Path,
         parent_rule: NameEquivalence,
     ) -> Result<(), AppError> {
-        self.scanned.insert(root.to_path_buf());
-        // (source folder, its destination if that exists, the rule above it)
-        let mut stack = vec![(root.to_path_buf(), Some(dest.to_path_buf()), parent_rule)];
-        while let Some((dir, dest, parent_rule)) = stack.pop() {
+        self.scanned
+            .insert((root.to_path_buf(), dest.to_path_buf()));
+        // (source folder, its destination, whether that can exist, the rule above it)
+        let mut stack = vec![(root.to_path_buf(), dest.to_path_buf(), true, parent_rule)];
+        while let Some((dir, dest, may_exist, parent_rule)) = stack.pop() {
             self.check_cancel()?;
-            let dest = dest.filter(|d| d.is_dir());
-            let rule = match &dest {
-                Some(dest) => name_rule(dest, Some(parent_rule)),
-                None => parent_rule,
+            let exists = may_exist && dest.is_dir();
+            let rule = if exists {
+                name_rule(&dest, Some(parent_rule))
+            } else {
+                parent_rule
             };
             // A folder created in one that distinguishes case distinguishes it too.
-            if dest.is_none() && rule == NameEquivalence::Exact {
+            if !exists && rule == NameEquivalence::Exact {
                 continue;
             }
             // A folder that cannot be read is left to the shell, which reports it.
@@ -451,15 +459,15 @@ impl Planner<'_> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if is_plain_dir_entry(&entry) {
-                    let below = dest.as_ref().map(|d| d.join(&name));
-                    stack.push((entry.path(), below, rule));
+                    stack.push((entry.path(), dest.join(&name), exists, rule));
                 }
                 names.push(path_identity::wide(Path::new(&name)));
             }
             if same_name_groups(rule, &names).iter().any(|g| g.len() > 1) {
-                for above in dir.ancestors() {
-                    self.to_open.insert(above.to_path_buf());
-                    if above == root {
+                for above in pairs_above(&dir, &dest) {
+                    let at_root = above.0 == root;
+                    self.to_open.insert(above);
+                    if at_root {
                         break;
                     }
                 }
@@ -467,6 +475,13 @@ impl Planner<'_> {
         }
         Ok(())
     }
+}
+
+/// `(source, destination)` of a folder and of the ones above it.
+fn pairs_above<'a>(src: &'a Path, dest: &'a Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + 'a {
+    src.ancestors()
+        .zip(dest.ancestors())
+        .map(|(src, dest)| (src.to_path_buf(), dest.to_path_buf()))
 }
 
 /// The file name at the destination.

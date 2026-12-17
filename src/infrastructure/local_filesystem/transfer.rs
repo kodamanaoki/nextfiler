@@ -529,18 +529,25 @@ fn expand_colliding_folders(
 ///
 /// The deletion itself is delegated to the convention of crud::remove_empty_dir (#2029) — the
 /// judgment that excludes reparse points is also in that single place.
-fn remove_emptied_sources(opened: Vec<PathBuf>) {
+///
+/// Returns whether one was removed.
+fn remove_emptied_sources(opened: Vec<PathBuf>) -> bool {
+    let mut removed = false;
     let mut opened = opened;
     // Deepest first. Compared by the number of `components()` (by string length, `aaaaaa\b` with 8
     // characters and 2 levels would be taken before `a\b\c` with 5 characters and 3 levels).
     opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in opened {
         match super::crud::remove_empty_dir(&dir) {
-            Ok(()) => log::info!("deleted the source folder that became empty: {dir:?}"),
+            Ok(()) => {
+                removed = true;
+                log::info!("deleted the source folder that became empty: {dir:?}");
+            }
             // It fails if not empty. That is the correct behavior, so it is not a warning.
             Err(e) => log::debug!("keeping the non-empty source folder: {dir:?} ({e})"),
         }
     }
+    removed
 }
 
 /// Copies and returns the actual destinations of the top-level items and whether they were
@@ -965,7 +972,11 @@ fn transfer_items(
                 let dst_item = match dst_item {
                     Ok(resolved) => resolved,
                     Err(e) if item.dest_dir == dest => {
-                        return (NativeCopyOutcome::default(), Err(AppError::Io(e.into())));
+                        let outcome = NativeCopyOutcome {
+                            changed_folders: settled.created_any,
+                            ..NativeCopyOutcome::default()
+                        };
+                        return (outcome, Err(AppError::Io(e.into())));
                     }
                     // Being unable to resolve the merge destination (an existing folder) is a
                     // problem of that branch only, so the other items are carried.
@@ -1191,9 +1202,7 @@ fn transfer_items(
     // right that the source remains. **It runs even on failure** (some may have become empty
     // thanks to the children that could be carried, and leaving them would pile up shells that
     // look like "it was only copied although it was moved"). A non-empty folder remains.
-    if mode == TransferMode::Move && !opened_sources.is_empty() {
-        remove_emptied_sources(opened_sources);
-    }
+    let removed_any = mode == TransferMode::Move && remove_emptied_sources(opened_sources);
 
     // The material for verification after a copy (#1387). All the pairs actually written, captured
     // through Post events (beneath and folders included; narrowing down to files is the
@@ -1271,6 +1280,7 @@ fn transfer_items(
             verify_pairs,
             server_copied: None,
             merged_folders: settled.merged,
+            changed_folders: settled.created_any || removed_any,
         },
         result,
     )

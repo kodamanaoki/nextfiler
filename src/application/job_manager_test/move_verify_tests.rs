@@ -106,6 +106,7 @@ struct Ran {
     cancelled: bool,
     unfinished: Vec<UnfinishedItem>,
     move_source_retained: bool,
+    changed_any: bool,
 }
 
 /// Runs one job. If `cancel_on_verify` is true, it cancels at the moment the matching progress
@@ -141,11 +142,17 @@ fn run(job: &MoveJob, cancel_on_verify: bool) -> Ran {
         .borrow()
         .as_ref()
         .is_some_and(|info| info.move_source_retained);
+    let changed_any = ctx
+        .transfer_undo
+        .borrow()
+        .as_ref()
+        .is_some_and(|info| info.changed_any);
     Ran {
         ok: res.is_ok(),
         cancelled: matches!(res, Err(crate::domain::error::AppError::OperationCancelled)),
         unfinished,
         move_source_retained,
+        changed_any,
     }
 }
 
@@ -592,4 +599,43 @@ fn streaming_move_verifies_and_deletes_per_group() {
     assert!(read_back(&dest), "group 1 was not matched");
     assert_eq!(deleted(&src1), vec![PathBuf::from("C:\\s1\\a.txt")]);
     assert!(deleted(&src2).is_empty(), "{:?}", deleted(&src2));
+}
+
+/// Two empty folders are merged and a file that is gone fails, so the shell reports no destination
+/// (#3388). Merging them changes the disk all the same, and the history has to learn of it.
+///
+/// Fails when: the folders created and removed by the transfer itself are not passed on as a change,
+/// or a failure that changed nothing is.
+#[test]
+fn a_failed_move_that_merged_empty_folders_counts_as_a_change() {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    for with_folders in [true, false] {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let at = |rel: &str| temp.path().join(rel);
+        for dir in [r"x\box", r"y\box", "d"] {
+            std::fs::create_dir_all(at(dir)).expect("folder");
+        }
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+        let mut paths = vec![at("gone.txt")];
+        if with_folders {
+            paths.extend([at(r"x\box"), at(r"y\box")]);
+        }
+        let job = MoveJob {
+            items: TransferSource::all_from(paths, Vec::new(), &fs),
+            dest: at("d"),
+            dest_fs: fs,
+            hwnd: None,
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: Some(crate::domain::job_ui::UnattendedPolicy::Overwrite),
+            timestamp_tolerance: Default::default(),
+            verify: false,
+        };
+        let ran = run(&job, false);
+        assert!(!ran.ok);
+        assert_eq!(at(r"d\box").exists(), with_folders);
+        assert_eq!(at(r"x\box").exists(), !with_folders);
+        assert_eq!(ran.changed_any, with_folders);
+    }
 }

@@ -1329,6 +1329,7 @@ mod reproduced_dirs {
                     verify_pairs: None,
                     server_copied: None,
                     merged_folders: Vec::new(),
+                    changed_folders: false,
                 },
                 Ok(()),
             )

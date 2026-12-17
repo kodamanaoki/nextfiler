@@ -508,3 +508,26 @@ fn an_item_already_at_the_destination_is_recognized_through_a_junction() {
     assert_eq!(f.tree("d"), ["a.txt=here"]);
     assert_eq!(f.tree("x"), ["a.txt=other"]);
 }
+
+/// `inner` is carried twice, inside `outer` and by itself, to places with different rules.
+///
+/// Fails when: what was found for one destination is taken over for the other.
+#[test]
+fn a_folder_carried_to_two_places_is_judged_for_each() {
+    for inner_first in [false, true] {
+        let f = Fixture::new();
+        if !f.case_sensitive(r"s\outer\inner") || !f.case_sensitive(r"d\outer\inner") {
+            return;
+        }
+        f.put(r"s\outer\inner\a.txt", "lower", 1);
+        f.put(r"s\outer\inner\A.txt", "upper", 5);
+        let mut srcs = [f.at(r"s\outer"), f.at(r"s\outer\inner")];
+        if inner_first {
+            srcs.reverse();
+        }
+        let outcome = f.run(Mode::Copy, Overwrite, &srcs);
+        assert_eq!(f.tree(r"d\outer\inner").len(), 2, "{inner_first}");
+        assert_eq!(f.tree(r"d\inner").len(), 1, "{inner_first}");
+        assert_eq!(left(&outcome).len(), 1, "{inner_first}");
+    }
+}

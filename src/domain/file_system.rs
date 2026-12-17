@@ -2042,6 +2042,10 @@ pub struct NativeCopyOutcome {
     /// and folder times are restored all the same. Several can have the same `dest`; `overwrote` is
     /// false for the one that `dest` was created from. Only the local shell route fills it.
     pub merged_folders: Vec<TransferDest>,
+    /// Whether the transfer itself created a destination folder or removed an emptied source folder
+    /// (#3388). Neither is in `dests`, so that after a failure this can be the only sign of a change.
+    /// Only the local shell route sets it.
+    pub changed_folders: bool,
 }
 
 impl NativeCopyOutcome {
@@ -2054,6 +2058,7 @@ impl NativeCopyOutcome {
             verify_pairs: None,
             server_copied: None,
             merged_folders: Vec::new(),
+            changed_folders: false,
         }
     }
 }
