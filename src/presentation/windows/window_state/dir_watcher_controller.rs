@@ -1064,6 +1064,8 @@ impl DirWatcherController {
             return;
         }
 
+        super::PreviewController::note_replaced_file(state, pane_index, &dir, &events);
+
         // From here on, dir == watch_path is certain. The selection-following name (#546) for when
         // it falls back to a full re-listing on overflow / stat failure. A full re-listing
         // restores the selection by index by default, so if a rename moves a name, the same index
@@ -1424,6 +1426,9 @@ impl DirWatcherController {
         }
         if per_root.is_empty() {
             return; // The ticket is dropped here and the mark is cleared.
+        }
+        for (root, events) in &per_root {
+            super::PreviewController::note_replaced_file(state, pane_index, root, events);
         }
 
         // Overflow (information lost) and a batch too large to apply as a diff fall to a full
@@ -2956,6 +2961,50 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(host);
         }
+    }
+
+    /// Both routes tell the Details tab that a file was replaced, before the diff is applied.
+    #[test]
+    fn both_routes_report_a_replaced_file_to_the_details() {
+        use crate::presentation::windows::window_state::layout_state::InfoKey;
+        let hold = |state: &mut WindowState, path: &str| {
+            let key = InfoKey {
+                folder_url: String::new(),
+                path: PathBuf::from(path),
+                size: 0,
+                modified: None,
+            };
+            state.ui.layout_state.info_metadata = Some((key, Default::default()));
+        };
+        let events = || {
+            vec![FsEvent::Renamed {
+                old_name: "new.tmp".into(),
+                new_name: "a.txt".into(),
+            }]
+        };
+        let window = HWND(std::ptr::null_mut());
+
+        let (mut state, _fs) = watchable_state();
+        attach_watcher(&mut state, events());
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Physical(PathBuf::from("C:\\")));
+        hold(&mut state, r"C:\a.txt");
+        DirWatcherController::apply_fs_events(&mut state, window, 0);
+        assert!(state.ui.layout_state.info_metadata_replaced, "folder");
+
+        let (mut state, fs) = watchable_state();
+        let base = PathBuf::from(r"C:\base");
+        show_search_listing(&mut state, fs, base, r"x in:C:\root1");
+        DirWatcherController::reattach_watcher(&mut state, window, 0);
+        *state.ui.search_watchers[0].as_ref().unwrap().roots[0]
+            .events
+            .lock()
+            .unwrap() = events();
+        hold(&mut state, r"C:\root1\a.txt");
+        DirWatcherController::apply_fs_events(&mut state, window, 0);
+        assert!(state.ui.layout_state.info_metadata_replaced, "search");
     }
 
     /// The Preview tab does not load the file again after every write (#3384).

@@ -1240,21 +1240,26 @@ impl PreviewController {
         let Some((key, role)) = layout.info_pending.take() else {
             return;
         };
-        if payload.in_use {
-            // Keep what was read before the other program opened the file (#3384).
+        let stale = std::mem::take(&mut layout.info_metadata_stale);
+        // Keep what was read before the other program opened the file (#3384), unless that was
+        // another file. A read that found nothing in a version that has changed since says nothing
+        // about the current one either.
+        if payload.in_use || (stale && payload.metadata.is_none()) {
+            let discard = payload.in_use && layout.info_metadata_replaced;
             let kept = layout
                 .info_metadata
                 .take()
+                .filter(|_| !discard)
                 .map_or_else(Default::default, |(_, value)| value);
             layout.info_metadata = Some((key.clone(), kept));
             layout.info_metadata_retry = Some((key, role));
-            let stale = std::mem::take(&mut layout.info_metadata_stale);
             Self::refresh_info(state);
             if stale {
                 Self::retry_info_metadata(state);
             }
             return;
         }
+        layout.info_metadata_replaced = false;
         // Even when there was no value (`None`), hold an empty value as "finished reading". Without
         // it, the key would mismatch on every redraw and resubmission would continue.
         layout.info_metadata = Some((key, payload.metadata.unwrap_or_default()));
@@ -1339,6 +1344,39 @@ impl PreviewController {
         let layout = &mut state.ui.layout_state;
         layout.info_metadata_stale = layout.info_pending.is_some();
         layout.info_links_stale = layout.info_links.is_some();
+    }
+
+    /// Called with the events under `root`, before the diff made from them is applied. Notes whether
+    /// another file took the place of the one whose metadata is held (#3384): a file that appears
+    /// under a name that was already there, as when a program saves to a new file and renames it.
+    pub(super) fn note_replaced_file(
+        state: &mut WindowState,
+        pane_index: usize,
+        root: &std::path::Path,
+        events: &[crate::domain::watcher::FsEvent],
+    ) {
+        use crate::domain::watcher::FsEvent;
+        let layout = &state.ui.layout_state;
+        let Some((held, _)) = layout.info_metadata.as_ref() else {
+            return;
+        };
+        let held = held.path.to_string_lossy().to_lowercase();
+        let replaced = events.iter().any(|event| match event {
+            FsEvent::Added(name) | FsEvent::Renamed { new_name: name, .. } => {
+                root.join(name).to_string_lossy().to_lowercase() == held
+            }
+            _ => false,
+        });
+        if !replaced || pane_index != state.ui.pane_manager.active_pane_index() {
+            return;
+        }
+        // A read that is running may be of the file that is gone: drop it with the held value, so
+        // that every read from here on is of the new file.
+        if state.ui.layout_state.info_pending.is_some() {
+            Self::cancel_info(state);
+            state.ui.layout_state.info_shown = None;
+        }
+        state.ui.layout_state.info_metadata_replaced = true;
     }
 
     /// Brings the Details tab in line with a list that a watch diff just changed (#3384). The
@@ -4950,6 +4988,88 @@ mod tests {
         assert!(state.ui.layout_state.info_in_flight.is_some());
         deliver_title(&mut state, None);
         assert_eq!(state.ui.layout_state.info_in_flight, None);
+    }
+
+    /// A program writes a file in two steps. The read of the incomplete first version found nothing,
+    /// but the list already has the second one, so the rows wait for the next read.
+    #[test]
+    fn an_empty_result_of_an_older_version_does_not_remove_the_rows() {
+        let empty = |state: &mut WindowState| {
+            let layout = &state.ui.layout_state;
+            let payload = crate::application::job_manager::InfoMetadataPayload {
+                job_id: layout.info_in_flight.expect("job"),
+                target: layout.info_generation,
+                metadata: None,
+                in_use: false,
+            };
+            PreviewController::handle_info_metadata_ready(state, payload);
+        };
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        navigate(&mut state, written(6), "a.jpg");
+        navigate(&mut state, written(23), "a.jpg");
+        empty(&mut state);
+        assert!(shows(&state, "before"), "{:?}", shown_values(&state));
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+        // Nothing changed during this read: the file really has no metadata.
+        empty(&mut state);
+        assert!(!shows(&state, "before"));
+        assert_eq!(state.ui.layout_state.info_in_flight, None);
+    }
+
+    /// The metadata of the file that was replaced is not kept when the new one is in use.
+    #[test]
+    fn a_replaced_file_does_not_lend_its_metadata_to_the_new_one() {
+        use crate::domain::watcher::FsEvent;
+        let root = std::path::Path::new("C:\\");
+        let renamed = |new_name: &str| FsEvent::Renamed {
+            old_name: "new.tmp".into(),
+            new_name: new_name.into(),
+        };
+        for (event, kept) in [
+            (renamed("A.jpg"), false),
+            (FsEvent::Added("a.jpg".into()), false),
+            (FsEvent::Modified("a.jpg".into()), true),
+            (renamed("b.jpg"), true),
+        ] {
+            let mut state = state_with_details_open();
+            navigate(&mut state, written(5), "a.jpg");
+            deliver_title(&mut state, Some("before"));
+            PreviewController::note_replaced_file(
+                &mut state,
+                0,
+                root,
+                std::slice::from_ref(&event),
+            );
+            navigate(&mut state, written(23), "a.jpg");
+            assert!(shows(&state, "before"), "until the read ends: {event:?}");
+            deliver_title(&mut state, None);
+            assert_eq!(shows(&state, "before"), kept, "{event:?}");
+        }
+
+        // Once the new file was read, its own metadata is kept like any other.
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        PreviewController::note_replaced_file(&mut state, 0, root, &[renamed("a.jpg")]);
+        navigate(&mut state, written(6), "a.jpg");
+        deliver_title(&mut state, Some("after"));
+        navigate(&mut state, written(23), "a.jpg");
+        deliver_title(&mut state, None);
+        assert!(shows(&state, "after"));
+
+        // A read that started before the replacement is not adopted.
+        let mut state = state_with_details_open();
+        navigate(&mut state, written(5), "a.jpg");
+        deliver_title(&mut state, Some("before"));
+        navigate(&mut state, written(6), "a.jpg");
+        let old = state.ui.layout_state.info_generation;
+        PreviewController::note_replaced_file(&mut state, 0, root, &[renamed("a.jpg")]);
+        navigate(&mut state, written(23), "a.jpg");
+        assert_ne!(state.ui.layout_state.info_generation, old);
+        assert!(state.ui.layout_state.info_in_flight.is_some());
+        assert!(!shows(&state, "before"));
     }
 
     /// A listing again (`F5`) retries a file that was in use, and closing the pane during that read
