@@ -766,6 +766,7 @@ fn reply_parser_reads_a_vanished_item_without_a_creation_time() {
     let hit = &reply.hits[0];
     assert_eq!(hit.full_path, r"C:\base\dirA");
     assert_eq!(hit.created, None);
+    assert_eq!(hit.size, u64::MAX, "passed through");
     assert_eq!(
         hit.modified,
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
