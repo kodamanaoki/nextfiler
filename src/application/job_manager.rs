@@ -3826,23 +3826,18 @@ fn copy_one_item(
         };
 
         if item.is_dir() {
-            // Two folders of the transfer that are one at the destination (`Dir` and `dir`) are
-            // merged below. What was placed in the first one has to be found for the second one too.
-            let mut own_folder = None;
-            match same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, placed_name) {
-                Some((_, OwnItem::Dir(path))) if !ctx.w_dest_fs.requires_create_before_write() => {
-                    own_folder = Some(path.clone());
+            // Something else with the name, or a folder that was carried as a whole, is left alone.
+            if conflict.protects_own_items()
+                && let Some((_, OwnItem::Item(_))) =
+                    same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, placed_name)
+            {
+                *processed_items += 1;
+                ctx.note_same_name(same_name_row());
+                if is_root {
+                    return Ok((ItemOutcomeKind::Skipped, Vec::new()));
                 }
-                Some((_, OwnItem::Item(_))) if conflict.protects_own_items() => {
-                    *processed_items += 1;
-                    ctx.note_same_name(same_name_row());
-                    if is_root {
-                        return Ok((ItemOutcomeKind::Skipped, Vec::new()));
-                    }
-                    skipped_descendant = true;
-                    continue;
-                }
-                _ => {}
+                skipped_descendant = true;
+                continue;
             }
             // Check whether the top-level folder already exists at the destination **before
             // creating it** (#2532). On path-based file systems, either the `create_dir` below
@@ -3901,17 +3896,13 @@ fn copy_one_item(
                 // above, so `target_path` is a direct child of `current_dest_dir`.
                 Err(_) => target_path.clone(),
             };
-            let created_dir = match own_folder {
-                Some(first) if !ctx.w_dest_fs.reports_landed_identity() => first,
-                _ => created_dir,
-            };
-            if conflict.tracks_own_items() {
-                conflict.own_items_mut().note(
-                    &current_dest_dir,
-                    placed_name,
-                    OwnItem::Dir(created_dir.clone()),
-                );
-            }
+            let created_dir = same_name::enter_child(
+                conflict,
+                ctx.dest_fs,
+                &current_dest_dir,
+                placed_name,
+                created_dir,
+            );
 
             if is_root {
                 root_dest = Some(created_dir.clone());
@@ -4071,13 +4062,17 @@ fn copy_one_item(
             // is listed. Only "Keep the newer one" replaces it, and only within one top-level item —
             // the source of another one may have been deleted already by a move.
             let mut replaces_own = false;
-            if !is_source_itself
+            let own = (!is_source_itself && conflict.protects_own_items())
+                .then(|| same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, dest_name))
+                .flatten()
+                .map(|(_, own)| own);
+            let in_carried_folder = !is_source_itself
                 && conflict.protects_own_items()
-                && let Some((_, own)) =
-                    same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, dest_name)
-            {
+                && existing.is_some()
+                && conflict.own_items().is_whole(&current_dest_dir);
+            if own.is_some() || in_carried_folder {
                 let older = match own {
-                    OwnItem::Item(Some(placed))
+                    Some(OwnItem::Item(Some(placed)))
                         if placed.row.top_src == top_src
                             && item.last_modified > placed.modified =>
                     {

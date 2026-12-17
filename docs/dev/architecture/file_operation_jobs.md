@@ -705,7 +705,14 @@ listed as `UnfinishedKind::SameNameInTransfer`.
 | `same_name::settle`, after the expansion and before the grouping | Unattended Overwrite / Skip / Keep newer: one item per name. The first one, or the newest; an item that already is in its place comes before both. Folders of the same name are taken apart into their children, which are settled the same way |
 | `transfer/collisions.rs` of the local FS | The items of one call to the shell (#3388). `settle` leaves them to it (`WritableFileSystem::settles_same_names`) unless another call places something in the same folder |
 | `copy_one_item` with `OwnItems` | What meets only while a folder is streamed, and the confirmation after "Overwrite all" |
-| `same_name::separate_repeats` | The confirmation in a server-side transfer: a later item with a name used before gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver. No FS has to know about it |
+| `same_name::separate_repeats` | Server-side transfers: an item that may meet an earlier one gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver whether it does. No FS has to know about it |
+
+`OwnItems` is what the job has placed, by folder and name. Three things make it more than a set of
+paths: a folder is always entered by the spelling used first (`enter_dir` / `enter_child`); a folder
+that a native transfer carried counts with everything in it (`note_whole`); and where the declared name
+rule tells two spellings apart, the server is asked (`aliases_same_entry`), because SFTP, FTP and WebDAV
+servers on Windows ignore case without saying so. On such a server "Keep newer" carries the first of two
+items that differ only in case, because they meet only when the second one's turn comes.
 
 - A transfer in which no two names meet costs no round trip. Otherwise `get_item` is called for the
   items that meet, and the folders that are merged are listed.
@@ -717,7 +724,8 @@ listed as `UnfinishedKind::SameNameInTransfer`.
   folder.
 - A link to a folder is never taken apart, because a move would empty what it points at.
 - "Keep both" replaces nothing, and a folder sync carries out an approved list. Both are left alone.
-- With the confirmation, folders that a server-side transfer meets are still refused by the service.
+- With the confirmation, folders of the same name are not merged beforehand. A server-side transfer
+  refuses the second one, Google Drive gets two folders, and Box refuses, as before.
 
 ## UI delegation interface (#446)
 

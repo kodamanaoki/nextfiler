@@ -473,6 +473,13 @@ impl FileSystem for WebDavFileSystem {
         NameEquivalence::Exact
     }
 
+    /// A server on Windows ignores case. Only the listing tells, as for SFTP (#3404).
+    fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
+        crate::infrastructure::connection_filesystem::aliases_by_listing(a, b, |parent| {
+            crate::domain::file_system::collect_directory(self, parent)
+        })
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
     }

@@ -248,41 +248,10 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
     /// changes). Folding a large folder into a destination that differs in case on a server that
     /// does not distinguish case lists the parent as many times as there are collisions below it.
     fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
-        let (a, b) = (NameEquivalence::Exact.key(a), NameEquivalence::Exact.key(b));
-        let split = |s: &str| -> Vec<String> {
-            s.split('/')
-                .filter(|c| !c.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        let (ca, cb) = (split(&a), split(&b));
-        if ca.len() != cb.len() {
-            return Ok(false);
-        }
-        let fold = NameEquivalence::IgnoreCase;
-        if ca
-            .iter()
-            .zip(&cb)
-            .any(|(x, y)| fold.name_key(x) != fold.name_key(y))
-        {
-            return Ok(false);
-        }
-        for (i, (x, y)) in ca.iter().zip(&cb).enumerate() {
-            if x == y {
-                continue;
-            }
-            // Look up the parent with the spelling of `a` (the server can resolve it — `a` really
-            // exists).
-            let parent = PathBuf::from(format!("/{}", ca[..i].join("/")));
-            let names = self
-                .pool
-                .with_session_read(|s| self.pool.provider().list_dir(s, &parent))?;
-            let listed = |n: &str| names.iter().any(|item| item.name == n);
-            if listed(x) && listed(y) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        aliases_by_listing(a, b, |parent| {
+            self.pool
+                .with_session_read(|s| self.pool.provider().list_dir(s, parent))
+        })
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -612,6 +581,46 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             cancellation_token,
         )
     }
+}
+
+/// The comparison behind `FileSystem::aliases_same_entry` for a server that may ignore case although it
+/// does not say so. `list` returns the children of a folder, given with `/` separators. Shared with
+/// WebDAV (#3404).
+pub(crate) fn aliases_by_listing(
+    a: &Path,
+    b: &Path,
+    list: impl Fn(&Path) -> Result<Vec<FileItem>, AppError>,
+) -> Result<bool, AppError> {
+    let split = |path: &Path| -> Vec<String> {
+        NameEquivalence::Exact
+            .key(path)
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let (ca, cb) = (split(a), split(b));
+    let fold = NameEquivalence::IgnoreCase;
+    if ca.len() != cb.len()
+        || ca
+            .iter()
+            .zip(&cb)
+            .any(|(x, y)| fold.name_key(x) != fold.name_key(y))
+    {
+        return Ok(false);
+    }
+    for (i, (x, y)) in ca.iter().zip(&cb).enumerate() {
+        if x == y {
+            continue;
+        }
+        // Look up the parent with the spelling of `a` (the server can resolve it — `a` really exists).
+        let names = list(&PathBuf::from(format!("/{}", ca[..i].join("/"))))?;
+        let listed = |n: &str| names.iter().any(|item| item.name == n);
+        if listed(x) && listed(y) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

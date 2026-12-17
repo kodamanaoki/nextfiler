@@ -677,7 +677,9 @@ fn confirm_merged_dirs(
     dirs: &std::collections::HashMap<Vec<String>, PathBuf>,
 ) -> Result<(), AppError> {
     for dir in settled.merged_dirs.iter().filter_map(|d| dirs.get(d)) {
-        dest_fs.get_item(dir)?;
+        if !dest_fs.get_item(dir)?.is_dir() {
+            return Err(AppError::AlreadyExists(dir.display().to_string()));
+        }
     }
     Ok(())
 }
@@ -3585,8 +3587,8 @@ impl FileJob for CopyJob {
         undo.note_descended(placements);
         undo.note_settled(&settled);
         let mut groups = group_transfer_items(&items);
-        if self.unattended.is_none() && items.len() > 1 {
-            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref(), &self.dest);
+        if conflict.tracks_own_items() && items.len() > 1 {
+            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref());
         }
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // The cache of creation destinations for the intermediate folders made by the
@@ -3642,6 +3644,14 @@ impl FileJob for CopyJob {
                     &rel_dir,
                     &mut dir_cache,
                 )?;
+                let dest = super::same_name::enter_dir(
+                    &mut conflict,
+                    self.dest_fs.as_ref(),
+                    &self.dest,
+                    &rel_dir,
+                    dest,
+                    &dir_cache,
+                );
                 reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
                 super::same_name::announce_repeat(
@@ -4367,8 +4377,8 @@ impl FileJob for MoveJob {
         undo.note_descended(placements);
         undo.note_settled(&settled);
         let mut groups = group_transfer_items(&items);
-        if self.unattended.is_none() && items.len() > 1 {
-            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref(), &self.dest);
+        if conflict.tracks_own_items() && items.len() > 1 {
+            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref());
         }
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // The cache of creation destinations for the intermediate folders made by the
@@ -4414,6 +4424,14 @@ impl FileJob for MoveJob {
                     &rel_dir,
                     &mut dir_cache,
                 )?;
+                let dest = super::same_name::enter_dir(
+                    &mut conflict,
+                    self.dest_fs.as_ref(),
+                    &self.dest,
+                    &rel_dir,
+                    dest,
+                    &dir_cache,
+                );
                 reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
                 super::same_name::announce_repeat(

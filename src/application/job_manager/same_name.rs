@@ -26,13 +26,14 @@
 use super::UnfinishedRows;
 use super::flatten_descend::{DescendExpansion, OpenedSource, list_children, origin_of};
 use super::jobs::{TransferGroup, transfer_name_rule, use_native_transfer};
+use crate::application::unique_name;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     DescendedPlacement, FailureDetail, FileItem, FileSystem, FileType, NameEquivalence,
     TransferSource, UnfinishedItem, UnfinishedKind, is_same_filesystem, is_same_store,
 };
 use crate::domain::fs_boundary_path::join_child;
-use crate::domain::job_ui::{ConflictResolver, OwnItem, UnattendedPolicy};
+use crate::domain::job_ui::{ConflictResolver, OwnItem, OwnItems, UnattendedPolicy};
 use crate::infrastructure::path_identity;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -122,29 +123,42 @@ pub(super) fn settle(
     Ok(settled)
 }
 
-/// Takes the items out of the server-side groups whose name an earlier item of the job has, and makes
-/// each a group of its own ([`TransferGroup::repeats_own`]). For the confirmation only. The local FS
-/// keeps its own confirmation, so its groups stay as they are.
+/// Takes the items out of the server-side groups that may meet an earlier item of the job, and makes
+/// each a group of its own ([`TransferGroup::repeats_own`]). Whether they do meet is found out when their
+/// turn comes ([`announce_repeat`]), so this looks at the names only and errs on the side of separating:
+///
+/// - the same name, also where the file system claims to tell the two spellings apart,
+/// - a name that "Keep both" could have given to an earlier item (`a~1.txt` after `a.txt`),
+/// - anything placed in a folder that an earlier item may have brought along.
+///
+/// The local FS keeps its own confirmation, so its groups stay as they are.
 pub(super) fn separate_repeats(
     groups: Vec<TransferGroup>,
     dest_fs: &dyn FileSystem,
-    dest: &Path,
 ) -> Vec<TransferGroup> {
-    let mut names = Names::new(dest_fs, dest);
-    if names.dest_settles {
+    if dest_fs
+        .as_writable()
+        .is_some_and(|w| w.settles_same_names())
+    {
         return groups;
     }
     let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
+    let mut numbered: HashSet<(Vec<String>, String)> = HashSet::new();
     let mut separated = Vec::with_capacity(groups.len());
     for mut group in groups {
-        let rel_dir = names.canonical(&group.rel_dir);
+        let dir: Vec<String> = group.rel_dir.iter().map(|s| OwnItems::fold(s)).collect();
+        let in_carried =
+            (0..dir.len()).any(|at| seen.contains(&(dir[..at].to_vec(), dir[at].clone())));
         let divides = use_native_transfer(group.fs.as_ref(), dest_fs);
         let mut repeats = Vec::new();
         let mut first = Vec::with_capacity(group.items.len());
         for item in std::mem::take(&mut group.items) {
             let name = item.2.as_deref().unwrap_or(&item.1);
-            let key = names.key(&rel_dir, name);
-            if !seen.insert((rel_dir.clone(), key)) && divides {
+            let key = OwnItems::fold(name);
+            let base = without_number(&key);
+            let meets = !seen.insert((dir.clone(), key.clone()));
+            let meets_numbered = !numbered.insert((dir.clone(), base.clone())) && base != key;
+            if (meets || meets_numbered || in_carried) && divides {
                 repeats.push(TransferGroup {
                     fs: group.fs.clone(),
                     rel_dir: group.rel_dir.clone(),
@@ -164,6 +178,29 @@ pub(super) fn separate_repeats(
     separated
 }
 
+/// `a.txt` for `a~1.txt`, the form of `unique_name::resolve_duplicate_name`.
+fn without_number(name: &str) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    match stem.rsplit_once('~') {
+        Some((base, number))
+            if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{base}{extension}")
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// Whether a path composed from a folder and a name points at the item.
+fn composes_paths(dest_fs: &dyn FileSystem) -> bool {
+    dest_fs
+        .as_writable()
+        .is_some_and(|w| !w.requires_create_before_write() && !w.reports_landed_identity())
+}
+
 /// The item of this transfer that was placed as `name` in `dir` before, if there is one.
 pub(super) fn own_match<'c>(
     conflict: &'c ConflictResolver,
@@ -173,16 +210,74 @@ pub(super) fn own_match<'c>(
 ) -> Option<(&'c str, &'c OwnItem)> {
     conflict.own_items().find(dir, name, |other| {
         let rule = dest_fs.name_equivalence_in(dir, &[]);
-        collision_key(rule, other) == collision_key(rule, name)
-            // A server that ignores case although its protocol does not say so (SFTP on Windows). On
-            // an ID-based FS a composed path names nothing.
-            || (dest_fs
-                .as_writable()
-                .is_some_and(|w| !w.requires_create_before_write())
-                && dest_fs
-                    .aliases_same_entry(&join_child(dir, other), &join_child(dir, name))
-                    .unwrap_or(false))
+        if collision_key(rule, other) == collision_key(rule, name) {
+            return true;
+        }
+        // A server that ignores case although its protocol does not say so (SFTP or WebDAV on
+        // Windows). Both have to be there for the question. An answer that fails counts as the same
+        // item: it is then left at the source instead of overwriting.
+        let (other, path) = (join_child(dir, other), join_child(dir, name));
+        composes_paths(dest_fs)
+            && dest_fs.exists(&path)
+            && dest_fs
+                .aliases_same_entry(&other, &path)
+                .unwrap_or_else(|e| {
+                    log::warn!("cannot tell {other:?} and {path:?} apart: {e}");
+                    true
+                })
     })
+}
+
+/// Enters the folder `rel_dir` below the destination, which the job has created as `made` (its
+/// prefixes are in `dirs`), and returns the path to place the items in.
+///
+/// A folder that the transfer has placed already is entered by the path used then, so that a different
+/// spelling does not hide what is in it.
+pub(super) fn enter_dir(
+    conflict: &mut ConflictResolver,
+    dest_fs: &dyn FileSystem,
+    base: &Path,
+    rel_dir: &[String],
+    made: PathBuf,
+    dirs: &HashMap<Vec<String>, PathBuf>,
+) -> PathBuf {
+    if !conflict.tracks_own_items() {
+        return made;
+    }
+    let mut current = base.to_path_buf();
+    for (at, name) in rel_dir.iter().enumerate() {
+        let Some(made) = dirs.get(&rel_dir[..=at]) else {
+            return made;
+        };
+        current = enter_child(conflict, dest_fs, &current, name, made.clone());
+    }
+    current
+}
+
+/// Enters the folder `name` in `dir`, which was created (or found) as `made`. See [`enter_dir`].
+pub(super) fn enter_child(
+    conflict: &mut ConflictResolver,
+    dest_fs: &dyn FileSystem,
+    dir: &Path,
+    name: &str,
+    made: PathBuf,
+) -> PathBuf {
+    if !conflict.tracks_own_items() {
+        return made;
+    }
+    let composes = composes_paths(dest_fs);
+    let (entered, whole) = match own_match(conflict, dest_fs, dir, name) {
+        Some((_, OwnItem::Dir(first))) if composes => (first.clone(), false),
+        Some((_, OwnItem::Item(_))) => (made, true),
+        _ => (made, false),
+    };
+    let whole = whole || conflict.own_items().is_whole(dir);
+    let own_items = conflict.own_items_mut();
+    if whole {
+        own_items.note_whole(&entered);
+    }
+    own_items.note(dir, name, OwnItem::Dir(entered.clone()));
+    entered
 }
 
 /// Tells the resolver whether the group's item meets an earlier one of the transfer. To be called
@@ -194,15 +289,16 @@ pub(super) fn announce_repeat(
     group: &TransferGroup,
 ) {
     let against_own = group.repeats_own
-        && group.items.iter().any(|(_, name, dest_name)| {
-            own_match(conflict, dest_fs, dir, dest_name.as_deref().unwrap_or(name)).is_some()
-        });
+        && (conflict.own_items().is_whole(dir)
+            || group.items.iter().any(|(_, name, dest_name)| {
+                own_match(conflict, dest_fs, dir, dest_name.as_deref().unwrap_or(name)).is_some()
+            }));
     conflict.set_against_own(against_own);
     conflict.take_left_names();
 }
 
 /// Notes what a native transfer placed in `dir`, for the groups after it. `landed` is what it reported
-/// as `(source, destination)`. For the confirmation only: without it, [`settle`] has decided.
+/// as `(source, destination)`.
 pub(super) fn note_carried(
     conflict: &mut ConflictResolver,
     dest_fs: &dyn FileSystem,
@@ -211,7 +307,7 @@ pub(super) fn note_carried(
     landed: &[(PathBuf, PathBuf)],
 ) {
     let left = conflict.take_left_names();
-    if conflict.unattended().is_some() || !conflict.tracks_own_items() {
+    if !conflict.tracks_own_items() || conflict.replaces_nothing_more() {
         return;
     }
     let names: Vec<String> = if dest_fs
@@ -224,18 +320,37 @@ pub(super) fn note_carried(
             .filter_map(|(_, dest)| Some(dest.file_name()?.to_string_lossy().into_owned()))
             .collect()
     } else {
-        group
+        let placed = group
             .items
             .iter()
-            .map(|(_, name, dest_name)| dest_name.as_ref().unwrap_or(name).clone())
-            .filter(|name| !left.contains(name))
-            .collect()
+            .map(|(_, name, dest_name)| dest_name.as_ref().unwrap_or(name))
+            .filter(|name| !left.iter().any(|(left, _)| left == *name))
+            .cloned();
+        let renamed = left
+            .iter()
+            .filter(|(_, keeps_both)| *keeps_both)
+            .filter_map(|(name, _)| numbered_name(dest_fs, dir, name));
+        placed.chain(renamed).collect()
     };
     for name in names {
         conflict
             .own_items_mut()
             .note(dir, &name, OwnItem::Item(None));
     }
+}
+
+/// The name under which "Keep both" has just placed `name` in `dir`. The transfer does not report it,
+/// but it took the first free number, so it is the last one in use before a gap.
+fn numbered_name(dest_fs: &dyn FileSystem, dir: &Path, name: &str) -> Option<String> {
+    let last = std::cell::RefCell::new(None);
+    unique_name::resolve_duplicate_name(name, |candidate| {
+        let exists = unique_name::name_exists(dest_fs, dir, candidate);
+        if exists && candidate != name {
+            *last.borrow_mut() = Some(candidate.to_string());
+        }
+        exists
+    });
+    last.into_inner()
 }
 
 /// Lists the only item of a group that the transfer left out because of an earlier item
@@ -582,7 +697,16 @@ impl Planner<'_> {
         let in_place = members
             .iter()
             .position(|(_, e)| self.is_in_place(e, existing));
-        let winner = in_place.unwrap_or_else(|| self.preferred(&members));
+        // Folders that cannot be merged are handed over in their order. The time of a folder says
+        // nothing about what is in it.
+        let is_folder = members.iter().all(|(_, e)| e.is_plain_dir());
+        let winner = in_place.unwrap_or_else(|| {
+            if is_folder {
+                0
+            } else {
+                self.preferred(&members)
+            }
+        });
         for (nth, (at, entry)) in members.into_iter().enumerate() {
             if nth == winner {
                 placed[at].push(entry);

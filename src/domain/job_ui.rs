@@ -6,8 +6,8 @@
 //! (`Win32JobUiDelegate` in presentation). It corresponds to `AskUserActionInterface` /
 //! `JobUiDelegate` of KIO.
 
-use crate::domain::file_system::UnfinishedItem;
-use std::collections::HashMap;
+use crate::domain::file_system::{NameEquivalence, UnfinishedItem};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -294,7 +294,8 @@ pub struct ConflictResolver<'a> {
     /// Whether an item was left out because of `against_own`.
     kept_own: bool,
     /// The names whose existing item was left as it is, so that the transfer placed nothing there.
-    left_names: Vec<String>,
+    /// `true` = the item was placed under another name ("Keep both").
+    left_names: Vec<(String, bool)>,
     delegate: &'a dyn JobUiDelegate,
     multiple: bool,
     overwrite_all: bool,
@@ -474,8 +475,14 @@ impl<'a> ConflictResolver<'a> {
         self.kept_own
     }
 
-    /// Takes the names whose existing item was left as it is since the last call.
-    pub fn take_left_names(&mut self) -> Vec<String> {
+    /// Whether the rest of the transfer replaces nothing any more ("Skip all" / "Keep both for all").
+    pub fn replaces_nothing_more(&self) -> bool {
+        self.skip_all || self.keep_both_all
+    }
+
+    /// Takes the names whose existing item was left as it is since the last call, and whether the item
+    /// was placed under another name instead.
+    pub fn take_left_names(&mut self) -> Vec<(String, bool)> {
         std::mem::take(&mut self.left_names)
     }
 
@@ -517,7 +524,10 @@ impl<'a> ConflictResolver<'a> {
         match resolution {
             ConflictResolution::Overwrite => self.overwrote = true,
             ConflictResolution::Skip | ConflictResolution::KeepBoth if self.tracks_own_items() => {
-                self.left_names.push(conflict.name.clone());
+                self.left_names.push((
+                    conflict.name.clone(),
+                    resolution == ConflictResolution::KeepBoth,
+                ));
             }
             _ => {}
         }
@@ -525,6 +535,10 @@ impl<'a> ConflictResolver<'a> {
     }
 
     fn resolve_inner(&mut self, conflict: &ConflictInfo) -> ConflictResolution {
+        if self.against_own && self.protects_own_items() {
+            self.kept_own = true;
+            return ConflictResolution::Skip;
+        }
         // Unattended mode (#1448) is checked before the "all …" flags. This resolver never calls
         // the delegate, so `skip_all` and the like are never set, but putting it later would read
         // as "they could be set", and later only one of them would be touched.
@@ -543,10 +557,6 @@ impl<'a> ConflictResolver<'a> {
             return ConflictResolution::KeepBoth;
         }
         if self.overwrite_all {
-            if self.against_own && self.protects_own_items() {
-                self.kept_own = true;
-                return ConflictResolution::Skip;
-            }
             return ConflictResolution::Overwrite;
         }
         // The tolerance is stamped here (#1485). The settings do not reach the side that creates
@@ -585,6 +595,9 @@ pub struct OwnItems {
     /// Destination folder → folded name → the items with that name. The fold is coarser than the rule
     /// of any file system; the caller of [`find`](Self::find) decides.
     dirs: HashMap<PathBuf, HashMap<String, Vec<(String, OwnItem)>>>,
+    /// The folders in which everything counts as placed by the transfer: a native transfer carried
+    /// them as a whole, so what is in them is not known one by one.
+    whole: HashSet<PathBuf>,
 }
 
 /// One item of [`OwnItems`].
@@ -605,8 +618,21 @@ pub struct OwnFile {
 }
 
 impl OwnItems {
-    fn fold(name: &str) -> String {
-        name.to_lowercase().to_uppercase()
+    /// A key that is equal for every pair of names that some file system takes for one.
+    pub fn fold(name: &str) -> String {
+        NameEquivalence::IgnoreCaseAndAccents
+            .name_key(name)
+            .to_uppercase()
+    }
+
+    /// Notes that everything in `dir` was placed by the transfer.
+    pub fn note_whole(&mut self, dir: &Path) {
+        self.whole.insert(dir.to_path_buf());
+    }
+
+    /// Whether everything in `dir` was placed by the transfer.
+    pub fn is_whole(&self, dir: &Path) -> bool {
+        self.whole.contains(dir)
     }
 
     /// Notes that `item` was placed as `name` in `dir`. An earlier one under the same spelling is

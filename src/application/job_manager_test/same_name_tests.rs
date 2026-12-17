@@ -32,15 +32,22 @@ const SETTLED: [UnattendedPolicy; 3] = [Overwrite, Skip, KeepNewer];
 struct CloudLike {
     disk: LocalFileSystem,
     native: bool,
+    /// The name rule it declares. The folders behind it follow their own.
+    rule: NameEquivalence,
     /// The paths that were asked for with `get_item` or listed.
     reads: Mutex<Vec<PathBuf>>,
 }
 
 impl CloudLike {
     fn new(native: bool) -> Arc<Self> {
+        Self::with_rule(native, NameEquivalence::IgnoreCase)
+    }
+
+    fn with_rule(native: bool, rule: NameEquivalence) -> Arc<Self> {
         Arc::new(Self {
             disk: LocalFileSystem::new(),
             native,
+            rule,
             reads: Mutex::default(),
         })
     }
@@ -59,7 +66,7 @@ impl CloudLike {
                 .and_then(|n| n[at].clone())
                 .or_else(|| names.map(|n| n[at].clone()))
                 .expect("a name");
-            let target = dest.join(&name);
+            let mut target = dest.join(&name);
             if target.exists() {
                 match conflict.resolve(&ConflictInfo::named(&name)) {
                     ConflictResolution::Skip => continue,
@@ -67,6 +74,13 @@ impl CloudLike {
                         return Err(AppError::Io(std::io::ErrorKind::Unsupported.into()));
                     }
                     ConflictResolution::Overwrite => std::fs::remove_file(&target)?,
+                    ConflictResolution::KeepBoth => {
+                        let free =
+                            crate::application::unique_name::resolve_duplicate_name(&name, |n| {
+                                dest.join(n).exists()
+                            });
+                        target = dest.join(free);
+                    }
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -120,7 +134,11 @@ impl FileSystem for CloudLike {
         self.disk.open_read(path)
     }
     fn name_equivalence(&self) -> NameEquivalence {
-        NameEquivalence::IgnoreCase
+        self.rule
+    }
+    fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
+        let id = |path: &Path| std::fs::canonicalize(path);
+        Ok(id(a)? == id(b)?)
     }
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
@@ -910,4 +928,209 @@ fn a_link_to_a_folder_is_not_taken_apart() {
     assert_eq!(ran.left(), ["y\\dir"]);
     assert_eq!(f.tree("d"), ["dir\\a.txt=x"]);
     assert_eq!(f.tree("target"), ["keep.txt=keep"]);
+}
+
+/// The two file systems of a route whose server declares `rule`.
+fn pair(route: Route, rule: NameEquivalence) -> (Arc<dyn FileSystem>, Arc<dyn FileSystem>) {
+    let native = route == Route::ServerSide;
+    let src: Arc<dyn FileSystem> = CloudLike::with_rule(native, rule);
+    let dest = if native {
+        src.clone()
+    } else {
+        CloudLike::with_rule(false, rule)
+    };
+    (src, dest)
+}
+
+/// `Dir` and `dir` are one folder at the destination, also if the server does not say so. With exclude
+/// patterns they are taken apart and reach it in two groups.
+///
+/// Fails when: what the transfer placed is looked up by the spelling of the folder.
+#[test]
+fn a_folder_spelled_differently_hides_nothing() {
+    for route in ROUTES {
+        for rule in [NameEquivalence::IgnoreCase, NameEquivalence::Exact] {
+            for policy in [None, Some(Overwrite)] {
+                let f = Fixture::new();
+                f.put("d/old.txt", "before", 9);
+                f.put("x/old.txt", "new", 1);
+                for (dir, text) in [("x/Dir", "x"), ("y/dir", "y")] {
+                    f.put(&format!("{dir}/a.txt"), text, 1);
+                    f.put(&format!("{dir}/junk.tmp"), "junk", 1);
+                }
+                let (src, dest) = pair(route, rule);
+                let items = f
+                    .sources(&src, &["x/old.txt", "x/Dir", "y/dir"])
+                    .into_iter()
+                    .map(excluding)
+                    .collect();
+                let answers: &[_] = match policy {
+                    None => &[OverwriteChoice::OverwriteAll],
+                    Some(_) => &[],
+                };
+                let case = format!("{route:?} {rule:?} {policy:?}");
+
+                let ran = f.run(true, policy, answers, items, dest);
+
+                assert_eq!(f.tree("d"), ["Dir\\a.txt=x", "old.txt=new"], "{case}");
+                assert_eq!(ran.left(), ["dir\\a.txt"], "{case}");
+                assert!(f.at("y/dir/a.txt").exists(), "{case}");
+            }
+        }
+    }
+}
+
+/// A server on Windows ignores case although SFTP and WebDAV tell it apart.
+///
+/// Fails when: the declared rule alone decides.
+#[test]
+fn a_server_that_ignores_case_silently_is_asked() {
+    for route in ROUTES {
+        for policy in SETTLED {
+            let f = Fixture::new();
+            f.put("x/a.txt", "x", 1);
+            f.put("y/A.txt", "y", 2);
+            let (src, dest) = pair(route, NameEquivalence::Exact);
+            let items = f.sources(&src, &["x/a.txt", "y/A.txt"]);
+
+            let ran = f.run(true, Some(policy), &[], items, dest);
+
+            assert_eq!(f.tree("d"), ["a.txt=x"], "{route:?} {policy:?}");
+            assert_eq!(ran.left(), ["y\\A.txt"], "{route:?} {policy:?}");
+            assert!(f.at("y/A.txt").exists());
+        }
+    }
+}
+
+/// Where the server does tell the names apart, both arrive.
+///
+/// Fails when: a name that is not there yet is taken for the one that is.
+#[test]
+fn a_server_that_tells_case_apart_gets_both() {
+    for route in ROUTES {
+        for policy in [None, Some(Overwrite)] {
+            let f = Fixture::new();
+            if !set_case_sensitive(&f.at("d"), true) {
+                eprintln!("skipped: cannot set the case-sensitive attribute here");
+                return;
+            }
+            f.put("x/a.txt", "x", 1);
+            f.put("y/A.txt", "y", 2);
+            f.put("x/dir/1.txt", "1", 1);
+            f.put("y/Dir/1.txt", "2", 1);
+            let (src, dest) = pair(route, NameEquivalence::Exact);
+            let items = f.sources(&src, &["x/a.txt", "y/A.txt", "x/dir", "y/Dir"]);
+
+            let ran = f.run(false, policy, &[], items, dest);
+
+            assert_eq!(ran.left(), [""; 0], "{route:?} {policy:?}");
+            assert_eq!(
+                f.tree("d"),
+                ["A.txt=y", "Dir\\1.txt=2", "a.txt=x", "dir\\1.txt=1"],
+                "{route:?} {policy:?}"
+            );
+        }
+    }
+}
+
+/// A server-side transfer carries a folder as a whole, and a folder of another file system is then
+/// streamed into it.
+///
+/// Fails when: only the folder itself counts as placed by the transfer, not what is in it.
+#[test]
+fn what_is_in_a_carried_folder_is_the_transfers_own() {
+    let f = Fixture::new();
+    for (dir, text) in [("x", "x"), ("y", "y")] {
+        for name in ["a.txt", "b.txt", "sub/c.txt"] {
+            f.put(&format!("{dir}/dir/{name}"), text, 1);
+        }
+    }
+    let dest: Arc<dyn FileSystem> = CloudLike::new(true);
+    let other: Arc<dyn FileSystem> = CloudLike::new(true);
+    let mut items = f.sources(&dest, &["x/dir"]);
+    items.extend(f.sources(&other, &["y/dir"]));
+
+    let ran = f.run(true, None, &[OverwriteChoice::OverwriteAll], items, dest);
+
+    // The one that was asked about is overwritten as answered.
+    let arrived = f.tree("d");
+    assert_eq!(arrived.iter().filter(|t| t.ends_with("=y")).count(), 1);
+    assert_eq!(ran.left().len(), 2, "{arrived:?}");
+    assert_eq!(f.tree("y").len(), 3, "nothing is removed at the source");
+}
+
+/// The same within one service: one folder goes as a whole, and files are placed in a folder of that
+/// name (a copy that keeps the folders).
+#[test]
+fn files_placed_in_a_carried_folder_do_not_overwrite() {
+    let f = Fixture::new();
+    f.put("d/old.txt", "before", 9);
+    f.put("x/old.txt", "new", 1);
+    f.put("x/box/a.txt", "x", 1);
+    f.put("y/box/a.txt", "y", 1);
+    f.put("y/box/b.txt", "b", 1);
+    let fs: Arc<dyn FileSystem> = CloudLike::new(true);
+    let mut items = f.sources(&fs, &["x/old.txt", "x/box"]);
+    items.extend(
+        f.sources(&fs, &["y/box/a.txt", "y/box/b.txt"])
+            .into_iter()
+            .map(|item| item.with_rel_segments(vec!["Box".into()])),
+    );
+
+    let ran = f.run(true, None, &[OverwriteChoice::OverwriteAll], items, fs);
+
+    assert_eq!(f.tree("d"), ["box\\a.txt=x", "box\\b.txt=b", "old.txt=new"]);
+    assert_eq!(ran.left(), ["box\\a.txt"]);
+    assert!(f.at("y/box/a.txt").exists());
+}
+
+/// "Keep both" places an item under a name that a later item can have itself.
+///
+/// Fails when: the number given by a server-side transfer is not noted.
+#[test]
+fn an_item_renamed_by_keep_both_is_not_overwritten() {
+    for route in ROUTES {
+        let f = Fixture::new();
+        for name in ["a.txt", "b.txt"] {
+            f.put(&format!("d/{name}"), "before", 9);
+            f.put(&format!("x/{name}"), "x", 1);
+        }
+        f.put("y/a~1.txt", "y", 1);
+
+        let ran = f.run_route(
+            route,
+            true,
+            None,
+            &[OverwriteChoice::KeepBoth, OverwriteChoice::OverwriteAll],
+            &["x/a.txt", "x/b.txt", "y/a~1.txt"],
+        );
+
+        assert_eq!(
+            f.tree("d"),
+            ["a.txt=before", "a~1.txt=x", "b.txt=x"],
+            "{route:?}"
+        );
+        assert_eq!(ran.left(), ["y\\a~1.txt"], "{route:?}");
+    }
+}
+
+/// A file at the destination where the folders would be merged is an error, and nothing is removed.
+#[test]
+fn empty_folders_stay_if_a_file_is_in_the_way() {
+    let f = Fixture::new();
+    f.put("d/box", "file", 1);
+    f.put("x/box/junk.tmp", "junk", 1);
+    std::fs::create_dir_all(f.at("y/box")).unwrap();
+    let (src, dest) = pair(Route::Streaming, NameEquivalence::IgnoreCase);
+    let items = f
+        .sources(&src, &["x/box", "y/box"])
+        .into_iter()
+        .map(excluding)
+        .collect();
+
+    let ran = f.run(true, Some(Overwrite), &[], items, dest);
+
+    assert!(ran.result.is_err());
+    assert!(f.at("y/box").exists());
+    assert_eq!(f.tree("d"), ["box=file"]);
 }
