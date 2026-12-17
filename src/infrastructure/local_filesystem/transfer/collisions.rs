@@ -151,7 +151,7 @@ fn create_folder_like(src: &Path, dest: &Path, keeps_access: bool) -> std::io::R
     // carried, neither is the folder: its source would be removed with them.
     if keeps_access && acl::carry_access_rights(src, dest).is_err() {
         std::fs::remove_dir(dest)?;
-        return Err(std::io::Error::other("cannot carry the access rights"));
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     let carried = FILE_ATTRIBUTE_HIDDEN
         | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
