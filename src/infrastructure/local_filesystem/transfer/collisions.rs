@@ -191,9 +191,10 @@ struct Planner<'a> {
     policy: UnattendedPolicy,
     mode: TransferMode,
     cancel: Option<&'a AtomicBool>,
-    /// The folders whose whole content [`Planner::scan`] has looked at, as `(source, destination)`:
-    /// a folder and one above it can be submitted together, and then the same source goes to two
-    /// places that may tell names apart differently.
+    /// Every folder [`Planner::scan`] has looked at, as `(source, destination)`. The same source can
+    /// go to two places that tell names apart differently, when a folder and one above it are
+    /// submitted together. Each folder is looked up itself, not through the ones above it: merging
+    /// two folders changes the spelling of the destination below them.
     scanned: HashSet<(PathBuf, PathBuf)>,
     /// The folders that hold a collision, directly or further down, keyed in the same way.
     to_open: HashSet<(PathBuf, PathBuf)>,
@@ -421,10 +422,10 @@ impl Planner<'_> {
             return Ok(false);
         }
         // Opening a folder must not make its subtree be read again at every level.
-        if !pairs_above(&folder.src, &folder.intended_dest).any(|p| self.scanned.contains(&p)) {
+        let pair = (folder.src.clone(), folder.intended_dest.clone());
+        if !self.scanned.contains(&pair) {
             self.scan(&folder.src, &folder.intended_dest, rule)?;
         }
-        let pair = (folder.src.clone(), folder.intended_dest.clone());
         Ok(self.to_open.contains(&pair))
     }
 
@@ -435,12 +436,11 @@ impl Planner<'_> {
         dest: &Path,
         parent_rule: NameEquivalence,
     ) -> Result<(), AppError> {
-        self.scanned
-            .insert((root.to_path_buf(), dest.to_path_buf()));
         // (source folder, its destination, whether that can exist, the rule above it)
         let mut stack = vec![(root.to_path_buf(), dest.to_path_buf(), true, parent_rule)];
         while let Some((dir, dest, may_exist, parent_rule)) = stack.pop() {
             self.check_cancel()?;
+            self.scanned.insert((dir.clone(), dest.clone()));
             let exists = may_exist && dest.is_dir();
             let rule = if exists {
                 name_rule(&dest, Some(parent_rule))

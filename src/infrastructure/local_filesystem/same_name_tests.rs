@@ -531,3 +531,26 @@ fn a_folder_carried_to_two_places_is_judged_for_each() {
         assert_eq!(left(&outcome).len(), 1, "{inner_first}");
     }
 }
+
+/// `F` and `f` are merged, so what is below one of them goes to a destination spelled differently from
+/// the one it was looked at for.
+///
+/// Fails when: a collision below the folder whose spelling gave way is missed.
+#[test]
+fn a_collision_below_merged_case_variants_is_found() {
+    for policy in SETTLED {
+        let f = Fixture::new();
+        for rel in [r"s\outer", r"s\outer\F\upper\in", r"s\outer\f\lower\in"] {
+            if !f.case_sensitive(rel) {
+                return;
+            }
+        }
+        for dir in [r"s\outer\F\upper\in", r"s\outer\f\lower\in"] {
+            f.put(&format!(r"{dir}\a.txt"), "1", 1);
+            f.put(&format!(r"{dir}\A.txt"), "2", 5);
+        }
+        let outcome = f.run(Mode::Copy, policy, &[f.at(r"s\outer")]);
+        assert_eq!(f.tree("d").len(), 2, "{policy:?} {:?}", f.tree("d"));
+        assert_eq!(left(&outcome).len(), 2, "{policy:?}");
+    }
+}
