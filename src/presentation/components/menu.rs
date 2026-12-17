@@ -858,9 +858,9 @@ define_menu_ids! {
     IDM_MARK_SAME_BASENAME;
     /// Copies the marks to the opposite pane (#1459 M3; equivalent to Directory Opus's Select
     /// SOURCETODEST). Additively marks the displayed rows of the opposite pane that have the same
-    /// **names** as the marks of the active pane. Name identity follows the stricter of the two
-    /// panes' FS. With fewer than 2 panes, a list where either side is not a real folder, or 0
-    /// marks, it does nothing and shows a toast of refusal. Has no default key.
+    /// **names** as the marks of the active pane. Name identity follows the stricter rule of
+    /// the two folders shown (#3392). With fewer than 2 panes, a list where either side is not a
+    /// real folder, or 0 marks, it does nothing and shows a toast of refusal. Has no default key.
     IDM_MARK_COPY_TO_OTHER;
     /// Copies the marks of the opposite pane (#1459 M3; equivalent to Directory Opus's Select
     /// DESTTOSOURCE). The reverse direction of [`IDM_MARK_COPY_TO_OTHER`]. Has no default key.

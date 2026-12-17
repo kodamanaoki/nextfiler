@@ -388,9 +388,9 @@ pub trait ListViewOperation {
         Vec::new()
     }
     /// Checks additively the displayed rows whose name is one of `names` by the rule `case`
-    /// (#1459 M3, the mark transcription to the opposite pane). Existing checks are kept. `..` is never checked.
-    /// The return value is the number of matching rows (including rows already checked). The
-    /// default is 0 (a no-op).
+    /// (#1459 M3, the mark transcription to the opposite pane). Existing checks are kept. `..` is never
+    /// checked. The return value is the number of matching rows (including rows already checked).
+    /// The default is 0 (a no-op).
     fn mark_by_names(&self, _names: &[String], _case: NameEquivalence) -> usize {
         0
     }

@@ -389,8 +389,8 @@ pub struct MockFileSystem {
     /// self-review).
     ///
     /// Used to make only one pane declare [`NameEquivalence::Exact`] when checking a comparison
-    /// that "follows the stricter of the two panes' FS", such as copying marks to the opposite pane
-    /// (`mark_copy_controller`).
+    /// that follows the stricter of the two sides, such as copying marks to the opposite pane
+    /// (`mark_copy_controller`). A folder without an entry in `name_equivalence_in` falls back to it.
     pub name_equivalence: Arc<Mutex<NameEquivalence>>,
     /// The per-folder rules that `name_equivalence_in()` returns (#3386): the folders whose rule is
     /// known. A folder with no entry is one whose attribute cannot be read: an ASCII case pair in

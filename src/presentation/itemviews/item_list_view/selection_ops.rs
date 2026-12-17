@@ -237,8 +237,8 @@ impl ItemListView {
     }
 
     /// Additively checks the displayed rows whose name is one of `names` by the rule `case`
-    /// (#1459 M3, copying marks over to the opposite pane). The existing checks are kept. The return value is the number of
-    /// rows that matched.
+    /// (#1459 M3, copying marks over to the opposite pane). The existing checks are kept. The
+    /// return value is the number of rows that matched.
     pub fn mark_by_names(
         &self,
         names: &[String],

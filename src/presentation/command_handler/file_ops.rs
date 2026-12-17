@@ -640,8 +640,8 @@ dispatch_commands! {
         }
         StatusUiController::update_status_bar(state);
     }
-    // Copying the marks to the opposite pane (#1459 M3). Name identity follows the stricter of
-    // the two panes' FSs.
+    // Copying the marks to the opposite pane (#1459 M3). Name identity follows the stricter rule
+    // of the two folders shown (#3392).
     menu::IDM_MARK_COPY_TO_OTHER => {
         MarkCopyController::copy_marks(state, MarkCopyDirection::ToOther);
     }

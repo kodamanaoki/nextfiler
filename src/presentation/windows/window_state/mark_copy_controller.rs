@@ -327,9 +327,10 @@ mod tests {
         assert_eq!(dst_names, vec!["b.txt".to_string()]);
     }
 
-    /// It follows the stricter of the two panes' FS ([`NameEquivalence::stricter`]) (#970). When
-    /// the opposite pane has an FS that distinguishes case (`Exact`) open, `A.TXT` → `a.txt` is not
-    /// matched (with `MockFileSystem`'s default `IgnoreCase` as it is, both would match).
+    /// Where a folder has no rule of its own, that of its FS counts, and the stricter side wins
+    /// ([`NameEquivalence::stricter`], #970). When the opposite pane has an FS that distinguishes
+    /// case (`Exact`) open, `A.TXT` → `a.txt` is not matched (with `MockFileSystem`'s default
+    /// `IgnoreCase` as it is, both would match).
     #[test]
     fn copies_under_the_stricter_equivalence() {
         let mut state = dual_pane_state();
@@ -441,7 +442,8 @@ mod tests {
     /// Where the attribute cannot be read, a listing with both spellings decides, even if one of
     /// them is hidden by the filter (#3392).
     ///
-    /// Fails when: the listing is not handed over, or only the displayed rows are.
+    /// Fails when: the listing is not handed over, or only the displayed rows are, or
+    /// only the destination is asked.
     #[test]
     fn takes_both_spellings_in_the_listing_as_evidence() {
         for (dst, hidden) in [
@@ -455,5 +457,10 @@ mod tests {
                 assert_eq!(marked, expected, "{src} {dst:?} {hidden:?}");
             }
         }
+        // The source side is evidence too: only `a.txt` is marked there.
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let (src, dst) = (&["A.txt", "a.txt"], &["A.txt"]);
+        let marked = copy_between(fs, MarkCopyDirection::ToOther, src, &[1], dst, &[]);
+        assert!(marked.is_empty(), "{marked:?}");
     }
 }
