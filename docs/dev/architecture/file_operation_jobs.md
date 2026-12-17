@@ -692,6 +692,33 @@ This section is limited to its job side (the generation route of `TransferUndoIn
 > Signing in / signing out puts into or discards the slot of `CloudFileSystems`, and the router creates
 > lazily from the authentication only when nothing has been put there.
 
+## Items of one job with the same name (#3404)
+
+Two items of one copy / move can land on the same name: two `a.txt` from different folders, or `a.txt`
+and `A.txt` of a file system that tells them apart. Each route looks only at what is at the destination
+when an item's turn comes, so the later one took the earlier one for the user's item and replaced it,
+and a move then deleted both sources. One is carried now, and the others stay at the source and are
+listed as `UnfinishedKind::SameNameInTransfer`.
+
+| Where | What it decides |
+| --- | --- |
+| `same_name::settle`, after the expansion and before the grouping | Unattended Overwrite / Skip / Keep newer: one item per name. The first one, or the newest; an item that already is in its place comes before both. Folders of the same name are taken apart into their children, which are settled the same way |
+| `transfer/collisions.rs` of the local FS | The items of one call to the shell (#3388). `settle` leaves them to it (`WritableFileSystem::settles_same_names`) unless another call places something in the same folder |
+| `copy_one_item` with `OwnItems` | What meets only while a folder is streamed, and the confirmation after "Overwrite all" |
+| `same_name::separate_repeats` | The confirmation in a server-side transfer: a later item with a name used before gets a call of its own, and `ConflictResolver::set_against_own` tells the resolver. No FS has to know about it |
+
+- A transfer in which no two names meet costs no round trip. Otherwise `get_item` is called for the
+  items that meet, and the folders that are merged are listed.
+- Folders are merged only where carrying one folder would add to an existing one, or where there is none
+  yet. A server-side transfer refuses an existing folder, and an ID-based destination would create a
+  second one, so there the first is handed over as before and the others are listed.
+- A folder taken apart uses the same parts as the exclusion (`OpenedSource`, `DescendedPlacement`,
+  `ensure_dirs`). Unlike there, the record is `Opaque`: the transfer counts as a merge into an existing
+  folder.
+- A link to a folder is never taken apart, because a move would empty what it points at.
+- "Keep both" replaces nothing, and a folder sync carries out an approved list. Both are left alone.
+- With the confirmation, folders that a server-side transfer meets are still refused by the service.
+
 ## UI delegation interface (#446)
 
 Only the overwrite confirmation, when a file of the same name exists at the copy/move destination,

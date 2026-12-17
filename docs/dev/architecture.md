@@ -91,7 +91,7 @@ src/
 │   ├── job_manager.rs             # Managing file operation jobs (JobManager)
 │   ├── job_manager/               # jobs (FileJob implementation per operation) / scheduler (Exclusive key reservation) /
 │   │                              #   checksum_jobs / text_convert_jobs / image_rotate_jobs / diff_fetch / edit_write_back /
-│   │                              #   flatten_descend / transfer_timestamps
+│   │                              #   flatten_descend / same_name / transfer_timestamps
 │   ├── job_manager_test/          # Tests of JobManager (cross-FS, conflict resolution, etc.)
 │   ├── jump_list.rs               # Building the two categories shown in the Jump List (#799)
 │   ├── launch_rules.rs            # The table of "which file name is opened with which prefix" (#1384 / #1358 / #1919)
@@ -1096,7 +1096,7 @@ Exception: the Infrastructure layer implements traits of the Domain layer, so it
 #### Exceptions to Principle 2 (Intended Dependencies)
 
 Among the Application layer, **the places that are themselves responsible for creating and wiring file systems or for executing OS functions** need to know
-concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 16 modules**, test code excluded
+concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 17 modules**, test code excluded
 (measured from the production code in `src/application/` that references `crate::infrastructure`).
 
 | Dependent                                  | Dependency and reason                                               |
@@ -1108,6 +1108,7 @@ concrete types, so they depend on the Infrastructure layer intentionally. Below 
 | `job_manager.rs`                           | COM initialization of the worker thread (`ComScope`)                 |
 | `job_manager/jobs.rs`                      | The places where a job body calls OS functions directly (`shell_new::create_from_template` / `shortcut::create_shortcut`); the production reader that reads the values of metadata conditions (`item_metadata::MetadataResolver`. Handed to conditional operations, expanding descents, and narrowing by folder size, #2577 / #1984); the judgment that keeps the recursion of the Shell namespace from descending into items that do not point at a real folder (PC, Network, etc.) (`shell_filesystem::shell_location_is_filesystem`, #2298); the direct stat used to record folder sizes (`local_filesystem::query::direct_modified`. The mtime shown in the list does not follow changes in the contents on NTFS, #2327); the acquisition of the allocation used by the disk usage computation (`local_filesystem::query::file_allocation`. The AllocationSize of enumeration is wrong with WOF compression and hard links, #1481); and the mapping of access denial at the place where the list export writes a temporary file directly (`local_filesystem::write_denied::admin_required_or`, and `temp_file_denied_or` for creating the temporary file. It reports writes that cannot be elevated with dedicated wording, #2343 / #2725); and whether a left item of a folder sync would land on a right item that is kept (`path_identity::same_name`, #3391) |
 | `job_manager/diff_fetch.rs`                | Writing the Mark of the Web on the copy fetched for opening (`zone_identifier::write`. An NTFS alternate data stream written with `CreateFileW`; the zone itself comes from the source through the Domain trait, `FileSystem::fetched_copy_zone`). #2896 |
+| `job_manager/same_name.rs`                 | Whether two items of one transfer land on the same name in a local folder (`path_identity::ordinal_key`). A pair that is missed would be overwritten, so Windows decides, as for `folder_compare.rs`. #3404 |
 | `job_manager/scheduler.rs`                 | Identity check of resource keys (`path_identity::same_wide`. A Win32 ordinal comparison that compares volume GUIDs and `\\server\share` case-insensitively). #1475 |
 | `item_model.rs`                            | The placeholder index when an icon is unresolved (`system_icon::placeholder_icon_index`), and the identity check of rows (`path_identity`. In the differencing keyed by the path of search results, it treats rows from the Everything route and watch events that differ only in the case of the spelling as the same row, #2250) |
 | `smb_connection_service.rs`                | Executing SMB connections (`SmbConnectionManager`) and persisting connection information |
@@ -1121,12 +1122,12 @@ The Application modules other than the above (`batch_rename` / `folder_sync` /
 only on Domain and touch neither Win32 nor concrete file systems, so they can be unit-tested
 with `MockFileSystem` alone.
 
-Note that `grep -rl "crate::infrastructure" src/application/` returns **42 files**.
-Of these, 19 are test code under `job_manager_test/`, and of the remaining 23 files, **7 files** (`preview.rs` /
+Note that `grep -rl "crate::infrastructure" src/application/` returns **44 files**.
+Of these, 20 are test code under `job_manager_test/`, and of the remaining 24 files, **7 files** (`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`) are
 **only doc-comment links** that point at default backend implementations and the like, and are not dependencies in code.
-The real dependencies are exactly the 16 modules in the table above.
+The real dependencies are exactly the 17 modules in the table above.
 
 The "Dependent" column of the table is written as a path relative to `src/application/`. This list and the counts in the prose of this section are
 checked against the actual references by `tests/architecture_dependency_doc_test.rs`, so if modules are added or removed and

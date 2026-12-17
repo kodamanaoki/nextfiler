@@ -67,6 +67,39 @@ pub fn order_wide(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
     }
 }
 
+/// A key that is equal exactly for the names [`same_wide`] takes for one (#3404). Not meant for
+/// display.
+pub fn ordinal_key(name: &str) -> String {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Globalization::{LCMAP_UPPERCASE, LCMapStringEx};
+    let source: Vec<u16> = name.encode_utf16().collect();
+    if source.is_empty() {
+        return String::new();
+    }
+    // Upper-casing maps one unit to one unit, so the length does not change.
+    let mut folded = vec![0u16; source.len()];
+    // SAFETY: Both slices outlive the call, and the empty locale name is the invariant locale.
+    let written = unsafe {
+        LCMapStringEx(
+            windows::core::w!(""),
+            LCMAP_UPPERCASE,
+            &source,
+            Some(&mut folded),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if usize::try_from(written) != Ok(source.len()) {
+        log::warn!(
+            "LCMapStringEx returned {written} for {} units",
+            source.len()
+        );
+        return name.to_uppercase();
+    }
+    String::from_utf16_lossy(&folded)
+}
+
 /// Whether two paths point at the same file.
 pub fn same_path(left: &Path, right: &Path) -> bool {
     same_wide(&wide(left), &wide(right))
@@ -104,6 +137,36 @@ mod tests {
         wide.push(lead);
         wide.extend(".zip".encode_utf16());
         PathBuf::from(OsString::from_wide(&wide))
+    }
+
+    /// Equal keys and equal names are the same thing for every character that has a case mapping
+    /// (#3404), and the candidates of `OwnItems` contain every pair that Windows takes for one name.
+    ///
+    /// Fails when: the key comes from Unicode lowercasing, which joins `\u{212B}` and `\u{E5}`.
+    #[test]
+    fn ordinal_keys_are_equal_where_windows_says_so() {
+        use crate::domain::job_ui::{OwnItem, OwnItems};
+        let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+        for c in (0..=0xFFFF_u32).filter_map(char::from_u32) {
+            let variants = c.to_lowercase().chain(c.to_uppercase());
+            for other in variants.filter(|other| *other != c) {
+                let (name, other) = (format!("x{c}.txt"), format!("x{other}.txt"));
+                let same = same_wide(&wide(&name), &wide(&other));
+                assert_eq!(
+                    ordinal_key(&name) == ordinal_key(&other),
+                    same,
+                    "{name} {other}"
+                );
+                if same {
+                    let mut own = OwnItems::default();
+                    own.note(Path::new("d"), &name, OwnItem::Item(None));
+                    assert!(
+                        own.find(Path::new("d"), &other, |_| true).is_some(),
+                        "{name} {other}"
+                    );
+                }
+            }
+        }
     }
 
     /// ASCII case is folded (spelling variations of drive letters and extensions).

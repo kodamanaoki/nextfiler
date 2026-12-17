@@ -6,6 +6,11 @@
 //! (`Win32JobUiDelegate` in presentation). It corresponds to `AskUserActionInterface` /
 //! `JobUiDelegate` of KIO.
 
+use crate::domain::file_system::UnfinishedItem;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 /// The result of the overwrite operation the user chose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverwriteChoice {
@@ -281,6 +286,15 @@ impl JobUiDelegate for NoopJobUiDelegate {
 /// Used to remove direct writes of state flags from the copy/move loop. One instance is created
 /// per operation (multiple files).
 pub struct ConflictResolver<'a> {
+    /// What this transfer has placed so far (#3404).
+    own_items: OwnItems,
+    /// Whether the item being transferred meets an earlier item of the same transfer
+    /// ([`set_against_own`](Self::set_against_own)).
+    against_own: bool,
+    /// Whether an item was left out because of `against_own`.
+    kept_own: bool,
+    /// The names whose existing item was left as it is, so that the transfer placed nothing there.
+    left_names: Vec<String>,
     delegate: &'a dyn JobUiDelegate,
     multiple: bool,
     overwrite_all: bool,
@@ -317,6 +331,10 @@ impl<'a> ConflictResolver<'a> {
     /// operation.
     pub fn new(delegate: &'a dyn JobUiDelegate, multiple: bool) -> Self {
         Self {
+            own_items: OwnItems::default(),
+            against_own: false,
+            kept_own: false,
+            left_names: Vec::new(),
             delegate,
             multiple,
             overwrite_all: false,
@@ -379,6 +397,10 @@ impl<'a> ConflictResolver<'a> {
     /// native confirmation UI (local) suppresses it too.
     pub fn preapproved(delegate: &'a dyn JobUiDelegate) -> Self {
         Self {
+            own_items: OwnItems::default(),
+            against_own: false,
+            kept_own: false,
+            left_names: Vec::new(),
             delegate,
             multiple: true,
             // Also block the route that asks the delegate (cloud FSs go through this one).
@@ -416,6 +438,47 @@ impl<'a> ConflictResolver<'a> {
         self.preapproved
     }
 
+    /// Whether the transfer has to remember what it places (#3404). Not for a folder sync, whose list
+    /// was approved as it is, and not for "Keep both", which never replaces anything.
+    pub fn tracks_own_items(&self) -> bool {
+        !self.preapproved && self.unattended != Some(UnattendedPolicy::KeepBoth)
+    }
+
+    /// Whether an item that meets an earlier item of the same transfer is left at the source without a
+    /// question (#3404): unattended, and after "Overwrite all" in the confirmation. That answer was
+    /// given about what is at the destination, not about the transfer's own items.
+    pub fn protects_own_items(&self) -> bool {
+        self.tracks_own_items() && (self.unattended.is_some() || self.overwrite_all)
+    }
+
+    /// What this transfer has placed so far.
+    pub fn own_items(&self) -> &OwnItems {
+        &self.own_items
+    }
+
+    /// See [`own_items`](Self::own_items).
+    pub fn own_items_mut(&mut self) -> &mut OwnItems {
+        &mut self.own_items
+    }
+
+    /// Announces whether the next item meets an earlier one of the same transfer. For a server-side
+    /// transfer, which cannot tell by itself (#3404).
+    pub fn set_against_own(&mut self, against_own: bool) {
+        self.against_own = against_own;
+        self.kept_own = false;
+    }
+
+    /// Whether the item announced by [`set_against_own`](Self::set_against_own) was left out because
+    /// of the earlier one.
+    pub fn kept_own(&self) -> bool {
+        self.kept_own
+    }
+
+    /// Takes the names whose existing item was left as it is since the last call.
+    pub fn take_left_names(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.left_names)
+    }
+
     /// Whether an overwrite has been resolved even once through this resolver (#560).
     pub fn overwrote(&self) -> bool {
         self.overwrote
@@ -451,8 +514,12 @@ impl<'a> ConflictResolver<'a> {
     /// is resolved immediately from the held state.
     pub fn resolve(&mut self, conflict: &ConflictInfo) -> ConflictResolution {
         let resolution = self.resolve_inner(conflict);
-        if resolution == ConflictResolution::Overwrite {
-            self.overwrote = true;
+        match resolution {
+            ConflictResolution::Overwrite => self.overwrote = true,
+            ConflictResolution::Skip | ConflictResolution::KeepBoth if self.tracks_own_items() => {
+                self.left_names.push(conflict.name.clone());
+            }
+            _ => {}
         }
         resolution
     }
@@ -476,6 +543,10 @@ impl<'a> ConflictResolver<'a> {
             return ConflictResolution::KeepBoth;
         }
         if self.overwrite_all {
+            if self.against_own && self.protects_own_items() {
+                self.kept_own = true;
+                return ConflictResolution::Skip;
+            }
             return ConflictResolution::Overwrite;
         }
         // The tolerance is stamped here (#1485). The settings do not reach the side that creates
@@ -502,6 +573,67 @@ impl<'a> ConflictResolver<'a> {
             }
             OverwriteChoice::Cancel => ConflictResolution::Cancel,
         }
+    }
+}
+
+/// What one transfer has placed at the destination (#3404).
+///
+/// A later item of the same transfer that lands on one of them must not be taken for a conflict with
+/// the user's own item.
+#[derive(Default)]
+pub struct OwnItems {
+    /// Destination folder → folded name → the items with that name. The fold is coarser than the rule
+    /// of any file system; the caller of [`find`](Self::find) decides.
+    dirs: HashMap<PathBuf, HashMap<String, Vec<(String, OwnItem)>>>,
+}
+
+/// One item of [`OwnItems`].
+pub enum OwnItem {
+    /// A folder, with the path its children were placed in.
+    Dir(PathBuf),
+    /// A file, or whatever a native transfer carried as a whole. The details are noted only for "Keep
+    /// the newer one", which can still replace it.
+    Item(Option<Box<OwnFile>>),
+}
+
+/// What is needed to list an already placed file after a newer one replaced it.
+pub struct OwnFile {
+    /// The modification time of the source. The one at the destination may be the time of the upload.
+    pub modified: Option<SystemTime>,
+    /// The row for the list.
+    pub row: UnfinishedItem,
+}
+
+impl OwnItems {
+    fn fold(name: &str) -> String {
+        name.to_lowercase().to_uppercase()
+    }
+
+    /// Notes that `item` was placed as `name` in `dir`. An earlier one under the same spelling is
+    /// replaced.
+    pub fn note(&mut self, dir: &Path, name: &str, item: OwnItem) {
+        let names = self.dirs.entry(dir.to_path_buf()).or_default();
+        let same_fold = names.entry(Self::fold(name)).or_default();
+        match same_fold.iter_mut().find(|(other, _)| other == name) {
+            Some((_, placed)) => *placed = item,
+            None => same_fold.push((name.to_string(), item)),
+        }
+    }
+
+    /// The item placed as `name` in `dir`. `same` decides about a name that is spelled differently, and
+    /// is asked only then.
+    pub fn find(
+        &self,
+        dir: &Path,
+        name: &str,
+        same: impl Fn(&str) -> bool,
+    ) -> Option<(&str, &OwnItem)> {
+        let same_fold = self.dirs.get(dir)?.get(&Self::fold(name))?;
+        same_fold
+            .iter()
+            .find(|(other, _)| other == name)
+            .or_else(|| same_fold.iter().find(|(other, _)| same(other)))
+            .map(|(other, item)| (other.as_str(), item))
     }
 }
 

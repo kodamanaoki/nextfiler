@@ -1798,6 +1798,11 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         self.provider.name_equivalence()
     }
 
+    /// The same ID can be spelled with and without the scheme. No round trip.
+    fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
+        Ok(self.provider.is_same_item(a, b))
+    }
+
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         block_on_async(async {
             let token = self.get_token()?;

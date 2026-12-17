@@ -3317,6 +3317,16 @@ pub trait WritableFileSystem: Send + Sync {
         true
     }
 
+    /// Whether a native transfer itself decides between the items of **one call** that would land on
+    /// the same name (#3388).
+    ///
+    /// Default `false`: the items are taken one by one and each looks only at what is at the
+    /// destination by then, so a later item would overwrite an earlier one. The job settles the names
+    /// beforehand for such a file system (#3404).
+    fn settles_same_names(&self) -> bool {
+        false
+    }
+
     /// Whether, when carrying a file within the same instance
     /// ([`is_same_filesystem`]), the source read must be closed before the write
     /// can start (#2796).

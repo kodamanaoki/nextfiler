@@ -78,6 +78,8 @@ mod per_item_fs_tests;
 mod refactor_unit_tests;
 #[path = "job_manager_test/same_instance_spool_tests.rs"]
 mod same_instance_spool_tests;
+#[path = "job_manager_test/same_name_tests.rs"]
+mod same_name_tests;
 #[path = "job_manager_test/sharepoint_copy_tests.rs"]
 mod sharepoint_copy_tests;
 #[path = "job_manager_test/shortcut_resolve_tests.rs"]

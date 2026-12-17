@@ -103,6 +103,19 @@ impl TransferUndoAccumulator {
         self.ensured_dirs = dirs;
     }
 
+    /// Takes in how the items with the same name were settled before the transfer (#3404). An item left
+    /// at the source makes the transfer incomplete. A folder taken apart amounts to a merge into an
+    /// existing folder: its children cannot be put back by carrying the submitted items.
+    fn note_settled(&mut self, settled: &super::same_name::Settled) {
+        if !settled.left.is_empty() {
+            self.clean = false;
+        }
+        if !settled.opened.is_empty() {
+            self.clean = false;
+            self.overwrote = true;
+        }
+    }
+
     /// Takes in the source folders that the move's cleanup actually removed (#2784).
     fn note_removed_sources(&mut self, removed: Vec<super::RemovedSource>) {
         self.removed_sources = removed;
@@ -636,6 +649,39 @@ fn restore_reproduced_dir_times(
     super::transfer_timestamps::apply_modified(dest_fs, reproduced);
 }
 
+/// Writes the modification times back to the folders that were merged before the transfer (#3404).
+/// After everything was placed in them, because a write advances the time.
+fn restore_merged_dir_times(
+    enabled: bool,
+    dest_fs: &dyn FileSystem,
+    settled: &super::same_name::Settled,
+    dirs: &std::collections::HashMap<Vec<String>, PathBuf>,
+) {
+    if !enabled {
+        return;
+    }
+    let pairs: Vec<(PathBuf, std::time::SystemTime)> = settled
+        .dir_times
+        .iter()
+        .filter_map(|(rel_dir, modified)| Some((dirs.get(rel_dir)?.clone(), *modified)))
+        .collect();
+    super::transfer_timestamps::apply_modified(dest_fs, &pairs);
+}
+
+/// Fails if a folder that was merged before the transfer is not at the destination (#3404).
+/// [`ensure_dest_subdir`] takes a failure to create it for "already exists", and an empty folder has no
+/// item that would fail afterwards, so a move would remove the source.
+fn confirm_merged_dirs(
+    dest_fs: &dyn FileSystem,
+    settled: &super::same_name::Settled,
+    dirs: &std::collections::HashMap<Vec<String>, PathBuf>,
+) -> Result<(), AppError> {
+    for dir in settled.merged_dirs.iter().filter_map(|d| dirs.get(d)) {
+        dest_fs.get_item(dir)?;
+    }
+    Ok(())
+}
+
 /// A group of [`group_transfer_items`]: the `(path, display name, destination name)` entries that
 /// share the same source FS and the same relative hierarchy at the destination.
 pub(super) struct TransferGroup {
@@ -648,6 +694,9 @@ pub(super) struct TransferGroup {
     /// dialog (#467); the destination name is the name that a flatten copy / flatten move folded
     /// (#1479; `None` = keep the source's name).
     pub(super) items: Vec<(PathBuf, String, Option<String>)>,
+    /// Whether the only item of this group has a name that an earlier item of the job has too
+    /// ([`same_name::separate_repeats`](super::same_name::separate_repeats), #3404).
+    pub(super) repeats_own: bool,
 }
 
 impl TransferGroup {
@@ -700,7 +749,7 @@ fn untried_group_rows(groups: &[TransferGroup], unfinished: &mut super::Unfinish
 /// be used. True only when they are the same instance and the src side satisfies
 /// `supports_native_transfer()`. Otherwise (a different FS, a different account, no native
 /// transfer support) it falls back to the streaming route of `cross_fs_copy_items`.
-fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> bool {
+pub(super) fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> bool {
     is_same_filesystem(src_fs, dest_fs)
         && src_fs
             .as_writable()
@@ -754,6 +803,7 @@ fn group_items(items: &[TransferSource], split_by_rel_dir: bool) -> Vec<Transfer
                 fs: item.fs.clone(),
                 rel_dir: item.rel_dir.clone(),
                 items: vec![(item.path.clone(), item.name.clone(), item.dest_name.clone())],
+                repeats_own: false,
             });
         }
     }
@@ -778,7 +828,7 @@ pub(super) fn distinct_src_fs_count(groups: &[TransferGroup]) -> usize {
 /// The rule for the names a narrowed copy / move puts under `dest` (#3211): the source's folder
 /// names that the expansion turns into subfolders at the destination. The same rule as the one
 /// `copy_one_item` applies to every name it places, taken from the destination root.
-fn transfer_name_rule(
+pub(super) fn transfer_name_rule(
     dest_fs: &dyn FileSystem,
     dest: &std::path::Path,
 ) -> crate::domain::fs_boundary_path::TransferNameRule {
@@ -3477,13 +3527,31 @@ impl FileJob for CopyJob {
         // to place this **before the grouping**; the reason is in the documentation of the
         // `flatten_descend` module. If there is no descent instruction the item list is returned
         // as is = the cost of the conventional transfer does not change.
-        let expansion = super::flatten_descend::expand_descended(
+        let mut expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
             &crate::infrastructure::item_metadata::MetadataResolver,
             Some(transfer_name_rule(self.dest_fs.as_ref(), &self.dest)),
+        )?;
+
+        // Whether a transfer with an include mask ends without carrying even one item (#2577). If it
+        // is empty although nothing was missed, the UI tells with a toast that the approved
+        // transfer did nothing (`TransferReport::nothing_matched`).
+        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
+            && expansion.items.is_empty()
+            && unfinished.is_empty();
+
+        // Without a confirmation, items that would land on the same name are settled before anything
+        // is grouped, because no route sees all of them (#3404).
+        let settled = super::same_name::settle(
+            &mut expansion,
+            self.unattended,
+            self.dest_fs.as_ref(),
+            &self.dest,
+            &mut unfinished,
+            ctx.cancellation_token,
         )?;
         // In a copy it is correct for the source to remain, so the source folders that were opened
         // (#2029) are not used and are discarded — only `MoveJob` calls the cleanup
@@ -3494,13 +3562,6 @@ impl FileJob for CopyJob {
             opened: _,
             ensure_dirs,
         } = expansion;
-
-        // Whether a transfer with an include mask ends without carrying even one item (#2577). If it
-        // is empty although nothing was missed, the UI tells with a toast that the approved
-        // transfer did nothing (`TransferReport::nothing_matched`).
-        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
-            && items.is_empty()
-            && unfinished.is_empty();
 
         // Share one ConflictResolver across the whole job so that "overwrite all / skip all"
         // extends to every group. In the unattended mode (#1448) the resolver answers immediately
@@ -3522,7 +3583,11 @@ impl FileJob for CopyJob {
         // irreversible.
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
-        let groups = group_transfer_items(&items);
+        undo.note_settled(&settled);
+        let mut groups = group_transfer_items(&items);
+        if self.unattended.is_none() && items.len() > 1 {
+            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref(), &self.dest);
+        }
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // The cache of creation destinations for the intermediate folders made by the
         // hierarchy-preserving copy (#1645). Shared across the whole job, so that a common prefix is
@@ -3541,6 +3606,8 @@ impl FileJob for CopyJob {
         // passes `ensure_dest_subdir`). When it stops on a failure, the groups after that have never
         // been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
+        // Whether the folders without an item of their own were created (#3404).
+        let dirs_ensured = std::cell::Cell::new(false);
         let result = (|| -> Result<(), AppError> {
             // Whether the missing destination has been created (#3098). The streaming arm writes
             // into it without creating it (the native arm's FS creates it itself), so it is
@@ -3558,6 +3625,8 @@ impl FileJob for CopyJob {
             for rel_dir in &ensure_dirs {
                 ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
             }
+            confirm_merged_dirs(self.dest_fs.as_ref(), &settled, &dir_cache)?;
+            dirs_ensured.set(true);
             for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
@@ -3575,6 +3644,13 @@ impl FileJob for CopyJob {
                 )?;
                 reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
+                super::same_name::announce_repeat(
+                    &mut conflict,
+                    self.dest_fs.as_ref(),
+                    &dest,
+                    group,
+                );
+                let landed_before = undo.items.len();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     // The folders' modification times are captured **before** the transfer (#1486;
                     // the reason is in the function's documentation).
@@ -3622,6 +3698,11 @@ impl FileJob for CopyJob {
                         merged_folders,
                         changed_folders,
                     } = outcome;
+                    if super::same_name::list_kept_repeat(&conflict, group, &mut unfinished) {
+                        undo.clean = false;
+                        res?;
+                        continue;
+                    }
                     unfinished.extend(&src_fs, not_transferred);
                     // The targets of the post-copy verification (#1387). A transfer whose landing
                     // cannot be named (a server-side copy) is reported as "unverified".
@@ -3710,6 +3791,13 @@ impl FileJob for CopyJob {
                     // destination" is the matter to fix first, and a permission mismatch can be
                     // said only about the items that could be carried.
                     res.and(acl_res)?;
+                    super::same_name::note_carried(
+                        &mut conflict,
+                        self.dest_fs.as_ref(),
+                        &dest,
+                        group,
+                        &undo.items[landed_before..],
+                    );
                 } else {
                     // Between different FSs, or within the same FS that does not support native
                     // transfer, copy by streaming. The name is not needed because the cross_fs side
@@ -3768,6 +3856,15 @@ impl FileJob for CopyJob {
         {
             untried_group_rows(&groups[reached.get()..], &mut unfinished);
         }
+        if dirs_ensured.get() && !matches!(result, Err(AppError::OperationCancelled)) {
+            undo.changed_any |= !settled.merged_dirs.is_empty();
+            restore_merged_dir_times(
+                self.preserve_dir_timestamps,
+                self.dest_fs.as_ref(),
+                &settled,
+                &dir_cache,
+            );
+        }
 
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
@@ -3808,7 +3905,8 @@ impl FileJob for CopyJob {
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
             unfinished_src_fs,
-            sources: items,
+            // The items that were not carried and the folders taken apart own rows too (#3404).
+            sources: [items, settled.left, settled.opened].concat(),
             nothing_matched,
         });
         result
@@ -4219,13 +4317,31 @@ impl FileJob for MoveJob {
         // forgetting the move** is the most common way for a feature with paired verbs to fall (the
         // same reason `new_name` was added to `move_one` in #1479). A lift (#1439) is also expanded
         // at the same entrance.
-        let expansion = super::flatten_descend::expand_descended(
+        let mut expansion = super::flatten_descend::expand_descended(
             &self.items,
             ctx.progress,
             ctx.cancellation_token,
             &mut unfinished,
             &crate::infrastructure::item_metadata::MetadataResolver,
             Some(transfer_name_rule(self.dest_fs.as_ref(), &self.dest)),
+        )?;
+
+        // Whether a transfer with an include mask ends without carrying even one item (#2577). If it
+        // is empty although nothing was missed, the UI tells with a toast that the approved
+        // transfer did nothing (`TransferReport::nothing_matched`).
+        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
+            && expansion.items.is_empty()
+            && unfinished.is_empty();
+
+        // Without a confirmation, items that would land on the same name are settled before anything
+        // is grouped, because no route sees all of them (#3404).
+        let settled = super::same_name::settle(
+            &mut expansion,
+            self.unattended,
+            self.dest_fs.as_ref(),
+            &self.dest,
+            &mut unfinished,
+            ctx.cancellation_token,
         )?;
         // `opened` (#2029) is kept to hand to the cleanup after the carrying is done
         // (`remove_emptied_sources`) — a cleanup for **move only**; copy does not call it.
@@ -4235,13 +4351,6 @@ impl FileJob for MoveJob {
             opened,
             ensure_dirs,
         } = expansion;
-
-        // Whether a transfer with an include mask ends without carrying even one item (#2577). If it
-        // is empty although nothing was missed, the UI tells with a toast that the approved
-        // transfer did nothing (`TransferReport::nothing_matched`).
-        let nothing_matched = self.items.iter().any(|s| s.include_mask().is_some())
-            && items.is_empty()
-            && unfinished.is_empty();
 
         // Share one ConflictResolver across the whole job (the same as Copy; the count is the one
         // after the expansion).
@@ -4256,7 +4365,11 @@ impl FileJob for MoveJob {
         // same as Copy).
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
-        let groups = group_transfer_items(&items);
+        undo.note_settled(&settled);
+        let mut groups = group_transfer_items(&items);
+        if self.unattended.is_none() && items.len() > 1 {
+            groups = super::same_name::separate_repeats(groups, self.dest_fs.as_ref(), &self.dest);
+        }
         undo.note_src_fs_count(distinct_src_fs_count(&groups));
         // The cache of creation destinations for the intermediate folders made by the
         // hierarchy-preserving copy (#1645) (the same as Copy).
@@ -4269,6 +4382,8 @@ impl FileJob for MoveJob {
         // it passes `ensure_dest_subdir`). When it stops on a failure, the groups after that have
         // never been tried (#2638).
         let reached = std::cell::Cell::new(0usize);
+        // Whether the folders without an item of their own were created (#3404).
+        let dirs_ensured = std::cell::Cell::new(false);
         let result = (|| -> Result<(), AppError> {
             // Whether the missing destination has been created (#3098; the same placement and
             // reasons as Copy — before `reached` counts the group).
@@ -4283,6 +4398,8 @@ impl FileJob for MoveJob {
             for rel_dir in &ensure_dirs {
                 ensure_dest_subdir(self.dest_fs.as_ref(), &self.dest, rel_dir, &mut dir_cache)?;
             }
+            confirm_merged_dirs(self.dest_fs.as_ref(), &settled, &dir_cache)?;
+            dirs_ensured.set(true);
             for (gi, group) in groups.iter().enumerate() {
                 let src_fs = group.fs.clone();
                 let rel_dir = group.rel_dir.clone();
@@ -4299,6 +4416,13 @@ impl FileJob for MoveJob {
                 )?;
                 reached.set(gi + 1);
                 let (paths, names, dest_names) = group.split();
+                super::same_name::announce_repeat(
+                    &mut conflict,
+                    self.dest_fs.as_ref(),
+                    &dest,
+                    group,
+                );
+                let landed_before = undo.items.len();
                 if native && self.rewrites_on_native_move(&src_fs, &paths, &dest) {
                     // A native move across volumes has the shell do the copy and the deletion in one
                     // go, and a comparison cannot be inserted in between. If verification is on,
@@ -4309,11 +4433,18 @@ impl FileJob for MoveJob {
                         paths,
                         names,
                         dest_names,
-                        dest,
+                        dest.clone(),
                         &mut conflict,
                         &mut undo,
                         &mut unfinished,
                     )?;
+                    super::same_name::note_carried(
+                        &mut conflict,
+                        self.dest_fs.as_ref(),
+                        &dest,
+                        group,
+                        &undo.items[landed_before..],
+                    );
                 } else if native {
                     // **For a move it has to be captured before the transfer** (#1486). By the time
                     // the carrying is done the source is gone, and a transfer left to the shell
@@ -4366,6 +4497,12 @@ impl FileJob for MoveJob {
                         changed_folders,
                         ..
                     } = outcome;
+                    if super::same_name::list_kept_repeat(&conflict, group, &mut unfinished) {
+                        undo.mark_sources_retained(&src_fs, &paths);
+                        undo.clean = false;
+                        res?;
+                        continue;
+                    }
                     unfinished.extend(&src_fs, not_transferred);
                     // The access-rights adjustment (#1583). A move is a **re-attachment of the same
                     // object**, so the pre-adjustment state is noted and carried to the history —
@@ -4386,6 +4523,13 @@ impl FileJob for MoveJob {
                     undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, &paths, dests);
                     res.and(acl_res)?;
+                    super::same_name::note_carried(
+                        &mut conflict,
+                        self.dest_fs.as_ref(),
+                        &dest,
+                        group,
+                        &undo.items[landed_before..],
+                    );
                 } else {
                     // A self-move of an archive (#1477) is refused **before anything is written**. If
                     // the source were deleted after committing to the archive, the only entity (the
@@ -4499,13 +4643,24 @@ impl FileJob for MoveJob {
         {
             untried_group_rows(&groups[reached.get()..], &mut unfinished);
         }
+        if dirs_ensured.get() && !matches!(result, Err(AppError::OperationCancelled)) {
+            undo.changed_any |= !settled.merged_dirs.is_empty();
+            restore_merged_dir_times(
+                self.preserve_dir_timestamps,
+                self.dest_fs.as_ref(),
+                &settled,
+                &dir_cache,
+            );
+        }
 
         // The cleanup of the source folders that were opened (#2029). **Move only** — in a copy it
         // is correct for the source to remain. **It runs even for a failed transfer** (a folder may
         // have become empty only for the part of the children that could be carried, and leaving
         // those would pile up shells that look "moved but only copied"). A cancellation is the
         // exception — the user stopped it, so no round trips are added to the cloud.
-        if !matches!(result, Err(AppError::OperationCancelled)) {
+        // Nor does it run if the folders of the destination could not be created: nothing was carried,
+        // and an empty source folder would be lost (#3404).
+        if dirs_ensured.get() && !matches!(result, Err(AppError::OperationCancelled)) {
             let removed =
                 super::flatten_descend::remove_emptied_sources(opened, ctx.cancellation_token);
             undo.note_removed_sources(removed);
@@ -4528,7 +4683,8 @@ impl FileJob for MoveJob {
         *ctx.transfer_report.borrow_mut() = Some(super::TransferReport {
             unfinished,
             unfinished_src_fs,
-            sources: items,
+            // The items that were not carried and the folders taken apart own rows too (#3404).
+            sources: [items, settled.left, settled.opened].concat(),
             nothing_matched,
         });
         result

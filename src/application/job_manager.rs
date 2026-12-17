@@ -5,7 +5,7 @@ use crate::domain::file_system::{FileTimestamps, ProgressInfo, ResourceKey, Tran
 use crate::domain::fs_boundary_path::join_child;
 use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
-    NoopJobUiDelegate,
+    NoopJobUiDelegate, OwnFile, OwnItem, UnattendedPolicy,
 };
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use std::collections::{HashMap, VecDeque};
@@ -23,6 +23,7 @@ mod flatten_descend;
 mod image_rotate_jobs;
 mod jobs;
 pub(crate) use jobs::create_dirs_entry_key;
+mod same_name;
 mod scheduler;
 mod text_convert_jobs;
 mod transfer_timestamps;
@@ -3494,14 +3495,6 @@ impl CrossFsCtx<'_> {
             && self.w_dest_fs.needs_source_closed_before_write()
     }
 
-    /// Whether the source and the destination are the same storage (#2801). A pair for which it is
-    /// valid to compare whether the conflicting counterpart is the source itself. It includes
-    /// different instances that back the same physical archive (`is_same_store`). Whether to read
-    /// fully (`spools_source`) remains instance identity, and is a separate question from this.
-    fn same_store(&self) -> bool {
-        crate::domain::file_system::is_same_store(self.src_fs.as_ref(), self.dest_fs)
-    }
-
     /// Notes an item that was not transferred (#1904). Both top-level and underneath go through
     /// this same entrance.
     ///
@@ -3530,6 +3523,16 @@ impl CrossFsCtx<'_> {
                 kind: crate::domain::file_system::UnfinishedKind::Skipped,
                 landed_name: None,
             });
+    }
+
+    /// Lists an item that stays at the source because another one of the transfer has its name
+    /// (#3404).
+    fn note_same_name(&self, row: crate::domain::file_system::UnfinishedItem) {
+        log::info!(
+            "not transferred because another item of the transfer has the same name: {:?}",
+            row.src
+        );
+        self.unfinished.borrow_mut().push(row);
     }
 
     /// Notes an item that was **not carried because of something about the item itself**, with the
@@ -3812,8 +3815,35 @@ fn copy_one_item(
             continue;
         }
         let target_path = join_child(&current_dest_dir, placed_name);
+        // The row for an item that stays because another one of the transfer has its name (#3404).
+        let same_name_row = || crate::domain::file_system::UnfinishedItem {
+            src: src_path.clone(),
+            name: item.name.clone(),
+            top_src: top_src.to_path_buf(),
+            rel_dir: rel_dir.clone(),
+            kind: crate::domain::file_system::UnfinishedKind::SameNameInTransfer,
+            landed_name: None,
+        };
 
         if item.is_dir() {
+            // Two folders of the transfer that are one at the destination (`Dir` and `dir`) are
+            // merged below. What was placed in the first one has to be found for the second one too.
+            let mut own_folder = None;
+            match same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, placed_name) {
+                Some((_, OwnItem::Dir(path))) if !ctx.w_dest_fs.requires_create_before_write() => {
+                    own_folder = Some(path.clone());
+                }
+                Some((_, OwnItem::Item(_))) if conflict.protects_own_items() => {
+                    *processed_items += 1;
+                    ctx.note_same_name(same_name_row());
+                    if is_root {
+                        return Ok((ItemOutcomeKind::Skipped, Vec::new()));
+                    }
+                    skipped_descendant = true;
+                    continue;
+                }
+                _ => {}
+            }
             // Check whether the top-level folder already exists at the destination **before
             // creating it** (#2532). On path-based file systems, either the `create_dir` below
             // continues with the synthetic path as the parent even if it fails because the folder
@@ -3871,6 +3901,17 @@ fn copy_one_item(
                 // above, so `target_path` is a direct child of `current_dest_dir`.
                 Err(_) => target_path.clone(),
             };
+            let created_dir = match own_folder {
+                Some(first) if !ctx.w_dest_fs.reports_landed_identity() => first,
+                _ => created_dir,
+            };
+            if conflict.tracks_own_items() {
+                conflict.own_items_mut().note(
+                    &current_dest_dir,
+                    placed_name,
+                    OwnItem::Dir(created_dir.clone()),
+                );
+            }
 
             if is_root {
                 root_dest = Some(created_dir.clone());
@@ -4018,6 +4059,53 @@ fn copy_one_item(
                 None => None,
             };
 
+            let is_source_itself = match &existing {
+                // If the existing item is the source itself, it is skipped below (#2796 / #2801).
+                Some(handle) => {
+                    same_name::is_item_itself(ctx.src_fs.as_ref(), &src_path, ctx.dest_fs, handle)?
+                }
+                None => false,
+            };
+            // Whether an earlier item of this transfer was placed there (#3404). Then it is not the
+            // user's item that the answer or the policy is about: the earlier one stays and this one
+            // is listed. Only "Keep the newer one" replaces it, and only within one top-level item —
+            // the source of another one may have been deleted already by a move.
+            let mut replaces_own = false;
+            if !is_source_itself
+                && conflict.protects_own_items()
+                && let Some((_, own)) =
+                    same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, dest_name)
+            {
+                let older = match own {
+                    OwnItem::Item(Some(placed))
+                        if placed.row.top_src == top_src
+                            && item.last_modified > placed.modified =>
+                    {
+                        Some(placed.row.clone())
+                    }
+                    _ => None,
+                };
+                skipped_descendant = true;
+                match older {
+                    Some(older) => {
+                        replaces_own = true;
+                        if let Some(cell) = ctx.verify_pairs {
+                            cell.borrow_mut().retain(|pair| pair.src != older.src);
+                        }
+                        descendants.retain(|landing| landing.src != older.src);
+                        ctx.note_same_name(older);
+                    }
+                    None => {
+                        *processed_items += 1;
+                        ctx.note_same_name(same_name_row());
+                        if is_root {
+                            return Ok((ItemOutcomeKind::Skipped, Vec::new()));
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // If a file of the same name exists at the copy destination, ask the user and decide the
             // write destination. **What is decided here is only "where to write"; the entity is not
             // created yet** (#1878).
@@ -4062,18 +4150,18 @@ fn copy_one_item(
                 // only in case; #2804). Only when the path comparison misses is the file system made
                 // to confirm — the round trip is paid only for conflicting items. It is limited to
                 // the same instance because two paths are asked of a single file system.
-                let is_source_itself = ctx.same_store()
-                    && (existing_handle == src_path
-                        || ctx.dest_fs.canonicalize_path(&existing_handle)
-                            == ctx.src_fs.canonicalize_path(&src_path)
-                        || (crate::domain::file_system::is_same_filesystem(
-                            ctx.src_fs.as_ref(),
-                            ctx.dest_fs,
-                        ) && ctx
-                            .dest_fs
-                            .aliases_same_entry(&existing_handle, &src_path)?));
                 let resolution = if is_source_itself {
+                    if conflict.tracks_own_items() {
+                        // It comes before the other items of the transfer (#3404).
+                        conflict.own_items_mut().note(
+                            &current_dest_dir,
+                            dest_name,
+                            OwnItem::Item(None),
+                        );
+                    }
                     ConflictResolution::Skip
+                } else if replaces_own {
+                    ConflictResolution::Overwrite
                 } else {
                     let info = if conflict.needs_conflict_info() {
                         conflict_info(ctx, dest_name, source_side, &existing_handle)
@@ -4351,6 +4439,20 @@ fn copy_one_item(
             // communication continues.
             if let Some(modified) = item.last_modified {
                 transfer_timestamps::apply_file_modified(ctx.dest_fs, &write_target, modified);
+            }
+            if conflict.tracks_own_items() {
+                let details =
+                    (conflict.unattended() == Some(UnattendedPolicy::KeepNewer)).then(|| {
+                        Box::new(OwnFile {
+                            modified: item.last_modified,
+                            row: same_name_row(),
+                        })
+                    });
+                conflict.own_items_mut().note(
+                    &current_dest_dir,
+                    &landed_name,
+                    OwnItem::Item(details),
+                );
             }
             *processed_items += 1;
             // Report progress after flush() completes (after the HTTP upload completes on cloud file

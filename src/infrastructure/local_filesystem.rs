@@ -529,6 +529,10 @@ fn can_move_to_trash_with(path: &Path, drive_type: impl Fn(char) -> u32) -> bool
 }
 
 impl WritableFileSystem for LocalFileSystem {
+    fn settles_same_names(&self) -> bool {
+        true
+    }
+
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
         // wording (#2343).
