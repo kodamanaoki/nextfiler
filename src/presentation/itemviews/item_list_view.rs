@@ -45,6 +45,7 @@ use crate::presentation::itemviews::selection_manager::{
 use crate::presentation::keyboard::binding;
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
+use crate::presentation::wheel::wheel_pixels;
 use crate::presentation::windows::window_state::{
     CaptureUndo, FileOperationController, MarkMemoryController, WindowState,
 };
@@ -973,6 +974,8 @@ struct ViewState {
     model: Option<Box<dyn ItemModel>>,
     /// Geometry computation (holds the item count, the viewport height and the scroll amount).
     layouter: Layouter,
+    /// The part of the wheel rotation that was less than a pixel (#3385, see [`wheel_pixels`]).
+    wheel_rest: i32,
     /// Selection, focus and check state.
     selection: SelectionManager,
     /// The **stable key** of the group when keyboard focus is on a group heading (#1292).
@@ -2021,11 +2024,11 @@ fn effective_icon(
 }
 
 /// Finds the difference of the scroll offset (px) from the wheel rotation amount (a signed value
-/// equivalent to `GET_WHEEL_DELTA_WPARAM`). A positive delta (rolling away from the user) is
-/// upward = the offset decreases.
-fn wheel_offset_delta(wheel_delta: i32, row_height: i32) -> i32 {
-    // WHEEL_DELTA = 120. One notch moves WHEEL_ROWS_PER_NOTCH rows.
-    -(wheel_delta * row_height * WHEEL_ROWS_PER_NOTCH / 120)
+/// equivalent to `GET_WHEEL_DELTA_WPARAM`), and the rest to pass in next time ([`wheel_pixels`]).
+/// A positive delta (rolling away from the user) is upward = the offset decreases.
+fn wheel_offset_delta(wheel_delta: i32, row_height: i32, rest: i32) -> (i32, i32) {
+    let (pixels, rest) = wheel_pixels(wheel_delta, row_height * WHEEL_ROWS_PER_NOTCH, rest);
+    (-pixels, rest)
 }
 
 // ============================================================
@@ -2098,6 +2101,7 @@ impl ItemListView {
         let state = Box::new(ViewState {
             model: None,
             layouter: Layouter::new(metrics.clone()),
+            wheel_rest: 0,
             selection: SelectionManager::new(),
             focus_group: None,
             metrics,
@@ -3162,9 +3166,9 @@ unsafe extern "system" fn dispatch(
                         state.metrics.row_height
                     };
                     let prev_offset = state.layouter.scroll_offset();
-                    state
-                        .layouter
-                        .set_scroll_offset(prev_offset + wheel_offset_delta(wheel_delta, row_h));
+                    let (moved, rest) = wheel_offset_delta(wheel_delta, row_h, state.wheel_rest);
+                    state.wheel_rest = rest;
+                    state.layouter.set_scroll_offset(prev_offset + moved);
                     sync_scroll_pos_scrolled(hwnd, state, prev_offset);
                 }
                 inline_edit::reposition(hwnd);
@@ -9080,9 +9084,71 @@ mod tests {
     #[test]
     fn wheel_scrolls_up_on_positive_delta() {
         // One notch away (+120) → upward = the offset decreases.
-        assert_eq!(wheel_offset_delta(120, 20), -(20 * WHEEL_ROWS_PER_NOTCH));
+        assert_eq!(
+            wheel_offset_delta(120, 20, 0),
+            (-(20 * WHEEL_ROWS_PER_NOTCH), 0)
+        );
         // One notch toward you (-120) → downward = the offset increases.
-        assert_eq!(wheel_offset_delta(-120, 20), 20 * WHEEL_ROWS_PER_NOTCH);
+        assert_eq!(
+            wheel_offset_delta(-120, 20, 0),
+            (20 * WHEEL_ROWS_PER_NOTCH, 0)
+        );
+    }
+
+    /// A notch sent in small parts scrolls the list and the tree as far as a whole one (#3385).
+    #[test]
+    fn small_wheel_rotations_add_up_to_a_notch() {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::wheel::test_support;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create the test window");
+        let view =
+            ItemListView::new(host, 1, &Theme::new(&None)).expect("failed to create the list view");
+        let files = (0..500)
+            .map(|i| {
+                let name = format!("{i}.txt");
+                let path = PathBuf::from(format!(r"C:\{name}"));
+                FileItem::new(name, path, crate::domain::FileType::File, 0, None, 0)
+            })
+            .collect();
+        view.set_model(Box::new(FileItemModel::new(files)));
+        view.set_scroll_offset(1000);
+        let state = || unsafe { state_mut(view.handle) }.expect("view state");
+        // Only the grid takes another distance.
+        for mode in [ViewMode::List, ViewMode::Tree, ViewMode::Grid] {
+            state().mode = mode;
+            let row = match mode {
+                ViewMode::Grid => (ROW_HEIGHT * state().dpi as i32 / 96).max(1),
+                _ => state().metrics.row_height,
+            };
+            let notch = row * WHEEL_ROWS_PER_NOTCH;
+            test_support::assert_small_rotations_add_up(view.handle, notch, || {
+                state().layouter.scroll_offset()
+            });
+        }
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
     }
 
     /// The mapping by which a tree modifier-key click (#1468) falls to "where to open".

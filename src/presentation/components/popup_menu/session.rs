@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use super::layout::{self, Hit};
 use super::window::{self, RenderItem};
 use super::{LazySubmenuSource, MenuPopupStyle, PopupItem, PopupItemKind};
+use crate::presentation::wheel::wheel_pixels;
 
 /// The grace period (milliseconds) before a submenu opens on hover. As with the standard menu,
 /// the delay keeps it from opening merely because the pointer passed over the item.
@@ -390,9 +391,11 @@ impl Session<'_> {
         if !state.layout.scrollable {
             return;
         }
-        // One notch (120) scrolls three rows.
-        let step = -(delta as i32) / 120 * state.metrics.item_height * 3;
-        self.scroll_by(level, step);
+        // One notch scrolls three rows.
+        let notch = state.metrics.item_height * 3;
+        let (pixels, rest) = wheel_pixels(delta as i32, notch, state.wheel_rest.get());
+        state.wheel_rest.set(rest);
+        self.scroll_by(level, -pixels);
     }
 
     // ------------------------------------------------------------
@@ -1054,6 +1057,43 @@ mod tests {
                  (#2556). Only {ALLOWED:?} may be called:\n{code}"
             );
         }
+    }
+
+    /// A notch sent in small parts scrolls as far as a whole one (#3385).
+    #[test]
+    fn small_wheel_rotations_add_up_to_a_notch() {
+        let root: Vec<_> = (0..40)
+            .map(|id| item("item", PopupItemKind::Command { id }))
+            .collect();
+        let theme = crate::presentation::theme::Theme::new(&None);
+        let style = MenuPopupStyle::from_theme(&theme);
+        // SAFETY: the window stays on this thread, hidden, and is destroyed below.
+        let (hwnd, ..) =
+            unsafe { window::create(HWND::default(), render_items(&root), style, 300) }
+                .expect("the popup window");
+        let mut session = Session {
+            root: &root,
+            lazy: None,
+            materialized: HashMap::new(),
+            style,
+            owner: HWND::default(),
+            levels: vec![Level {
+                hwnd,
+                path: Vec::new(),
+            }],
+            result: 0,
+            finished: false,
+            scrolling: None,
+        };
+        let state = unsafe { window::state_of(hwnd) }.expect("popup state");
+        let notch = state.metrics.item_height * 3;
+        assert!(state.layout.max_scroll > 2 * notch);
+        crate::presentation::wheel::test_support::assert_parts_add_up(
+            notch,
+            || state.scroll.get(),
+            |delta| unsafe { session.on_wheel(POINT { x: -1, y: -1 }, delta as i16) },
+        );
+        unsafe { window::destroy(hwnd) };
     }
 
     /// A release over an item executes that item (a drag selection that moves while pressed and

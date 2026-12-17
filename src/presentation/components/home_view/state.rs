@@ -47,6 +47,8 @@ pub(crate) struct HomeViewState {
     pub(crate) metrics: Cell<HomeMetrics>,
     /// The vertical scroll amount (px, 0 or more).
     pub(crate) scroll_offset: Cell<i32>,
+    /// The part of the wheel rotation that was less than a pixel (#3385).
+    pub(crate) wheel_rest: Cell<i32>,
     pub(crate) client_width: Cell<i32>,
     pub(crate) client_height: Cell<i32>,
     pub(crate) dpi: Cell<u32>,
@@ -117,6 +119,7 @@ impl HomeViewState {
             layout: RefCell::new(HomeLayout::default()),
             metrics: Cell::new(HomeMetrics::scaled(|v| v)),
             scroll_offset: Cell::new(0),
+            wheel_rest: Cell::new(0),
             client_width: Cell::new(0),
             client_height: Cell::new(0),
             dpi: Cell::new(96),

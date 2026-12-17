@@ -421,7 +421,7 @@ impl Drop for HomeView {
 mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-    use windows::Win32::UI::WindowsAndMessaging::{WS_CLIPCHILDREN, WS_POPUP};
+    use windows::Win32::UI::WindowsAndMessaging::{MoveWindow, WS_CLIPCHILDREN, WS_POPUP};
 
     /// A verification window whose parent has not been `ShowWindow`ed. It is **the same state as
     /// at startup (inside `WM_CREATE`)**, and this is the dividing line of the visibility check
@@ -463,6 +463,46 @@ mod tests {
         view.set_focus();
 
         assert_eq!(unsafe { GetFocus() }, view.handle());
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    /// A notch sent in small parts scrolls as far as a whole one (#3385).
+    #[test]
+    fn small_wheel_rotations_add_up_to_a_notch() {
+        use crate::application::home_model::{HomeCard, HomeModel, HomeSection, HomeSectionId};
+
+        let parent = hidden_parent();
+        let view =
+            HomeView::new(parent, 1, &Theme::new(&None)).expect("cannot create the home view");
+        unsafe {
+            MoveWindow(view.handle(), 0, 0, 400, 300, false).expect("resize");
+        }
+        let cards = (0..100)
+            .map(|i| HomeCard {
+                title: i.to_string(),
+                target: PathBuf::from(format!(r"C:\{i}")),
+                kind: HomeCardKind::Folder,
+            })
+            .collect();
+        view.set_content(HomeContent {
+            loaded: true,
+            model: HomeModel {
+                sections: vec![HomeSection {
+                    id: HomeSectionId::Pinned,
+                    cards,
+                }],
+            },
+            icons: vec![],
+        });
+        assert!(view.state.max_scroll() > 1000);
+        let notch = 60 * view.state.dpi.get() as i32 / 96;
+        crate::presentation::wheel::test_support::assert_small_rotations_add_up(
+            view.handle(),
+            notch,
+            || view.state.scroll_offset.get(),
+        );
         unsafe {
             let _ = DestroyWindow(parent);
         }

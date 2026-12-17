@@ -228,7 +228,7 @@ It owns the modal loop that `TrackPopupMenu` ran inside the OS. It holds the ope
 | Releasing the button over an item | Executes (the same for a drag selection, pressing and moving onto an item and releasing) |
 | Pressing the button outside | Closes. The press is consumed and not passed to the window below |
 | Releasing the button outside | **Does nothing** (does not close). The same over the padding and the scroll arrows |
-| Wheel | Scrolls a menu that does not fit on the screen |
+| Wheel | Scrolls a menu that does not fit on the screen, three rows per notch. A notch sent in small parts scrolls as far as a whole one (`wheel_pixels`, #3385) |
 | Hover over an item that has a submenu | Sets a grace timer of 300ms (`SUBMENU_DELAY_MS`) and opens after it elapses (it does not open when merely passed over). It is not set for an item without a submenu |
 
 **Not closing on a release outside is the same as the standard menu (`TrackPopupMenu`)** (#2556).

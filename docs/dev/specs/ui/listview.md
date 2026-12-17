@@ -957,6 +957,8 @@ So **the existing pixels are shifted by the amount of movement, and only the exp
 - The decision is in **only one place**, `renderer::scroll_shift` (if the gatekeeper were also written on the caller side, the check would stay green even if one were removed). `SW_ERASE` is not attached — `WM_ERASEBKGND` returns `1` and does nothing, and the background is painted by `paint`. `SW_SCROLLCHILDREN` is not needed either (the only child window is the `EDIT`, and during that time it falls back to the whole area).
 - **`ScrollWindowEx` also shifts the not-yet-drawn update region together.** Even if you scroll on a frame where a wait for the reflection of asynchronous icons remains, the invalidated item and the pixels move by the same amount, so the positions match.
 
+**A rotation of less than a pixel is carried over to the next message** (`wheel_pixels`, #3385), so a notch that a high-resolution wheel sends in small parts scrolls as far as a whole one. The tree goes through the same code.
+
 **1 notch is not 1 row.** 1 wheel notch is `SPI_GETWHEELSCROLLLINES` (default 3) rows, and at 144 DPI it is `30px × 3 = 90px`. In the details display it is 3 rows, and in the grid (cell height in the 200px class) **1 to 2 cell rows** fall into the exposed band.
 
 Measurement (144 DPI, maximized, client 2849x1824, the grid is medium size, 600 Japanese names. Medians taken by alternating "a frame of 1 notch" and "a frame redrawn in full with `RedrawWindow`" in the same build. Debug build):

@@ -1418,6 +1418,18 @@ mod tests {
             send(hwnd, WM_MOUSEWHEEL, 120 << 16);
         }
         at(0, "wheel up");
+        // A notch in small parts goes as far as a whole one (#3382, checked here since #3385).
+        send(hwnd, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
+        let notch = layout_of_host(&host).scroll;
+        send(hwnd, WM_MOUSEWHEEL, 120 << 16);
+        for _ in 0..120 {
+            send(hwnd, WM_MOUSEWHEEL, (-1i16 as u16 as usize) << 16);
+        }
+        at(notch, "small parts down");
+        for _ in 0..120 {
+            send(hwnd, WM_MOUSEWHEEL, 1 << 16);
+        }
+        at(0, "small parts up");
         // Over the scroll bar the wheel goes to the control, which hands it on to its parent.
         let bar = unsafe { (*host.state).info_scroll_bar }.expect("scroll bar");
         for _ in 0..30 {
