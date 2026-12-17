@@ -340,8 +340,8 @@ NTFS is case-insensitive, but string comparison by Rust's `PathBuf` is case-sens
 This normalization is done not by `LocalFileSystem` itself but by **the comparing side**, following the `FileSystem::name_equivalence()` that the FS declares
 (#970). The default is `NameEquivalence::IgnoreCase` (the behavior of the Windows local FS), and `LocalFileSystem` stays at the default.
 
-NTFS can also make a single folder case-sensitive, where `A.txt` and `a.txt` are different files. Folder sync, folder comparison and batch rename
-therefore ask per folder with `FileSystem::name_equivalence_in(dir, names)` (#3386). `LocalFileSystem` answers in this order:
+NTFS can also make a single folder case-sensitive, where `A.txt` and `a.txt` are different files. Folder sync, folder comparison, copying marks
+between the panes and batch rename therefore ask per folder with `FileSystem::name_equivalence_in(dir, names)` (#3386 / #3392). `LocalFileSystem` answers in this order:
 a WSL share is `Exact` by its location; any other network path is not asked, because the query is not supported over a share
 (`ERROR_NOT_SUPPORTED`, measured on a NAS and on `\\localhost\C$`) and an unresponsive NAS must not stall the UI thread (links are followed one at a time,
 and this is decided by where they lead); otherwise the attribute of the folder (`FileCaseSensitiveInfo`) is read, and that answer is final.
@@ -349,7 +349,7 @@ Only when the attribute is unknown does the listing (`names`) decide: the folder
 (`CompareStringOrdinal`, not Unicode lowercasing, which also folds names that an ordinary folder keeps apart), and `IgnoreCaseAsWindows` otherwise.
 `IgnoreCaseAsWindows` ignores case, but only as far as Windows does (#3391): `Å` U+212B and `å`, or `K` U+212A and `k`, share a lowercase form and
 still coexist in an ordinary folder. The key is the one of `IgnoreCase` and only gathers the candidates; `path_identity::same_name` decides.
-Folder sync and folder comparison ask it. Batch rename still compares the keys.
+Folder sync, folder comparison and copying marks ask it. Batch rename still compares the keys.
 The whole local file system is not declared `Exact`, because in an ordinary folder the two spellings are the same file.
 
 The comparison key is made by `NameEquivalence::key`, and for `IgnoreCase` it lowercases after aligning the separators. File systems that distinguish case

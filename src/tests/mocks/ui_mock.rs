@@ -1045,7 +1045,7 @@ impl ListViewOperation for MockListView {
         }
         ItemListController::checked_names(&sel, &model)
     }
-    /// Additively checks the displayed rows whose name key is in the set (#1459 M3).
+    /// Additively checks the displayed rows whose name is one of `names` (#1459 M3).
     ///
     /// **The decision is delegated to production ([`ItemListController::on_mark_by_names`])**
     /// (the same policy as `set_checks_by_path`. If the mock copied it on its own, tests going
@@ -1055,7 +1055,7 @@ impl ListViewOperation for MockListView {
     ///     crate::presentation::itemviews::controller::ItemListController::on_mark_by_names
     fn mark_by_names(
         &self,
-        keys: &std::collections::HashSet<String>,
+        names: &[String],
         case: crate::domain::file_system::NameEquivalence,
     ) -> usize {
         use crate::presentation::itemviews::controller::ItemListController;
@@ -1071,7 +1071,7 @@ impl ListViewOperation for MockListView {
                 sel.set_checked(i, true);
             }
         }
-        let matched = ItemListController::on_mark_by_names(&mut sel, &model, keys, case);
+        let matched = ItemListController::on_mark_by_names(&mut sel, &model, names, case);
         *self.checked_indices.lock().unwrap() = sel
             .checked_indices()
             .into_iter()

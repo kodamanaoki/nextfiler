@@ -868,19 +868,27 @@ impl ItemListController {
             .collect()
     }
 
-    /// Additively checks the **displayed** rows whose name key is in `keys` (#1459 M3, copying
-    /// marks over to the opposite pane). The existing checks are kept (the same semantics as the
-    /// other mark-type commands). `..` is never checked.
+    /// Additively checks the **displayed** rows whose name is one of `names` by the rule `case`
+    /// (#1459 M3, copying marks over to the opposite pane). The existing checks are kept (the same
+    /// semantics as the other mark-type commands). `..` is never checked.
     ///
-    /// The caller must pass `keys` already processed by [`NameEquivalence::name_key`] (the deciding
-    /// side does not fold case on its own, the convention of #970). The return value is the number
-    /// of matching rows (including rows already checked).
+    /// The key only gathers the candidates and [`path_identity::same_name`] decides: an ordinary
+    /// Windows folder keeps some names apart that share a lowercase form (#3392). The return value
+    /// is the number of matching rows (including rows already checked).
+    ///
+    /// [`path_identity::same_name`]: crate::infrastructure::path_identity::same_name
     pub fn on_mark_by_names(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
-        keys: &std::collections::HashSet<String>,
+        names: &[String],
         case: NameEquivalence,
     ) -> usize {
+        use crate::infrastructure::path_identity::same_name;
+        let mut by_key: std::collections::HashMap<String, Vec<&str>> =
+            std::collections::HashMap::new();
+        for name in names {
+            by_key.entry(case.name_key(name)).or_default().push(name);
+        }
         let mut matched = 0usize;
         for index in 0..sel.count() {
             if is_protected(model, index) {
@@ -889,7 +897,8 @@ impl ItemListController {
             let Some(item) = model.item_at(index) else {
                 continue;
             };
-            if keys.contains(&case.name_key(&item.name)) {
+            let same_key = by_key.get(&case.name_key(&item.name));
+            if same_key.is_some_and(|c| c.iter().any(|name| same_name(case, name, &item.name))) {
                 sel.set_checked(index, true);
                 matched += 1;
             }
@@ -2802,11 +2811,11 @@ mod tests {
         );
     }
 
-    fn keys_of(v: &[&str], case: NameEquivalence) -> std::collections::HashSet<String> {
-        v.iter().map(|s| case.name_key(s)).collect()
+    fn names_of(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Additively marks by name key (#1459 M3). Existing checks are kept and `..` is not marked.
+    /// Additively marks by name (#1459 M3). Existing checks are kept and `..` is not marked.
     /// The return value is the number of displayed rows that matched.
     #[test]
     fn mark_by_names_is_additive_and_skips_parent() {
@@ -2815,7 +2824,7 @@ mod tests {
         let matched = ItemListController::on_mark_by_names(
             &mut sel,
             &m,
-            &keys_of(&["a.txt"], NameEquivalence::IgnoreCase),
+            &names_of(&["a.txt"]),
             NameEquivalence::IgnoreCase,
         );
         assert_eq!(matched, 1);
@@ -2823,7 +2832,7 @@ mod tests {
         assert!(!sel.checked_indices().contains(&0), "`..` is not marked");
     }
 
-    /// The matching of name keys follows the identity rule of the active pane's FS (#970). With
+    /// The matching of names follows the identity rule passed in (#970). With
     /// `IgnoreCase` it also hits rows that differ in case, and with `Exact` it does not.
     #[test]
     fn mark_by_names_follows_name_equivalence() {
@@ -2831,7 +2840,7 @@ mod tests {
         let matched = ItemListController::on_mark_by_names(
             &mut sel,
             &m,
-            &keys_of(&["a.txt"], NameEquivalence::IgnoreCase),
+            &names_of(&["a.txt"]),
             NameEquivalence::IgnoreCase,
         );
         assert_eq!(matched, 1);
@@ -2841,11 +2850,38 @@ mod tests {
         let matched = ItemListController::on_mark_by_names(
             &mut sel,
             &m,
-            &keys_of(&["a.txt"], NameEquivalence::Exact),
+            &names_of(&["a.txt"]),
             NameEquivalence::Exact,
         );
         assert_eq!(matched, 0);
         assert!(sel.checked_indices().is_empty());
+    }
+
+    /// Names that share a lowercase form are confirmed with Windows in a local folder (#3392).
+    ///
+    /// Fails when: the key alone decides (both rows get marked), an ordinary case difference stops
+    /// matching, or only one of several names with the same key is tried.
+    #[test]
+    fn mark_by_names_leaves_names_that_windows_keeps_apart() {
+        let rows = ["\u{E5}.txt", "\u{212B}.txt", "k.txt", "\u{212A}.txt"];
+        for (names, expected) in [
+            (&["\u{212B}.txt"][..], vec![2]),
+            (&["\u{E5}.txt"][..], vec![1]),
+            (&["\u{C5}.TXT"][..], vec![1]),
+            (&["K.txt"][..], vec![3]),
+            (&["\u{212A}.txt"][..], vec![4]),
+            (&["\u{212B}.txt", "\u{E5}.txt"][..], vec![1, 2]),
+        ] {
+            let (mut sel, m) = real_model(&rows);
+            let matched = ItemListController::on_mark_by_names(
+                &mut sel,
+                &m,
+                &names_of(names),
+                NameEquivalence::IgnoreCaseAsWindows,
+            );
+            assert_eq!(sel.checked_indices(), expected, "{names:?}");
+            assert_eq!(matched, expected.len(), "{names:?}");
+        }
     }
 
     /// Additively marks by index (#2293, mark-all during a search). Existing checks are kept and

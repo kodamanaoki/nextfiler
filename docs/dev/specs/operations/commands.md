@@ -5571,8 +5571,9 @@ local side is passed as it is.
   (`mark-copy-to-other` / `sourcetodest` / `mark-to-other`). **It has no default key binding.**
 - **Details**:
   - The matching key is the **name** (between panes the entities the paths point to differ, and on Google
-    Drive / Box the path is an item ID, so it cannot be a matching key). The identity of names follows the
-    stricter of the file systems of both panes (`NameEquivalence::stricter`).
+    Drive / Box the path is an item ID, so it cannot be a matching key). Which names are the same is decided
+    from the two folders shown, by the same rule as [Synchronize Folders](#synchronize-folders) (#3392): if
+    either folder distinguishes case, marking `a.txt` does not mark `A.txt`.
   - Rows hidden by the instant filter at the copy destination, and `..`, are not marked (displayed rows
     only). Checks hidden at the copy source are not included either (only the checks the model currently
     holds).

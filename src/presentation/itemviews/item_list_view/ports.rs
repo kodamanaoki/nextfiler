@@ -210,10 +210,10 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn mark_by_names(
         &self,
-        keys: &std::collections::HashSet<String>,
+        names: &[String],
         case: crate::domain::file_system::NameEquivalence,
     ) -> usize {
-        self.mark_by_names(keys, case)
+        self.mark_by_names(names, case)
     }
     fn mark_indices(&self, indices: &[usize]) -> usize {
         self.mark_indices(indices)
