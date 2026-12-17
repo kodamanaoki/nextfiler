@@ -6411,17 +6411,31 @@ impl SyncScanJob {
             // A left row without a counterpart carries the mark of the right item that occupies its
             // name (see `SyncEntry::target_untrashable`). That is a kind mismatch, or a name that
             // differs only in case when the left folder distinguishes case and the right one does
-            // not (#3386), so it is matched by **the rule of the right folder**, where the copy
-            // would land.
-            let kept: std::collections::HashSet<String> = entries
-                .iter()
-                .filter(|e| e.source.is_none() && e.target_untrashable)
-                .map(|e| target_rule.name_key(&e.relative))
-                .collect();
+            // not (#3386), or a name that only a cloud on the right takes for the same while the
+            // local left folder keeps the two apart (#3391). So it is matched by **the rule of the
+            // right folder**, where the copy would land.
+            let mut kept: HashMap<String, Vec<String>> = HashMap::new();
+            for e in &entries {
+                if e.source.is_none() && e.target_untrashable {
+                    kept.entry(target_rule.name_key(&e.relative))
+                        .or_default()
+                        .push(e.relative.clone());
+                }
+            }
             for entry in &mut entries {
                 if entry.source.is_some()
                     && entry.target.is_none()
-                    && kept.contains(&target_rule.name_key(&entry.relative))
+                    && kept
+                        .get(&target_rule.name_key(&entry.relative))
+                        .is_some_and(|names| {
+                            names.iter().any(|name| {
+                                crate::infrastructure::path_identity::same_name(
+                                    target_rule,
+                                    name,
+                                    &entry.relative,
+                                )
+                            })
+                        })
                 {
                     entry.target_untrashable = true;
                 }

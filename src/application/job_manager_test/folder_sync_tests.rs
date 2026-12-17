@@ -1801,3 +1801,115 @@ fn sync_scan_uses_the_listing_when_the_attribute_is_unavailable() {
 
     assert!(relatives(&scan(&fs), SyncMode::Update).0.is_empty());
 }
+
+// ---- Names that share a lowercase form and are still apart in Windows (#3391) ----
+
+/// Pairs that coexist in an ordinary folder although their Unicode lowercase forms are the same.
+const APART_IN_WINDOWS: [(&str, &str); 5] = [
+    ("\u{212B}", "\u{E5}"),
+    ("\u{2126}", "\u{3C9}"),
+    ("\u{212A}", "k"),
+    ("\u{130}", "i\u{307}"),
+    ("\u{1E9E}", "\u{DF}"),
+];
+
+/// Each side holds only one spelling of the pair, as a folder: the left one a newer `x.txt`, the
+/// right one an unrelated `x.txt` and `keep.txt`.
+///
+/// Fails when: the two folders are paired, so an update overwrites the unrelated `x.txt` and a
+/// mirror deletes `keep.txt` inside the folder and copies the left contents into it.
+#[test]
+fn sync_scan_keeps_folders_apart_that_share_a_lowercase_form() {
+    for (a, b) in APART_IN_WINDOWS {
+        for (l, r) in [(a, b), (b, a)] {
+            let (_root, left, right) = local_sides();
+            std::fs::create_dir(left.join(l)).unwrap();
+            std::fs::create_dir(right.join(r)).unwrap();
+            write_with_mtime(&left.join(l), "x.txt", b"left", 2_000_000);
+            write_with_mtime(&right.join(r), "x.txt", b"right", 1_000_000);
+            write_with_mtime(&right.join(r), "keep.txt", b"keep", 1_000_000);
+
+            let scan = local_scan(&left, &right, false);
+
+            assert_eq!(
+                relatives(&scan, SyncMode::Update),
+                (vec![l.to_string()], vec![]),
+                "{l:?} {r:?}"
+            );
+            let plan = SyncPlan::from_scan(&scan, SyncMode::Mirror);
+            assert!(plan.copies.iter().all(|c| c.is_dir && !c.overwrite));
+            assert_eq!(
+                relatives(&scan, SyncMode::Mirror),
+                (vec![l.to_string()], vec![r.to_string()]),
+                "{l:?} {r:?}"
+            );
+        }
+    }
+}
+
+/// Files of the same size and date.
+///
+/// Fails when: the two names are paired, so the left file looks identical and is not copied
+/// without a word.
+#[test]
+fn sync_scan_copies_a_file_whose_name_only_shares_a_lowercase_form() {
+    for (a, b) in APART_IN_WINDOWS {
+        for (l, r) in [(a, b), (b, a)] {
+            let (_root, left, right) = local_sides();
+            write_with_mtime(&left, l, b"same", 1_000_000);
+            write_with_mtime(&right, r, b"same", 1_000_000);
+
+            let scan = local_scan(&left, &right, false);
+
+            assert_eq!(
+                relatives(&scan, SyncMode::Update),
+                (vec![l.to_string()], vec![]),
+                "{l:?} {r:?}"
+            );
+        }
+    }
+}
+
+/// The right `\u{E5}` cannot go to the Recycle Bin, and the left `\u{212B}` does not land on it.
+///
+/// Fails when: the copy is held back because the kept right item shares its lowercase form. Under
+/// the rule of a cloud file system the two are one name, and the copy is held back as before.
+#[test]
+fn sync_mirror_copies_next_to_a_kept_item_that_shares_a_lowercase_form() {
+    use crate::domain::file_system::NameEquivalence::{Exact, IgnoreCase, IgnoreCaseAsWindows};
+    for (left_rule, right_rule, kept, copied) in [
+        (IgnoreCaseAsWindows, IgnoreCaseAsWindows, 1, 1),
+        (Exact, IgnoreCaseAsWindows, 1, 1),
+        // From a local folder to a cloud.
+        (IgnoreCaseAsWindows, IgnoreCase, 2, 0),
+    ] {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        for (side, name) in [(r"C:\src", "\u{212B}"), (r"C:\dst", "\u{E5}")] {
+            fs.set_directory_listing(PathBuf::from(side), vec![file(name, side, 10, 100)]);
+        }
+        fs.set_name_equivalence_in(PathBuf::from(r"C:\src"), left_rule);
+        fs.set_name_equivalence_in(PathBuf::from(r"C:\dst"), right_rule);
+        fs.set_untrashable(PathBuf::from("C:\\dst\\\u{E5}"));
+
+        let plan = SyncPlan::from_scan(&scan(&fs), SyncMode::Mirror);
+
+        assert_eq!(plan.kept_untrashable, kept, "{right_rule:?}");
+        assert_eq!(plan.copies.len(), copied, "{right_rule:?}");
+        assert!(plan.deletes.is_empty());
+    }
+}
+
+/// Fails when: an ordinary folder stops taking spellings that differ only in case for one name.
+#[test]
+fn sync_scan_still_pairs_case_variants_in_ordinary_folders() {
+    let (_root, left, right) = local_sides();
+    for (side, dir, name) in [(&left, "Docs", "Readme.md"), (&right, "docs", "readme.md")] {
+        std::fs::create_dir(side.join(dir)).unwrap();
+        write_with_mtime(&side.join(dir), name, b"same", 1_000_000);
+        write_with_mtime(side, name, b"same", 1_000_000);
+    }
+
+    let scan = local_scan(&left, &right, false);
+
+    assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+}

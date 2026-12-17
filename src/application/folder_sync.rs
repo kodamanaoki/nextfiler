@@ -227,8 +227,8 @@ pub struct SyncEntry {
     /// same-named item of the other kind on the right** cannot go to the Recycle Bin: a mirror
     /// would delete it first and then place the left item, so with the right item kept the copy
     /// would collide with it at execution time, which the preview never showed. The same goes for
-    /// a left row whose name differs only in case from a kept right item, when only the left folder
-    /// distinguishes case (#3386).
+    /// a left row whose name only the rule of the right folder takes for that of a kept right item
+    /// (#3386 / #3391).
     ///
     /// On a row with a same-kind counterpart on both sides it means that **the right counterpart**
     /// cannot go to the Recycle Bin. A mirror copies that version into the Virtual Trash before
@@ -779,8 +779,8 @@ pub fn row_action(
 }
 
 /// Whether the name of a left row without a counterpart is occupied by a right item that is kept
-/// because it cannot go to the Recycle Bin (a kind mismatch, #3072; a name that differs only in
-/// case, #3386). Only in mirror: there the copy relies on the right item being deleted
+/// because it cannot go to the Recycle Bin (a kind mismatch, #3072; a name that only the rule of the
+/// right folder takes for the same, #3386 / #3391). Only in mirror: there the copy relies on the right item being deleted
 /// first (`SyncApplyJob::execute`), so with the right item kept the copy is kept too instead of
 /// running into a collision the preview did not show. Update never deletes, so its rows are as
 /// before.

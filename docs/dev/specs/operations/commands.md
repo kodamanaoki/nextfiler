@@ -4746,6 +4746,10 @@ local side is passed as it is.
     treated as the same name). When only one side distinguishes case, names that differ only in case are
     different names: a mirror deletes the right one and copies the left one, and an update asks before
     overwriting if the right folder treats the two as the same file.
+  - In a local folder that does not distinguish case, two spellings are the same name only if Windows takes
+    them for one (#3391; `path_identity::same_name`). `Å` (U+212B) and `å` share a lowercase form but can
+    exist side by side, so they are different names. When only one side is a local folder, this rule applies
+    to the pair, unless the other side distinguishes case.
   - **Newer/older of the modified date-time is assigned only for a difference exceeding the tolerance**
     (`[file_operations]` `timestamp_tolerance_secs`; default 2 seconds; #1485). FAT/exFAT and the inside of
     an archive can hold date-times only in 2-second steps, and sub-seconds are also rounded in a round trip

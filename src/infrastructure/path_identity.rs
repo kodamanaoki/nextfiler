@@ -33,6 +33,7 @@
 //! every time an archive is listed, so no I/O is brought in. The explicit line drawn is that what
 //! can be folded goes only as far as **case differences in the same spelling**.
 
+use crate::domain::file_system::NameEquivalence;
 use std::path::Path;
 
 /// The UTF-16 code unit sequence of a path. **Neither converted nor folded** (#1563).
@@ -58,6 +59,23 @@ pub fn same_wide(left: &[u16], right: &[u16]) -> bool {
 /// Whether two paths point at the same file.
 pub fn same_path(left: &Path, right: &Path) -> bool {
     same_wide(&wide(left), &wide(right))
+}
+
+/// Whether `left` and `right` are the same name in a folder with the rule `rule` (#3391).
+///
+/// Equal keys ([`NameEquivalence::name_key`]) are enough for every rule except
+/// [`NameEquivalence::IgnoreCaseAsWindows`], where Windows has the last word: some names with the
+/// same lowercase form coexist in an ordinary folder (`\u{212B}` and `\u{E5}`).
+///
+/// The keys are compared first, so a pair that lowercasing keeps apart is missed although Windows
+/// takes it for one name. Measured over the BMP, that is only the Greek sigma, whose lowercase
+/// depends on its place in the word (`ΟΔΟΣ` and `οδοσ`); such a pair counts as two names, as before.
+pub fn same_name(rule: NameEquivalence, left: &str, right: &str) -> bool {
+    if rule.name_key(left) != rule.name_key(right) {
+        return false;
+    }
+    let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+    rule != NameEquivalence::IgnoreCaseAsWindows || same_wide(&wide(left), &wide(right))
 }
 
 #[cfg(test)]
@@ -148,6 +166,32 @@ mod tests {
         // The code units are preserved (not turned into U+FFFD).
         assert!(wide(&a).contains(&0xD800));
         assert!(wide(&b).contains(&0xD801));
+    }
+
+    /// Only the Windows rule keeps names apart that share a lowercase form (#3391).
+    ///
+    /// Fails when: the Windows rule falls back to the lowercase form or stops folding case, or the
+    /// rule of a cloud file system or of one that distinguishes case changes.
+    #[test]
+    fn same_name_asks_windows_only_for_its_own_rule() {
+        use NameEquivalence::{Exact, IgnoreCase, IgnoreCaseAndAccents, IgnoreCaseAsWindows};
+        for (left, right, rule, expected) in [
+            ("\u{212B}", "\u{E5}", IgnoreCaseAsWindows, false),
+            ("\u{212B}", "\u{E5}", IgnoreCase, true),
+            ("\u{212B}", "\u{E5}", IgnoreCaseAndAccents, true),
+            ("\u{212B}", "\u{E5}", Exact, false),
+            ("\u{C4}.txt", "\u{E4}.TXT", IgnoreCaseAsWindows, true),
+            ("Readme.md", "readme.md", IgnoreCaseAsWindows, true),
+            ("Readme.md", "readme.md", IgnoreCase, true),
+            ("Readme.md", "readme.md", Exact, false),
+            ("a", "b", IgnoreCaseAsWindows, false),
+        ] {
+            assert_eq!(
+                same_name(rule, left, right),
+                expected,
+                "{left:?} {right:?} {rule:?}"
+            );
+        }
     }
 
     /// Different paths are different. Two empty paths are the same (it does not fail even at length
