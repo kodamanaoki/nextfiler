@@ -121,8 +121,9 @@ pub struct LayoutState {
     /// The list changed while the metadata was being read, so a read that finds the file in use, or
     /// nothing in it, is already out of date and runs once more (#3384).
     pub info_metadata_stale: bool,
-    /// Another file took the place of the one the metadata was read from (#3384). The previous value
-    /// is shown only until the next read ends, even if that read finds the new file in use.
+    /// Another file took the place of the one the metadata was read from (#3384). It is read even if
+    /// its size and time are the same, and the previous value is shown only until that read ends,
+    /// even if the read finds the new file in use.
     pub info_metadata_replaced: bool,
     /// The generation of the link information reading of the Details tab (#3373). Independent of
     /// `info_generation`: the two jobs are submitted and re-read separately.

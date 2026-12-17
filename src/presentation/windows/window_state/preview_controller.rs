@@ -1156,7 +1156,8 @@ impl PreviewController {
     ///
     /// The same item with another size or time is read again with the previous value kept, so the
     /// rows do not disappear while a file is being written (#3384). A read that is running is not
-    /// cancelled: its completion redraws, which comes back here and submits the next one.
+    /// cancelled: its completion redraws, which comes back here and submits the next one. A file that
+    /// was replaced (`info_metadata_replaced`) is read again even with the same size and time.
     fn sync_info_metadata(
         state: &mut WindowState,
         target: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
@@ -1169,7 +1170,8 @@ impl PreviewController {
         let layout = &state.ui.layout_state;
         let held = layout.info_metadata.as_ref().map(|(k, _)| k);
         let pending = layout.info_pending.as_ref().map(|(k, _)| k);
-        if pending.map_or(held == Some(&key), |k| k.same_item(&key)) {
+        let is_read = held == Some(&key) && !layout.info_metadata_replaced;
+        if pending.map_or(is_read, |k| k.same_item(&key)) {
             return;
         }
         if !held.is_some_and(|k| k.same_item(&key)) {
@@ -1245,7 +1247,8 @@ impl PreviewController {
         // another file. A read that found nothing in a version that has changed since says nothing
         // about the current one either.
         if payload.in_use || (stale && payload.metadata.is_none()) {
-            let discard = payload.in_use && layout.info_metadata_replaced;
+            // Taken, so that the redraw below does not read a file in use over and over.
+            let discard = payload.in_use && std::mem::take(&mut layout.info_metadata_replaced);
             let kept = layout
                 .info_metadata
                 .take()
@@ -1374,8 +1377,9 @@ impl PreviewController {
         // that every read from here on is of the new file.
         if state.ui.layout_state.info_pending.is_some() {
             Self::cancel_info(state);
-            state.ui.layout_state.info_shown = None;
         }
+        // The new file can have the same size and time, so what is shown would pass for current.
+        state.ui.layout_state.info_shown = None;
         state.ui.layout_state.info_metadata_replaced = true;
     }
 
@@ -5058,6 +5062,21 @@ mod tests {
         navigate(&mut state, written(23), "a.jpg");
         deliver_title(&mut state, None);
         assert!(shows(&state, "after"));
+
+        // The new file can have the same size and time. It is read all the same, once.
+        for (title, expected) in [(Some("after"), "after"), (None, "")] {
+            let mut state = state_with_details_open();
+            navigate(&mut state, written(5), "a.jpg");
+            deliver_title(&mut state, Some("before"));
+            PreviewController::note_replaced_file(&mut state, 0, root, &[renamed("a.jpg")]);
+            navigate(&mut state, written(5), "a.jpg");
+            assert!(shows(&state, "before"));
+            assert!(state.ui.layout_state.info_in_flight.is_some());
+            deliver_title(&mut state, title);
+            assert!(!shows(&state, "before"));
+            assert!(expected.is_empty() || shows(&state, expected));
+            assert_eq!(state.ui.layout_state.info_in_flight, None, "{title:?}");
+        }
 
         // A read that started before the replacement is not adopted.
         let mut state = state_with_details_open();

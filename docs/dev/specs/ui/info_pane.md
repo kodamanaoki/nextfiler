@@ -219,8 +219,9 @@ Two results of a file that is being written do not count as its metadata (#3384)
 nothing and the list changed during it, that version is already gone: the rows stay and the file is
 read once more (test: `an_empty_result_of_an_older_version_does_not_remove_the_rows`). If another
 file took the place of the one that was read (an added or renamed file under the same name,
-`note_replaced_file`), the old rows stay only until the next read ends, and are dropped even if it
-finds the new file in use (tests: `a_replaced_file_does_not_lend_its_metadata_to_the_new_one`,
+`note_replaced_file`), it is read even if its size and time are the same. The old rows stay only
+until that read ends, and are dropped even if it finds the new file in use (tests:
+`a_replaced_file_does_not_lend_its_metadata_to_the_new_one`,
 `both_routes_report_a_replaced_file_to_the_details`).
 
 Until the first result for an item arrives, the rows up to Attributes are shown without the metadata
