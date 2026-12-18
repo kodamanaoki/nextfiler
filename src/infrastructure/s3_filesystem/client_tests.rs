@@ -7,6 +7,7 @@
 //! the responses are interpreted**.
 
 use super::*;
+use std::time::UNIX_EPOCH;
 
 fn creds() -> SigningCredentials {
     SigningCredentials {
@@ -1038,4 +1039,14 @@ fn s3_download_survives_a_slow_consumer() {
         Ok::<usize, String>(1 + rest.len())
     });
     assert_eq!(result.expect("the slow consumer should be waited for"), 20);
+}
+
+/// A `Last-Modified` a `SystemTime` cannot hold is no date, not a panic (#3415).
+#[test]
+fn last_modified_past_system_time_is_no_date() {
+    assert_eq!(parse_last_modified("Sat, 01 Jan 40000 00:00:00 GMT"), None);
+    assert_eq!(
+        parse_last_modified("Tue, 01 Jul 2025 10:00:00 GMT"),
+        Some(UNIX_EPOCH + Duration::from_secs(1_751_364_000))
+    );
 }

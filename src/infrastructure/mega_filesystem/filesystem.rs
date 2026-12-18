@@ -60,6 +60,7 @@ use crate::domain::file_system::{
 };
 use crate::domain::job_ui::{ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide};
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::filetime_utils::unix_to_system_time;
 use crate::infrastructure::mega_filesystem::client::{
     ActionFetch, MegaClient, MegaSession, RawNode,
 };
@@ -82,7 +83,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The TTL of the fallback route: when `sc` cannot catch up (communication failures continue), once
 /// this has passed since it last caught up, the whole is fetched again with `f`. Until then it goes
@@ -1134,7 +1135,7 @@ fn node_time(node: &MegaNode) -> Option<SystemTime> {
     u64::try_from(secs)
         .ok()
         .filter(|s| *s > 0)
-        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+        .and_then(|s| unix_to_system_time(i64::try_from(s).ok()?, 0))
 }
 
 /// The item for listing a node. The modification date is the creation time if there is no `mtime`
@@ -1156,7 +1157,7 @@ fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
     item.created = u64::try_from(node.created)
         .ok()
         .filter(|s| *s > 0)
-        .map(|s| UNIX_EPOCH + Duration::from_secs(s));
+        .and_then(|s| unix_to_system_time(i64::try_from(s).ok()?, 0));
     item
 }
 

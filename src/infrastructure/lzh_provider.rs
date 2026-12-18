@@ -4,6 +4,7 @@ use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
 use crate::infrastructure::code_page::CodePageDecoder;
 use crate::infrastructure::dos_time;
+use crate::infrastructure::filetime_utils::datetime_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
@@ -243,7 +244,7 @@ fn is_directory_entry(header: &delharc::LhaHeader) -> bool {
 fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
     match ts {
         delharc::TimestampResult::Naive(naive) => dos_time::dos_local_to_system_time(naive),
-        delharc::TimestampResult::Utc(dt) => Some(SystemTime::from(dt)),
+        delharc::TimestampResult::Utc(dt) => datetime_to_system_time(&dt),
         delharc::TimestampResult::None => None,
     }
 }
@@ -841,6 +842,14 @@ mod tests {
     use super::*;
     use crate::infrastructure::archive_entry_test_support::summarize;
     use crate::infrastructure::code_page::CP_UTF8;
+
+    /// A UTC time a `SystemTime` cannot hold is no date (#3415). It used to panic.
+    #[test]
+    fn utc_timestamp_past_system_time_is_no_date() {
+        use chrono::TimeZone;
+        let late = chrono::Utc.with_ymd_and_hms(40000, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(ts_to_system_time(delharc::TimestampResult::Utc(late)), None);
+    }
 
     fn fixture_path() -> std::path::PathBuf {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));

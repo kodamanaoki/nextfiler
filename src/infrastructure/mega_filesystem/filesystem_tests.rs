@@ -22,6 +22,7 @@ use crate::infrastructure::mega_filesystem::crypto::{
 use crate::infrastructure::mega_filesystem::test_support::*;
 use mockito::Matcher;
 use std::collections::HashMap;
+use std::time::UNIX_EPOCH;
 
 const DOCS_A: &str = "DIRA0001";
 const DOCS_B: &str = "DIRB0002";
@@ -2155,4 +2156,24 @@ fn landed_remains_carries_the_cause_as_a_nested_detail() {
         matches!(nested, Some(ErrorDetail::Localized { .. })),
         "{nested:?}"
     );
+}
+
+/// A node whose times a `SystemTime` cannot hold lists with no date, not a panic (#3415).
+#[test]
+fn node_times_past_system_time_are_no_date() {
+    let node = MegaNode {
+        handle: "FILE0009".to_string(),
+        parent: None,
+        kind: NodeKind::File,
+        name: Some("late.txt".to_string()),
+        size: 1,
+        mtime: Some(99_999_999_999_999),
+        created: 99_999_999_999_999,
+        key: None,
+        attributes: None,
+    };
+    assert_eq!(node_time(&node), None);
+    let item = node_item(&node, PathBuf::from("/FILE0009"));
+    assert_eq!(item.last_modified, None);
+    assert_eq!(item.created, None);
 }

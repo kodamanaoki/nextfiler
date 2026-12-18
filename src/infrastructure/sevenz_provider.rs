@@ -3,6 +3,7 @@ use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undeli
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
 use crate::infrastructure::archive_entry_name::spells_dot_segments;
+use crate::infrastructure::filetime_utils::ticks_since_1601_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io,
 };
@@ -223,7 +224,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
                     return None;
                 }
                 let last_modified = if e.has_last_modified_date {
-                    Some(SystemTime::from(e.last_modified_date()))
+                    ticks_since_1601_to_system_time(u64::from(e.last_modified_date()))
                 } else {
                     None
                 };
@@ -271,7 +272,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
                     return None;
                 }
                 let last_modified = if e.has_last_modified_date {
-                    Some(SystemTime::from(e.last_modified_date()))
+                    ticks_since_1601_to_system_time(u64::from(e.last_modified_date()))
                 } else {
                     None
                 };
@@ -1004,6 +1005,80 @@ mod tests {
             file.last_modified.is_some(),
             "file entry should have last_modified"
         );
+    }
+
+    /// Writes a 7z whose entries carry the given dates: `dated/a.txt` with `date`, and
+    /// `dated/b.txt` with no date at all.
+    fn make_7z_with_date(archive_path: &Path, date: sevenz_rust2::NtTime) {
+        let mut writer = ArchiveWriter::create(archive_path).expect("create writer");
+        let mut dated = SzEntry::new_file("dated/a.txt");
+        dated.has_last_modified_date = true;
+        dated.last_modified_date = date;
+        writer
+            .push_archive_entry(dated, Some(Cursor::new(b"a".to_vec())))
+            .expect("push dated/a.txt");
+        writer
+            .push_archive_entry(
+                SzEntry::new_file("dated/b.txt"),
+                Some(Cursor::new(b"b".to_vec())),
+            )
+            .expect("push dated/b.txt");
+        writer.finish().expect("finish");
+    }
+
+    /// The `last_modified` of `a.txt` through both listings, and the number of items in each.
+    fn dates_of_a(archive_path: &Path) -> [(usize, Option<SystemTime>); 2] {
+        let provider = SevenZArchiveProvider::default();
+        let all = provider.list_entries(archive_path, None).unwrap();
+        let in_dir = provider
+            .list_directory(archive_path, Path::new("dated"), None)
+            .unwrap();
+        [
+            (
+                all.len(),
+                all.iter()
+                    .find(|e| e.path.ends_with("a.txt"))
+                    .unwrap()
+                    .last_modified,
+            ),
+            (
+                in_dir.len(),
+                in_dir
+                    .iter()
+                    .find(|e| e.name == "a.txt")
+                    .unwrap()
+                    .last_modified,
+            ),
+        ]
+    }
+
+    /// A date a `SystemTime` cannot hold (`NtTime` reaches 60056) is no date, and the entry stays in
+    /// both listings. It used to panic the whole job (#3415).
+    #[test]
+    fn mtime_past_system_time_is_no_date() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("late.7z");
+        make_7z_with_date(&archive_path, sevenz_rust2::NtTime::new(1 << 63));
+
+        for (count, date) in dates_of_a(&archive_path) {
+            assert!(count >= 2, "the other entry went missing: {count}");
+            assert_eq!(date, None);
+        }
+    }
+
+    /// A date before 1970 is still shown.
+    #[test]
+    fn mtime_before_1970_is_kept() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("early.7z");
+        // 1960-01-01 = UNIX seconds -315619200.
+        let ticks = (11_644_473_600u64 - 315_619_200) * 10_000_000;
+        make_7z_with_date(&archive_path, sevenz_rust2::NtTime::new(ticks));
+
+        let expected = SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(315_619_200);
+        for (_, date) in dates_of_a(&archive_path) {
+            assert_eq!(date, Some(expected));
+        }
     }
 
     // ── Encrypted archives (#1397) ──────────────────────────────────────────

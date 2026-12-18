@@ -6,6 +6,7 @@
 
 use super::*;
 use mockito::{Matcher, Server};
+use std::time::UNIX_EPOCH;
 
 fn mock_client(server: &Server, token: Option<&str>) -> SeafileClient {
     let url = url::Url::parse(&server.url()).unwrap();
@@ -437,6 +438,19 @@ fn test_parse_mtime_variants() {
     assert_eq!(parse_mtime(Some(&serde_json::json!("garbage"))), None);
     assert_eq!(parse_mtime(Some(&serde_json::json!(-5))), None);
     assert_eq!(parse_mtime(None), None);
+}
+
+/// An `mtime` a `SystemTime` cannot hold is no date, not a panic (#3415).
+#[test]
+fn mtime_past_system_time_is_no_date() {
+    assert_eq!(
+        parse_mtime(Some(&serde_json::json!(99999999999999u64))),
+        None
+    );
+    assert_eq!(
+        parse_mtime(Some(&serde_json::json!("+40000-01-01T00:00:00"))),
+        None
+    );
 }
 
 /// A name containing Japanese, whitespace, `& + # %` and `(1)` is not broken in the query.

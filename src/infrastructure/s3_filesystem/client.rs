@@ -24,6 +24,7 @@
 //! used.
 
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::filetime_utils::unix_to_system_time;
 use crate::infrastructure::http_client;
 use crate::infrastructure::s3_filesystem::error::{map_error_response, map_reqwest_error};
 use crate::infrastructure::s3_filesystem::sigv4::{
@@ -32,7 +33,7 @@ use crate::infrastructure::s3_filesystem::sigv4::{
 use crate::infrastructure::s3_filesystem::xml;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 /// The signing service name of S3.
 const SERVICE: &str = "s3";
@@ -939,10 +940,18 @@ fn last_modified(response: &reqwest::Response) -> Option<SystemTime> {
         .get(reqwest::header::LAST_MODIFIED)?
         .to_str()
         .ok()?;
+    parse_last_modified(raw)
+}
+
+/// The text of a `Last-Modified` header as a [`SystemTime`]. `None` for a time before 1970 and for
+/// one a `SystemTime` cannot hold (RFC 2822 accepts a year of 5 digits).
+fn parse_last_modified(raw: &str) -> Option<SystemTime> {
     let timestamp = chrono::DateTime::parse_from_rfc2822(raw.trim())
         .ok()?
         .timestamp();
-    (timestamp >= 0).then(|| UNIX_EPOCH + Duration::from_secs(timestamp as u64))
+    (timestamp >= 0)
+        .then(|| unix_to_system_time(timestamp, 0))
+        .flatten()
 }
 
 /// The `ETag` header.
