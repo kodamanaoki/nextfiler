@@ -1684,13 +1684,22 @@ impl TopLevels {
     /// [`pair_by_spelling`]: `C:\S\Box` and `C:\s\box` (two items submitted with their parent in
     /// different spellings) both share two components with `C:\s\Box\f.txt`, and only the name
     /// tells which one it belongs to.
+    ///
+    /// **A deeper item that is spelled differently is taken only if it is not shown to be another
+    /// file** (review of PR#3427). The deepest wins before the spelling is compared, so that a
+    /// nested item typed in another case (`C:\SRC\BOX\inner`) still owns `C:\src\box\inner\b.txt`.
+    /// But in a case-sensitive folder, `C:\src\box\f.txt` submitted next to `C:\src\Box` is
+    /// another file than `C:\src\Box\f.txt`, and taking it would make the retry carry it instead
+    /// of the one that failed. The two are compared by file identity (volume and file ID), and only
+    /// a proven difference passes the candidate over (`None` proves nothing; #3387).
     fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         const SEP: u16 = b'\\' as u16;
         let keys = self
             .keys
             .get_or_init(|| self.items.iter().map(|(top, _)| PairKey::of(top)).collect());
         let src_key = PairKey::of(src);
-        self.items
+        let mut candidates: Vec<_> = self
+            .items
             .iter()
             .zip(keys)
             .filter_map(|(top, key)| {
@@ -1701,14 +1710,33 @@ impl TopLevels {
                     return None;
                 }
                 let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
-                Some((
-                    top,
-                    (key.folded.len(), key.spelled_from_the_end(&src_key)),
-                    below + 1,
-                ))
+                let rank = (key.folded.len(), key.spelled_from_the_end(&src_key));
+                let spelled_alike = src_key.spelled.starts_with(&key.spelled);
+                Some((top, rank, below, spelled_alike))
             })
-            .max_by(|(_, a, _), (_, b, _)| a.cmp(b))
-            .map(|(top, _, depth)| (top, depth))
+            .collect();
+        // The best first; among equals the one submitted last, as before.
+        candidates.reverse();
+        candidates.sort_by(|(_, a, ..), (_, b, ..)| b.cmp(a));
+        candidates
+            .into_iter()
+            .find(|(top, _, below, spelled_alike)| {
+                *spelled_alike || !Self::another_file(&top.0, src.ancestors().nth(*below))
+            })
+            .map(|(top, _, below, _)| (top, below + 1))
+    }
+
+    /// Whether `top` and `at` (the place in the row's path that its key matched) are shown to be
+    /// two files. Only when both identities can be read.
+    fn another_file(top: &Path, at: Option<&Path>) -> bool {
+        let Some(at) = at else {
+            return false;
+        };
+        use crate::infrastructure::local_filesystem::query::file_identity;
+        match (file_identity(top), file_identity(at)) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        }
     }
 }
 
