@@ -141,6 +141,34 @@ are redirected to a package-specific location, so the VHDX is placed in `%USERPR
 
 ---
 
+### Launching the app for verification with a separate user data folder
+
+**Purpose:** a verification launch must not read, refresh or delete the sign-in data of the usual
+`%APPDATA%\nextfiler`. Set `NEXTFILER_USER_DATA_DIR` for that launch only (rules:
+`docs/dev/specs/auth/credentials.md` §2).
+
+```powershell
+$env:NEXTFILER_USER_DATA_DIR = 'C:\tmp\nf-verify-a'
+Start-Process <path-to-nextfiler.exe>
+Remove-Item Env:NEXTFILER_USER_DATA_DIR
+```
+
+Set it in the launching shell and remove it afterwards, so it reaches only the child process.
+
+- The value must be an absolute path. An empty, relative or uncreatable value stops the launch
+  (see the log or standard error); it never falls back to the usual folder.
+- Confirm the window title is `NextFiler — user data: <path>` and the log shows the folder and its
+  identifier. A title without the suffix means the usual folder is in use.
+- Launches with different folders run at the same time (the pipe and token mutex names carry the
+  folder identifier); launches with the same folder forward to one window.
+- **Do not copy token files from the usual folder.** A refresh rotates the refresh token, which
+  makes the copy left in the usual folder unusable. Sign in again with a test account instead.
+- An executable built before this change does not read the variable and is not protected.
+- HKCU registrations (startup entry, Explorer verbs, jump list) are not redirected; do not register
+  from a verification launch.
+
+---
+
 ## How to use MockFileSystem
 
 It is defined in `src/tests/mocks/file_system_mock.rs`.
