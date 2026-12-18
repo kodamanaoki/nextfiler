@@ -1774,6 +1774,7 @@ mod tests {
             item_src_fs,
             deleted_src_fs,
             deleted_paths: deleted,
+            unarrived: Vec::new(),
         }
     }
 

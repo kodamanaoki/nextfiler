@@ -76,6 +76,9 @@ struct TransferUndoAccumulator {
     /// The intermediate destination folders that the move job confirmed or created with
     /// `ensure_dest_subdir` (#2784).
     ensured_dirs: std::collections::HashMap<Vec<String>, PathBuf>,
+    /// The `(source FS, boundary path)` of the items that did not arrive (#3403). Handed to
+    /// [`TransferUndoInfo::unarrived`].
+    unarrived: Vec<(super::SourceFs, PathBuf)>,
 }
 
 impl TransferUndoAccumulator {
@@ -94,7 +97,13 @@ impl TransferUndoAccumulator {
             changed_any: false,
             removed_sources: Vec::new(),
             ensured_dirs: Default::default(),
+            unarrived: Vec::new(),
         }
+    }
+
+    /// Takes in the rows that did not arrive (#3403), with the file system each belongs to.
+    fn note_unarrived(&mut self, rows: &super::UnfinishedRows) {
+        self.unarrived = rows.unarrived();
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -303,6 +312,7 @@ impl TransferUndoAccumulator {
             deleted_src_fs: Vec::new(),
             removed_sources: self.removed_sources,
             ensured_dirs: self.ensured_dirs,
+            unarrived: self.unarrived,
         });
     }
 }
@@ -1227,6 +1237,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         descendant_items: Default::default(),
         retained_sources: Default::default(),
         item_src_fs: Vec::new(),
+        unarrived: Vec::new(),
     });
 }
 
@@ -1259,6 +1270,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         descendant_items: Default::default(),
         retained_sources: Default::default(),
         item_src_fs: Vec::new(),
+        unarrived: Vec::new(),
     });
 }
 
@@ -1286,6 +1298,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         descendant_items: Default::default(),
         retained_sources: Default::default(),
         item_src_fs: Vec::new(),
+        unarrived: Vec::new(),
     });
 }
 
@@ -2472,6 +2485,7 @@ impl FileJob for CreateLinksJob {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         });
 
         match error {
@@ -2540,6 +2554,7 @@ impl FileJob for RenameJob {
                 descendant_items: Default::default(),
                 retained_sources: Default::default(),
                 item_src_fs: Vec::new(),
+                unarrived: Vec::new(),
             });
         }
         match outcome.error {
@@ -2641,6 +2656,7 @@ impl FileJob for BatchRenameJob {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -3135,6 +3151,7 @@ impl FileJob for DeleteJob {
             removed_sources: Default::default(),
             ensured_dirs: Default::default(),
             virtual_trashed,
+            unarrived: Vec::new(),
         });
         result
     }
@@ -3273,6 +3290,7 @@ impl FileJob for UndoLinksJob {
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
             retained_sources: Default::default(),
+            unarrived: Vec::new(),
         });
 
         delete_result?;
@@ -3464,6 +3482,7 @@ impl FileJob for RestoreAllItemsJob {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         });
         result
     }
@@ -3895,6 +3914,7 @@ impl FileJob for CopyJob {
             );
         }
 
+        undo.note_unarrived(&unfinished);
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
         // carried. Even if the transfer failed midway, the files that could be written are
@@ -4726,6 +4746,7 @@ impl FileJob for MoveJob {
         // re-attaching tags.
         undo.note_ensured_dirs(dir_cache);
 
+        undo.note_unarrived(&unfinished);
         undo.finish(&conflict, ctx);
         // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
         // drops the record if there was even one overwrite, but the list must be shown precisely
@@ -4953,6 +4974,7 @@ impl FileJob for DuplicateJob {
             descended_placements: std::collections::HashMap::new(),
             descendant_items: Default::default(),
             retained_sources: Default::default(),
+            unarrived: Vec::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -9354,6 +9376,68 @@ mod transfer_undo_accumulator_tests {
         assert_eq!(acc.overwritten, vec![PathBuf::from("C:\\src\\over.txt")]);
         assert!(acc.overwrote);
         assert_eq!(acc.items.len(), 2);
+    }
+
+    /// #3403: only the rows of items that did not arrive are noted, each with its own file system.
+    /// If a `Verify*` / `NotVerified` row went in, the tags of items that did arrive would be left
+    /// behind; if one of the five dropped out, the tags of a skipped child of a merged folder would
+    /// move along.
+    #[test]
+    fn note_unarrived_takes_only_rows_that_did_not_arrive() {
+        use crate::domain::file_system::{FailureDetail, UnfinishedItem, UnfinishedKind as K};
+        let fs_a: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
+        let fs_b: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["D:\\b"]));
+        let kinds = [
+            ("skipped", K::Skipped),
+            ("same", K::SameNameInTransfer),
+            (
+                "failed",
+                K::Failed {
+                    detail: FailureDetail::Raw("x".into()),
+                },
+            ),
+            ("notattempted", K::NotAttempted),
+            ("unknown", K::Unknown),
+            ("mismatch", K::VerifyMismatch),
+            (
+                "unreadable",
+                K::VerifyUnreadable {
+                    detail: FailureDetail::Raw("x".into()),
+                },
+            ),
+            ("notverified", K::NotVerified),
+        ];
+        let mut rows = super::super::UnfinishedRows::new();
+        for (i, (name, kind)) in kinds.into_iter().enumerate() {
+            let src = PathBuf::from(format!("C:\\a\\{name}"));
+            let fs = if i % 2 == 0 { &fs_a } else { &fs_b };
+            rows.push(
+                fs,
+                UnfinishedItem {
+                    src: src.clone(),
+                    name: name.to_string(),
+                    top_src: src,
+                    rel_dir: Vec::new(),
+                    landed_name: None,
+                    kind,
+                },
+            );
+        }
+        let mut acc = TransferUndoAccumulator::new();
+        acc.note_unarrived(&rows);
+        let got: Vec<PathBuf> = acc.unarrived.iter().map(|(_, p)| p.clone()).collect();
+        let want: Vec<PathBuf> = ["skipped", "same", "failed", "notattempted", "unknown"]
+            .iter()
+            .map(|n| PathBuf::from(format!("C:\\a\\{n}")))
+            .collect();
+        assert_eq!(got, want);
+        for (i, (fs, _)) in acc.unarrived.iter().enumerate() {
+            let expected = if i % 2 == 0 { &fs_a } else { &fs_b };
+            assert!(crate::domain::file_system::is_same_filesystem(
+                fs.0.as_ref(),
+                expected.as_ref()
+            ));
+        }
     }
 
     fn dest(src: &str, dest: &str) -> TransferDest {

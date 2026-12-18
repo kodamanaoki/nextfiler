@@ -447,6 +447,28 @@ impl UnfinishedRows {
         &self.items
     }
 
+    /// The `(source FS, boundary path)` of the rows that did **not arrive** at the destination
+    /// (#3403): Skipped / SameNameInTransfer / Failed / NotAttempted / Unknown. The `Verify*` kinds
+    /// and `NotVerified` are rows of items that did arrive, so they are left out.
+    pub fn unarrived(&self) -> Vec<(SourceFs, PathBuf)> {
+        use crate::domain::file_system::UnfinishedKind as K;
+        self.items
+            .iter()
+            .zip(&self.fs)
+            .filter(|(row, _)| {
+                matches!(
+                    row.kind,
+                    K::Skipped
+                        | K::SameNameInTransfer
+                        | K::Failed { .. }
+                        | K::NotAttempted
+                        | K::Unknown
+                )
+            })
+            .map(|(row, fs)| (fs.clone(), row.src.clone()))
+            .collect()
+    }
+
     /// Splits into `(rows, source file systems in the same order and count as the rows)` (for
     /// assembling a [`TransferReport`]).
     pub fn into_parts(
@@ -726,6 +748,15 @@ pub struct TransferUndoInfo {
     /// on ID-based file systems). The reader is the tag re-attachment for Undo of a move (#2784).
     /// Empty except for the move job.
     pub ensured_dirs: std::collections::HashMap<Vec<String>, PathBuf>,
+    /// The `(source FS, boundary path)` of the items of a transfer (copy / move) that did **not
+    /// arrive** (#3403). Not only top-level items: the leaves underneath go in too. For a merged
+    /// folder (`overwritten`) the shell reports the folder as one carried item, so without this the
+    /// tags of the skipped or failed children would move along. The kinds that go in are Skipped /
+    /// SameNameInTransfer / Failed / NotAttempted / Unknown (Unknown leans to the safe side, not
+    /// tagging someone else's file, the same idea as `AssumeTransferred`); the `Verify*` kinds and
+    /// NotVerified arrived, so they stay out. The reader is the tag follow-up. Only the transfer
+    /// jobs (CopyJob / MoveJob) fill it; it is empty for other operations.
+    pub unarrived: Vec<(SourceFs, PathBuf)>,
 }
 
 impl TransferUndoInfo {

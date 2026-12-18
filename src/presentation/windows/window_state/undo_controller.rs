@@ -6913,6 +6913,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -7835,6 +7836,7 @@ mod tests {
             overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: true,
+            unarrived: Vec::new(),
         }
     }
 
@@ -7863,6 +7865,7 @@ mod tests {
             overwritten: Vec::new(),
             move_source_retained: false,
             changed_any: true,
+            unarrived: Vec::new(),
         }
     }
 
@@ -8151,6 +8154,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8213,6 +8217,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8322,6 +8327,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8400,6 +8406,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -8455,6 +8462,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -8607,6 +8615,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
 
         // A failure in which no item disappeared is not pushed (there is no real change).
@@ -8691,6 +8700,7 @@ mod tests {
                 descendant_items: Default::default(),
                 retained_sources: Default::default(),
                 item_src_fs: Vec::new(),
+                unarrived: Vec::new(),
             }),
         );
 
@@ -8780,6 +8790,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -8981,6 +8992,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -10231,6 +10243,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -10701,6 +10714,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -11643,6 +11657,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -11869,6 +11884,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("records when results exist");
@@ -13006,6 +13022,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -16832,6 +16849,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -17252,6 +17270,7 @@ mod tests {
             descendant_items: Default::default(),
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
+            unarrived: Vec::new(),
         }
     }
 
@@ -17320,6 +17339,7 @@ mod tests {
                 descendant_items: Default::default(),
                 retained_sources: Default::default(),
                 item_src_fs: Vec::new(),
+                unarrived: Vec::new(),
             }),
         );
         match &rec {
