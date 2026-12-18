@@ -3725,6 +3725,13 @@ impl FileJob for CopyJob {
                         res?;
                         continue;
                     }
+                    super::same_name::list_skipped(
+                        &conflict,
+                        self.dest_fs.as_ref(),
+                        group,
+                        &not_transferred,
+                        &mut unfinished,
+                    );
                     unfinished.extend(&src_fs, not_transferred);
                     // The targets of the post-copy verification (#1387). A transfer whose landing
                     // cannot be named (a server-side copy) is reported as "unverified".
@@ -4545,6 +4552,13 @@ impl FileJob for MoveJob {
                         res?;
                         continue;
                     }
+                    super::same_name::list_skipped(
+                        &conflict,
+                        self.dest_fs.as_ref(),
+                        group,
+                        &not_transferred,
+                        &mut unfinished,
+                    );
                     unfinished.extend(&src_fs, not_transferred);
                     // The access-rights adjustment (#1583). A move is a **re-attachment of the same
                     // object**, so the pre-adjustment state is noted and carried to the history —

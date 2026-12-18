@@ -405,6 +405,52 @@ pub(super) fn list_kept_repeat(
     true
 }
 
+/// Lists the top-level items of a server-side group that the transfer skipped against an existing
+/// item at the destination (#3420). Every server-side FS resolves conflicts only for the top-level
+/// items of a call, with the name it gives at the destination (`dest_name_at`), through
+/// [`ConflictResolver::resolve`], so the names it left as they are identify the items it skipped; the
+/// FSs need not report them. `reported` are the rows the FS did report, which are not listed twice.
+/// The local FS reports its own skips.
+pub(super) fn list_skipped(
+    conflict: &ConflictResolver,
+    dest_fs: &dyn FileSystem,
+    group: &TransferGroup,
+    reported: &[UnfinishedItem],
+    rows: &mut UnfinishedRows,
+) {
+    if dest_fs
+        .as_writable()
+        .is_some_and(|writable| writable.settles_same_names())
+    {
+        return;
+    }
+    for (path, name, dest_name) in &group.items {
+        let landing = dest_name.as_deref().unwrap_or(name);
+        let skipped = conflict
+            .left_names()
+            .iter()
+            .any(|(left, kept_both)| !kept_both && left == landing);
+        if !skipped || reported.iter().any(|row| row.src == *path) {
+            continue;
+        }
+        log::info!(
+            "not transferred because an item of the same name is at the destination: {}",
+            path.display()
+        );
+        rows.push(
+            &group.fs,
+            UnfinishedItem {
+                src: path.clone(),
+                name: name.clone(),
+                top_src: path.clone(),
+                rel_dir: Vec::new(),
+                kind: UnfinishedKind::Skipped,
+                landed_name: None,
+            },
+        );
+    }
+}
+
 /// One item under consideration.
 struct Entry {
     source: TransferSource,

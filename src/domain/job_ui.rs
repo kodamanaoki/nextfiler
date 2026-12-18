@@ -294,7 +294,9 @@ pub struct ConflictResolver<'a> {
     /// Whether an item was left out because of `against_own`.
     kept_own: bool,
     /// The names whose existing item was left as it is, so that the transfer placed nothing there.
-    /// `true` = the item was placed under another name ("Keep both").
+    /// `true` = the item was placed under another name ("Keep both"). Skips are recorded always, since
+    /// they also feed the "Skipped" rows of server-side transfers (#3420); "Keep both" only when
+    /// [`tracks_own_items`](Self::tracks_own_items).
     left_names: Vec<(String, bool)>,
     delegate: &'a dyn JobUiDelegate,
     multiple: bool,
@@ -480,6 +482,12 @@ impl<'a> ConflictResolver<'a> {
         self.skip_all || self.keep_both_all
     }
 
+    /// The names whose existing item was left as it is since the last
+    /// [`take_left_names`](Self::take_left_names), without taking them (#3420).
+    pub fn left_names(&self) -> &[(String, bool)] {
+        &self.left_names
+    }
+
     /// Takes the names whose existing item was left as it is since the last call, and whether the item
     /// was placed under another name instead.
     pub fn take_left_names(&mut self) -> Vec<(String, bool)> {
@@ -523,11 +531,9 @@ impl<'a> ConflictResolver<'a> {
         let resolution = self.resolve_inner(conflict);
         match resolution {
             ConflictResolution::Overwrite => self.overwrote = true,
-            ConflictResolution::Skip | ConflictResolution::KeepBoth if self.tracks_own_items() => {
-                self.left_names.push((
-                    conflict.name.clone(),
-                    resolution == ConflictResolution::KeepBoth,
-                ));
+            ConflictResolution::Skip => self.left_names.push((conflict.name.clone(), false)),
+            ConflictResolution::KeepBoth if self.tracks_own_items() => {
+                self.left_names.push((conflict.name.clone(), true));
             }
             _ => {}
         }
