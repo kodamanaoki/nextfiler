@@ -96,13 +96,19 @@ fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
 /// A record that is not a number falls back to the ustar field; a date a `SystemTime` cannot hold
 /// is no date, so one such entry no longer fails the whole listing.
 fn entry_mtime<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<SystemTime> {
-    let pax_mtime = entry.pax_extensions().ok().flatten().and_then(|records| {
-        records
-            .filter_map(Result::ok)
-            .filter(|record| record.key_bytes() == b"mtime")
-            .filter_map(|record| record.value().ok().and_then(parse_pax_time))
-            .last()
-    });
+    // A global pax header is listed as an entry of its own (the tar crate applies only local ones);
+    // its records are not this entry's, and reading them would load its whole body.
+    let local_pax = !entry.header().entry_type().is_pax_global_extensions();
+    let pax_mtime = local_pax
+        .then(|| entry.pax_extensions().ok().flatten())
+        .flatten()
+        .and_then(|records| {
+            records
+                .filter_map(Result::ok)
+                .filter(|record| record.key_bytes() == b"mtime")
+                .filter_map(|record| record.value().ok().and_then(parse_pax_time))
+                .last()
+        });
     match pax_mtime {
         Some(time) => time,
         None => entry
@@ -1112,6 +1118,37 @@ mod tests {
             dated_entry_mtime(&archive),
             Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME))
         );
+    }
+
+    /// A global pax header (`git archive` writes one) is listed as an entry of its own; its
+    /// records are not read as that entry's date, and the next entry keeps its own date.
+    #[test]
+    fn global_pax_header_records_are_not_an_entry_date() {
+        use std::time::UNIX_EPOCH;
+        let mut builder = tar::Builder::new(Vec::new());
+        let records = pax_record("mtime", &YEAR_2300.to_string());
+        let mut global = tar::Header::new_ustar();
+        global.set_entry_type(tar::EntryType::XGlobalHeader);
+        global.set_size(records.len() as u64);
+        global.set_mode(0o644);
+        global.set_mtime(TEST_MTIME);
+        global.set_cksum();
+        builder
+            .append_data(&mut global, "pax_global_header", &records[..])
+            .unwrap();
+        append_dated(&mut builder, "normal.txt", TEST_MTIME, None);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("global.tar.gz");
+        create_tar_gz(&archive_path, &builder.into_inner().unwrap());
+
+        let all = TarArchiveProvider
+            .list_entries(&archive_path, None)
+            .unwrap();
+        let stamp = Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME));
+        for name in ["pax_global_header", "normal.txt"] {
+            let entry = all.iter().find(|e| e.path == name).unwrap();
+            assert_eq!(entry.last_modified, stamp, "{name}");
+        }
     }
 
     #[test]

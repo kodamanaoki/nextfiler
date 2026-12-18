@@ -1132,10 +1132,9 @@ fn name_taken(tree: &MegaTree, parent: &str, name: &str, except: Option<&str>) -
 
 fn node_time(node: &MegaNode) -> Option<SystemTime> {
     let secs = node.mtime.unwrap_or(node.created);
-    u64::try_from(secs)
-        .ok()
+    Some(secs)
         .filter(|s| *s > 0)
-        .and_then(|s| unix_to_system_time(i64::try_from(s).ok()?, 0))
+        .and_then(|s| unix_to_system_time(s, 0))
 }
 
 /// The item for listing a node. The modification date is the creation time if there is no `mtime`
@@ -1154,10 +1153,9 @@ fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
         node_time(node),
         0,
     );
-    item.created = u64::try_from(node.created)
-        .ok()
+    item.created = Some(node.created)
         .filter(|s| *s > 0)
-        .and_then(|s| unix_to_system_time(i64::try_from(s).ok()?, 0));
+        .and_then(|s| unix_to_system_time(s, 0));
     item
 }
 
