@@ -262,45 +262,51 @@ fn a_failed_case_twin_keeps_its_own_owner() {
     }
 }
 
-/// `Box` and a file inside its case twin `box` are submitted together, and `Box\f.txt` fails. The
-/// separately submitted `box\f.txt` is deeper and folds to the same key (review of PR#3427).
+/// `Box` and a file inside its case twin `box` are submitted together, and `Box\f.txt` is skipped
+/// because the destination has one (unattended "skip"). The separately submitted `box\f.txt` is
+/// deeper and folds to the same key (review of PR#3427); in a move it is gone from the source by
+/// the time the row is attributed (the second review).
 ///
-/// Fails when: the row of `Box\f.txt` is given to `box\f.txt` — its retry would carry the file
-/// that was copied and leave the failed one behind.
+/// Fails when: the row of `Box\f.txt` is given to `box\f.txt` — its retry would carry the other
+/// file (or a missing one) and leave the skipped one behind.
 #[test]
-fn a_failed_file_in_a_case_twin_folder_stays_with_its_folder() {
-    use std::os::windows::fs::OpenOptionsExt;
+fn a_skipped_file_in_a_case_twin_folder_stays_with_its_folder() {
     let _com = ComScope::new();
-    let temp = tempfile::TempDir::new().expect("temp dir");
-    let Some((src, dest)) = sides(temp.path()) else {
-        return;
-    };
-    for dir in ["Box", "box"] {
-        std::fs::create_dir(src.join(dir)).expect("folder");
-        std::fs::write(src.join(dir).join("f.txt"), dir).expect("file");
+    for moving in [false, true] {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let Some((src, dest)) = sides(temp.path()) else {
+            return;
+        };
+        for dir in ["Box", "box"] {
+            std::fs::create_dir(src.join(dir)).expect("folder");
+            std::fs::write(src.join(dir).join("f.txt"), dir).expect("file");
+        }
+        std::fs::create_dir(dest.join("Box")).expect("folder at the destination");
+        std::fs::write(dest.join("Box").join("f.txt"), "kept").expect("file at the destination");
+        let srcs = [src.join("Box"), src.join("box").join("f.txt")];
+        let handling =
+            transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip);
+        let (outcome, result) = if moving {
+            transfer::move_items_partial(&srcs, None, &dest, None, None, None, handling)
+        } else {
+            transfer::copy_items_partial(&srcs, None, &dest, None, None, None, handling, false)
+        };
+        result.expect("a skip is not a failure");
+        assert_eq!(
+            src.join("box").join("f.txt").exists(),
+            !moving,
+            "the other file was carried"
+        );
+        let skipped = src.join("Box").join("f.txt");
+        let rows: Vec<(PathBuf, PathBuf, Vec<String>)> = outcome
+            .unfinished
+            .into_iter()
+            .map(|u| (u.top_src, u.src, u.rel_dir))
+            .collect();
+        assert_eq!(
+            rows,
+            [(src.join("Box"), skipped, vec!["Box".to_string()])],
+            "moving: {moving}"
+        );
     }
-    let failed = src.join("Box").join("f.txt");
-    let hold = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(&failed)
-        .expect("hold the file");
-    let (outcome, result) = transfer::copy_items_partial(
-        &[src.join("Box"), src.join("box").join("f.txt")],
-        None,
-        &dest,
-        None,
-        None,
-        None,
-        transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Overwrite),
-        false,
-    );
-    drop(hold);
-    assert!(result.is_err(), "the held file is not copied");
-    let rows: Vec<(PathBuf, PathBuf, Vec<String>)> = outcome
-        .unfinished
-        .into_iter()
-        .map(|u| (u.top_src, u.src, u.rel_dir))
-        .collect();
-    assert_eq!(rows, [(src.join("Box"), failed, vec!["Box".to_string()])]);
 }

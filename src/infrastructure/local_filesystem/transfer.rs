@@ -1690,8 +1690,9 @@ impl TopLevels {
     /// nested item typed in another case (`C:\SRC\BOX\inner`) still owns `C:\src\box\inner\b.txt`.
     /// But in a case-sensitive folder, `C:\src\box\f.txt` submitted next to `C:\src\Box` is
     /// another file than `C:\src\Box\f.txt`, and taking it would make the retry carry it instead
-    /// of the one that failed. The two are compared by file identity (volume and file ID), and only
-    /// a proven difference passes the candidate over (`None` proves nothing; #3387).
+    /// of the one that failed. The two are compared by file identity (volume and file ID; see
+    /// [`Self::another_file`]), and only a proven difference passes the candidate over (`None`
+    /// proves nothing; #3387).
     fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         const SEP: u16 = b'\\' as u16;
         let keys = self
@@ -1727,16 +1728,26 @@ impl TopLevels {
     }
 
     /// Whether `top` and `at` (the place in the row's path that its key matched) are shown to be
-    /// two files. Only when both identities can be read.
+    /// two files.
+    ///
+    /// Where an identity cannot be read on both sides, the folders above them are compared,
+    /// level by level, until one can: in a move, `box\f.txt` is gone by the time a skipped
+    /// `Box\f.txt` is attributed, but `box` and `Box` remain (the second review of PR#3427). The
+    /// walk stops at the first level spelled alike, which is one place.
     fn another_file(top: &Path, at: Option<&Path>) -> bool {
+        use crate::infrastructure::local_filesystem::query::file_identity;
         let Some(at) = at else {
             return false;
         };
-        use crate::infrastructure::local_filesystem::query::file_identity;
-        match (file_identity(top), file_identity(at)) {
-            (Some(a), Some(b)) => a != b,
-            _ => false,
+        for (top, at) in top.ancestors().zip(at.ancestors()) {
+            if top == at {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (file_identity(top), file_identity(at)) {
+                return a != b;
+            }
         }
+        false
     }
 }
 
