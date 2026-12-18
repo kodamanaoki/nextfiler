@@ -306,9 +306,76 @@ pub(crate) fn metadata_cell_text(
     }
 }
 
+/// A resolved view layout: mode, visible columns, saved column widths and icon size.
+type ViewLayout = (
+    crate::presentation::itemviews::item_list_view::ViewMode,
+    Option<Vec<crate::presentation::itemviews::columns::ColumnId>>,
+    Option<std::collections::BTreeMap<String, i32>>,
+    crate::presentation::itemviews::item_list_view::IconSize,
+);
+
 pub struct RolesController;
 
 impl RolesController {
+    /// Resolves the view mode, visible columns, column widths and icon size of `path` (#535 /
+    /// #836 / #834 / #883), the remembered search view `memory` (#3411) winning over the config.
+    /// Without a path the defaults apply. Shared by the seed and by a hidden tab's completion.
+    pub(crate) fn resolve_view_layout(
+        state: &WindowState,
+        path: Option<&VirtualPath>,
+        memory: Option<&super::tab::SearchViewMemory>,
+    ) -> ViewLayout {
+        let mode = path
+            .and_then(|p| DirectoryListingController::resolve_saved_view_mode(state, p, memory))
+            .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
+        let columns = path
+            .map(|p| DirectoryListingController::resolve_saved_visible_columns(state, p, memory));
+        let icon_size = path
+            .and_then(|p| DirectoryListingController::resolve_saved_icon_size(state, p, memory))
+            .unwrap_or_default();
+        let widths = path.and_then(|p| {
+            DirectoryListingController::resolve_saved_column_widths(state, p, memory)
+        });
+        (mode, columns, widths, icon_size)
+    }
+
+    /// Applies a resolved layout (see [`resolve_view_layout`](Self::resolve_view_layout)) to a
+    /// list view. The order matters: mode first (it may rebuild the columns), then the visible
+    /// columns, then the widths.
+    pub(crate) fn apply_view_layout(
+        lv: &dyn crate::presentation::components::specs::ListViewOperation,
+        mode: crate::presentation::itemviews::item_list_view::ViewMode,
+        columns: Option<Vec<crate::presentation::itemviews::columns::ColumnId>>,
+        saved_widths: &Option<std::collections::BTreeMap<String, i32>>,
+        icon_size: crate::presentation::itemviews::item_list_view::IconSize,
+    ) {
+        // #535: Apply this folder's saved mode to the view (details <-> grid). Since
+        // viewport_range from here on is multi-column based in grid mode, apply it before
+        // computing the role submission range. With the same mode, set_view_mode is a no-op
+        // (scroll and selection are kept).
+        lv.set_view_mode(mode);
+        // #883: Apply the saved icon-size step (in grid mode it is reflected immediately in the
+        // cell geometry). The stable IDs of discarded thumbnails need not be restored one by one,
+        // since the following `seed_role_items_for_pane` rebuilds them together with the
+        // resolution state via `set_items`.
+        let _ = lv.set_icon_size(icon_size);
+        // #836: Apply the saved visible columns (only details mode reflects them in the column
+        // layout; Grid/Tree only remember them). The resolved value is normalized by the view
+        // side into canonical order with Name mandatory. The Location column of search results
+        // (#653) is maintained on a separate axis.
+        if let Some(columns) = columns {
+            lv.set_visible_columns(Some(columns));
+        }
+        // #834: Apply the saved column widths (after the visible columns are settled, and after
+        // set_view_mode since it may rebuild the columns). None is treated as an empty map and
+        // returns all columns to the hard-coded defaults.
+        lv.apply_saved_column_widths(
+            saved_widths
+                .as_ref()
+                .unwrap_or(&std::collections::BTreeMap::new()),
+        );
+    }
+
     /// Registers the items of the pane's active tab with `roles_updater`, reflects the ListView's
     /// current visible range, and submits role-resolution jobs.
     pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
@@ -337,21 +404,7 @@ impl RolesController {
                     .get(pane_index)
                     .and_then(|pane| pane.active_tab().search_view_for(p))
             });
-            let mode = path
-                .as_ref()
-                .and_then(|p| DirectoryListingController::resolve_saved_view_mode(state, p, memory))
-                .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
-            let columns = path.as_ref().map(|p| {
-                DirectoryListingController::resolve_saved_visible_columns(state, p, memory)
-            });
-            let icon_size = path
-                .as_ref()
-                .and_then(|p| DirectoryListingController::resolve_saved_icon_size(state, p, memory))
-                .unwrap_or_default();
-            let widths = path.as_ref().and_then(|p| {
-                DirectoryListingController::resolve_saved_column_widths(state, p, memory)
-            });
-            (mode, columns, widths, icon_size)
+            Self::resolve_view_layout(state, path.as_ref(), memory)
         };
 
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -364,32 +417,12 @@ impl RolesController {
         // default).
         let mut column_roles = Vec::new();
         if let Some(lv) = pane.active_tab().list_view.as_ref() {
-            // #535: Apply this folder's saved mode to the view (details <-> grid). Since
-            // viewport_range from here on is multi-column based in grid mode, apply it before
-            // computing the role submission range. With the same mode, set_view_mode is a no-op
-            // (scroll and selection are kept).
-            lv.set_view_mode(target_mode);
-            // #883: Apply the saved icon-size step (in grid mode it is reflected immediately in the
-            // cell geometry). The stable IDs of discarded thumbnails need not be restored one by
-            // one, since the `seed_role_items_for_pane` right after this rebuilds them together
-            // with the resolution state via `set_items`.
-            let _ = lv.set_icon_size(target_icon_size);
-            // #836: Apply the saved visible columns (only details mode reflects them in the column
-            // layout; Grid/Tree only remember them). The resolved value is normalized by the view
-            // side into canonical order with Name mandatory. The Location column of search results
-            // (#653) is maintained on a separate axis.
-            if let Some(columns) = target_columns {
-                lv.set_visible_columns(Some(columns));
-            }
-            // #834: Apply the saved column widths (after the visible columns are settled, and
-            // after set_view_mode since it may rebuild the columns). The override is held in the
-            // view-side ViewState and is kept through later mode switches, DPI changes, and column
-            // toggles. None is treated as an empty map and returns all columns to the hard-coded
-            // defaults (the widths of another folder do not remain).
-            lv.apply_saved_column_widths(
-                saved_widths
-                    .as_ref()
-                    .unwrap_or(&std::collections::BTreeMap::new()),
+            Self::apply_view_layout(
+                lv.as_ref(),
+                target_mode,
+                target_columns,
+                &saved_widths,
+                target_icon_size,
             );
             column_roles = column_roles_wanted(target_mode, &lv.visible_columns());
         }

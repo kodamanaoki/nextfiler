@@ -2482,6 +2482,10 @@ impl DirectoryListingController {
                 &current_path,
                 search_memory,
             );
+            // #3411: The layout (mode, columns, widths, icon size) is resolved the same way, so a
+            // new search landing in a hidden tab does not keep the layout of the previous one.
+            let (target_mode, target_columns, saved_widths, target_icon_size) =
+                RolesController::resolve_view_layout(state, Some(&current_path), search_memory);
             let decorators = RowDecorators::collect(state);
             // #1771: The color table of the row icons. Apply it in a hidden tab too — no
             // re-listing runs when the user switches back, so if it is not applied here they remain
@@ -2511,6 +2515,13 @@ impl DirectoryListingController {
                     decorators,
                 );
                 lv.set_model(model);
+                RolesController::apply_view_layout(
+                    lv.as_ref(),
+                    target_mode,
+                    target_columns,
+                    &saved_widths,
+                    target_icon_size,
+                );
                 // #1415: Restore the values in the persistent cache to the folder rows (stale
                 // display).
                 if let Some(cache) = folder_size_cache.as_ref() {

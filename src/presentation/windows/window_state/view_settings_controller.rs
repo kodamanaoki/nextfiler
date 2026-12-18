@@ -704,6 +704,7 @@ impl ViewSettingsController {
                     hidden || remembered
                 });
             if cleared {
+                Self::discard_pending_sort(state, pane_index);
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
             Self::notify_reset(state, cleared);
@@ -731,6 +732,7 @@ impl ViewSettingsController {
             return false;
         }
 
+        Self::discard_pending_sort(state, pane_index);
         NavigationController::navigate_refresh(state, pane_index, None);
         // The tree side also looks up the same per-folder hidden-file display (the same cleanup
         // as #835 P1).
@@ -740,6 +742,24 @@ impl ViewSettingsController {
         }
         Self::notify_reset(state, true);
         true
+    }
+
+    /// Cancels the active tab's background sort still in flight (#3411). Its completion would
+    /// otherwise save the pre-reset sort again (`persist_sort_for_pane`) and the re-listing would
+    /// restore it. With `in_flight_sort` empty, `handle_sort_done` drops the late completion.
+    fn discard_pending_sort(state: &mut WindowState, pane_index: usize) {
+        let Some(job) = state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .and_then(|p| p.active_tab_mut().in_flight_sort.take())
+        else {
+            return;
+        };
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            jm.request_cancel(job);
+        }
     }
 
     /// Reports the result of [`reset_folder_view`](Self::reset_folder_view) with a toast.
@@ -2726,6 +2746,100 @@ mod tests {
             // Back to the search the memory belongs to.
             land_listing(&mut state, SEARCH_URL, NavKind::Replace);
         }
+    }
+
+    /// A reset while a background sort is in flight must cancel it: its completion would save the
+    /// pre-reset sort again and the re-listing would restore it.
+    #[test]
+    fn resetting_a_search_view_discards_a_pending_sort() {
+        use crate::application::job_manager::{JobId, SortDoneCompletion};
+        let (mut state, _calls) = search_state();
+        change_search_columns_and_sort(&mut state);
+        assert!(search_view_remembered(&state));
+        let job = JobId::from_raw(91);
+        let (view_id, generation) = {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_sort = Some(job);
+            (tab.view_id, tab.sort_generation)
+        };
+
+        assert!(ViewSettingsController::reset_folder_view(&mut state));
+        assert_eq!(
+            state.ui.pane_manager.panes[0].active_tab().in_flight_sort,
+            None,
+            "the pending sort is dropped by the reset"
+        );
+
+        RolesController::handle_sort_done(
+            &mut state,
+            SortDoneCompletion {
+                job_id: job,
+                view_id,
+                generation,
+                spec: SortSpec::single(SortRole::Size, false),
+                order: (0..20).collect(),
+            },
+        );
+        assert!(
+            !search_view_remembered(&state),
+            "the late completion must not bring the reset view back"
+        );
+    }
+
+    /// A new search landing in a tab that is not shown gets the default layout, not the layout of
+    /// the search the tab showed before.
+    #[test]
+    fn a_new_search_landing_in_a_hidden_tab_gets_the_default_layout() {
+        use crate::application::job_manager::{JobId, ListDirCompletion};
+        use crate::application::navigator::{NavKind, PreparedListing};
+        use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
+        use crate::tests::mocks::ui_mock::MockListView;
+        let (mut state, _calls) = search_state();
+        change_search_columns_and_sort(&mut state);
+        assert!(ViewSettingsController::set_icon_size(
+            &mut state,
+            IconSize::Large
+        ));
+        assert_eq!(lv_of(&state).view_mode(), Some(ViewMode::Grid));
+        // Show another tab, so the search tab (index 0) is hidden.
+        let other = state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(
+            std::path::PathBuf::from("C:\\other"),
+        ));
+        state.ui.pane_manager.panes[0].tabs[other].list_view = Some(Box::new(MockListView::new()));
+        state.ui.pane_manager.panes[0].set_active_tab_index(other);
+
+        let job = JobId::from_raw(92);
+        state.ui.pane_manager.panes[0].tabs[0].in_flight_listing = Some(job);
+        let path = VirtualPath::from_string("search://file:///C:/other?q=x");
+        let fs = state.services.file_system.clone();
+        DirectoryListingController::handle_list_dir_complete(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            ListDirCompletion {
+                job_id: job,
+                pane_index: 0,
+                path: path.clone(),
+                result: Ok(PreparedListing {
+                    path,
+                    fs,
+                    items: search_items(),
+                    kind: NavKind::Push,
+                    target_name: None,
+                    target_path: None,
+                    sorted_natural: Some(true),
+                }),
+            },
+        );
+
+        let lv = state.ui.pane_manager.panes[0].tabs[0]
+            .list_view
+            .as_deref()
+            .expect("list view");
+        assert_eq!(lv.view_mode(), Some(ViewMode::List));
+        assert_eq!(
+            lv.visible_columns(),
+            columns::default_columns().collect::<Vec<_>>()
+        );
     }
 
     /// The first streaming batch of a move elsewhere forgets the remembered view before it is read,
