@@ -102,12 +102,23 @@ pub(crate) enum Incoming {
 /// users are logged in at once (RDP / fast user switching). The SID is unique across accounts of
 /// the same name (`bob` and `CORP\bob`), and the session id keeps a launch from being handed to a
 /// window in a session the user is not looking at.
+///
+/// A launch on an overridden per-user data folder (#3418) appends that folder's identifier, so it
+/// runs beside the default instance and beside launches on other folders, while launches on the
+/// same folder still meet in one instance. The default launch keeps the name it always had.
 pub fn pipe_name() -> Option<String> {
-    Some(format_pipe_name(current_user_sid()?, current_session_id()?))
+    Some(format_pipe_name(
+        current_user_sid()?,
+        current_session_id()?,
+        crate::infrastructure::app_paths::user_data_instance_id(),
+    ))
 }
 
-fn format_pipe_name(sid: &str, session: u32) -> String {
-    format!(r"\\.\pipe\nextfiler-{sid}-{session}")
+fn format_pipe_name(sid: &str, session: u32, folder_id: Option<&str>) -> String {
+    match folder_id {
+        None => format!(r"\\.\pipe\nextfiler-{sid}-{session}"),
+        Some(id) => format!(r"\\.\pipe\nextfiler-{sid}-{session}-{id}"),
+    }
 }
 
 /// Which side of the single-instance arrangement this process is on.
@@ -773,14 +784,39 @@ mod tests {
     #[test]
     fn pipe_name_is_qualified_by_sid_and_session() {
         assert_eq!(
-            format_pipe_name("S-1-5-21-7", 3),
+            format_pipe_name("S-1-5-21-7", 3, None),
             r"\\.\pipe\nextfiler-S-1-5-21-7-3"
         );
         let expected = format_pipe_name(
             current_user_sid().expect("SID"),
             current_session_id().expect("session"),
+            crate::infrastructure::app_paths::user_data_instance_id(),
         );
         assert_eq!(pipe_name(), Some(expected));
+    }
+
+    /// Without an overridden data folder the pipe name is the one every build used before #3418,
+    /// so a default launch still meets an older build's instance.
+    #[test]
+    fn pipe_name_is_unchanged_without_an_override() {
+        assert_eq!(
+            format_pipe_name("S-1-5-21-7", 3, None),
+            r"\\.\pipe\nextfiler-S-1-5-21-7-3"
+        );
+    }
+
+    /// An overridden data folder appends its identifier, so launches on different folders do not
+    /// forward to each other (#3418).
+    #[test]
+    fn pipe_name_carries_the_folder_id_when_overridden() {
+        assert_eq!(
+            format_pipe_name("S-1-5-21-7", 3, Some("0123456789abcdef")),
+            r"\\.\pipe\nextfiler-S-1-5-21-7-3-0123456789abcdef"
+        );
+        assert_ne!(
+            format_pipe_name("S-1-5-21-7", 3, Some("0123456789abcdef")),
+            format_pipe_name("S-1-5-21-7", 3, Some("fedcba9876543210"))
+        );
     }
 
     fn own(name: &str) -> PipeClient<'_> {

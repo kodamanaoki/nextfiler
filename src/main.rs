@@ -64,9 +64,14 @@ fn show_forward_error() {
 /// GUI subsystem stderr reaches a terminal only when the app was started from one, so the line
 /// also goes to the debugger output (`OutputDebugStringW`, readable with a debugger or DebugView).
 fn report_logging_disabled(reason: &str) {
+    report_without_window(&format!("logging is disabled: {reason}"));
+}
+
+/// Writes a line where it can be read before any window exists: stderr (a terminal, when started
+/// from one) and the debugger output.
+fn report_without_window(line: &str) {
     use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
     use windows::core::HSTRING;
-    let line = format!("logging is disabled: {reason}");
     eprintln!("{line}");
     // SAFETY: a valid NUL-terminated wide string that lives during the call.
     unsafe { OutputDebugStringW(&HSTRING::from(format!("nextfiler: {line}\n"))) };
@@ -97,6 +102,27 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
     logging::install_panic_hook();
     if let Err(e) = dll_search {
         log::warn!("could not restrict the DLL search to System32: {e}");
+    }
+
+    // The per-user data folder (sign-ins, connections, trusted keys) is decided before anything
+    // can read it — the settings migration, the single-instance pipe and every store (#3418). An
+    // override that cannot be used stops the launch: falling back to the user's folder would put
+    // a launch meant to be isolated on the user's real sign-ins. Only developers set the variable,
+    // and i18n is not up yet, so the reason goes to the log, stderr and the debugger output.
+    match infrastructure::app_paths::init_user_data_dir() {
+        Ok(dir) => match dir.instance_id() {
+            None => log::info!("Per-user data folder: {}", dir.path().display()),
+            Some(id) => log::warn!(
+                "Per-user data folder overridden by {}: {} (instance id {id})",
+                infrastructure::app_paths::USER_DATA_DIR_ENV,
+                dir.path().display()
+            ),
+        },
+        Err(e) => {
+            log::error!("Not starting: {e}");
+            report_without_window(&format!("not starting: {e}"));
+            return Err(e.into());
+        }
     }
 
     // Initialize the settings and i18n first. To show an i18n-ized error dialog when forwarding
