@@ -32,13 +32,14 @@
 //! which returns the landing name.
 
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::filetime_utils::unix_to_system_time;
 use crate::infrastructure::http_client;
 use crate::infrastructure::seafile_filesystem::error::{map_error_response, map_reqwest_error};
 use reqwest::{Method, RequestBuilder};
 use serde_json::Value;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 /// The default port of `seafile://` (HTTPS).
 pub const SEAFILE_DEFAULT_PORT_HTTPS: u16 = 443;
@@ -683,10 +684,9 @@ fn parse_json(body: &str, context: &str) -> Result<Value, AppError> {
 fn parse_mtime(value: Option<&Value>) -> Option<SystemTime> {
     match value? {
         Value::Number(n) => {
-            let secs = n.as_i64()?;
-            u64::try_from(secs)
-                .ok()
-                .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+            // A time before 1970 is not handled.
+            let secs = n.as_i64().filter(|s| *s >= 0)?;
+            unix_to_system_time(secs, 0)
         }
         Value::String(text) => {
             let utc = chrono::DateTime::parse_from_rfc3339(text)
@@ -697,8 +697,8 @@ fn parse_mtime(value: Option<&Value>) -> Option<SystemTime> {
                         .map(|n| n.and_utc())
                 })
                 .ok()?;
-            let secs = u64::try_from(utc.timestamp()).ok()?;
-            Some(UNIX_EPOCH + Duration::from_secs(secs))
+            let secs = Some(utc.timestamp()).filter(|s| *s >= 0)?;
+            unix_to_system_time(secs, 0)
         }
         _ => None,
     }

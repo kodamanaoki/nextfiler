@@ -11,9 +11,10 @@
 //! string to [`DavEntry`] (it can be unit-tested without a network).
 
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::filetime_utils::unix_to_system_time;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The metadata of one resource returned by PROPFIND.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -97,7 +98,7 @@ fn parse_http_date(text: &str) -> Option<SystemTime> {
         .ok()?
         .timestamp();
     if timestamp >= 0 {
-        Some(UNIX_EPOCH + Duration::from_secs(timestamp as u64))
+        unix_to_system_time(timestamp, 0)
     } else {
         // Times before 1970 are not handled (they carry little meaning on display, and this
         // avoids a failure of SystemTime subtraction).
@@ -289,6 +290,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// A Nextcloud-style response (`d:` prefix, two propstats).
     const NEXTCLOUD_XML: &str = r#"<?xml version="1.0"?>
@@ -572,6 +574,12 @@ mod tests {
         assert_eq!(rfc, iso);
         let epoch_secs = rfc.duration_since(UNIX_EPOCH).unwrap().as_secs();
         assert_eq!(epoch_secs, 1_751_364_000);
+    }
+
+    /// RFC 2822 accepts a year of 5 digits; one past what a `SystemTime` holds is no date (#3415).
+    #[test]
+    fn http_date_past_system_time_is_no_date() {
+        assert_eq!(parse_http_date("Sat, 01 Jan 40000 00:00:00 GMT"), None);
     }
 
     #[test]

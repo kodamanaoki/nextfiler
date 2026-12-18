@@ -1,7 +1,8 @@
 use crate::domain::file_system::{FileItem, FileType};
+use crate::infrastructure::filetime_utils::unix_to_system_time;
 use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// The pCloud root folder ID (including the kind prefix; `folderid=0`).
 pub const ROOT_ID: &str = "d0";
@@ -116,7 +117,7 @@ pub struct FileLink {
 }
 
 fn to_system_time(secs: Option<i64>) -> Option<SystemTime> {
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs?.max(0) as u64))
+    unix_to_system_time(secs?.max(0), 0)
 }
 
 impl PCloudEntry {
@@ -155,5 +156,19 @@ impl PCloudEntry {
             relative_dir: None,
             subkind: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A time a `SystemTime` cannot hold is no date, not a panic, and a negative one is still the
+    /// epoch (#3415).
+    #[test]
+    fn time_past_system_time_is_no_date() {
+        assert_eq!(to_system_time(Some(99_999_999_999_999)), None);
+        assert_eq!(to_system_time(Some(-5)), Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(to_system_time(None), None);
     }
 }

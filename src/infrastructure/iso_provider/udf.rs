@@ -36,6 +36,7 @@ compile_error!("the UDF on-disk structs are read assuming little endian");
 
 use super::{SharedSource, skip_or_io};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::filetime_utils::datetime_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::{SourceFailure, failure_or_io};
 use hadris_udf::descriptor::{
     DescriptorTag, ExtentType, LongAllocationDescriptor, ShortAllocationDescriptor, TagIdentifier,
@@ -660,7 +661,7 @@ fn timestamp_to_system_time(timestamp: &UdfTimestamp) -> Option<SystemTime> {
             timestamp.second as u32,
         )
         .single()?;
-    Some(SystemTime::from(datetime.with_timezone(&chrono::Utc)))
+    datetime_to_system_time(&datetime)
 }
 
 #[cfg(test)]
@@ -1109,6 +1110,26 @@ mod tests {
             microseconds: 0,
         };
         assert!(timestamp_to_system_time(&broken).is_none());
+    }
+
+    /// A year a `SystemTime` cannot hold is no date, and the last one it can hold is still read
+    /// (#3415). A UDF year reaches 65535.
+    #[test]
+    fn year_past_system_time_is_no_date() {
+        let at = |year| UdfTimestamp {
+            type_and_tz: 0,
+            year,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            centiseconds: 0,
+            hundreds_of_microseconds: 0,
+            microseconds: 0,
+        };
+        assert!(timestamp_to_system_time(&at(40000)).is_none());
+        assert!(timestamp_to_system_time(&at(30827)).is_some());
     }
 
     // ── The reader's record (#2088) ─────────────────────────────────────────
