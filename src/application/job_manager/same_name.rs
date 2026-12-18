@@ -184,7 +184,10 @@ pub(super) fn separate_repeats(
                     .is_some_and(|(stem, _)| exported.contains(&(dir.clone(), stem.to_string())))
             });
             if !divides && group.fs.as_exportable().is_some() {
+                // "Keep both" counts on from a number the title has already (`report~1` lands as
+                // `report~2.docx`), so the form without it is noted too.
                 exported.insert((dir.clone(), key.clone()));
+                exported.insert((dir.clone(), base.clone()));
             }
             if (meets || meets_numbered || meets_exported || in_carried) && divides {
                 repeats.push(TransferGroup {

@@ -1283,16 +1283,20 @@ fn a_name_taken_by_a_conversion_is_separated() {
             group(&server, &["notes.txt", "report.docx"]),
         ];
         // The name "Keep both" gives the export.
-        let numbered = vec![
-            group(first, &["report"]),
-            group(&server, &["notes.txt", "report~1.docx"]),
-        ];
-        let numbered = super::super::same_name::separate_repeats(numbered, &[], server.as_ref());
-        assert_eq!(
-            numbered.len(),
-            if separated { 3 } else { 2 },
-            "numbered, converting={separated}"
-        );
+        // The names "Keep both" gives the export, also where the title has a number already.
+        for (title, native) in [("report", "report~1.docx"), ("report~1", "report~2.docx")] {
+            let numbered = vec![
+                group(first, &[title]),
+                group(&server, &["notes.txt", native]),
+            ];
+            let numbered =
+                super::super::same_name::separate_repeats(numbered, &[], server.as_ref());
+            assert_eq!(
+                numbered.len(),
+                if separated { 3 } else { 2 },
+                "{title} then {native}, converting={separated}"
+            );
+        }
 
         let groups = super::super::same_name::separate_repeats(groups, &[], server.as_ref());
 
