@@ -224,10 +224,9 @@ fn a_failed_case_twin_keeps_its_own_owner() {
             .share_mode(0)
             .open(src.join("A.txt"))
             .expect("hold the file");
-        let handling = transfer::ConflictHandling {
-            preapproved: false,
-            unattended: Some(crate::domain::job_ui::UnattendedPolicy::Overwrite),
-        };
+        let handling = transfer::ConflictHandling::unattended(
+            crate::domain::job_ui::UnattendedPolicy::Overwrite,
+        );
         let (outcome, result) = transfer::copy_items_partial(
             &srcs,
             Some(&names),
@@ -239,7 +238,11 @@ fn a_failed_case_twin_keeps_its_own_owner() {
             false,
         );
         drop(hold);
-        assert!(result.is_err(), "the held file is not copied");
+        // Named by its real name, also when the row is spelled as submitted.
+        assert!(
+            matches!(&result, Err(AppError::ItemsNotTransferred(names)) if names == "A.txt"),
+            "{result:?}"
+        );
         let rows: Vec<(PathBuf, PathBuf, String)> = outcome
             .unfinished
             .into_iter()

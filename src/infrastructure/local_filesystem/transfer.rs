@@ -137,6 +137,21 @@ impl PairKey {
             .filter(|(a, b)| a == b)
             .count()
     }
+
+    /// For each component of `self` from the last one up, whether `other` spells it the same way
+    /// (#3399). `self` is a folded prefix of `other` (folding keeps the length, so the components
+    /// line up). Compared as a whole, the closest name to the item wins over shared parents.
+    fn spelled_from_the_end(&self, other: &Self) -> Vec<bool> {
+        let is_sep = |c: &u16| *c == u16::from(b'\\');
+        let mut same: Vec<bool> = self
+            .spelled
+            .split(is_sep)
+            .zip(other.spelled.split(is_sep))
+            .map(|(a, b)| a == b)
+            .collect();
+        same.reverse();
+        same
+    }
 }
 
 /// Which result [`pair_by_spelling`] keeps when several equally close ones belong to one item.
@@ -1582,7 +1597,9 @@ fn attribute_to_top_level(
     // **The row of a submitted item itself is spelled as it was submitted** (#3399). The shell
     // reports the real spelling (`src\A.txt` for a submitted `SRC\A.txt`), and the retry tells
     // "the item itself" by `src == top_src` — the item would keep its place but lose the name it
-    // was planned to go by (`dest_name`). The name stays the real one.
+    // was planned to go by (`dest_name`). The name stays the real one; the list shows this row's
+    // place as submitted (an 8.3 short name if it was submitted so), and the rows below it as the
+    // shell reports them.
     let src = if depth == 1 { top.clone() } else { src };
     UnfinishedItem {
         name,
@@ -1659,9 +1676,14 @@ impl TopLevels {
     ///
     /// **Items with the same key are told apart by spelling** (#3399). `a.txt` and `A.txt` in a
     /// case-sensitive folder fold to one key, and the owner is the one spelled closest to `src`
-    /// ([`PairKey::closeness`], as in [`pair_by_spelling`]) — taking the last would give the row of
-    /// `A.txt` the name planned for `a.txt`. This also holds when the folder above them was
-    /// submitted in another case, where neither is spelled exactly like `src`.
+    /// ([`PairKey::spelled_from_the_end`]) — taking the last would give the row of `A.txt` the
+    /// name planned for `a.txt`. This also holds when the folder above them was submitted in another
+    /// case, where neither is spelled exactly like `src`.
+    ///
+    /// The components are compared **from the owner's own name upward**, not counted as in
+    /// [`pair_by_spelling`]: `C:\S\Box` and `C:\s\box` (two items submitted with their parent in
+    /// different spellings) both share two components with `C:\s\Box\f.txt`, and only the name
+    /// tells which one it belongs to.
     fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         const SEP: u16 = b'\\' as u16;
         let keys = self
@@ -1679,11 +1701,13 @@ impl TopLevels {
                     return None;
                 }
                 let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
-                // The components of `key` line up with the head of `src_key` (folding keeps the
-                // length), so the closeness counts only the owner's own components.
-                Some((top, (key.folded.len(), key.closeness(&src_key)), below + 1))
+                Some((
+                    top,
+                    (key.folded.len(), key.spelled_from_the_end(&src_key)),
+                    below + 1,
+                ))
             })
-            .max_by_key(|(_, rank, _)| *rank)
+            .max_by(|(_, a, _), (_, b, _)| a.cmp(b))
             .map(|(top, _, depth)| (top, depth))
     }
 }
@@ -3655,6 +3679,10 @@ mod tests {
             unnamed(&["C:\\s\\Box", "C:\\s\\box", "C:\\s\\x\\deep"]),
             unnamed(&["C:\\S\\Box", "C:\\S\\box"]),
             unnamed(&["C:\\S\\box", "C:\\S\\Box"]),
+            // The parents spelled differently: each shares two components with either row, and
+            // only the name tells them apart.
+            unnamed(&["C:\\S\\Box", "C:\\s\\box"]),
+            unnamed(&["C:\\s\\box", "C:\\S\\Box"]),
         ] {
             for (row, name) in [("C:\\s\\Box\\f.txt", "Box"), ("C:\\s\\box\\f.txt", "box")] {
                 let item = attribute_to_top_level(
