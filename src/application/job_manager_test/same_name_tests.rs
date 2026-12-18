@@ -1549,3 +1549,42 @@ fn a_skip_and_a_repeat_are_listed_once_each() {
         );
     }
 }
+
+/// Fails when: an item the file system already reported in `unfinished` is listed a second time by
+/// the job layer (the promise in `filesystem_requirements.md`, #3420).
+#[test]
+fn an_item_the_file_system_reported_is_not_listed_twice() {
+    use super::super::UnfinishedRows;
+    use super::super::jobs::TransferGroup;
+    use crate::domain::file_system::UnfinishedItem;
+    let server: Arc<dyn FileSystem> = CloudLike::new(true);
+    let ui = Answers(Mutex::new(Vec::new()));
+    let mut conflict = ConflictResolver::with_unattended(&ui, true, Skip);
+    assert_eq!(
+        conflict.resolve(&ConflictInfo::named("a.txt")),
+        ConflictResolution::Skip
+    );
+    assert_eq!(
+        conflict.resolve(&ConflictInfo::named("b.txt")),
+        ConflictResolution::Skip
+    );
+    let group = TransferGroup {
+        fs: server.clone(),
+        rel_dir: Vec::new(),
+        items: ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|name| (PathBuf::from(format!("/x/{name}")), name.to_string(), None))
+            .collect(),
+        repeats_own: false,
+    };
+    let reported = [UnfinishedItem::from_path(
+        PathBuf::from("/x/a.txt"),
+        UnfinishedKind::Skipped,
+    )];
+    let mut rows = UnfinishedRows::new();
+
+    super::super::same_name::list_skipped(&conflict, server.as_ref(), &group, &reported, &mut rows);
+
+    let listed: Vec<&str> = rows.items().iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(listed, ["b.txt"]);
+}

@@ -295,8 +295,9 @@ pub struct ConflictResolver<'a> {
     kept_own: bool,
     /// The names whose existing item was left as it is, so that the transfer placed nothing there.
     /// `true` = the item was placed under another name ("Keep both"). Skips are recorded always, since
-    /// they also feed the "Skipped" rows of server-side transfers (#3420); "Keep both" only when
-    /// [`tracks_own_items`](Self::tracks_own_items).
+    /// they also feed the "Skipped" rows of server-side transfers (#3420), which must not depend on
+    /// [`tracks_own_items`](Self::tracks_own_items) (no resolver that skips leaves it false today);
+    /// "Keep both" only when it is true.
     left_names: Vec<(String, bool)>,
     delegate: &'a dyn JobUiDelegate,
     multiple: bool,
