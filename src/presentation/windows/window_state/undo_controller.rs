@@ -16342,7 +16342,7 @@ mod tests {
             .map(|p| crate::application::job_manager::UnarrivedItem {
                 fs: crate::application::job_manager::SourceFs(local_fs()),
                 path: p.clone(),
-                exact_name: false,
+                exact_components: Vec::new(),
             })
             .collect();
         info

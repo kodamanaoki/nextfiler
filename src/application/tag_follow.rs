@@ -514,13 +514,26 @@ fn partition_under(
 /// `sftp://host/home/F/A.txt`). A key's ancestor matches a row when its boundary path is the row
 /// (the same test as [`partition_under`]), or when both point at the same location — a physical
 /// path is compared with case folded, because the shell reports the rows in the entity's spelling
-/// and a key keeps the spelling the item had when it was tagged. When the row's folder tells names
-/// apart by case (`UnarrivedItem::exact_name`), the row's own name must also be spelled the same:
-/// there `A.txt` and `a.txt` are two files, and skipping one must not hold back the other's tags.
+/// and a key keeps the spelling the item had when it was tagged. Where a folder on the row's path
+/// tells names apart by case (`UnarrivedItem::exact_components`), the component it holds must also
+/// be spelled the same: there `A.txt` and `a.txt` (or `Box\f.txt` and `box\f.txt`) are two items,
+/// and skipping one must not hold back the other's tags.
 #[derive(Default)]
 pub struct UnarrivedRows {
-    /// `(boundary path, location_match_key of its canonical URL, whether the name is exact)`.
-    rows: Vec<(PathBuf, String, bool)>,
+    /// `(boundary path, location_match_key of its canonical URL, per-component exactness)`.
+    rows: Vec<(PathBuf, String, Vec<bool>)>,
+}
+
+/// Whether `at` is spelled like `row` in every component that `exact` marks as exact. Paths of a
+/// different shape are left to the location comparison.
+fn spelled_like(at: &Path, row: &Path, exact: &[bool]) -> bool {
+    let (at, row): (Vec<_>, Vec<_>) = (at.components().collect(), row.components().collect());
+    at.len() != row.len()
+        || at
+            .iter()
+            .zip(&row)
+            .zip(exact.iter().copied().chain(std::iter::repeat(false)))
+            .all(|((a, r), exact)| !exact || a == r)
 }
 
 impl UnarrivedRows {
@@ -534,7 +547,7 @@ impl UnarrivedRows {
                     (
                         u.path.clone(),
                         location_match_key(&boundary_url(&u.path)),
-                        u.exact_name,
+                        u.exact_components.clone(),
                     )
                 })
                 .collect(),
@@ -551,10 +564,8 @@ impl UnarrivedRows {
             && key_and_ancestors(key).any(|a| {
                 let at = VirtualPath::from_string(a).fs_boundary_path();
                 let location = location_match_key(a);
-                self.rows.iter().any(|(path, matched, exact_name)| {
-                    at == *path
-                        || (location == *matched
-                            && (!exact_name || at.file_name() == path.file_name()))
+                self.rows.iter().any(|(path, matched, exact)| {
+                    at == *path || (location == *matched && spelled_like(&at, path, exact))
                 })
             })
     }
@@ -4484,16 +4495,22 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
     }
 
-    /// A row that did not arrive (#3403). `exact_name`: whether its folder tells names apart by case.
+    /// A row that did not arrive (#3403). `exact_name`: whether its own folder tells names apart
+    /// by case (the folders above it fold case).
     fn unarrived_item(
         fs: &Arc<dyn FileSystem>,
         path: &str,
         exact_name: bool,
     ) -> crate::application::job_manager::UnarrivedItem {
+        let path = PathBuf::from(path);
+        let mut exact_components = vec![false; path.components().count()];
+        if let Some(last) = exact_components.last_mut() {
+            *last = exact_name;
+        }
         crate::application::job_manager::UnarrivedItem {
             fs: SourceFs(fs.clone()),
-            path: PathBuf::from(path),
-            exact_name,
+            path,
+            exact_components,
         }
     }
 
@@ -4608,6 +4625,33 @@ mod tests {
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(changes.is_empty(), "{changes:?}");
         assert_eq!(store.assigned_ids(&upper), vec![red]);
+    }
+
+    /// #3403: in a case-sensitive `F`, `Box\f.txt` and `box\f.txt` are two files whose parent
+    /// folders differ only by case. Skipping `Box\f.txt` keeps its tag back, and `box\f.txt`, which
+    /// was carried, takes its tag along. Fails when: only the last component is matched as
+    /// spelled and the folders above it are folded.
+    #[test]
+    fn transfer_move_tells_case_distinct_parent_folders_apart() {
+        let (upper, lower) = (url(r"C:\S\F\Box\f.txt"), url(r"C:\S\F\box\f.txt"));
+        let (store, red, blue) = store_with(&[&upper]);
+        store.assign_all(&lower, std::slice::from_ref(&blue));
+        let fs = mock_fs();
+        let (plan, mut info) = merged_folder(&fs, true, &[]);
+        // `C:`, `\`, `S`, `F` fold; `F` holds `Box` and `Box` holds `f.txt`, both case-sensitive.
+        info.unarrived = vec![crate::application::job_manager::UnarrivedItem {
+            fs: SourceFs(fs.clone()),
+            path: PathBuf::from(r"C:\S\F\Box\f.txt"),
+            exact_components: vec![false, false, false, false, true, true],
+        }];
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&upper), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\out\F\Box\f.txt")).is_empty());
+        assert!(store.assigned_ids(&lower).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\F\box\f.txt")), vec![blue]);
     }
 
     /// #3403: a copy that merges does not copy the tags of a skipped file onto the unrelated file

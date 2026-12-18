@@ -739,7 +739,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     (`landed_move_tag_changes`). The files under an item that were skipped or failed stay on the sending side, and so do their tags: the
     job carries those rows in `TransferUndoInfo::unarrived`, and `history_applied_tag_changes` leaves their changes out of what it
     applies, for merged and carried items alike (#3403). A first copy or move leaves out the same keys when it builds the changes
-    (`resolve_transfer_like`). The rows are boundary paths and are matched against the keys by `tag_follow::UnarrivedRows`; the job notes for each row whether its folder tells names apart by case (`UnarrivedItem::exact_name`, #3386), and there the name is matched as spelled.
+    (`resolve_transfer_like`). The rows are boundary paths and are matched against the keys by `tag_follow::UnarrivedRows`; the job notes, for each component of a row's path, whether the folder holding it tells names apart by case (`UnarrivedItem::exact_components`, #3386), and there that component — the name or a parent folder such as `Box` against `box` — is matched as spelled.
   - A redo in unattended mode descends into the colliding folder and carries the children. The left side of the results is under the sending side and the sending side itself does not
     appear, so the record is expanded to the children that were carried (expansion is only for local-to-local). The notes of the access rights of the expanded children are copied from the
     `acl_snapshots` of the results (if they were not copied, the permissions of the children would not come back on the next move back).

@@ -103,36 +103,47 @@ impl TransferUndoAccumulator {
 
     /// Takes in the rows that did not arrive (#3403), with the file system each belongs to.
     ///
-    /// The rule of the folder each row is in (whether it tells names apart by case) is asked here,
-    /// once per folder, on the worker thread (#3386).
+    /// The rule of every folder on each row's path (whether it tells names apart by case) is asked
+    /// here, once per folder, on the worker thread (#3386): a parent that differs only by case
+    /// (`Box` and `box`) can tell two rows apart as well as the name itself can.
     fn note_unarrived(&mut self, rows: &super::UnfinishedRows) {
         let mut rules: Vec<(&super::SourceFs, PathBuf, bool)> = Vec::new();
         let rows = rows.unarrived();
         let mut out = Vec::with_capacity(rows.len());
         for (fs, path) in &rows {
-            let dir = path
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
-            let known = rules.iter().find(|(f, d, _)| {
-                *d == dir
-                    && crate::domain::file_system::is_same_filesystem(f.0.as_ref(), fs.0.as_ref())
-            });
-            let exact_name = match known {
-                Some((_, _, exact)) => *exact,
-                None => {
-                    let exact = matches!(
-                        fs.0.name_equivalence_in(&dir, &[]),
-                        crate::domain::file_system::NameEquivalence::Exact
-                    );
-                    rules.push((fs, dir, exact));
-                    exact
-                }
-            };
+            let mut dir = PathBuf::new();
+            let mut exact_components = Vec::new();
+            for component in path.components() {
+                let exact = match component {
+                    std::path::Component::Normal(_) if !dir.as_os_str().is_empty() => {
+                        let known = rules.iter().find(|(f, d, _)| {
+                            *d == dir
+                                && crate::domain::file_system::is_same_filesystem(
+                                    f.0.as_ref(),
+                                    fs.0.as_ref(),
+                                )
+                        });
+                        match known {
+                            Some((_, _, exact)) => *exact,
+                            None => {
+                                let exact = matches!(
+                                    fs.0.name_equivalence_in(&dir, &[]),
+                                    crate::domain::file_system::NameEquivalence::Exact
+                                );
+                                rules.push((fs, dir.clone(), exact));
+                                exact
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                exact_components.push(exact);
+                dir.push(component);
+            }
             out.push(super::UnarrivedItem {
                 fs: fs.clone(),
                 path: path.clone(),
-                exact_name,
+                exact_components,
             });
         }
         self.unarrived = out;

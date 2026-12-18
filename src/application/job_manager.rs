@@ -766,13 +766,15 @@ pub struct UnarrivedItem {
     pub fs: SourceFs,
     /// The boundary path of the item on [`fs`](Self::fs).
     pub path: PathBuf,
-    /// Whether the folder the item is in tells names apart by case (a case-sensitive NTFS folder,
-    /// a server that distinguishes case; `FileSystem::name_equivalence_in`, #3386). There, `A.txt`
-    /// and `a.txt` are two files, and skipping one must not hold back the tags of the other, so the
-    /// name is matched as spelled. Elsewhere the shell reports the entity's spelling and a tag key
-    /// may keep another one, so case is folded. Decided by the job, which may touch the file
-    /// system, not by tag following on the UI thread.
-    pub exact_name: bool,
+    /// One flag per component of [`path`](Self::path) (`Path::components`): whether the folder
+    /// holding that component tells names apart by case (a case-sensitive NTFS folder, a server
+    /// that distinguishes case; `FileSystem::name_equivalence_in`, #3386). There, `A.txt` and
+    /// `a.txt` — or the folders `Box` and `box` above a file — are two items, and skipping one must
+    /// not hold back the tags of the other, so that component is matched as spelled. Elsewhere the
+    /// shell reports the entity's spelling and a tag key may keep another one, so case is folded;
+    /// a missing flag also folds. Decided by the job, which may touch the file system, not by tag
+    /// following on the UI thread.
+    pub exact_components: Vec<bool>,
 }
 
 impl TransferUndoInfo {
