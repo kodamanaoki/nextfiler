@@ -137,8 +137,10 @@ pub(super) fn settle(
 /// - a name that "Keep both" could have given to an earlier item (`a~1.txt` after `a.txt`),
 /// - anything placed in a folder that an earlier item may have brought along,
 /// - the name of a folder that the job creates by itself (`ensure_dirs` and the folders of the groups),
-/// - a name that a streamed item may take when it is converted on the way (`report` lands as
-///   `report.docx`; PR#3414 review P2). Whether it is converted is not asked here.
+/// - anything placed in a folder that a streamed item from a converting source (Google Drive) reaches
+///   first. Its name changes on the way (`report` lands as `report.docx`, and "Keep both" may number
+///   it), so no rule on names can tell what it will be; [`announce_repeat`] then compares with the name
+///   it actually took (PR#3414 review P2).
 ///
 /// The local FS keeps its own confirmation, so its groups stay as they are.
 pub(super) fn separate_repeats(
@@ -154,8 +156,8 @@ pub(super) fn separate_repeats(
     }
     let mut seen: HashSet<(Vec<String>, String)> = HashSet::new();
     let mut numbered: HashSet<(Vec<String>, String)> = HashSet::new();
-    // The names of streamed items that may gain an extension.
-    let mut exported: HashSet<(Vec<String>, String)> = HashSet::new();
+    // The folders that a streamed item reaches whose name may change on the way.
+    let mut converted_into: HashSet<Vec<String>> = HashSet::new();
     let folded =
         |dir: &[String]| -> Vec<String> { dir.iter().map(|s| OwnItems::fold(s)).collect() };
     let mut made: HashSet<Vec<String>> = HashSet::new();
@@ -178,18 +180,11 @@ pub(super) fn separate_repeats(
             path.push(key.clone());
             let meets = !seen.insert((dir.clone(), key.clone())) || made.contains(&path);
             let meets_numbered = !numbered.insert((dir.clone(), base.clone())) && base != key;
-            // Also under the number "Keep both" may give the export (`report~1.docx`).
-            let meets_exported = [&key, &base].into_iter().any(|name| {
-                name.rsplit_once('.')
-                    .is_some_and(|(stem, _)| exported.contains(&(dir.clone(), stem.to_string())))
-            });
+            let meets_converted = converted_into.contains(&dir);
             if !divides && group.fs.as_exportable().is_some() {
-                // "Keep both" counts on from a number the title has already (`report~1` lands as
-                // `report~2.docx`), so the form without it is noted too.
-                exported.insert((dir.clone(), key.clone()));
-                exported.insert((dir.clone(), base.clone()));
+                converted_into.insert(dir.clone());
             }
-            if (meets || meets_numbered || meets_exported || in_carried) && divides {
+            if (meets || meets_numbered || meets_converted || in_carried) && divides {
                 repeats.push(TransferGroup {
                     fs: group.fs.clone(),
                     rel_dir: group.rel_dir.clone(),

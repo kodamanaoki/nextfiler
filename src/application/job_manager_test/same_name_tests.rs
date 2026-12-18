@@ -1257,18 +1257,19 @@ impl crate::domain::file_system::ExportableFileSystem for Converting {
     }
 }
 
-/// A document streamed as `report` lands as `report.docx`, so a server-side item `report.docx` after it
-/// gets a call of its own, where the resolver can tell that it meets an item of the transfer (PR#3414
-/// review P2).
+/// A document streamed as `report` lands as `report.docx`, and "Keep both" may number it in ways no
+/// rule on names foresees (`report.v2~1` lands as `report.v2~2.docx`). So every server-side item in a
+/// folder that such an item reaches first gets a call of its own, where the resolver compares it with
+/// the name that was actually written (PR#3414 review P2). Other folders are not affected.
 ///
-/// Fails when: only the names as submitted are compared.
+/// Fails when: the native items are told apart by their names.
 #[test]
-fn a_name_taken_by_a_conversion_is_separated() {
+fn a_folder_with_converted_items_separates_what_follows() {
     use super::super::jobs::TransferGroup;
     let server: Arc<dyn FileSystem> = CloudLike::new(true);
-    let group = |fs: &Arc<dyn FileSystem>, names: &[&str]| TransferGroup {
+    let group = |fs: &Arc<dyn FileSystem>, rel_dir: &[&str], names: &[&str]| TransferGroup {
         fs: fs.clone(),
-        rel_dir: Vec::new(),
+        rel_dir: rel_dir.iter().map(|s| s.to_string()).collect(),
         items: names
             .iter()
             .map(|name| (PathBuf::from(format!("/x/{name}")), name.to_string(), None))
@@ -1277,50 +1278,33 @@ fn a_name_taken_by_a_conversion_is_separated() {
     };
     let converting: Arc<dyn FileSystem> = Arc::new(Converting);
     let plain = CloudLike::new(false) as Arc<dyn FileSystem>;
+    let natives = ["notes.txt", "report.v2~2.docx", "other.pdf"];
     for (first, separated) in [(&converting, true), (&plain, false)] {
         let groups = vec![
-            group(first, &["report"]),
-            group(&server, &["notes.txt", "report.docx"]),
+            group(first, &[], &["report.v2~1"]),
+            group(&server, &[], &natives),
+            group(&server, &["sub"], &natives),
         ];
-        // The name "Keep both" gives the export.
-        // The names "Keep both" gives the export, also where the title has a number already.
-        for (title, native) in [("report", "report~1.docx"), ("report~1", "report~2.docx")] {
-            let numbered = vec![
-                group(first, &[title]),
-                group(&server, &["notes.txt", native]),
-            ];
-            let numbered =
-                super::super::same_name::separate_repeats(numbered, &[], server.as_ref());
-            assert_eq!(
-                numbered.len(),
-                if separated { 3 } else { 2 },
-                "{title} then {native}, converting={separated}"
-            );
-        }
 
         let groups = super::super::same_name::separate_repeats(groups, &[], server.as_ref());
 
-        let calls: Vec<(Vec<&str>, bool)> = groups
+        let calls: Vec<(String, Vec<&str>, bool)> = groups
             .iter()
             .map(|g| {
                 (
+                    g.rel_dir.join("/"),
                     g.items.iter().map(|i| i.1.as_str()).collect(),
                     g.repeats_own,
                 )
             })
             .collect();
-        let expected = if separated {
-            vec![
-                (vec!["report"], false),
-                (vec!["notes.txt"], false),
-                (vec!["report.docx"], true),
-            ]
+        let mut expected = vec![(String::new(), vec!["report.v2~1"], false)];
+        if separated {
+            expected.extend(natives.map(|n| (String::new(), vec![n], true)));
         } else {
-            vec![
-                (vec!["report"], false),
-                (vec!["notes.txt", "report.docx"], false),
-            ]
-        };
+            expected.push((String::new(), natives.to_vec(), false));
+        }
+        expected.push(("sub".to_string(), natives.to_vec(), false));
         assert_eq!(calls, expected, "converting={separated}");
     }
 }
