@@ -256,16 +256,19 @@ embed-resource = "3.0.12"
 # instead of the full debug info of the dev profile (#3421). Panic messages and backtraces keep
 # their file and line; a debugger attached to a test binary no longer shows local variables.
 #
-# Why: when the library finishes, every integration test crate (63) starts compiling at once, and
-# each rustc maps the library rlib copy-on-write, which reserves commit charge for the whole file.
-# With full debug info that rlib is about 1.4 GB, and the machine-wide commit charge hit its limit
-# within seconds; the stage then failed with errors that look like broken artifacts ("crate X
-# required to be available in rlib format", E0786 "failed to mmap ... os error 1455", internal
-# compiler errors) and passed on a rerun. With line tables only the rlib is about 0.4 GB, `target/`
-# shrinks from about 24 GB to 9 GB, and the link phase was faster (73 s against 130 s, measured).
+# Why: when the library finishes, all 63 integration test crates become ready at once, and as many
+# as the job limit allows (the core count by default, 20 here) compile and link together. Each rustc
+# maps the library rlib copy-on-write, which reserves commit charge for the whole file. With full
+# debug info that rlib is about 1.4 GB, and the machine-wide commit charge hit its limit within
+# seconds; the stage then failed with errors that look like broken artifacts ("crate X required to
+# be available in rlib format", E0786 "failed to mmap ... os error 1455", internal compiler errors)
+# and passed on a rerun. With line tables only the rlib is about 0.4 GB, and the link phase was
+# faster (73 s against 130 s at 20 jobs, measured). A `target/` used only by `cargo test` shrank
+# from about 24 GB to 9 GB.
 #
-# `cargo build` / `cargo run` keep the dev profile, so the app is still debugged with full debug
-# info. The cost is that the two profiles no longer share the dependency artifacts: a worktree that
-# runs both builds the dependencies once for each.
+# `cargo build` / `cargo run` keep the dev profile. The costs: the two profiles no longer share the
+# dependency artifacts, so a worktree that runs both builds the dependencies once for each and keeps
+# both sets in `target/`; and `target/debug/nextfiler.exe` is the build of whichever command ran
+# last, so run `cargo build` before attaching a debugger that needs local variables.
 [profile.test]
 debug = "line-tables-only"
