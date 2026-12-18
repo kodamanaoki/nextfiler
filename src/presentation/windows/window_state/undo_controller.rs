@@ -3242,6 +3242,8 @@ fn move_step_fates(
 /// keeping them would let the next operation cancel the re-pointing). When the spans are
 /// inconsistent, it cannot be decided which changes belong to the merged items, so nothing is
 /// applied. Nothing is applied either when the source remained (`split_move` does not split).
+/// The changes of the files under a merged item that did not arrive
+/// (`TransferUndoInfo::unarrived`: skipped or failed) are left out (#3403).
 fn landed_move_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -3255,12 +3257,17 @@ fn landed_move_tag_changes(
     if !spans_ok {
         return Vec::new();
     }
-    fates
+    let landed: Vec<TagKeyChange> = fates
         .iter()
         .zip(slices)
         .filter(|(fate, _)| matches!(fate, TransferStepFate::Landed))
         .flat_map(|(_, slice)| slice.iter().cloned())
-        .collect()
+        .collect();
+    // The files of a merged folder that were skipped or failed stay on the sending side, and so do
+    // their tags (#3403). The record holds a single file system per side, so the rows are matched
+    // by path alone.
+    let unarrived = tag_follow::unarrived_urls(info.unarrived.iter().map(|(_, p)| p.as_path()));
+    tag_follow::drop_changes_from_unarrived(landed, &unarrived, undo)
 }
 
 /// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
@@ -16299,6 +16306,104 @@ mod tests {
         );
         entry.tag_spans = None;
         assert!(history_applied_tag_changes(&entry, false, true, Some(&info)).is_empty());
+    }
+
+    /// A move record of `S\a -> D\a` carrying the re-keying of the folder, of `A.txt` and `b.txt`
+    /// directly under it, and of `sub\c.txt`, as one item (#3403).
+    fn move_dir_entry_with_children() -> (HistoryEntry, [TagKeyChange; 4]) {
+        let moved = |rel: &str| {
+            let (from, to) = if rel.is_empty() {
+                (move_dir_src(), move_dir_dest())
+            } else {
+                (move_dir_src().join(rel), move_dir_dest().join(rel))
+            };
+            moved_keys(from.to_str().unwrap(), to.to_str().unwrap())
+        };
+        let changes = [
+            moved(""),
+            moved("A.txt"),
+            moved("b.txt"),
+            moved("sub\\c.txt"),
+        ];
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            tag_changes: changes.to_vec(),
+            tag_spans: Some(vec![4]),
+            ..move_dir_entry()
+        };
+        (entry, changes)
+    }
+
+    /// `info` with the rows that did not arrive (`unarrived`) on the local file system.
+    fn with_unarrived(mut info: TransferUndoInfo, paths: &[PathBuf]) -> TransferUndoInfo {
+        info.unarrived = paths
+            .iter()
+            .map(|p| {
+                (
+                    crate::application::job_manager::SourceFs(local_fs()),
+                    p.clone(),
+                )
+            })
+            .collect();
+        info
+    }
+
+    /// #3403 (the reproduction of the Issue): the Undo merges `D\a` into the `S\a` the user made
+    /// again, and the user skips `A.txt`. That file stays at `D\a`, so its tags must not be sent
+    /// back to `S\a\A.txt` (an unrelated file); `b.txt` and `sub\c.txt` were carried and their
+    /// tags come back (#2527).
+    #[test]
+    fn landed_move_undo_keeps_tags_of_a_skipped_child() {
+        let (entry, [dir, a, b, c]) = move_dir_entry_with_children();
+        // The shell reports the row in the entity's spelling; the key keeps the tagged one.
+        let info = with_unarrived(
+            move_info(
+                vec![(move_dir_dest(), move_dir_src())],
+                vec![move_dir_dest()],
+            ),
+            &[PathBuf::from("c:\\d\\A\\a.TXT")],
+        );
+        let applied = history_applied_tag_changes(&entry, true, true, Some(&info));
+        assert!(!applied.contains(&a), "the skipped file's tags stay");
+        assert_eq!(applied, vec![dir, b, c]);
+    }
+
+    /// #3403: a skipped subfolder keeps the tags of everything under it.
+    #[test]
+    fn landed_move_undo_keeps_tags_under_a_skipped_subfolder() {
+        let (entry, [dir, a, b, _c]) = move_dir_entry_with_children();
+        let info = with_unarrived(
+            move_info(
+                vec![(move_dir_dest(), move_dir_src())],
+                vec![move_dir_dest()],
+            ),
+            &[move_dir_dest().join("sub")],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, true, true, Some(&info)),
+            vec![dir, a, b]
+        );
+    }
+
+    /// #3403: a Redo that merges reads the rows on the source side (the record's `from`). A row
+    /// on the destination side names a different file and leaves the change alone.
+    #[test]
+    fn landed_move_redo_keeps_tags_of_a_skipped_child() {
+        let (entry, [dir, a, b, c]) = move_dir_entry_with_children();
+        let redo = move_info(
+            vec![(move_dir_src(), move_dir_dest())],
+            vec![move_dir_src()],
+        );
+        let skipped = with_unarrived(redo.clone(), &[move_dir_src().join("A.txt")]);
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&skipped)),
+            vec![dir.clone(), b.clone(), c.clone()]
+        );
+        let other_side = with_unarrived(redo, &[move_dir_dest().join("A.txt")]);
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&other_side)),
+            vec![dir, a, b, c]
+        );
     }
 
     /// #2527 (self-review medium): A Redo that descended adjusts the permissions per child and

@@ -506,6 +506,46 @@ fn partition_under(
     out
 }
 
+/// The canonical URLs of the items that did not arrive (`TransferUndoInfo::unarrived`, #3403),
+/// built once to compare many keys with [`is_key_under_any`].
+pub fn unarrived_urls<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
+    paths.into_iter().map(boundary_url).collect()
+}
+
+/// Whether `key` is at or under one of `urls` (canonical URLs from [`unarrived_urls`]). A physical
+/// path is compared with case folded ([`same_location`]): the shell reports the rows in the
+/// entity's spelling, and a key keeps the spelling the item had when it was tagged.
+fn is_key_under_any(key: &str, urls: &[String]) -> bool {
+    !urls.is_empty() && key_and_ancestors(key).any(|a| urls.iter().any(|url| same_location(a, url)))
+}
+
+/// Leaves out the changes whose **sending-side** key is at or under one of `urls` (#3403).
+///
+/// When a folder is merged into an existing one, the shell reports the folder as one carried item,
+/// and the files it skipped or failed only appear as rows that did not arrive. The tags of those
+/// stay with the file, which is still on the sending side — moving them would put them on the
+/// unrelated file of the same name on the arriving side. `sending_is_to` is true for an Undo (the
+/// record's `to` is what is sent back) and false for a Redo. Changes that do not describe a move
+/// are kept.
+pub fn drop_changes_from_unarrived(
+    changes: Vec<TagKeyChange>,
+    urls: &[String],
+    sending_is_to: bool,
+) -> Vec<TagKeyChange> {
+    if urls.is_empty() {
+        return changes;
+    }
+    let side = if sending_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
+    changes
+        .into_iter()
+        .filter(|c| side.key(c).is_none_or(|key| !is_key_under_any(key, urls)))
+        .collect()
+}
+
 /// Which key of a change is the landing side ([`retarget_landings`] / [`retarget_move_landings`] /
 /// [`retarget_copy_landings`]).
 #[derive(Clone, Copy)]
@@ -1185,6 +1225,11 @@ fn resolve_transfer_like<'a>(
         );
         return (Vec::new(), Vec::new());
     }
+    let unarrived: Vec<(&crate::application::job_manager::SourceFs, String)> = info
+        .unarrived
+        .iter()
+        .map(|(fs, path)| (fs, boundary_url(path)))
+        .collect();
     let item_changes = |src: &PathBuf, dest: &Path, fs: &dyn FileSystem| {
         let from = match sources.get(fs, src) {
             Some(from) => from.clone(),
@@ -1237,7 +1282,29 @@ fn resolve_transfer_like<'a>(
         let mut changes = if from_by_identity {
             subtree_changes(store, std::slice::from_ref(&from), &from, &to, item_is_move)
         } else {
-            subtree_changes(store, keys, &from, &to, item_is_move)
+            // The items under this one that did not arrive keep their tags (#3403): a folder
+            // merged into an existing one is reported as one carried item even when the user
+            // skipped some of its files, and moving or copying their tags would put them on the
+            // unrelated file of the same name at the destination.
+            let skipped: Vec<&str> = unarrived
+                .iter()
+                .filter(|(f, _)| is_same_filesystem(f.0.as_ref(), fs))
+                .map(|(_, url)| url.as_str())
+                .collect();
+            if skipped.is_empty() {
+                subtree_changes(store, keys, &from, &to, item_is_move)
+            } else {
+                let kept: Vec<String> = keys
+                    .iter()
+                    .filter(|key| {
+                        is_key_at_or_under(key, &from)
+                            && !key_and_ancestors(key)
+                                .any(|a| skipped.iter().any(|url| same_location(a, url)))
+                    })
+                    .cloned()
+                    .collect();
+                subtree_changes(store, &kept, &from, &to, item_is_move)
+            }
         };
         // With a flat-ID source, the keys of children are not under `from`, and the prefix above
         // does not pick them up (#2531). The key is built per child from the landings of the
@@ -4369,6 +4436,94 @@ mod tests {
         assert_eq!(store.assigned_ids(&child), vec![red.clone()]);
         assert_eq!(store.assigned_ids(&url(r"D:\out\U")), vec![red.clone()]);
         assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
+    }
+
+    /// The results of moving or copying `C:\S\F` into `D:\out`, where an `F` already was, with
+    /// the rows `unarrived` that did not arrive (#3403). The shell reports the merged `F` as one
+    /// carried item.
+    fn merged_folder(
+        fs: &Arc<dyn FileSystem>,
+        is_move: bool,
+        unarrived: &[&str],
+    ) -> (TagFollowPlan, TransferUndoInfo) {
+        let plan = transfer(fs, is_move, r"D:\out", &[(r"C:\S\F", &url(r"C:\S\F"))]);
+        let mut info = transfer_info(fs, r"C:\S\F", r"D:\out\F");
+        info.overwrote = true;
+        info.overwritten = vec![PathBuf::from(r"C:\S\F")];
+        info.unarrived = unarrived
+            .iter()
+            .map(|p| (SourceFs(fs.clone()), PathBuf::from(*p)))
+            .collect();
+        (plan, info)
+    }
+
+    /// #3403: in a move that merges `F` into the existing one, the user skips `A.txt`. It stays
+    /// at the source and keeps its tag; the unrelated `D:\out\F\A.txt` does not get it. `b.txt`
+    /// was carried and its tag moves. Fails when: the tags of everything under `F` follow it.
+    #[test]
+    fn transfer_move_keeps_tags_of_a_skipped_child_in_a_merge() {
+        let (a, b) = (url(r"C:\S\F\A.txt"), url(r"C:\S\F\b.txt"));
+        let (store, red, _) = store_with(&[&a, &b]);
+        let fs = mock_fs();
+        // The shell reports the row in the entity's spelling.
+        let (plan, info) = merged_folder(&fs, true, &[r"c:\s\f\a.TXT"]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&a), vec![red.clone()]);
+        assert!(store.assigned_ids(&url(r"D:\out\F\A.txt")).is_empty());
+        assert!(store.assigned_ids(&b).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\F\b.txt")), vec![red]);
+    }
+
+    /// #3403: a skipped subfolder keeps the tags of itself and everything under it. A sibling
+    /// whose name only starts the same (`sub2`) still moves. Fails when: a row is matched by string
+    /// prefix, or only the row's own key is left out.
+    #[test]
+    fn transfer_move_keeps_tags_under_a_skipped_subfolder() {
+        let sub = url(r"C:\S\F\sub");
+        let c = url(r"C:\S\F\sub\c.txt");
+        let d = url(r"C:\S\F\sub2\d.txt");
+        let (store, red, _) = store_with(&[&sub, &c, &d]);
+        let fs = mock_fs();
+        let (plan, info) = merged_folder(&fs, true, &[r"C:\S\F\sub"]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&sub), vec![red.clone()]);
+        assert_eq!(store.assigned_ids(&c), vec![red.clone()]);
+        assert!(store.assigned_ids(&url(r"D:\out\F\sub\c.txt")).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\F\sub2\d.txt")), vec![red]);
+    }
+
+    /// #3403: a copy that merges does not copy the tags of a skipped file onto the unrelated file
+    /// at the destination; a carried sibling's tags are copied. A row of another file system with
+    /// the same path does not count. Fails when: `Copied` is made for the skipped file.
+    #[test]
+    fn transfer_copy_does_not_copy_tags_of_a_skipped_child() {
+        let (a, b) = (url(r"C:\S\F\A.txt"), url(r"C:\S\F\b.txt"));
+        let (store, red, _) = store_with(&[&a, &b]);
+        let fs = mock_fs();
+        let (plan, info) = merged_folder(&fs, false, &[r"C:\S\F\A.txt"]);
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert!(store.assigned_ids(&url(r"D:\out\F\A.txt")).is_empty());
+        assert_eq!(
+            store.assigned_ids(&url(r"D:\out\F\b.txt")),
+            vec![red.clone()]
+        );
+        assert_eq!(store.assigned_ids(&a), vec![red.clone()]);
+
+        let (store, red, _) = store_with(&[&a, &b]);
+        let (plan, mut info) = merged_folder(&fs, false, &[]);
+        info.unarrived = vec![(SourceFs(mock_fs()), PathBuf::from(r"C:\S\F\A.txt"))];
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+        assert_eq!(store.assigned_ids(&url(r"D:\out\F\A.txt")), vec![red]);
     }
 
     /// Whether the source remained is decided per item. A child of A, which was actually deleted,

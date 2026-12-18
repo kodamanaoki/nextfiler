@@ -736,7 +736,9 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   - An item that landed on an existing item (`TransferUndoInfo::overwritten`. The shell silently merged a folder, or [Replace]
     was chosen) contains the user's original item on the side that arrived, so it is removed from both records (the same as a forward merge or overwrite
     becoming `Opaque`). However, the contents were actually carried, so only the re-pointing of tags is applied on this completion
-    (`landed_move_tag_changes`).
+    (`landed_move_tag_changes`). The files under it that were skipped or failed stay on the sending side, and so do their tags: the job
+    carries those rows in `TransferUndoInfo::unarrived`, and their changes are left out (#3403). A first copy or move that merges
+    leaves out the same keys when it builds the changes (`resolve_transfer_like`).
   - A redo in unattended mode descends into the colliding folder and carries the children. The left side of the results is under the sending side and the sending side itself does not
     appear, so the record is expanded to the children that were carried (expansion is only for local-to-local). The notes of the access rights of the expanded children are copied from the
     `acl_snapshots` of the results (if they were not copied, the permissions of the children would not come back on the next move back).
