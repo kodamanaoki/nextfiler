@@ -191,3 +191,122 @@ fn a_batch_rename_of_both_goes_back_and_forth() {
     rename(&back, ["x.txt", "X.txt"], NewName);
     assert_eq!(contents(&src), after);
 }
+
+/// A failed item keeps its own owner, so its retry goes by the name planned for it (#3399). `A.txt`
+/// is held open, and the items are named as a flatten copy names them.
+///
+/// Fails when: the row of `A.txt` belongs to `a.txt` (a deeper item among the items, or the folder
+/// typed in another case), or its `src` is not spelled as submitted, so the retry does not know it
+/// is the item itself.
+#[test]
+fn a_failed_case_twin_keeps_its_own_owner() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _com = ComScope::new();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let Some((src, dest)) = sides(temp.path()) else {
+        return;
+    };
+    std::fs::create_dir(src.join("deep")).expect("folder");
+    std::fs::write(src.join("deep").join("x.txt"), "x").expect("file");
+
+    for (folder, deep) in [(src.clone(), true), (temp.path().join("SRC"), false)] {
+        let mut items = vec![
+            (folder.join("A.txt"), "sub_A.txt"),
+            (folder.join("a.txt"), "sub_a.txt"),
+        ];
+        if deep {
+            items.push((folder.join("deep").join("x.txt"), "sub_deep_x.txt"));
+        }
+        let srcs: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<Option<String>> = items.iter().map(|(_, n)| Some(n.to_string())).collect();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(src.join("A.txt"))
+            .expect("hold the file");
+        let handling = transfer::ConflictHandling::unattended(
+            crate::domain::job_ui::UnattendedPolicy::Overwrite,
+        );
+        let (outcome, result) = transfer::copy_items_partial(
+            &srcs,
+            Some(&names),
+            &dest,
+            None,
+            None,
+            None,
+            handling,
+            false,
+        );
+        drop(hold);
+        // Named by its real name, also when the row is spelled as submitted.
+        assert!(
+            matches!(&result, Err(AppError::ItemsNotTransferred(names)) if names == "A.txt"),
+            "{result:?}"
+        );
+        let rows: Vec<(PathBuf, PathBuf, String)> = outcome
+            .unfinished
+            .into_iter()
+            .map(|u| (u.top_src, u.src, u.name))
+            .collect();
+        let held = folder.join("A.txt");
+        assert_eq!(
+            rows,
+            [(held.clone(), held, "A.txt".to_string())],
+            "{folder:?}"
+        );
+        let arrived = contents(&dest);
+        assert!(arrived.contains(&("sub_a.txt".to_string(), "a.txt".to_string())));
+        for (name, _) in &arrived {
+            std::fs::remove_file(dest.join(name)).expect("clear the destination");
+        }
+    }
+}
+
+/// `Box` and a file inside its case twin `box` are submitted together, and `Box\f.txt` is skipped
+/// because the destination has one (unattended "skip"). The separately submitted `box\f.txt` is
+/// deeper and folds to the same key (review of PR#3427); in a move it is gone from the source by
+/// the time the row is attributed (the second review).
+///
+/// Fails when: the row of `Box\f.txt` is given to `box\f.txt` — its retry would carry the other
+/// file (or a missing one) and leave the skipped one behind.
+#[test]
+fn a_skipped_file_in_a_case_twin_folder_stays_with_its_folder() {
+    let _com = ComScope::new();
+    for moving in [false, true] {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let Some((src, dest)) = sides(temp.path()) else {
+            return;
+        };
+        for dir in ["Box", "box"] {
+            std::fs::create_dir(src.join(dir)).expect("folder");
+            std::fs::write(src.join(dir).join("f.txt"), dir).expect("file");
+        }
+        std::fs::create_dir(dest.join("Box")).expect("folder at the destination");
+        std::fs::write(dest.join("Box").join("f.txt"), "kept").expect("file at the destination");
+        let srcs = [src.join("Box"), src.join("box").join("f.txt")];
+        let handling =
+            transfer::ConflictHandling::unattended(crate::domain::job_ui::UnattendedPolicy::Skip);
+        let (outcome, result) = if moving {
+            transfer::move_items_partial(&srcs, None, &dest, None, None, None, handling)
+        } else {
+            transfer::copy_items_partial(&srcs, None, &dest, None, None, None, handling, false)
+        };
+        result.expect("a skip is not a failure");
+        assert_eq!(
+            src.join("box").join("f.txt").exists(),
+            !moving,
+            "the other file was carried"
+        );
+        let skipped = src.join("Box").join("f.txt");
+        let rows: Vec<(PathBuf, PathBuf, Vec<String>)> = outcome
+            .unfinished
+            .into_iter()
+            .map(|u| (u.top_src, u.src, u.rel_dir))
+            .collect();
+        assert_eq!(
+            rows,
+            [(src.join("Box"), skipped, vec!["Box".to_string()])],
+            "moving: {moving}"
+        );
+    }
+}
