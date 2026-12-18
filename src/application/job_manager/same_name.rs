@@ -405,6 +405,66 @@ pub(super) fn list_kept_repeat(
     true
 }
 
+/// Lists the top-level items of a server-side group that the transfer skipped against an existing
+/// item at the destination (#3420). Every server-side FS resolves conflicts only for the top-level
+/// items of a call, with the name it gives at the destination (`dest_name_at`), through
+/// [`ConflictResolver::resolve`], so what it left as it is identifies the items it skipped; the FSs
+/// need not report them. A skip is attributed by identity first: an FS whose conflict name can differ
+/// from the name the job submitted attaches the source
+/// ([`ConflictInfo::for_source`](crate::domain::job_ui::ConflictInfo::for_source)), and the item with
+/// that path is the one skipped. The other skips (no source, or one that is none of the group's)
+/// match by the landing name, for the FSs that name the item as the job did. `reported` are the rows
+/// the FS did report, which are not listed twice.
+/// The local FS reports its own skips.
+pub(super) fn list_skipped(
+    conflict: &ConflictResolver,
+    dest_fs: &dyn FileSystem,
+    group: &TransferGroup,
+    reported: &[UnfinishedItem],
+    rows: &mut UnfinishedRows,
+) {
+    if dest_fs
+        .as_writable()
+        .is_some_and(|writable| writable.settles_same_names())
+    {
+        return;
+    }
+    let by_source = |path: &PathBuf| {
+        conflict
+            .skipped()
+            .iter()
+            .any(|(_, src)| src.as_ref() == Some(path))
+    };
+    for (path, name, dest_name) in &group.items {
+        let landing = dest_name.as_deref().unwrap_or(name);
+        let skipped = by_source(path)
+            || conflict.skipped().iter().any(|(left, src)| {
+                left == landing
+                    && src
+                        .as_ref()
+                        .is_none_or(|src| !group.items.iter().any(|(item, ..)| item == src))
+            });
+        if !skipped || reported.iter().any(|row| row.src == *path) {
+            continue;
+        }
+        log::info!(
+            "not transferred because an item of the same name is at the destination: {}",
+            path.display()
+        );
+        rows.push(
+            &group.fs,
+            UnfinishedItem {
+                src: path.clone(),
+                name: name.clone(),
+                top_src: path.clone(),
+                rel_dir: Vec::new(),
+                kind: UnfinishedKind::Skipped,
+                landed_name: None,
+            },
+        );
+    }
+}
+
 /// One item under consideration.
 struct Entry {
     source: TransferSource,

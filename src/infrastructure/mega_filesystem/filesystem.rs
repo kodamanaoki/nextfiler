@@ -773,6 +773,10 @@ impl MegaFileSystem {
             } else {
                 ConflictInfo::named(name)
             };
+            // The name is the node's current one, which may differ from the name the job submitted (a
+            // source renamed after it was put on the clipboard), so the skip is attributed by the
+            // source path (#3420).
+            let info = info.for_source(src);
             match conflict.resolve(&info) {
                 ConflictResolution::Skip => return Ok(false),
                 ConflictResolution::Cancel => return Err(AppError::OperationCancelled),

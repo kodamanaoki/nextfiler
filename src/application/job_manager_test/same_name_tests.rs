@@ -325,6 +325,24 @@ impl Ran {
         }
         left
     }
+
+    /// Every row as `(parent\name, kind)`, each of which a retry finds the owner of.
+    fn rows(&self) -> Vec<(String, UnfinishedKind)> {
+        self.result.as_ref().expect("the transfer succeeds");
+        let mut rows = Vec::new();
+        for row in &self.report.unfinished {
+            assert!(
+                self.report.sources.iter().any(|s| s.path == row.top_src),
+                "a retry finds the owner of {row:?}"
+            );
+            let parent = row.src.parent().and_then(Path::file_name).unwrap();
+            rows.push((
+                format!("{}\\{}", parent.display(), row.name),
+                row.kind.clone(),
+            ));
+        }
+        rows
+    }
 }
 
 /// A temp dir holding an empty destination `d`. `put` creates the sources next to it.
@@ -1405,4 +1423,198 @@ fn a_whole_folder_stays_beside_a_taken_apart_one() {
             assert!(f.at("y/box").exists(), "{case}");
         }
     }
+}
+
+/// Fails when: a server-side route lists nothing for an item it skipped against an existing one
+/// (#3420), lists it twice, or lists the item that was carried.
+#[test]
+fn a_skipped_existing_item_is_listed() {
+    for route in ROUTES {
+        for is_move in [false, true] {
+            for attended in [false, true] {
+                let f = Fixture::new();
+                f.put("d/a.txt", "old", 2);
+                f.put("x/a.txt", "new", 1);
+                f.put("x/b.txt", "b", 1);
+                let case = format!("{route:?} move={is_move} attended={attended}");
+
+                let ran = if attended {
+                    f.run_route(
+                        route,
+                        is_move,
+                        None::<UnattendedPolicy>,
+                        &[OverwriteChoice::Skip],
+                        &["x/a.txt", "x/b.txt"],
+                    )
+                } else {
+                    f.run_route(route, is_move, Skip, &[], &["x/a.txt", "x/b.txt"])
+                };
+
+                assert_eq!(
+                    ran.rows(),
+                    [("x\\a.txt".to_string(), UnfinishedKind::Skipped)],
+                    "{case}"
+                );
+                assert_eq!(f.tree("d"), ["a.txt=old", "b.txt=b"], "{case}");
+                assert!(f.at("x/a.txt").exists(), "{case}");
+                assert_eq!(f.at("x/b.txt").exists(), !is_move, "{case}");
+            }
+        }
+    }
+}
+
+/// Fails when: "Skip all" lists only the item it was asked about, or lists the carried one.
+#[test]
+fn skip_all_lists_every_skipped_item() {
+    for route in ROUTES {
+        let f = Fixture::new();
+        f.put("d/a.txt", "old", 2);
+        f.put("d/b.txt", "old", 2);
+        f.put("x/a.txt", "new", 1);
+        f.put("x/b.txt", "new", 1);
+        f.put("x/c.txt", "c", 1);
+
+        let ran = f.run_route(
+            route,
+            false,
+            None::<UnattendedPolicy>,
+            &[OverwriteChoice::SkipAll],
+            &["x/a.txt", "x/b.txt", "x/c.txt"],
+        );
+
+        let mut rows = ran.rows();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            [
+                ("x\\a.txt".to_string(), UnfinishedKind::Skipped),
+                ("x\\b.txt".to_string(), UnfinishedKind::Skipped),
+            ],
+            "{route:?}"
+        );
+        assert_eq!(
+            f.tree("d"),
+            ["a.txt=old", "b.txt=old", "c.txt=c"],
+            "{route:?}"
+        );
+    }
+}
+
+/// Fails when: a "Keep both" entry of the names left as they are, or an overwrite, becomes a row.
+#[test]
+fn keep_both_and_overwrite_list_nothing() {
+    for answer in [OverwriteChoice::KeepBoth, OverwriteChoice::Overwrite] {
+        let f = Fixture::new();
+        f.put("d/a.txt", "old", 2);
+        f.put("x/a.txt", "new", 1);
+
+        let ran = f.run_route(
+            Route::ServerSide,
+            false,
+            None::<UnattendedPolicy>,
+            &[answer],
+            &["x/a.txt"],
+        );
+
+        assert_eq!(ran.rows(), [], "{answer:?}");
+    }
+}
+
+/// Fails when: the skipped item and the repeat are merged into one row, or one of them is lost.
+#[test]
+fn a_skip_and_a_repeat_are_listed_once_each() {
+    for is_move in [false, true] {
+        let f = Fixture::new();
+        f.put("d/a.txt", "old", 2);
+        f.put("x/a.txt", "x", 1);
+        f.put("y/a.txt", "y", 1);
+
+        let ran = f.run_route(
+            Route::ServerSide,
+            is_move,
+            Skip,
+            &[],
+            &["x/a.txt", "y/a.txt"],
+        );
+
+        let mut rows = ran.rows();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            [
+                ("x\\a.txt".to_string(), UnfinishedKind::Skipped),
+                ("y\\a.txt".to_string(), UnfinishedKind::SameNameInTransfer),
+            ],
+            "move={is_move}"
+        );
+    }
+}
+
+/// Fails when: an item the file system already reported in `unfinished` is listed a second time by
+/// the job layer (the promise in `filesystem_requirements.md`, #3420).
+#[test]
+fn an_item_the_file_system_reported_is_not_listed_twice() {
+    use super::super::UnfinishedRows;
+    use super::super::jobs::TransferGroup;
+    use crate::domain::file_system::UnfinishedItem;
+    let server: Arc<dyn FileSystem> = CloudLike::new(true);
+    let ui = Answers(Mutex::new(Vec::new()));
+    let mut conflict = ConflictResolver::with_unattended(&ui, true, Skip);
+    assert_eq!(
+        conflict.resolve(&ConflictInfo::named("a.txt")),
+        ConflictResolution::Skip
+    );
+    assert_eq!(
+        conflict.resolve(&ConflictInfo::named("b.txt")),
+        ConflictResolution::Skip
+    );
+    let group = TransferGroup {
+        fs: server.clone(),
+        rel_dir: Vec::new(),
+        items: ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|name| (PathBuf::from(format!("/x/{name}")), name.to_string(), None))
+            .collect(),
+        repeats_own: false,
+    };
+    let reported = [UnfinishedItem::from_path(
+        PathBuf::from("/x/a.txt"),
+        UnfinishedKind::Skipped,
+    )];
+    let mut rows = UnfinishedRows::new();
+
+    super::super::same_name::list_skipped(&conflict, server.as_ref(), &group, &reported, &mut rows);
+
+    let listed: Vec<&str> = rows.items().iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(listed, ["b.txt"]);
+}
+
+/// Fails when: a skip is matched by the name only, so that an FS that attached the source
+/// (`ConflictInfo::for_source`) lists the item that merely has the recorded name (#3420).
+#[test]
+fn a_skip_is_attributed_by_source_identity() {
+    use super::super::UnfinishedRows;
+    use super::super::jobs::TransferGroup;
+    let server: Arc<dyn FileSystem> = CloudLike::new(true);
+    let ui = Answers(Mutex::new(Vec::new()));
+    let mut conflict = ConflictResolver::with_unattended(&ui, true, Skip);
+    assert_eq!(
+        conflict.resolve(&ConflictInfo::named("new.txt").for_source(Path::new("/x/old.txt"))),
+        ConflictResolution::Skip
+    );
+    let group = TransferGroup {
+        fs: server.clone(),
+        rel_dir: Vec::new(),
+        items: ["old.txt", "new.txt"]
+            .iter()
+            .map(|name| (PathBuf::from(format!("/x/{name}")), name.to_string(), None))
+            .collect(),
+        repeats_own: false,
+    };
+    let mut rows = UnfinishedRows::new();
+
+    super::super::same_name::list_skipped(&conflict, server.as_ref(), &group, &[], &mut rows);
+
+    let listed: Vec<&Path> = rows.items().iter().map(|row| row.src.as_path()).collect();
+    assert_eq!(listed, [Path::new("/x/old.txt")]);
 }
