@@ -14,6 +14,22 @@ pub const COPYENGINE_E_SHARING_VIOLATION_DEST: u32 = 0x8027_0028;
 pub const COPYENGINE_E_ACCESS_DENIED_SRC: u32 = 0x8027_0021;
 pub const COPYENGINE_E_ACCESS_DENIED_DEST: u32 = 0x8027_0022;
 
+/// A folder was to be carried where the destination has a **file** of the same name (#3409).
+pub const COPYENGINE_E_FLD_IS_FILE_DEST: u32 = 0x8027_000B;
+/// A file was to be carried where the destination has a **folder** of the same name (#3409).
+pub const COPYENGINE_E_FILE_IS_FLD_DEST: u32 = 0x8027_000C;
+
+/// Whether `hr` is in the number range of the shell's copy engine (`COPYENGINE_S_*` /
+/// `COPYENGINE_E_*`, facility `0x27`).
+///
+/// **Windows has no text for these numbers, but another component shares the range** (#3409):
+/// asked for `0x8027000B`, Windows answers with a message about "SoH packets", and for `0x8027000C`
+/// one about the "NapAgent service" (measured on Japanese Windows 11). A text obtained for a number
+/// in this range is never about the copy.
+pub fn is_copy_engine_code(hr: u32) -> bool {
+    (hr >> 16) & 0x1FFF == 0x27
+}
+
 /// Decides whether the HRESULT indicates a cancel operation by the user
 pub fn is_cancelled(code: u32) -> bool {
     code == HRESULT_SHELL_CANCELLED || code == HRESULT_USER_CANCELLED

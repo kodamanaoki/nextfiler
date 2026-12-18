@@ -2976,6 +2976,7 @@ transfer-report-summary-verify-move = Éléments avec problèmes : { $count }. 
 transfer-report-retry = Réessayer(&R)
 transfer-report-detail-not-queued = Impossible de démarrer le transfert
 transfer-report-detail-same-name = Un autre élément du même transfert porte le même nom
+transfer-report-detail-other-kind = Un élément d’un autre type (fichier ou dossier) portant ce nom se trouve à la destination
 transfer-report-detail-in-use = {$reason} (ouvert dans : {$apps})
 op-export-list-title = Exporter la liste des fichiers
 progress-operation-export-list = Exportation de la liste des fichiers

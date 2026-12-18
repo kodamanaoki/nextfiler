@@ -1091,6 +1091,12 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
   cloud, a connection target or an archive, once you have chosen it, an item that would replace an
   earlier one of the same copy / move stays where it was and is listed. If you are asked about such an
   item itself, your answer is carried out. Within the PC, the confirmation is the one of Windows.
+- **A file and a folder with the same name are both left as they are.** When you carry a folder to a
+  place that has a file of that name, or a file to a place that has a folder of that name, within the
+  PC (copy / move): with `"overwrite"` and `"newer"` nothing is replaced, and the item appears in the
+  list at the end as not carried, with the reason that an item of the other kind is at the
+  destination. `"skip"` skips it, and `"keep-both"` carries it under another name. This also holds
+  inside a folder that is merged. The cloud is handled separately and is not covered here.
 - **Undo (Ctrl+Z) asks regardless of this setting.** If something is in the place being restored to,
   the operation you want to undo had overwritten it, and handling that silently would make the Undo a
   second accident. "Redo (Ctrl+Y)" is a redo of a copy / move, so it follows this setting.

@@ -3159,6 +3159,7 @@ transfer-report-retry = &Retry
 # Reason for items dropped before, or rejected when, handing them to the shell.
 transfer-report-detail-not-queued = Could not start the transfer
 transfer-report-detail-same-name = Another item in the same transfer has the same name
+transfer-report-detail-other-kind = An item of the other kind (a file or a folder) with this name is at the destination
 # An in-use failure for which Restart Manager could name who holds it (#1348).
 transfer-report-detail-in-use = {$reason} (open in: {$apps})
 

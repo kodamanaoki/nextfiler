@@ -2780,6 +2780,7 @@ transfer-report-summary-verify-move = 有 { $count } 个项目出现问题，其
 transfer-report-retry = 重试(&R)
 transfer-report-detail-not-queued = 无法开始传输
 transfer-report-detail-same-name = 与同一次传输中的其他项目同名
+transfer-report-detail-other-kind = 目标位置存在同名的另一种类型的项目（文件或文件夹）
 transfer-report-detail-in-use = {$reason}（正在以下应用中打开：{$apps}）
 op-export-list-title = 导出文件列表
 progress-operation-export-list = 导出文件列表
