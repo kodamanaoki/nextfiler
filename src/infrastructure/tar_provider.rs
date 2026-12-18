@@ -109,28 +109,36 @@ enum PaxMtime {
 /// such entry no longer fails the whole listing.
 ///
 /// The tar crate applies local pax headers itself but lists a global one as an entry of its own.
-/// That entry keeps its own ustar date; its records only apply to the entries after it.
+/// That entry keeps its own ustar date; its records apply to the entries after it, until the next
+/// global header sets or deletes the date. A global header larger than [`MAX_GLOBAL_PAX_BYTES`] is
+/// not read: the tar crate reads a pax body into memory whole, and the listing used to stream past
+/// it.
 #[derive(Default)]
 struct EntryDates {
-    global: Option<Option<SystemTime>>,
+    global: Option<PaxMtime>,
 }
+
+/// The largest global pax header whose records are read (#3415). Real ones hold a few records
+/// (`git archive` writes one `comment` of 52 bytes).
+const MAX_GLOBAL_PAX_BYTES: u64 = 1 << 20;
 
 impl EntryDates {
     fn mtime_of<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>) -> Option<SystemTime> {
-        let record = pax_mtime(entry);
         if entry.header().entry_type().is_pax_global_extensions() {
-            match record {
-                Some(PaxMtime::Date(time)) => self.global = Some(time),
-                Some(PaxMtime::Deleted) => self.global = None,
-                None => {}
+            let small = entry
+                .header()
+                .size()
+                .is_ok_and(|size| size <= MAX_GLOBAL_PAX_BYTES);
+            if let Some(record) = small.then(|| pax_mtime(entry)).flatten() {
+                self.global = Some(record);
             }
             return ustar_mtime(entry);
         }
-        match (record, self.global) {
-            (Some(PaxMtime::Date(time)), _) => time,
-            (Some(PaxMtime::Deleted), _) => None,
-            (None, Some(time)) => time,
-            (None, None) => ustar_mtime(entry),
+        match pax_mtime(entry).or(self.global) {
+            Some(PaxMtime::Date(time)) => time,
+            // An empty value, local or global: no date, the ustar field included.
+            Some(PaxMtime::Deleted) => None,
+            None => ustar_mtime(entry),
         }
     }
 }
@@ -1217,7 +1225,8 @@ mod tests {
     }
 
     /// A global pax `mtime` applies to the entries after it that have no local one, inside a
-    /// folder too; a local record wins; an empty global record ends it. The global header entry
+    /// folder too; a local record wins; an empty global value deletes the date of the entries after it,
+    /// the ustar field included. The global header entry
     /// keeps its own ustar date (POSIX `pax`, "Extended header keyword precedence").
     #[test]
     fn global_pax_mtime_applies_to_the_entries_after_it() {
@@ -1250,9 +1259,38 @@ mod tests {
         assert_eq!(dates["folder/zero.txt"], at(YEAR_2300));
         assert_eq!(dates["folder/local.txt"], at(1234));
         assert_eq!(dates["pax_global_header_end"], at(TEST_MTIME));
-        assert_eq!(dates["after.txt"], at(TEST_MTIME + 1));
+        assert_eq!(
+            dates["after.txt"], None,
+            "an empty global value deletes the date"
+        );
     }
 
+    /// A global pax header larger than `MAX_GLOBAL_PAX_BYTES` is not read into memory: its
+    /// records do not apply, and the listing still reads past it.
+    #[test]
+    fn oversized_global_pax_header_is_not_read() {
+        use std::time::UNIX_EPOCH;
+        let padding = "x".repeat(MAX_GLOBAL_PAX_BYTES as usize);
+        let mut records = pax_record("comment", &padding);
+        records.extend(pax_record("mtime", &YEAR_2300.to_string()));
+        let mut global = tar::Header::new_ustar();
+        global.set_entry_type(tar::EntryType::XGlobalHeader);
+        global.set_size(records.len() as u64);
+        global.set_mode(0o644);
+        global.set_mtime(TEST_MTIME);
+        global.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_data(&mut global, "pax_global_header", &records[..])
+            .unwrap();
+        append_dated(&mut builder, "folder/after.txt", TEST_MTIME, None);
+
+        let dates = dates_by_path(builder);
+        assert_eq!(
+            dates["folder/after.txt"],
+            Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME))
+        );
+    }
     /// An empty local `mtime` deletes the date: the ustar field and a global record are not used,
     /// and an earlier local record in the same header is overridden.
     #[test]
