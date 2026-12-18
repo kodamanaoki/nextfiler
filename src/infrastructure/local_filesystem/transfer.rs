@@ -480,8 +480,11 @@ fn expand_colliding_folders(
     // the hierarchy.
     let mut stack = intended;
     stack.reverse();
+    // Cancellation is checked per item, while reading a folder and while preparing its children
+    // too: a wide merge on a share is slow to take apart (PR#3425 review P2). Nothing has been
+    // written yet, so stopping here leaves nothing behind.
     while let Some(item) = stack.pop() {
-        if leaves == Leaves::GuardKinds && is_cancelled(cancel) {
+        if is_cancelled(cancel) {
             return Err(AppError::OperationCancelled);
         }
         if !item.pre_existed {
@@ -526,6 +529,9 @@ fn expand_colliding_folders(
             Ok(entries) => {
                 let mut unreadable = 0usize;
                 for entry in entries {
+                    if is_cancelled(cancel) {
+                        return Err(AppError::OperationCancelled);
+                    }
                     match entry {
                         Ok(entry) => children.push(entry.path()),
                         Err(_) => unreadable += 1,
@@ -546,6 +552,9 @@ fn expand_colliding_folders(
             }
         }
         for child in children {
+            if is_cancelled(cancel) {
+                return Err(AppError::OperationCancelled);
+            }
             // Names the shell cannot address are removed, the same as for the top level (handing
             // them over would grab a neighboring item; #1720).
             if win32_path::has_shell_unaddressable_component(&child) {
@@ -3015,6 +3024,47 @@ mod tests {
             ),
             Err(AppError::OperationCancelled)
         ));
+    }
+
+    /// Fails when: taking a merge apart goes on after the transfer was cancelled (PR#3425 review
+    /// P2). Under "Skip" nothing is looked for beforehand, so only the expansion can stop it.
+    #[test]
+    fn taking_a_merge_apart_stops_on_cancel() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let at = |rel: &str| root.path().join(rel);
+        for rel in [r"s\box\a.txt", r"d\box\a.txt"] {
+            std::fs::create_dir_all(at(rel).parent().unwrap()).unwrap();
+            std::fs::write(at(rel), "x").unwrap();
+        }
+        let items = || {
+            vec![intended(
+                at(r"s\box").to_str().unwrap(),
+                at(r"d\box").to_str().unwrap(),
+                true,
+            )]
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        for policy in [UnattendedPolicy::Skip, UnattendedPolicy::KeepBoth] {
+            assert!(
+                matches!(
+                    expand_colliding_folders(
+                        ConflictHandling::unattended(policy),
+                        items(),
+                        Some(&cancelled)
+                    ),
+                    Err(AppError::OperationCancelled)
+                ),
+                "{policy:?}"
+            );
+        }
+        // Not cancelled: it is taken apart.
+        let out = expand_colliding_folders(
+            ConflictHandling::unattended(UnattendedPolicy::Skip),
+            items(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.opened, vec![at(r"s\box")]);
     }
 
     /// Fails when: a folder that goes to two places is taken apart for a collision that is only at
