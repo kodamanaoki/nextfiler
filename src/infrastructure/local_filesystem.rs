@@ -94,6 +94,10 @@ mod case_variant_tests;
 #[path = "local_filesystem/same_name_tests.rs"]
 mod same_name_tests;
 
+#[cfg(test)]
+#[path = "local_filesystem/other_kind_tests.rs"]
+mod other_kind_tests;
+
 pub struct LocalFileSystem {
     /// The decision point for the code page that decodes ZIP entry names without the UTF-8 flag
     /// (the setting `zip_filename_encoding` + a per-archive override). Used by the extract command

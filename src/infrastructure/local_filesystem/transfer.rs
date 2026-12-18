@@ -14,6 +14,7 @@ use crate::infrastructure::process_launch::to_wide;
 use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -389,7 +390,8 @@ fn is_plain_dir(path: &Path) -> bool {
 /// Policies for which the merge works on the shell's side are left alone:
 ///
 /// - **Overwrite** (`FOF_NOCONFIRMATION`) and **"Keep the newer one"** (`FOFX_KEEPNEWERFILE`) take
-///   effect per file inside the merge (confirmed on a real file system).
+///   effect per file inside the merge (confirmed on a real file system). Only a collision of a file
+///   with a folder is looked for under them (see below).
 /// - **Skip** has no corresponding flag, so the colliding leaves are dropped here. If the
 ///   top-level folder were dropped as a whole without descending, merely because a same-named
 ///   folder exists at the destination, the 900 items beneath it would not be carried at all and
@@ -419,23 +421,58 @@ fn is_plain_dir(path: &Path) -> bool {
 /// 4. **Items dropped according to the policy** (#1904). Returned apart from 2 — not put into
 ///    `ItemsNotTransferred`, but put into the list at completion. Settling this with only a
 ///    `log::info!` was the origin of "the 900 skipped items remain nowhere".
-fn expand_colliding_folders(
-    handling: ConflictHandling,
-    intended: Vec<IntendedItem>,
-) -> (Vec<IntendedItem>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    // Whether the place reached at the bottom (a collision that is not a folder) is handed to the
-    // shell or dropped.
-    let drop_leaves = match handling.unattended {
-        Some(UnattendedPolicy::Skip) => true,
-        Some(UnattendedPolicy::KeepBoth) => false,
-        // For overwrite and keep-the-newer, the shell applies it per file inside the merge. The
-        // default and pre-approval are the same.
-        _ => return (intended, Vec::new(), Vec::new(), Vec::new()),
+///
+/// # A file and a folder with the same name are not handed over (#3409)
+///
+/// With `FOF_NOCONFIRMATION` (overwrite, and the approved overwrites of sync) the shell **deletes
+/// a file that is in the way of a folder and then fails to create the folder** — the file is gone
+/// and not in the Recycle Bin (measured). The owner decided that both are left as they are and the
+/// item is listed ([`Expansion::other_kind`]). "Keep the newer one" is treated the same so that the
+/// list gives the same reason.
+///
+/// Inside a folder that is merged, only **the branches that lead to such a collision** are opened
+/// (the owner's decision): a merge without one is handed to the shell whole, as before, so that
+/// the ordinary overwrite does not change. Finding them reads the merged folders, which is what
+/// "skip" pays already.
+fn expand_colliding_folders(handling: ConflictHandling, intended: Vec<IntendedItem>) -> Expansion {
+    // What happens at the place reached at the bottom (a collision that is not two folders).
+    let leaves = match handling.unattended {
+        Some(UnattendedPolicy::Skip) => Leaves::Drop,
+        Some(UnattendedPolicy::KeepBoth) => Leaves::Hand,
+        // The shell overwrites (or compares the dates) per file inside the merge; only the items of
+        // the other kind must not reach it.
+        Some(UnattendedPolicy::Overwrite | UnattendedPolicy::KeepNewer) => Leaves::GuardKinds,
+        None if handling.preapproved => Leaves::GuardKinds,
+        // The default asks: the shell offers no replacement for an item of the other kind
+        // (Try Again / Skip / Cancel; measured in #3409).
+        None => {
+            return Expansion {
+                kept: intended,
+                ..Expansion::default()
+            };
+        }
     };
-    let mut kept = Vec::new();
-    let mut unresolved = Vec::new();
-    let mut opened = Vec::new();
-    let mut skipped = Vec::new();
+    // The source folders whose subtree has a collision of the other kind. Only these are opened
+    // under `GuardKinds`.
+    let branches: HashSet<PathBuf> = if leaves == Leaves::GuardKinds {
+        intended
+            .iter()
+            .filter(|item| {
+                item.pre_existed && is_plain_dir(&item.src) && item.intended_dest.is_dir()
+            })
+            .flat_map(|item| other_kind_branches(&item.src, &item.intended_dest))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut out = Expansion::default();
+    let Expansion {
+        kept,
+        unresolved,
+        opened,
+        skipped,
+        other_kind,
+    } = &mut out;
     // Descend with an explicit stack. With recursion, the call depth would become the depth of
     // the hierarchy.
     let mut stack = intended;
@@ -445,10 +482,25 @@ fn expand_colliding_folders(
             kept.push(item);
             continue;
         }
-        if !(is_plain_dir(&item.src) && item.intended_dest.is_dir()) {
+        if leaves == Leaves::GuardKinds {
+            if is_other_kind(&item.src, &item.intended_dest) {
+                log::info!(
+                    "not transferred because an item of the other kind has its name: {:?} -> {:?}",
+                    item.src,
+                    item.intended_dest
+                );
+                other_kind.push(item.src);
+                continue;
+            }
+            if !branches.contains(&item.src) {
+                // No collision of the other kind below: the shell merges it as before.
+                kept.push(item);
+                continue;
+            }
+        } else if !(is_plain_dir(&item.src) && item.intended_dest.is_dir()) {
             // A collision that cannot be descended into. Skip drops it, and keep-both hands it to
             // the shell to be renamed.
-            if drop_leaves {
+            if leaves == Leaves::Drop {
                 log::info!(
                     "not transferred because of unattended mode (skip): {:?}",
                     item.src
@@ -512,7 +564,91 @@ fn expand_colliding_folders(
             });
         }
     }
-    (kept, unresolved, opened, skipped)
+    out
+}
+
+/// What [`expand_colliding_folders`] does at a collision that is not two folders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// Drops it (skip).
+    Drop,
+    /// Hands it to the shell (keep both: the shell renames it).
+    Hand,
+    /// Hands it to the shell unless one side is a file and the other a folder, and opens only the
+    /// merged folders that lead to such a collision (#3409).
+    GuardKinds,
+}
+
+/// The items [`expand_colliding_folders`] hands to the shell, and the ones it does not.
+#[derive(Default)]
+struct Expansion {
+    /// The items to queue to the shell.
+    kept: Vec<IntendedItem>,
+    /// Meant to be carried but could not be handed over (`ItemsNotTransferred`, #1720).
+    unresolved: Vec<PathBuf>,
+    /// The source folders descended into (the cleanup of a move, [`remove_emptied_sources`]).
+    opened: Vec<PathBuf>,
+    /// Dropped according to the policy (skip; #1904).
+    skipped: Vec<PathBuf>,
+    /// Not handed over because an item of the other kind has the name at the destination (#3409).
+    other_kind: Vec<PathBuf>,
+}
+
+/// One of `src` and `dest` is a folder and the other is not (#3409). Links are followed: what the
+/// shell would carry, or write over, is what they point at.
+fn is_other_kind(src: &Path, dest: &Path) -> bool {
+    match (std::fs::metadata(src), std::fs::metadata(dest)) {
+        (Ok(src), Ok(dest)) => src.is_dir() != dest.is_dir(),
+        // Whatever cannot be read is left to the shell, as before.
+        _ => false,
+    }
+}
+
+/// The folders below the source folder `src` (itself included) that lead to an item of the other
+/// kind with the same name, when `src` is merged into the existing folder `dest` (#3409).
+///
+/// Only folders on both sides are descended into, the same as [`expand_colliding_folders`]; a
+/// source reparse point is not. A folder that cannot be read is skipped here — it is handed to the
+/// shell as before, which reports what it cannot read.
+fn other_kind_branches(src: &Path, dest: &Path) -> HashSet<PathBuf> {
+    let mut branches = HashSet::new();
+    let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
+    while let Some((src_dir, dest_dir)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&src_dir) else {
+            log::debug!("cannot look into {src_dir:?} for items of the other kind");
+            continue;
+        };
+        for child in entries.flatten().map(|entry| entry.path()) {
+            let Some(name) = child.file_name() else {
+                continue;
+            };
+            let child_dest = dest_dir.join(name);
+            if !child_dest.exists() {
+                continue;
+            }
+            if is_other_kind(&child, &child_dest) {
+                // Every folder from here up to `src` has to be opened to leave this one out.
+                let mut dir = child.parent();
+                while let Some(d) = dir {
+                    if !branches.insert(d.to_path_buf()) || d == src {
+                        break;
+                    }
+                    dir = d.parent();
+                }
+            } else if is_plain_dir(&child) && child_dest.is_dir() {
+                stack.push((child, child_dest));
+            }
+        }
+    }
+    branches
+}
+
+/// The reason in the list for an item of the other kind with the same name (#3409).
+fn other_kind_detail() -> FailureDetail {
+    FailureDetail::Localized {
+        key: "transfer-report-detail-other-kind",
+        args: Vec::new(),
+    }
 }
 
 /// Deletes, among the source folders [`expand_colliding_folders`] opened, **only those that became
@@ -813,8 +949,13 @@ fn transfer_items(
         Ok(settled) => settled,
         Err(e) => return (NativeCopyOutcome::default(), Err(e)),
     };
-    let (intended, undeliverable, mut opened_sources, policy_skipped) =
-        expand_colliding_folders(handling, std::mem::take(&mut settled.kept));
+    let Expansion {
+        kept: intended,
+        unresolved: undeliverable,
+        opened: mut opened_sources,
+        skipped: policy_skipped,
+        other_kind,
+    } = expand_colliding_folders(handling, std::mem::take(&mut settled.kept));
     unresolved.extend(undeliverable);
     // The src handed to the shell is derived from `intended`. If the two lists were made
     // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
@@ -1109,13 +1250,14 @@ fn transfer_items(
     // The shell's own failures (`PerformOperations`, a cancel) take priority because they can
     // explain what happened (the same as `crud::run_delete` returning `shell_failure` first).
     //
-    // The items that did not arrive (#1904) are bundled into one from 4 sources. **The meaning
+    // The items that did not arrive (#1904) are bundled into one from 5 sources. **The meaning
     // differs by source:**
     //
     // - `unresolved`: meant to be carried but **could not be handed to the shell** (abnormal name,
     //   entity gone, queue failure)
     // - `policy_skipped`: **intentionally removed** by the unattended-mode skip
     // - `settled.displaced`: left at the source because another item of this transfer took the name
+    // - `other_kind`: left because an item of the other kind has the name at the destination (#3409)
     // - the sink's outcomes: the shell **tried to transfer** and skipped / failed
     //
     // **Fold only once.** `PairKey::of` calls `GetLongPathNameW` for every item, so building it
@@ -1156,6 +1298,19 @@ fn transfer_items(
                 &placements,
                 src,
                 UnfinishedKind::SameNameInTransfer,
+            )
+        }))
+        // Left with what is at the destination, which is of the other kind (#3409). A failure,
+        // like the one the shell reports for it under "Keep the newer one": what the user asked
+        // for did not happen.
+        .chain(other_kind.into_iter().map(|src| {
+            attribute_to_top_level(
+                &top_levels,
+                &placements,
+                src,
+                UnfinishedKind::Failed {
+                    detail: other_kind_detail(),
+                },
             )
         }))
         .collect();
@@ -1714,6 +1869,7 @@ fn unfinished_from_verdicts(
 ) -> Vec<UnfinishedItem> {
     use crate::infrastructure::local_filesystem::win32_error_codes::{
         COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+        COPYENGINE_E_FILE_IS_FLD_DEST, COPYENGINE_E_FLD_IS_FILE_DEST,
         COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC,
     };
 
@@ -1724,6 +1880,17 @@ fn unfinished_from_verdicts(
             let kind = match verdict {
                 PostItemVerdict::Transferred => return None,
                 PostItemVerdict::Skipped => UnfinishedKind::Skipped,
+                // An item of the other kind with the same name is at the destination (#3409). It
+                // reaches the shell with "Keep the newer one" and with the confirmation; the reason
+                // is ours, because the one Windows gives for these numbers is unrelated.
+                PostItemVerdict::Failed
+                    if *hr == COPYENGINE_E_FLD_IS_FILE_DEST
+                        || *hr == COPYENGINE_E_FILE_IS_FLD_DEST =>
+                {
+                    UnfinishedKind::Failed {
+                        detail: other_kind_detail(),
+                    }
+                }
                 PostItemVerdict::Failed => {
                     let holders = if restart_manager::is_in_use_code(*hr) {
                         let dest_only = *hr == COPYENGINE_E_SHARING_VIOLATION_DEST
@@ -1846,7 +2013,14 @@ fn abort_verdict(
 /// is better than writing only "cause unknown" (this is the opposite direction from the case in
 /// #1673 where the raw HRESULT appeared as is in a modal; there, extracting the Win32 code was
 /// done wrongly and **a cause that could have been explained** was discarded).
+///
+/// **The numbers of the copy engine are not looked up** (#3409): Windows has no text for them,
+/// and the one it finds belongs to another component that shares the range
+/// ([`win32_error_codes::is_copy_engine_code`]).
 fn hresult_detail(hr: u32) -> String {
+    if win32_error_codes::is_copy_engine_code(hr) {
+        return format!("0x{hr:08X}");
+    }
     let message = windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))
         .message()
         .trim()
@@ -2688,8 +2862,13 @@ mod tests {
             intended("C:\\s\\hit.txt", "C:\\d\\hit.txt", true),
             intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
         ];
-        let (kept, undeliverable, opened, skipped) =
-            expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
+        let Expansion {
+            kept,
+            unresolved: undeliverable,
+            opened,
+            skipped,
+            ..
+        } = expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
         assert!(
@@ -2730,9 +2909,101 @@ mod tests {
                 intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
             ];
             assert_eq!(
-                expand_colliding_folders(handling, items).0.len(),
+                expand_colliding_folders(handling, items).kept.len(),
                 2,
                 "{handling:?} dropped an item"
+            );
+        }
+    }
+
+    /// Fails when: under "Overwrite" a merged folder without a collision of the other kind is taken
+    /// apart, or one with such a collision is not (#3409, the owner's decision: only the branches
+    /// that lead to it are opened, so that the ordinary overwrite stays as it was).
+    #[test]
+    fn overwrite_opens_only_the_branches_that_lead_to_an_item_of_the_other_kind() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let at = |rel: &str| root.path().join(rel);
+        let put = |rel: &str| {
+            let path = at(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        };
+        put(r"s\plain\inner\a.txt");
+        put(r"s\mixed\calm\b.txt");
+        put(r"s\mixed\hot\x\c.txt");
+        put(r"d\plain\inner\a.txt");
+        put(r"d\mixed\calm\b.txt");
+        put(r"d\mixed\hot\x");
+        let items = vec![
+            intended(
+                at(r"s\plain").to_str().unwrap(),
+                at(r"d\plain").to_str().unwrap(),
+                true,
+            ),
+            intended(
+                at(r"s\mixed").to_str().unwrap(),
+                at(r"d\mixed").to_str().unwrap(),
+                true,
+            ),
+        ];
+
+        let out = expand_colliding_folders(
+            ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+            items,
+        );
+
+        let mut kept: Vec<PathBuf> = out.kept.iter().map(|item| item.src.clone()).collect();
+        kept.sort();
+        let mut expected = vec![at(r"s\plain"), at(r"s\mixed\calm")];
+        expected.sort();
+        assert_eq!(kept, expected, "handed over whole where nothing collides");
+        let mut opened = out.opened.clone();
+        opened.sort();
+        let mut expected_opened = vec![at(r"s\mixed"), at(r"s\mixed\hot")];
+        expected_opened.sort();
+        assert_eq!(opened, expected_opened);
+        assert_eq!(out.other_kind, vec![at(r"s\mixed\hot\x")]);
+        assert!(out.skipped.is_empty() && out.unresolved.is_empty());
+    }
+
+    /// Fails when: the text Windows finds for a number of the copy engine is shown (#3409). For
+    /// `0x8027000B` (a folder onto a file) it is about "SoH packets", for `0x8027000C` about the
+    /// "NapAgent service".
+    #[test]
+    fn copy_engine_codes_are_not_described_by_the_os() {
+        for hr in [0x8027_000B_u32, 0x8027_000C, 0x8027_0028] {
+            assert_eq!(hresult_detail(hr), format!("0x{hr:08X}"));
+        }
+        // Outside the range the text of Windows is still used (access denied has one).
+        assert_ne!(hresult_detail(0x8007_0005), "0x80070005");
+    }
+
+    /// Fails when: the list gives the text of Windows instead of the reason for an item of the
+    /// other kind that the shell reported (#3409; "Keep the newer one" reaches the shell with it).
+    #[test]
+    fn the_shell_reporting_an_item_of_the_other_kind_is_listed_with_that_reason() {
+        let tops = unnamed(&["C:\\s\\box", "C:\\s\\note.txt"]);
+        let folded = vec![
+            (
+                PathBuf::from("C:\\s\\box"),
+                PostItemVerdict::Failed,
+                win32_error_codes::COPYENGINE_E_FLD_IS_FILE_DEST,
+            ),
+            (
+                PathBuf::from("C:\\s\\note.txt"),
+                PostItemVerdict::Failed,
+                win32_error_codes::COPYENGINE_E_FILE_IS_FLD_DEST,
+            ),
+        ];
+        let rows = unfinished_from_verdicts(&folded, &tops, Path::new("C:\\d"));
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(
+                row.kind,
+                UnfinishedKind::Failed {
+                    detail: other_kind_detail()
+                },
+                "{row:?}"
             );
         }
     }
