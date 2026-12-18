@@ -3294,8 +3294,7 @@ fn history_applied_tag_changes(
     // one a child can still fail. The record holds a single file system per side, so the rows are
     // matched by path alone. What is pushed to the other stack keeps these changes; applying them
     // again later finds the tags already where they point, so the two do not drift apart.
-    tag_follow::UnarrivedRows::new(info.unarrived.iter().map(|(_, p)| p.as_path()))
-        .drop_changes(changes, undo)
+    tag_follow::UnarrivedRows::new(&info.unarrived).drop_changes(changes, undo)
 }
 
 /// How to split the record when the Undo (return transfer) / Redo of a move ended with only some
@@ -16340,11 +16339,10 @@ mod tests {
     fn with_unarrived(mut info: TransferUndoInfo, paths: &[PathBuf]) -> TransferUndoInfo {
         info.unarrived = paths
             .iter()
-            .map(|p| {
-                (
-                    crate::application::job_manager::SourceFs(local_fs()),
-                    p.clone(),
-                )
+            .map(|p| crate::application::job_manager::UnarrivedItem {
+                fs: crate::application::job_manager::SourceFs(local_fs()),
+                path: p.clone(),
+                exact_name: false,
             })
             .collect();
         info

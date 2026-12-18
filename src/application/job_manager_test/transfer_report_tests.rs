@@ -207,11 +207,11 @@ fn both_jobs_hand_the_skipped_items_to_tag_following() {
         };
         job.execute(&ctx).expect("a skip is not a failure");
         let info = ctx.transfer_undo.borrow().clone().expect("the results");
-        let unarrived: Vec<&PathBuf> = info.unarrived.iter().map(|(_, p)| p).collect();
+        let unarrived: Vec<&PathBuf> = info.unarrived.iter().map(|u| &u.path).collect();
         assert_eq!(unarrived, vec![&dup], "is_move={is_move}");
         assert!(
             crate::domain::file_system::is_same_filesystem(
-                info.unarrived[0].0.0.as_ref(),
+                info.unarrived[0].fs.0.as_ref(),
                 src_fs.as_ref()
             ),
             "is_move={is_move}"

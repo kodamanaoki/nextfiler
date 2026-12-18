@@ -756,7 +756,23 @@ pub struct TransferUndoInfo {
     /// tagging someone else's file, the same idea as `AssumeTransferred`); the `Verify*` kinds and
     /// NotVerified arrived, so they stay out. The reader is the tag follow-up. Only the transfer
     /// jobs (CopyJob / MoveJob) fill it; it is empty for other operations.
-    pub unarrived: Vec<(SourceFs, PathBuf)>,
+    pub unarrived: Vec<UnarrivedItem>,
+}
+
+/// One item of a transfer that did not arrive ([`TransferUndoInfo::unarrived`], #3403).
+#[derive(Debug, Clone)]
+pub struct UnarrivedItem {
+    /// The source file system of the item.
+    pub fs: SourceFs,
+    /// The boundary path of the item on [`fs`](Self::fs).
+    pub path: PathBuf,
+    /// Whether the folder the item is in tells names apart by case (a case-sensitive NTFS folder,
+    /// a server that distinguishes case; `FileSystem::name_equivalence_in`, #3386). There, `A.txt`
+    /// and `a.txt` are two files, and skipping one must not hold back the tags of the other, so the
+    /// name is matched as spelled. Elsewhere the shell reports the entity's spelling and a tag key
+    /// may keep another one, so case is folded. Decided by the job, which may touch the file
+    /// system, not by tag following on the UI thread.
+    pub exact_name: bool,
 }
 
 impl TransferUndoInfo {

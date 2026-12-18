@@ -514,22 +514,29 @@ fn partition_under(
 /// `sftp://host/home/F/A.txt`). A key's ancestor matches a row when its boundary path is the row
 /// (the same test as [`partition_under`]), or when both point at the same location — a physical
 /// path is compared with case folded, because the shell reports the rows in the entity's spelling
-/// and a key keeps the spelling the item had when it was tagged. Two names that differ only in
-/// case in a case-sensitive folder are therefore both treated as not arrived when one of them did
-/// not arrive: the tags of the one that did stay on its old key, which is the safe side (no file
-/// gets tags that are not its own).
+/// and a key keeps the spelling the item had when it was tagged. When the row's folder tells names
+/// apart by case (`UnarrivedItem::exact_name`), the row's own name must also be spelled the same:
+/// there `A.txt` and `a.txt` are two files, and skipping one must not hold back the other's tags.
 #[derive(Default)]
 pub struct UnarrivedRows {
-    /// `(boundary path, location_match_key of its canonical URL)`.
-    rows: Vec<(PathBuf, String)>,
+    /// `(boundary path, location_match_key of its canonical URL, whether the name is exact)`.
+    rows: Vec<(PathBuf, String, bool)>,
 }
 
 impl UnarrivedRows {
-    pub fn new<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+    pub fn new<'a>(
+        items: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
+    ) -> Self {
         Self {
-            rows: paths
+            rows: items
                 .into_iter()
-                .map(|p| (p.to_path_buf(), location_match_key(&boundary_url(p))))
+                .map(|u| {
+                    (
+                        u.path.clone(),
+                        location_match_key(&boundary_url(&u.path)),
+                        u.exact_name,
+                    )
+                })
                 .collect(),
         }
     }
@@ -544,9 +551,11 @@ impl UnarrivedRows {
             && key_and_ancestors(key).any(|a| {
                 let at = VirtualPath::from_string(a).fs_boundary_path();
                 let location = location_match_key(a);
-                self.rows
-                    .iter()
-                    .any(|(path, matched)| at == *path || location == *matched)
+                self.rows.iter().any(|(path, matched, exact_name)| {
+                    at == *path
+                        || (location == *matched
+                            && (!exact_name || at.file_name() == path.file_name()))
+                })
             })
     }
 
@@ -1258,19 +1267,22 @@ fn resolve_transfer_like<'a>(
         return (Vec::new(), Vec::new());
     }
     // The rows that did not arrive, per source file system (normally one).
-    let mut unarrived: Vec<(&dyn FileSystem, Vec<&Path>)> = Vec::new();
-    for (fs, path) in &info.unarrived {
+    let mut unarrived: Vec<(
+        &dyn FileSystem,
+        Vec<&crate::application::job_manager::UnarrivedItem>,
+    )> = Vec::new();
+    for item in &info.unarrived {
         match unarrived
             .iter_mut()
-            .find(|(f, _)| is_same_filesystem(*f, fs.0.as_ref()))
+            .find(|(f, _)| is_same_filesystem(*f, item.fs.0.as_ref()))
         {
-            Some((_, paths)) => paths.push(path),
-            None => unarrived.push((fs.0.as_ref(), vec![path])),
+            Some((_, items)) => items.push(item),
+            None => unarrived.push((item.fs.0.as_ref(), vec![item])),
         }
     }
     let unarrived: Vec<(&dyn FileSystem, UnarrivedRows)> = unarrived
         .into_iter()
-        .map(|(fs, paths)| (fs, UnarrivedRows::new(paths)))
+        .map(|(fs, items)| (fs, UnarrivedRows::new(items)))
         .collect();
     let item_changes = |src: &PathBuf, dest: &Path, fs: &dyn FileSystem| {
         let from = match sources.get(fs, src) {
@@ -4472,6 +4484,19 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
     }
 
+    /// A row that did not arrive (#3403). `exact_name`: whether its folder tells names apart by case.
+    fn unarrived_item(
+        fs: &Arc<dyn FileSystem>,
+        path: &str,
+        exact_name: bool,
+    ) -> crate::application::job_manager::UnarrivedItem {
+        crate::application::job_manager::UnarrivedItem {
+            fs: SourceFs(fs.clone()),
+            path: PathBuf::from(path),
+            exact_name,
+        }
+    }
+
     /// The results of moving or copying `C:\S\F` into `D:\out`, where an `F` already was, with
     /// the rows `unarrived` that did not arrive (#3403). The shell reports the merged `F` as one
     /// carried item.
@@ -4486,7 +4511,7 @@ mod tests {
         info.overwritten = vec![PathBuf::from(r"C:\S\F")];
         info.unarrived = unarrived
             .iter()
-            .map(|p| (SourceFs(fs.clone()), PathBuf::from(*p)))
+            .map(|p| unarrived_item(fs, p, false))
             .collect();
         (plan, info)
     }
@@ -4545,7 +4570,7 @@ mod tests {
         let mut info = transfer_info(&fs, "/home/F", r"D:\out\F");
         info.overwrote = true;
         info.overwritten = vec![PathBuf::from("/home/F")];
-        info.unarrived = vec![(SourceFs(fs.clone()), PathBuf::from("/home/F/A.txt"))];
+        info.unarrived = vec![unarrived_item(&fs, "/home/F/A.txt", true)];
 
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
@@ -4553,6 +4578,36 @@ mod tests {
         assert_eq!(store.assigned_ids(&a), vec![red.clone()]);
         assert!(store.assigned_ids(&url(r"D:\out\F\A.txt")).is_empty());
         assert_eq!(store.assigned_ids(&url(r"D:\out\F\b.txt")), vec![red]);
+    }
+
+    /// #3403: in a case-sensitive folder, `A.txt` and `a.txt` are two files. Skipping `A.txt`
+    /// keeps its tag back, and `a.txt`, which was carried, takes its tag along. In an ordinary
+    /// folder the same row, spelled differently, still keeps `A.txt`'s tag back. Fails when: the
+    /// name is folded in a folder that tells case apart, or spelled exactly in one that does not.
+    #[test]
+    fn transfer_move_tells_case_distinct_names_apart_in_a_case_sensitive_folder() {
+        let (upper, lower) = (url(r"C:\S\F\A.txt"), url(r"C:\S\F\a.txt"));
+        let (store, red, blue) = store_with(&[&upper]);
+        store.assign_all(&lower, std::slice::from_ref(&blue));
+        let fs = mock_fs();
+        let (plan, mut info) = merged_folder(&fs, true, &[]);
+        // The parent folder is spelled differently from the key; only the name has to match.
+        info.unarrived = vec![unarrived_item(&fs, r"c:\s\f\A.txt", true)];
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&upper), vec![red]);
+        assert!(store.assigned_ids(&url(r"D:\out\F\A.txt")).is_empty());
+        assert!(store.assigned_ids(&lower).is_empty());
+        assert_eq!(store.assigned_ids(&url(r"D:\out\F\a.txt")), vec![blue]);
+
+        let (store, red, _) = store_with(&[&upper]);
+        let (plan, mut info) = merged_folder(&fs, true, &[]);
+        info.unarrived = vec![unarrived_item(&fs, r"C:\S\F\a.TXT", false)];
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(store.assigned_ids(&upper), vec![red]);
     }
 
     /// #3403: a copy that merges does not copy the tags of a skipped file onto the unrelated file
@@ -4577,7 +4632,7 @@ mod tests {
 
         let (store, red, _) = store_with(&[&a, &b]);
         let (plan, mut info) = merged_folder(&fs, false, &[]);
-        info.unarrived = vec![(SourceFs(mock_fs()), PathBuf::from(r"C:\S\F\A.txt"))];
+        info.unarrived = vec![unarrived_item(&mock_fs(), r"C:\S\F\A.txt", false)];
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
         assert_eq!(store.assigned_ids(&url(r"D:\out\F\A.txt")), vec![red]);

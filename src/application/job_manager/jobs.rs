@@ -78,7 +78,7 @@ struct TransferUndoAccumulator {
     ensured_dirs: std::collections::HashMap<Vec<String>, PathBuf>,
     /// The `(source FS, boundary path)` of the items that did not arrive (#3403). Handed to
     /// [`TransferUndoInfo::unarrived`].
-    unarrived: Vec<(super::SourceFs, PathBuf)>,
+    unarrived: Vec<super::UnarrivedItem>,
 }
 
 impl TransferUndoAccumulator {
@@ -102,8 +102,40 @@ impl TransferUndoAccumulator {
     }
 
     /// Takes in the rows that did not arrive (#3403), with the file system each belongs to.
+    ///
+    /// The rule of the folder each row is in (whether it tells names apart by case) is asked here,
+    /// once per folder, on the worker thread (#3386).
     fn note_unarrived(&mut self, rows: &super::UnfinishedRows) {
-        self.unarrived = rows.unarrived();
+        let mut rules: Vec<(&super::SourceFs, PathBuf, bool)> = Vec::new();
+        let rows = rows.unarrived();
+        let mut out = Vec::with_capacity(rows.len());
+        for (fs, path) in &rows {
+            let dir = path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default();
+            let known = rules.iter().find(|(f, d, _)| {
+                *d == dir
+                    && crate::domain::file_system::is_same_filesystem(f.0.as_ref(), fs.0.as_ref())
+            });
+            let exact_name = match known {
+                Some((_, _, exact)) => *exact,
+                None => {
+                    let exact = matches!(
+                        fs.0.name_equivalence_in(&dir, &[]),
+                        crate::domain::file_system::NameEquivalence::Exact
+                    );
+                    rules.push((fs, dir, exact));
+                    exact
+                }
+            };
+            out.push(super::UnarrivedItem {
+                fs: fs.clone(),
+                path: path.clone(),
+                exact_name,
+            });
+        }
+        self.unarrived = out;
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -9425,13 +9457,13 @@ mod transfer_undo_accumulator_tests {
         }
         let mut acc = TransferUndoAccumulator::new();
         acc.note_unarrived(&rows);
-        let got: Vec<PathBuf> = acc.unarrived.iter().map(|(_, p)| p.clone()).collect();
+        let got: Vec<PathBuf> = acc.unarrived.iter().map(|u| u.path.clone()).collect();
         let want: Vec<PathBuf> = ["skipped", "same", "failed", "notattempted", "unknown"]
             .iter()
             .map(|n| PathBuf::from(format!("C:\\a\\{n}")))
             .collect();
         assert_eq!(got, want);
-        for (i, (fs, _)) in acc.unarrived.iter().enumerate() {
+        for (i, fs) in acc.unarrived.iter().map(|u| &u.fs).enumerate() {
             let expected = if i % 2 == 0 { &fs_a } else { &fs_b };
             assert!(crate::domain::file_system::is_same_filesystem(
                 fs.0.as_ref(),
