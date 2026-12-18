@@ -53,9 +53,118 @@ pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
     ))
 }
 
+/// Converts a time in seconds from the UNIX epoch (negative before it) plus nanoseconds to a
+/// `SystemTime`, or `None` if a `SystemTime` cannot hold it.
+///
+/// Every date that comes from a file or a server goes through here or through
+/// [`datetime_to_system_time`]. On Windows a `SystemTime` ends in the year 30828, and the plain
+/// `UNIX_EPOCH + Duration` (or chrono's `From`) panics past it: one such date in a tar, a 7z, a
+/// UDF image or a server listing used to fail the whole listing (#3415). Each caller keeps its
+/// own rule for dates before 1970; this function does not refuse them.
+pub fn unix_to_system_time(secs: i64, nanos: u32) -> Option<SystemTime> {
+    let whole = if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs()))?
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))?
+    };
+    // chrono can carry a leap second as nanoseconds of 1e9 or more; adding them as a duration
+    // moves into the next second, as chrono's own conversion does.
+    whole.checked_add(Duration::from_nanos(u64::from(nanos)))
+}
+
+/// [`unix_to_system_time`] for a chrono date and time in any time zone (#3415).
+pub fn datetime_to_system_time<Tz: chrono::TimeZone>(
+    datetime: &chrono::DateTime<Tz>,
+) -> Option<SystemTime> {
+    unix_to_system_time(datetime.timestamp(), datetime.timestamp_subsec_nanos())
+}
+
+/// Converts 100ns ticks from 1601-01-01 to a `SystemTime`, keeping a date before 1970, or
+/// `None` if a `SystemTime` cannot hold it (#3415). Unlike [`filetime_to_system_time`], 0 and
+/// dates before 1970 are dates here: the 7z listing has always shown them, and whether a date is
+/// present at all is a separate flag there.
+pub fn ticks_since_1601_to_system_time(ticks: u64) -> Option<SystemTime> {
+    const SECONDS_1601_TO_1970: i64 = (UNIX_EPOCH_TICKS / TICKS_PER_SECOND) as i64;
+    let secs = i64::try_from(ticks / TICKS_PER_SECOND).ok()? - SECONDS_1601_TO_1970;
+    unix_to_system_time(secs, (ticks % TICKS_PER_SECOND) as u32 * 100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The last instant a `SystemTime` holds on Windows: `i64::MAX` ticks from 1601, which is
+    /// 910692730085.4775807 seconds after 1970 (30828-09-14).
+    const LAST_SECS: i64 = 910_692_730_085;
+    const LAST_NANOS: u32 = 477_580_700;
+
+    /// The limit is the one of a `SystemTime` itself: the last 100ns fits, the next one and the
+    /// next second do not, and nothing panics on the way (#3415).
+    #[test]
+    fn unix_seconds_fit_up_to_the_system_time_limit() {
+        let last = unix_to_system_time(LAST_SECS, LAST_NANOS).expect("the last instant fits");
+        assert_eq!(
+            system_time_to_filetime(last).unwrap(),
+            filetime(i64::MAX as u64)
+        );
+        assert_eq!(unix_to_system_time(LAST_SECS, LAST_NANOS + 100), None);
+        assert_eq!(unix_to_system_time(LAST_SECS + 1, 0), None);
+        assert_eq!(unix_to_system_time(i64::MAX, 0), None);
+        assert_eq!(unix_to_system_time(i64::MIN, 0), None);
+    }
+
+    /// Dates before 1970 are kept, and the nanoseconds count forward from the second.
+    #[test]
+    fn unix_seconds_before_1970_are_dates() {
+        assert_eq!(
+            unix_to_system_time(-1, 500_000_000),
+            UNIX_EPOCH.checked_sub(Duration::from_millis(500))
+        );
+        assert_eq!(
+            unix_to_system_time(1_700_000_000, 123),
+            Some(UNIX_EPOCH + Duration::new(1_700_000_000, 123))
+        );
+    }
+
+    /// A chrono date past the limit is `None` where chrono's `From` panics; one inside matches
+    /// chrono's `From`.
+    #[test]
+    fn datetime_past_the_limit_is_no_date() {
+        use chrono::TimeZone;
+        let past = chrono::Utc.with_ymd_and_hms(40000, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(datetime_to_system_time(&past), None);
+        let inside = chrono::FixedOffset::east_opt(9 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(30827, 12, 31, 23, 59, 59)
+            .unwrap();
+        assert_eq!(
+            datetime_to_system_time(&inside),
+            Some(SystemTime::from(inside))
+        );
+    }
+
+    /// 1601 ticks keep 1970 and earlier, and stop at the same limit.
+    #[test]
+    fn ticks_since_1601_keep_old_dates_and_stop_at_the_limit() {
+        assert_eq!(
+            ticks_since_1601_to_system_time(UNIX_EPOCH_TICKS),
+            Some(UNIX_EPOCH)
+        );
+        let year_1960 = UNIX_EPOCH_TICKS - 315_619_200 * TICKS_PER_SECOND;
+        assert_eq!(
+            ticks_since_1601_to_system_time(year_1960 + 5),
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(315_619_200))
+                .map(|t| t + Duration::from_nanos(500))
+        );
+        let last = ticks_since_1601_to_system_time(i64::MAX as u64).expect("the last tick fits");
+        assert_eq!(
+            system_time_to_filetime(last).unwrap(),
+            filetime(i64::MAX as u64)
+        );
+        assert_eq!(ticks_since_1601_to_system_time(i64::MAX as u64 + 1), None);
+        assert_eq!(ticks_since_1601_to_system_time(u64::MAX), None);
+    }
 
     fn filetime(ticks: u64) -> FILETIME {
         FILETIME {

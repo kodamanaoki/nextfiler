@@ -1,6 +1,7 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, read_prefix};
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::archive_entry_name::normalize_entry_path as normalize_path;
+use crate::infrastructure::filetime_utils::unix_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, SourceOpener, failure_or_io, io_or_recorded,
 };
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// The reader of the archive that `open_tar` returns. The kind of decoder is decided by the
 /// extension, so it is boxed.
@@ -85,6 +86,66 @@ fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
     failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into()))
 }
 
+/// The modification date of an entry: the `mtime` record of its pax extended header when there
+/// is one, otherwise the ustar `mtime` field (#3415).
+///
+/// The ustar field holds at most 8589934591 seconds (March 2242). For a later date, the
+/// `tar.exe` that ships with Windows (bsdtar) writes the right date into the pax header and a
+/// base-256 value into the ustar field that decodes to a different, far later date; GNU tar with
+/// `--format=posix` writes 0 there. Every other reader takes the pax record, and so does this one.
+/// A record that is not a number falls back to the ustar field; a date a `SystemTime` cannot hold
+/// is no date, so one such entry no longer fails the whole listing.
+fn entry_mtime<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<SystemTime> {
+    let pax_mtime = entry.pax_extensions().ok().flatten().and_then(|records| {
+        records
+            .filter_map(Result::ok)
+            .filter(|record| record.key_bytes() == b"mtime")
+            .filter_map(|record| record.value().ok().and_then(parse_pax_time))
+            .last()
+    });
+    match pax_mtime {
+        Some(time) => time,
+        None => entry
+            .header()
+            .mtime()
+            .ok()
+            .and_then(|secs| i64::try_from(secs).ok())
+            .and_then(|secs| unix_to_system_time(secs, 0)),
+    }
+}
+
+/// Reads a pax time record (`[-]seconds[.fraction]`, POSIX `pax` "extended header keyword
+/// values"). `None` if it is not such a number; `Some(None)` if it is one that a `SystemTime`
+/// cannot hold. Digits past nanoseconds are dropped.
+fn parse_pax_time(text: &str) -> Option<Option<SystemTime>> {
+    let (negative, body) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // All digits, so the only failure left is a number too large for any date.
+    let Ok(secs) = whole.parse::<i64>() else {
+        return Some(None);
+    };
+    let nanos = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(9)
+        .fold(0u32, |acc, digit| acc * 10 + u32::from(digit - b'0'));
+    Some(match (negative, nanos) {
+        (false, _) => unix_to_system_time(secs, nanos),
+        (true, 0) => unix_to_system_time(-secs, 0),
+        // -1.25 is 1.75 seconds before -0: one second further back, then forward.
+        (true, _) => unix_to_system_time(-secs - 1, 1_000_000_000 - nanos),
+    })
+}
+
 // The `*_in` functions below are the bodies that walk the entries of the archive returned by
 // `open_tar` in order, and they **look at `cancel` at every entry boundary** (#2109). tar is a
 // sequential format, and to advance to the next entry it skips the body of the previous entry
@@ -114,7 +175,7 @@ fn list_entries_in(
         .map_err(|e| tar_failure_or_io(failure, e))?
     {
         check_cancellation(cancel)?;
-        let entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
+        let mut entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
         let path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&path.to_string_lossy());
         if name.is_empty() {
@@ -122,11 +183,7 @@ fn list_entries_in(
         }
         let is_dir = entry.header().entry_type().is_dir();
         let size = entry.header().size().unwrap_or(0);
-        let last_modified = entry
-            .header()
-            .mtime()
-            .ok()
-            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let last_modified = entry_mtime(&mut entry);
 
         entries.push(ArchiveEntry {
             name: name.clone(),
@@ -166,7 +223,7 @@ fn list_directory_in(
         .map_err(|e| tar_failure_or_io(failure, e))?
     {
         check_cancellation(cancel)?;
-        let entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
+        let mut entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
         let path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&path.to_string_lossy());
         if name.is_empty() {
@@ -177,11 +234,7 @@ fn list_directory_in(
         }
         let is_dir = entry.header().entry_type().is_dir();
         let size = entry.header().size().unwrap_or(0);
-        let last_modified = entry
-            .header()
-            .mtime()
-            .ok()
-            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let last_modified = entry_mtime(&mut entry);
         raw_entries.push((name, is_dir, size, last_modified));
     }
     // Same as `list_entries_in` — look at a token set while the last body was being skipped
@@ -411,6 +464,7 @@ mod tests {
     use std::io::Write;
     use std::rc::Rc;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     const TEST_MTIME: u64 = 1_700_000_000;
 
@@ -911,6 +965,174 @@ mod tests {
             Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME)),
             "the date and time of the explicit directory entry should be filled in afterwards"
         );
+    }
+
+    // ---- Dates past what the ustar field or a `SystemTime` holds (#3415) ----
+
+    /// 2300-01-01 00:00:00 UTC.
+    const YEAR_2300: u64 = 10_413_792_000;
+    /// What the Windows `tar.exe` writes into the ustar field (base-256) for a file dated
+    /// 2300-01-01, decoded: a date past what a `SystemTime` holds.
+    const TAR_EXE_USTAR_2300: u64 = 2_665_930_752_032;
+
+    /// One pax record: `<length> <key>=<value>\n`, where the length counts the whole record.
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while format!("{len}").len() + body.len() != len {
+            len += 1;
+        }
+        format!("{len}{body}").into_bytes()
+    }
+
+    /// Appends a file whose ustar `mtime` is `ustar_mtime`, preceded by a pax extended header
+    /// holding `pax_mtime` when there is one — the layout the Windows `tar.exe` writes.
+    fn append_dated(
+        builder: &mut tar::Builder<Vec<u8>>,
+        name: &str,
+        ustar_mtime: u64,
+        pax_mtime: Option<&str>,
+    ) {
+        if let Some(pax_mtime) = pax_mtime {
+            let records = pax_record("mtime", pax_mtime);
+            let mut pax = tar::Header::new_ustar();
+            pax.set_entry_type(tar::EntryType::XHeader);
+            pax.set_size(records.len() as u64);
+            pax.set_mode(0o644);
+            pax.set_cksum();
+            builder
+                .append_data(&mut pax, format!("PaxHeader/{name}"), &records[..])
+                .unwrap();
+        }
+        let data = b"dated";
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(ustar_mtime);
+        header.set_cksum();
+        builder.append_data(&mut header, name, &data[..]).unwrap();
+    }
+
+    /// A tar holding `normal.txt` at the root and `folder/dated.txt` written by `append_dated`.
+    fn dated_tar_gz(dir: &Path, ustar_mtime: u64, pax_mtime: Option<&str>) -> std::path::PathBuf {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dated(&mut builder, "normal.txt", TEST_MTIME, None);
+        append_dated(&mut builder, "folder/dated.txt", ustar_mtime, pax_mtime);
+        let archive_path = dir.join("dated.tar.gz");
+        create_tar_gz(&archive_path, &builder.into_inner().unwrap());
+        archive_path
+    }
+
+    /// The modification date of `folder/dated.txt` from both listings, after checking that every
+    /// item is listed and the normal date is unchanged.
+    fn dated_entry_mtime(archive_path: &Path) -> Option<SystemTime> {
+        use std::time::UNIX_EPOCH;
+        let provider = TarArchiveProvider;
+        let all = provider.list_entries(archive_path, None).unwrap();
+        let normal = all.iter().find(|e| e.path == "normal.txt").unwrap();
+        assert_eq!(
+            normal.last_modified,
+            Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME))
+        );
+        let from_entries = all
+            .iter()
+            .find(|e| e.path == "folder/dated.txt")
+            .unwrap()
+            .last_modified;
+        let root = provider
+            .list_directory(archive_path, Path::new(""), None)
+            .unwrap();
+        assert_eq!(root.len(), 2, "{root:?}");
+        let folder = provider
+            .list_directory(archive_path, Path::new("folder"), None)
+            .unwrap();
+        assert_eq!(folder.len(), 1, "{folder:?}");
+        assert_eq!(
+            folder[0].last_modified, from_entries,
+            "both listings read the same date"
+        );
+        from_entries
+    }
+
+    /// The Windows `tar.exe` case: the pax record (2300-01-01) wins over the base-256 ustar value,
+    /// which is past what a `SystemTime` holds and used to fail the whole archive.
+    #[test]
+    fn tar_exe_pax_mtime_wins_over_base256_ustar() {
+        use std::time::UNIX_EPOCH;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive = dated_tar_gz(
+            temp_dir.path(),
+            TAR_EXE_USTAR_2300,
+            Some(&YEAR_2300.to_string()),
+        );
+        assert_eq!(
+            dated_entry_mtime(&archive),
+            Some(UNIX_EPOCH + Duration::from_secs(YEAR_2300))
+        );
+    }
+
+    /// GNU tar `--format=posix`: 0 in the ustar field and the date (with a fraction) only in the
+    /// pax record, which is shown instead of 1970.
+    #[test]
+    fn pax_mtime_is_used_over_a_zero_ustar_field() {
+        use std::time::UNIX_EPOCH;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive = dated_tar_gz(temp_dir.path(), 0, Some(&format!("{YEAR_2300}.25")));
+        assert_eq!(
+            dated_entry_mtime(&archive),
+            Some(UNIX_EPOCH + Duration::from_millis(YEAR_2300 * 1000 + 250))
+        );
+    }
+
+    /// GNU tar `--mtime=@1099511627776`: no pax record and a ustar value past what a `SystemTime`
+    /// holds. Only that date is missing; the archive still lists every item.
+    #[test]
+    fn ustar_mtime_past_limit_without_pax_is_no_date() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive = dated_tar_gz(temp_dir.path(), 1_099_511_627_776, None);
+        assert_eq!(dated_entry_mtime(&archive), None);
+    }
+
+    /// A pax record past what a `SystemTime` holds is no date too; it does not fall back to the
+    /// ustar field, which is only a stand-in for the record.
+    #[test]
+    fn pax_mtime_past_limit_is_no_date() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive = dated_tar_gz(temp_dir.path(), TEST_MTIME, Some("99999999999999"));
+        assert_eq!(dated_entry_mtime(&archive), None);
+    }
+
+    /// A pax record that is not a number falls back to the ustar field.
+    #[test]
+    fn malformed_pax_mtime_falls_back_to_ustar() {
+        use std::time::UNIX_EPOCH;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive = dated_tar_gz(temp_dir.path(), TEST_MTIME, Some("soon"));
+        assert_eq!(
+            dated_entry_mtime(&archive),
+            Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME))
+        );
+    }
+
+    #[test]
+    fn pax_time_records_are_read_as_posix_writes_them() {
+        use std::time::UNIX_EPOCH;
+        let before = |millis: u64| UNIX_EPOCH.checked_sub(Duration::from_millis(millis));
+        assert_eq!(parse_pax_time("-1.25"), Some(before(1250)));
+        assert_eq!(parse_pax_time("-0.5"), Some(before(500)));
+        assert_eq!(parse_pax_time("-3"), Some(before(3000)));
+        assert_eq!(
+            parse_pax_time("1.000000001999"),
+            Some(Some(UNIX_EPOCH + Duration::new(1, 1)))
+        );
+        assert_eq!(
+            parse_pax_time("12."),
+            Some(Some(UNIX_EPOCH + Duration::from_secs(12)))
+        );
+        assert_eq!(parse_pax_time("99999999999999999999"), Some(None));
+        for not_a_number in ["", "-", ".5", "1e5", "+1", " 1", "1.2.3", "１"] {
+            assert_eq!(parse_pax_time(not_a_number), None, "{not_a_number:?}");
+        }
     }
 
     // ---- Cancellation at the entry boundary (#2109) ----
