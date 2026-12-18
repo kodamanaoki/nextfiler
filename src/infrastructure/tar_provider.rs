@@ -86,38 +86,75 @@ fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
     failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into()))
 }
 
-/// The modification date of an entry: the `mtime` record of its pax extended header when there
-/// is one, otherwise the ustar `mtime` field (#3415).
+/// What the last pax `mtime` record of a header says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PaxMtime {
+    /// A date, or `None` for one a `SystemTime` cannot hold.
+    Date(Option<SystemTime>),
+    /// An empty value: POSIX deletes the keyword, from the global headers and the ustar field too.
+    Deleted,
+}
+
+/// Reads the modification dates of the entries of one walk, in order (#3415).
+///
+/// The date of an entry is the `mtime` of its local pax extended header, else the `mtime` of the
+/// global pax headers before it, else the ustar `mtime` field (POSIX `pax`, "Extended header
+/// keyword precedence").
 ///
 /// The ustar field holds at most 8589934591 seconds (March 2242). For a later date, the
 /// `tar.exe` that ships with Windows (bsdtar) writes the right date into the pax header and a
 /// base-256 value into the ustar field that decodes to a different, far later date; GNU tar with
 /// `--format=posix` writes 0 there. Every other reader takes the pax record, and so does this one.
-/// A record that is not a number falls back to the ustar field; a date a `SystemTime` cannot hold
-/// is no date, so one such entry no longer fails the whole listing.
-fn entry_mtime<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<SystemTime> {
-    // A global pax header is listed as an entry of its own (the tar crate applies only local ones);
-    // its records are not this entry's, and reading them would load its whole body.
-    let local_pax = !entry.header().entry_type().is_pax_global_extensions();
-    let pax_mtime = local_pax
-        .then(|| entry.pax_extensions().ok().flatten())
-        .flatten()
-        .and_then(|records| {
-            records
-                .filter_map(Result::ok)
-                .filter(|record| record.key_bytes() == b"mtime")
-                .filter_map(|record| record.value().ok().and_then(parse_pax_time))
-                .last()
-        });
-    match pax_mtime {
-        Some(time) => time,
-        None => entry
-            .header()
-            .mtime()
-            .ok()
-            .and_then(|secs| i64::try_from(secs).ok())
-            .and_then(|secs| unix_to_system_time(secs, 0)),
+/// A record that is not a number is skipped. A date a `SystemTime` cannot hold is no date, so one
+/// such entry no longer fails the whole listing.
+///
+/// The tar crate applies local pax headers itself but lists a global one as an entry of its own.
+/// That entry keeps its own ustar date; its records only apply to the entries after it.
+#[derive(Default)]
+struct EntryDates {
+    global: Option<Option<SystemTime>>,
+}
+
+impl EntryDates {
+    fn mtime_of<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>) -> Option<SystemTime> {
+        let record = pax_mtime(entry);
+        if entry.header().entry_type().is_pax_global_extensions() {
+            match record {
+                Some(PaxMtime::Date(time)) => self.global = Some(time),
+                Some(PaxMtime::Deleted) => self.global = None,
+                None => {}
+            }
+            return ustar_mtime(entry);
+        }
+        match (record, self.global) {
+            (Some(PaxMtime::Date(time)), _) => time,
+            (Some(PaxMtime::Deleted), _) => None,
+            (None, Some(time)) => time,
+            (None, None) => ustar_mtime(entry),
+        }
     }
+}
+
+/// The last `mtime` record in the pax header of `entry` (its local one, or the records of a global
+/// header entry).
+fn pax_mtime<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<PaxMtime> {
+    let records = entry.pax_extensions().ok().flatten()?;
+    records
+        .filter_map(Result::ok)
+        .filter(|record| record.key_bytes() == b"mtime")
+        .filter_map(|record| match record.value().ok()? {
+            "" => Some(PaxMtime::Deleted),
+            text => parse_pax_time(text).map(PaxMtime::Date),
+        })
+        .last()
+}
+fn ustar_mtime<R: Read>(entry: &tar::Entry<'_, R>) -> Option<SystemTime> {
+    entry
+        .header()
+        .mtime()
+        .ok()
+        .and_then(|secs| i64::try_from(secs).ok())
+        .and_then(|secs| unix_to_system_time(secs, 0))
 }
 
 /// Reads a pax time record (`[-]seconds[.fraction]`, POSIX `pax` "extended header keyword
@@ -175,6 +212,7 @@ fn list_entries_in(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ArchiveEntry>, AppError> {
     let mut entries = Vec::new();
+    let mut dates = EntryDates::default();
 
     for entry in archive
         .entries()
@@ -184,12 +222,13 @@ fn list_entries_in(
         let mut entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
         let path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&path.to_string_lossy());
+        // Before any entry is skipped: a global pax header applies to the entries after it.
+        let last_modified = dates.mtime_of(&mut entry);
         if name.is_empty() {
             continue;
         }
         let is_dir = entry.header().entry_type().is_dir();
         let size = entry.header().size().unwrap_or(0);
-        let last_modified = entry_mtime(&mut entry);
 
         entries.push(ArchiveEntry {
             name: name.clone(),
@@ -224,6 +263,7 @@ fn list_directory_in(
     };
 
     let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
+    let mut dates = EntryDates::default();
     for entry in archive
         .entries()
         .map_err(|e| tar_failure_or_io(failure, e))?
@@ -232,6 +272,8 @@ fn list_directory_in(
         let mut entry = entry.map_err(|e| tar_failure_or_io(failure, e))?;
         let path = entry.path().map_err(|e| tar_failure_or_io(failure, e))?;
         let name = normalize_path(&path.to_string_lossy());
+        // Before any entry is skipped: a global pax header applies to the entries after it.
+        let last_modified = dates.mtime_of(&mut entry);
         if name.is_empty() {
             continue;
         }
@@ -240,7 +282,6 @@ fn list_directory_in(
         }
         let is_dir = entry.header().entry_type().is_dir();
         let size = entry.header().size().unwrap_or(0);
-        let last_modified = entry_mtime(&mut entry);
         raw_entries.push((name, is_dir, size, last_modified));
     }
     // Same as `list_entries_in` — look at a token set while the last body was being skipped
@@ -999,16 +1040,20 @@ mod tests {
         ustar_mtime: u64,
         pax_mtime: Option<&str>,
     ) {
-        if let Some(pax_mtime) = pax_mtime {
-            let records = pax_record("mtime", pax_mtime);
-            let mut pax = tar::Header::new_ustar();
-            pax.set_entry_type(tar::EntryType::XHeader);
-            pax.set_size(records.len() as u64);
-            pax.set_mode(0o644);
-            pax.set_cksum();
-            builder
-                .append_data(&mut pax, format!("PaxHeader/{name}"), &records[..])
-                .unwrap();
+        let records: Vec<&str> = pax_mtime.into_iter().collect();
+        append_with_pax_mtimes(builder, name, ustar_mtime, &records);
+    }
+
+    /// `append_dated` with any number of `mtime` records in the local pax header (none: no
+    /// header).
+    fn append_with_pax_mtimes(
+        builder: &mut tar::Builder<Vec<u8>>,
+        name: &str,
+        ustar_mtime: u64,
+        pax_mtimes: &[&str],
+    ) {
+        if !pax_mtimes.is_empty() {
+            append_pax_header(builder, tar::EntryType::XHeader, name, 0, pax_mtimes);
         }
         let data = b"dated";
         let mut header = tar::Header::new_ustar();
@@ -1120,37 +1165,114 @@ mod tests {
         );
     }
 
-    /// A global pax header (`git archive` writes one) is listed as an entry of its own; its
-    /// records are not read as that entry's date, and the next entry keeps its own date.
-    #[test]
-    fn global_pax_header_records_are_not_an_entry_date() {
-        use std::time::UNIX_EPOCH;
-        let mut builder = tar::Builder::new(Vec::new());
-        let records = pax_record("mtime", &YEAR_2300.to_string());
-        let mut global = tar::Header::new_ustar();
-        global.set_entry_type(tar::EntryType::XGlobalHeader);
-        global.set_size(records.len() as u64);
-        global.set_mode(0o644);
-        global.set_mtime(TEST_MTIME);
-        global.set_cksum();
+    /// A pax header entry of `kind` holding one `mtime` record per value. A global one is named
+    /// `name` (it is listed as an entry); a local one is named after the file it describes.
+    fn append_pax_header(
+        builder: &mut tar::Builder<Vec<u8>>,
+        kind: tar::EntryType,
+        name: &str,
+        ustar_mtime: u64,
+        mtimes: &[&str],
+    ) {
+        let records: Vec<u8> = mtimes
+            .iter()
+            .flat_map(|value| pax_record("mtime", value))
+            .collect();
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_size(records.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(ustar_mtime);
+        header.set_cksum();
+        let path = if kind == tar::EntryType::XGlobalHeader {
+            name.to_string()
+        } else {
+            format!("PaxHeader/{name}")
+        };
         builder
-            .append_data(&mut global, "pax_global_header", &records[..])
+            .append_data(&mut header, path, &records[..])
             .unwrap();
-        append_dated(&mut builder, "normal.txt", TEST_MTIME, None);
-        let temp_dir = tempfile::tempdir().unwrap();
-        let archive_path = temp_dir.path().join("global.tar.gz");
-        create_tar_gz(&archive_path, &builder.into_inner().unwrap());
-
-        let all = TarArchiveProvider
-            .list_entries(&archive_path, None)
-            .unwrap();
-        let stamp = Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME));
-        for name in ["pax_global_header", "normal.txt"] {
-            let entry = all.iter().find(|e| e.path == name).unwrap();
-            assert_eq!(entry.last_modified, stamp, "{name}");
-        }
     }
 
+    /// The dates of every entry from both listings, which must agree.
+    fn dates_by_path(
+        builder: tar::Builder<Vec<u8>>,
+    ) -> std::collections::HashMap<String, Option<SystemTime>> {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dates.tar.gz");
+        create_tar_gz(&archive_path, &builder.into_inner().unwrap());
+        let all: std::collections::HashMap<_, _> = TarArchiveProvider
+            .list_entries(&archive_path, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.last_modified))
+            .collect();
+        let folder = TarArchiveProvider
+            .list_directory(&archive_path, Path::new("folder"), None)
+            .unwrap();
+        for entry in folder {
+            assert_eq!(all[&entry.path], entry.last_modified, "{}", entry.path);
+        }
+        all
+    }
+
+    /// A global pax `mtime` applies to the entries after it that have no local one, inside a
+    /// folder too; a local record wins; an empty global record ends it. The global header entry
+    /// keeps its own ustar date (POSIX `pax`, "Extended header keyword precedence").
+    #[test]
+    fn global_pax_mtime_applies_to_the_entries_after_it() {
+        use std::time::UNIX_EPOCH;
+        let at = |secs: u64| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        let mut builder = tar::Builder::new(Vec::new());
+        append_dated(&mut builder, "before.txt", TEST_MTIME, None);
+        let year = YEAR_2300.to_string();
+        append_pax_header(
+            &mut builder,
+            tar::EntryType::XGlobalHeader,
+            "pax_global_header",
+            TEST_MTIME,
+            &[&year],
+        );
+        append_dated(&mut builder, "folder/zero.txt", 0, None);
+        append_dated(&mut builder, "folder/local.txt", 0, Some("1234"));
+        append_pax_header(
+            &mut builder,
+            tar::EntryType::XGlobalHeader,
+            "pax_global_header_end",
+            TEST_MTIME,
+            &[""],
+        );
+        append_dated(&mut builder, "after.txt", TEST_MTIME + 1, None);
+
+        let dates = dates_by_path(builder);
+        assert_eq!(dates["before.txt"], at(TEST_MTIME));
+        assert_eq!(dates["pax_global_header"], at(TEST_MTIME));
+        assert_eq!(dates["folder/zero.txt"], at(YEAR_2300));
+        assert_eq!(dates["folder/local.txt"], at(1234));
+        assert_eq!(dates["pax_global_header_end"], at(TEST_MTIME));
+        assert_eq!(dates["after.txt"], at(TEST_MTIME + 1));
+    }
+
+    /// An empty local `mtime` deletes the date: the ustar field and a global record are not used,
+    /// and an earlier local record in the same header is overridden.
+    #[test]
+    fn empty_pax_mtime_deletes_the_date() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let year = YEAR_2300.to_string();
+        append_pax_header(
+            &mut builder,
+            tar::EntryType::XGlobalHeader,
+            "pax_global_header",
+            TEST_MTIME,
+            &[&year],
+        );
+        append_with_pax_mtimes(&mut builder, "folder/empty.txt", TEST_MTIME, &[""]);
+        append_with_pax_mtimes(&mut builder, "folder/later.txt", TEST_MTIME, &["1234", ""]);
+
+        let dates = dates_by_path(builder);
+        assert_eq!(dates["folder/empty.txt"], None);
+        assert_eq!(dates["folder/later.txt"], None);
+    }
     #[test]
     fn pax_time_records_are_read_as_posix_writes_them() {
         use std::time::UNIX_EPOCH;
