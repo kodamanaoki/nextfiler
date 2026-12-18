@@ -1588,3 +1588,33 @@ fn an_item_the_file_system_reported_is_not_listed_twice() {
     let listed: Vec<&str> = rows.items().iter().map(|row| row.name.as_str()).collect();
     assert_eq!(listed, ["b.txt"]);
 }
+
+/// Fails when: a skip is matched by the name only, so that an FS that attached the source
+/// (`ConflictInfo::for_source`) lists the item that merely has the recorded name (#3420).
+#[test]
+fn a_skip_is_attributed_by_source_identity() {
+    use super::super::UnfinishedRows;
+    use super::super::jobs::TransferGroup;
+    let server: Arc<dyn FileSystem> = CloudLike::new(true);
+    let ui = Answers(Mutex::new(Vec::new()));
+    let mut conflict = ConflictResolver::with_unattended(&ui, true, Skip);
+    assert_eq!(
+        conflict.resolve(&ConflictInfo::named("new.txt").for_source(Path::new("/x/old.txt"))),
+        ConflictResolution::Skip
+    );
+    let group = TransferGroup {
+        fs: server.clone(),
+        rel_dir: Vec::new(),
+        items: ["old.txt", "new.txt"]
+            .iter()
+            .map(|name| (PathBuf::from(format!("/x/{name}")), name.to_string(), None))
+            .collect(),
+        repeats_own: false,
+    };
+    let mut rows = UnfinishedRows::new();
+
+    super::super::same_name::list_skipped(&conflict, server.as_ref(), &group, &[], &mut rows);
+
+    let listed: Vec<&Path> = rows.items().iter().map(|row| row.src.as_path()).collect();
+    assert_eq!(listed, [Path::new("/x/old.txt")]);
+}

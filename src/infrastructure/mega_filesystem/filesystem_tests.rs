@@ -1142,6 +1142,35 @@ fn move_rejects_existing_name_at_destination() {
     assert!(outcome.dests.is_empty());
 }
 
+/// A skip carries the source path as submitted, because the conflict name is the node's current one,
+/// which may differ from the name the job submitted (a renamed clipboard source); the job layer
+/// attributes the skip to the item by that path (#3420).
+#[test]
+fn a_skip_records_the_source_path() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let ui = FixedChoice(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_, result) = fs.as_writable().unwrap().move_items_partial(
+        &[PathBuf::from("/DIRA0001/FILE0002")],
+        None,
+        None,
+        Path::new("/DIRB0002"),
+        None,
+        &mut conflict,
+        None,
+        None,
+    );
+    result.unwrap();
+    assert_eq!(
+        conflict.skipped(),
+        [(
+            "b.txt".to_string(),
+            Some(PathBuf::from("/DIRA0001/FILE0002"))
+        )]
+    );
+}
+
 /// An overwrite goes in the order "land first, then move the old destination to the trash". If a
 /// folder is involved, it is unsupported.
 #[test]

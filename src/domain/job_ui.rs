@@ -112,6 +112,9 @@ pub struct ConflictInfo {
     /// not stamped is merely "treated like a user who has not touched the settings", and does not
     /// lean in the direction that breaks the judgment.
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
+    /// The boundary path of the source item as it was submitted to the FS call, when the FS sets it
+    /// ([`for_source`](Self::for_source)). `None` for the FSs that name the item as the job did.
+    pub src: Option<PathBuf>,
 }
 
 impl ConflictInfo {
@@ -135,7 +138,17 @@ impl ConflictInfo {
             source,
             dest,
             timestamp_tolerance: Default::default(),
+            src: None,
         }
+    }
+
+    /// Attaches the source item as it was submitted to the FS call. Set by a server-side FS whose
+    /// conflict name may differ from the name the job submitted (e.g. the current name of a source
+    /// renamed after it was put on the clipboard), so that a skip is attributed to the item and not to
+    /// a name (#3420).
+    pub fn for_source(mut self, src: &Path) -> Self {
+        self.src = Some(src.to_path_buf());
+        self
     }
 
     /// Stamps the modification time tolerance (#1485). Called by [`ConflictResolver`] right before
@@ -294,11 +307,12 @@ pub struct ConflictResolver<'a> {
     /// Whether an item was left out because of `against_own`.
     kept_own: bool,
     /// The names whose existing item was left as it is, so that the transfer placed nothing there.
-    /// `true` = the item was placed under another name ("Keep both"). Skips are recorded always, since
-    /// they also feed the "Skipped" rows of server-side transfers (#3420), which must not depend on
-    /// [`tracks_own_items`](Self::tracks_own_items) (no resolver that skips leaves it false today);
-    /// "Keep both" only when it is true.
+    /// `true` = the item was placed under another name ("Keep both").
     left_names: Vec<(String, bool)>,
+    /// The skips since the last [`take_left_names`](Self::take_left_names), recorded always (not only
+    /// when [`tracks_own_items`](Self::tracks_own_items)), with the source the FS attached
+    /// ([`ConflictInfo::for_source`]). They feed the "Skipped" rows of server-side transfers (#3420).
+    skipped: Vec<(String, Option<PathBuf>)>,
     delegate: &'a dyn JobUiDelegate,
     multiple: bool,
     overwrite_all: bool,
@@ -339,6 +353,7 @@ impl<'a> ConflictResolver<'a> {
             against_own: false,
             kept_own: false,
             left_names: Vec::new(),
+            skipped: Vec::new(),
             delegate,
             multiple,
             overwrite_all: false,
@@ -405,6 +420,7 @@ impl<'a> ConflictResolver<'a> {
             against_own: false,
             kept_own: false,
             left_names: Vec::new(),
+            skipped: Vec::new(),
             delegate,
             multiple: true,
             // Also block the route that asks the delegate (cloud FSs go through this one).
@@ -483,15 +499,16 @@ impl<'a> ConflictResolver<'a> {
         self.skip_all || self.keep_both_all
     }
 
-    /// The names whose existing item was left as it is since the last
-    /// [`take_left_names`](Self::take_left_names), without taking them (#3420).
-    pub fn left_names(&self) -> &[(String, bool)] {
-        &self.left_names
+    /// The skipped names, with the source the FS attached, since the last
+    /// [`take_left_names`](Self::take_left_names) (#3420).
+    pub fn skipped(&self) -> &[(String, Option<PathBuf>)] {
+        &self.skipped
     }
 
     /// Takes the names whose existing item was left as it is since the last call, and whether the item
     /// was placed under another name instead.
     pub fn take_left_names(&mut self) -> Vec<(String, bool)> {
+        self.skipped.clear();
         std::mem::take(&mut self.left_names)
     }
 
@@ -532,9 +549,17 @@ impl<'a> ConflictResolver<'a> {
         let resolution = self.resolve_inner(conflict);
         match resolution {
             ConflictResolution::Overwrite => self.overwrote = true,
-            ConflictResolution::Skip => self.left_names.push((conflict.name.clone(), false)),
-            ConflictResolution::KeepBoth if self.tracks_own_items() => {
-                self.left_names.push((conflict.name.clone(), true));
+            ConflictResolution::Skip | ConflictResolution::KeepBoth => {
+                if resolution == ConflictResolution::Skip {
+                    self.skipped
+                        .push((conflict.name.clone(), conflict.src.clone()));
+                }
+                if self.tracks_own_items() {
+                    self.left_names.push((
+                        conflict.name.clone(),
+                        resolution == ConflictResolution::KeepBoth,
+                    ));
+                }
             }
             _ => {}
         }

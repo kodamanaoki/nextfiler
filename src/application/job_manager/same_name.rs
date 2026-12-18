@@ -408,8 +408,13 @@ pub(super) fn list_kept_repeat(
 /// Lists the top-level items of a server-side group that the transfer skipped against an existing
 /// item at the destination (#3420). Every server-side FS resolves conflicts only for the top-level
 /// items of a call, with the name it gives at the destination (`dest_name_at`), through
-/// [`ConflictResolver::resolve`], so the names it left as they are identify the items it skipped; the
-/// FSs need not report them. `reported` are the rows the FS did report, which are not listed twice.
+/// [`ConflictResolver::resolve`], so what it left as it is identifies the items it skipped; the FSs
+/// need not report them. A skip is attributed by identity first: an FS whose conflict name can differ
+/// from the name the job submitted attaches the source
+/// ([`ConflictInfo::for_source`](crate::domain::job_ui::ConflictInfo::for_source)), and the item with
+/// that path is the one skipped. The other skips (no source, or one that is none of the group's)
+/// match by the landing name, for the FSs that name the item as the job did. `reported` are the rows
+/// the FS did report, which are not listed twice.
 /// The local FS reports its own skips.
 pub(super) fn list_skipped(
     conflict: &ConflictResolver,
@@ -424,12 +429,21 @@ pub(super) fn list_skipped(
     {
         return;
     }
+    let by_source = |path: &PathBuf| {
+        conflict
+            .skipped()
+            .iter()
+            .any(|(_, src)| src.as_ref() == Some(path))
+    };
     for (path, name, dest_name) in &group.items {
         let landing = dest_name.as_deref().unwrap_or(name);
-        let skipped = conflict
-            .left_names()
-            .iter()
-            .any(|(left, kept_both)| !kept_both && left == landing);
+        let skipped = by_source(path)
+            || conflict.skipped().iter().any(|(left, src)| {
+                left == landing
+                    && src
+                        .as_ref()
+                        .is_none_or(|src| !group.items.iter().any(|(item, ..)| item == src))
+            });
         if !skipped || reported.iter().any(|row| row.src == *path) {
             continue;
         }

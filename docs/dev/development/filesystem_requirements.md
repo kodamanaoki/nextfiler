@@ -413,7 +413,9 @@ Declarations and entry points that have defaults and are overridden only by the 
     takes `collect_verify_pairs: bool` at the end, and only when true does it build the per-file landings
     (`NativeCopyOutcome::verify_pairs`) (#1387. Building them requires computing the attribution of all the captured items, so a transfer that does not verify is not made to pay for it).
     An FS that resolves conflicts through `ConflictResolver` need not put the items it skipped into `unfinished`; the job layer
-    lists them (#3420), and an item it does put there is not listed twice.
+    lists them (#3420), and an item it does put there is not listed twice. An FS whose conflict name can differ from the name the job
+    submitted (MEGA resolves the node's current name) must attach the source with `ConflictInfo::for_source`, so that the skip is
+    attributed to the item and not to a name.
   - The results of a deletion are `DeleteOutcome`, which separately holds `trashed` (**the material for restoring**), `deleted` (**the identity of what disappeared**), and `deleted_any` (**the mark of a real change**). Even an FS that cannot capture the path inside the trash
     must fill in `deleted` and `deleted_any` — having no material is not "it did not disappear".
     If derived from counts, a successful cloud deletion turns into "nothing happened"
