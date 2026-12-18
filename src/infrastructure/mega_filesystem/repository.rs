@@ -26,7 +26,7 @@ impl Default for MegaConnectionRepository {
 }
 
 impl MegaConnectionRepository {
-    /// Uses the default destinations (`<data_dir>/nextfiler/connections/mega.json` and the default
+    /// Uses the default destinations (`<user data dir>/connections/mega.json` and the default
     /// DPAPI path).
     pub fn new() -> Self {
         Self {

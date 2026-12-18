@@ -31,7 +31,7 @@ impl Default for SeafileConnectionRepository {
 }
 
 impl SeafileConnectionRepository {
-    /// Uses the default storage locations (`<data_dir>/nextfiler/connections/seafile.json` and the
+    /// Uses the default storage locations (`<user data dir>/connections/seafile.json` and the
     /// default DPAPI path).
     pub fn new() -> Self {
         Self {

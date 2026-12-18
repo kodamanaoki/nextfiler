@@ -662,7 +662,7 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
         infrastructure::network_reachability::note_unreachable(host);
     }
     let window = MainWindow::new(
-        infrastructure::i18n::APP_NAME,
+        &nextfiler::presentation::window_title::window_title(),
         shared,
         first_open,
         nextfiler::presentation::windows::main_window::Placement::FromConfig { start_hidden },

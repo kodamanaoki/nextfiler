@@ -31,7 +31,7 @@ impl Default for FtpConnectionRepository {
 }
 
 impl FtpConnectionRepository {
-    /// Uses the default save locations (`<data_dir>/nextfiler/connections/ftp.json` and the default
+    /// Uses the default save locations (`<user data dir>/connections/ftp.json` and the default
     /// DPAPI path).
     pub fn new() -> Self {
         Self {

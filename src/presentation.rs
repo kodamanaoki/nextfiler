@@ -28,4 +28,5 @@ pub mod text_ellipsis;
 pub mod theme;
 pub mod utils;
 pub(crate) mod wheel;
+pub mod window_title;
 pub mod windows;

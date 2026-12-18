@@ -5,7 +5,7 @@ use std::path::PathBuf;
 /// A general-purpose store that saves a [`Credential`] to a local file as DPAPI-encrypted JSON.
 ///
 /// One instance corresponds to one credential (key). The save destination is
-/// `<data_dir>/nextfiler/<key>.dat`. It uses the same naming convention and the same DPAPI
+/// `<user data dir>/<key>.dat`. It uses the same naming convention and the same DPAPI
 /// primitive as the older OAuth tokens (`tokens.dat`, etc.) and SMB passwords
 /// (`smb_<server>_<share>.dat`), so existing files can be read as they are and lazily migrated to
 /// the new format ([`load_bytes`](Self::load_bytes)).
@@ -14,11 +14,10 @@ pub struct DpapiCredentialStore {
 }
 
 impl DpapiCredentialStore {
-    /// Creates a store whose save destination is `<data_dir>/nextfiler/<key>.dat` for the given
+    /// Creates a store whose save destination is `<user data dir>/<key>.dat` for the given
     /// key.
     pub fn with_key(key: &str) -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
+        let mut path = crate::infrastructure::app_paths::user_data_dir();
         path.push(format!("{}.dat", key));
         Self { file_path: path }
     }

@@ -211,15 +211,14 @@ pub fn trust_record_is_shared_with_other_profile(
 
 impl TrustedCertsStore {
     /// Builds a store that uses the scheme-specific save destination
-    /// `<data_dir>/nextfiler/<scheme>_trusted_certs.json`, and loads the existing contents.
+    /// `<user data dir>/<scheme>_trusted_certs.json`, and loads the existing contents.
     ///
     /// It is split per scheme because FTPS and WebDAV (HTTPS) may be separate services with
     /// separate certificates even on the same host (so that trust is not confused). With
     /// `scheme="ftp"` it matches the previous `ftp_trusted_certs.json`, so existing trust records
     /// are carried over as they are.
     pub fn for_scheme(scheme: &str) -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
+        let mut path = crate::infrastructure::app_paths::user_data_dir();
         path.push(format!("{scheme}_trusted_certs.json"));
         Self::with_path(path)
     }

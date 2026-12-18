@@ -1954,6 +1954,9 @@ error-mutex-poison-history = Los datos compartidos del historial (Mutex) están 
 error-mutex-poison-registered = Los datos compartidos de los marcadores (Mutex) están dañados.
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = No se pudo enviar la solicitud a la instancia de NextFiler en ejecución.
+
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — datos de usuario: { $path }
 error-sp-login-title = Error de inicio de sesión en SharePoint
 error-odp-login-title = Error de inicio de sesión en OneDrive Personal
 status-odp-connected = OneDrive (Personal): {$user}

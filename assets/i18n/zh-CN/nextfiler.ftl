@@ -1793,6 +1793,9 @@ error-mutex-poison-history = 历史记录的共享数据 (Mutex) 已损坏。
 error-mutex-poison-registered = 书签的共享数据 (Mutex) 已损坏。
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = 无法将请求发送到正在运行的 NextFiler 实例。
+
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — 用户数据：{ $path }
 error-sp-login-title = SharePoint 登录错误
 error-odp-login-title = OneDrive Personal 登录错误
 status-odp-connected = OneDrive (Personal)：{$user}
