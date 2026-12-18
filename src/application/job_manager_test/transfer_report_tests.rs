@@ -163,6 +163,62 @@ fn a_move_reports_its_skipped_items_too() {
     assert_eq!(items, vec![(dup, UnfinishedKind::Skipped)]);
 }
 
+/// #3403: the copy and the move hand the items that did not arrive to tag following
+/// (`TransferUndoInfo::unarrived`), each with its source file system. Without them, the tags of a
+/// file skipped inside a merged folder follow the folder onto the unrelated file at the
+/// destination. Fails when: either job stops calling `note_unarrived` before `finish`.
+#[test]
+fn both_jobs_hand_the_skipped_items_to_tag_following() {
+    let move_job =
+        |src_fs: &Arc<dyn FileSystem>, dest_fs, dup: PathBuf, fresh| -> Box<dyn FileJob> {
+            Box::new(MoveJob {
+                verify: false,
+                acl: Default::default(),
+                preserve_dir_timestamps: false,
+                unattended: None,
+                timestamp_tolerance: Default::default(),
+                items: srcs(vec![
+                    (dup, "dup.txt".into(), src_fs.clone()),
+                    (fresh, "fresh.txt".into(), src_fs.clone()),
+                ]),
+                dest: PathBuf::from("C:\\dest"),
+                dest_fs,
+                hwnd: None,
+            })
+        };
+    for is_move in [false, true] {
+        let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
+        let job: Box<dyn FileJob> = if is_move {
+            move_job(&src_fs, dest_fs, dup.clone(), fresh)
+        } else {
+            Box::new(copy_job(&src_fs, dest_fs, dup.clone(), fresh))
+        };
+        let progress = |_: ProgressInfo| {};
+        let cancel = AtomicBool::new(false);
+        let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+        let ctx = JobContext {
+            job_id: crate::application::job_manager::JobId::from_raw(0),
+            progress: &progress,
+            cancellation_token: &cancel,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        job.execute(&ctx).expect("a skip is not a failure");
+        let info = ctx.transfer_undo.borrow().clone().expect("the results");
+        let unarrived: Vec<&PathBuf> = info.unarrived.iter().map(|u| &u.path).collect();
+        assert_eq!(unarrived, vec![&dup], "is_move={is_move}");
+        assert!(
+            crate::domain::file_system::is_same_filesystem(
+                info.unarrived[0].fs.0.as_ref(),
+                src_fs.as_ref()
+            ),
+            "is_move={is_move}"
+        );
+    }
+}
+
 /// It is carried all the way to the completion notification. **Being written to `JobContext` is no
 /// proof that it arrived** — this checks as far as `run_job` taking it out and carrying it in the
 /// notification (being there ≠ arriving).
