@@ -701,7 +701,10 @@ impl ViewSettingsController {
                     if remembered {
                         tab.search_view = None;
                     }
-                    hidden || remembered
+                    // A sort still in flight is part of the view too: on a fresh search it is
+                    // the only change, and its completion would remember the order (#3411).
+                    let pending = tab.in_flight_sort.is_some();
+                    hidden || remembered || pending
                 });
             if cleared {
                 Self::discard_pending_sort(state, pane_index);
@@ -746,14 +749,23 @@ impl ViewSettingsController {
 
     /// Cancels the active tab's background sort still in flight (#3411). Its completion would
     /// otherwise save the pre-reset sort again (`persist_sort_for_pane`) and the re-listing would
-    /// restore it. With `in_flight_sort` empty, `handle_sort_done` drops the late completion.
+    /// restore it. With `in_flight_sort` empty, `handle_sort_done` drops the late completion. The
+    /// view's requested sort goes with it, so the menu check and the header toggle stop showing
+    /// an order that will never be applied (the same cleanup as `forget_discarded_sort`).
     fn discard_pending_sort(state: &mut WindowState, pane_index: usize) {
         let Some(job) = state
             .ui
             .pane_manager
             .panes
             .get_mut(pane_index)
-            .and_then(|p| p.active_tab_mut().in_flight_sort.take())
+            .and_then(|p| {
+                let tab = p.active_tab_mut();
+                let job = tab.in_flight_sort.take()?;
+                if let Some(lv) = tab.list_view.as_ref() {
+                    lv.forget_requested_sort();
+                }
+                Some(job)
+            })
         else {
             return;
         };
@@ -2783,6 +2795,54 @@ mod tests {
         assert!(
             !search_view_remembered(&state),
             "the late completion must not bring the reset view back"
+        );
+    }
+
+    /// On a fresh search the first background sort is the only change: nothing is remembered and
+    /// no hidden-file override exists yet. A reset must still cancel it and drop the requested
+    /// order, or the completion would apply and remember the order the user asked to reset.
+    #[test]
+    fn resetting_a_fresh_search_discards_its_first_pending_sort() {
+        use crate::application::job_manager::{JobId, SortDoneCompletion};
+        let (mut state, _calls) = search_state();
+        let requested = SortSpec::single(SortRole::Size, false);
+        let job = JobId::from_raw(93);
+        let (view_id, generation) = {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            assert!(tab.search_view.is_none() && tab.show_hidden_override.is_none());
+            tab.list_view
+                .as_ref()
+                .expect("search_state installs a list view")
+                .note_requested_sort(requested);
+            tab.in_flight_sort = Some(job);
+            (tab.view_id, tab.sort_generation)
+        };
+
+        assert!(
+            ViewSettingsController::reset_folder_view(&mut state),
+            "a pending sort counts as something to reset"
+        );
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert_eq!(tab.in_flight_sort, None, "the pending sort is dropped");
+        assert_ne!(
+            tab.list_view.as_ref().unwrap().current_sort(),
+            requested,
+            "the requested order is forgotten with the job"
+        );
+
+        RolesController::handle_sort_done(
+            &mut state,
+            SortDoneCompletion {
+                job_id: job,
+                view_id,
+                generation,
+                spec: requested,
+                order: (0..20).collect(),
+            },
+        );
+        assert!(
+            !search_view_remembered(&state),
+            "the late completion must not remember the reset order"
         );
     }
 
