@@ -432,9 +432,14 @@ fn is_plain_dir(path: &Path) -> bool {
 ///
 /// Inside a folder that is merged, only **the branches that lead to such a collision** are opened
 /// (the owner's decision): a merge without one is handed to the shell whole, as before, so that
-/// the ordinary overwrite does not change. Finding them reads the merged folders, which is what
-/// "skip" pays already.
-fn expand_colliding_folders(handling: ConflictHandling, intended: Vec<IntendedItem>) -> Expansion {
+/// the ordinary overwrite does not change. Finding them reads the merged folders once more and
+/// looks up each of their items at the destination, before the transfer starts — so it stops when
+/// the transfer is cancelled (`cancel`; the only failure, [`AppError::OperationCancelled`]).
+fn expand_colliding_folders(
+    handling: ConflictHandling,
+    intended: Vec<IntendedItem>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Expansion, AppError> {
     // What happens at the place reached at the bottom (a collision that is not two folders).
     let leaves = match handling.unattended {
         Some(UnattendedPolicy::Skip) => Leaves::Drop,
@@ -446,25 +451,22 @@ fn expand_colliding_folders(handling: ConflictHandling, intended: Vec<IntendedIt
         // The default asks: the shell offers no replacement for an item of the other kind
         // (Try Again / Skip / Cancel; measured in #3409).
         None => {
-            return Expansion {
+            return Ok(Expansion {
                 kept: intended,
                 ..Expansion::default()
-            };
+            });
         }
     };
     // The source folders whose subtree has a collision of the other kind. Only these are opened
     // under `GuardKinds`.
-    let branches: HashSet<PathBuf> = if leaves == Leaves::GuardKinds {
-        intended
-            .iter()
-            .filter(|item| {
-                item.pre_existed && is_plain_dir(&item.src) && item.intended_dest.is_dir()
-            })
-            .flat_map(|item| other_kind_branches(&item.src, &item.intended_dest))
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut branches: HashSet<PathBuf> = HashSet::new();
+    if leaves == Leaves::GuardKinds {
+        for item in &intended {
+            if item.pre_existed && is_plain_dir(&item.src) && item.intended_dest.is_dir() {
+                branches.extend(other_kind_branches(&item.src, &item.intended_dest, cancel)?);
+            }
+        }
+    }
     let mut out = Expansion::default();
     let Expansion {
         kept,
@@ -564,7 +566,7 @@ fn expand_colliding_folders(handling: ConflictHandling, intended: Vec<IntendedIt
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// What [`expand_colliding_folders`] does at a collision that is not two folders.
@@ -610,10 +612,17 @@ fn is_other_kind(src: &Path, dest: &Path) -> bool {
 /// Only folders on both sides are descended into, the same as [`expand_colliding_folders`]; a
 /// source reparse point is not. A folder that cannot be read is skipped here — it is handed to the
 /// shell as before, which reports what it cannot read.
-fn other_kind_branches(src: &Path, dest: &Path) -> HashSet<PathBuf> {
+fn other_kind_branches(
+    src: &Path,
+    dest: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<HashSet<PathBuf>, AppError> {
     let mut branches = HashSet::new();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
     while let Some((src_dir, dest_dir)) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
         let Ok(entries) = std::fs::read_dir(&src_dir) else {
             log::debug!("cannot look into {src_dir:?} for items of the other kind");
             continue;
@@ -640,7 +649,7 @@ fn other_kind_branches(src: &Path, dest: &Path) -> HashSet<PathBuf> {
             }
         }
     }
-    branches
+    Ok(branches)
 }
 
 /// The reason in the list for an item of the other kind with the same name (#3409).
@@ -955,7 +964,15 @@ fn transfer_items(
         opened: mut opened_sources,
         skipped: policy_skipped,
         other_kind,
-    } = expand_colliding_folders(handling, std::mem::take(&mut settled.kept));
+    } = match expand_colliding_folders(
+        handling,
+        std::mem::take(&mut settled.kept),
+        cancellation_token,
+    ) {
+        Ok(expansion) => expansion,
+        // Cancelled before anything was written (`settle` writes nothing either).
+        Err(e) => return (NativeCopyOutcome::default(), Err(e)),
+    };
     unresolved.extend(undeliverable);
     // The src handed to the shell is derived from `intended`. If the two lists were made
     // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
@@ -2868,7 +2885,12 @@ mod tests {
             opened,
             skipped,
             ..
-        } = expand_colliding_folders(ConflictHandling::unattended(UnattendedPolicy::Skip), items);
+        } = expand_colliding_folders(
+            ConflictHandling::unattended(UnattendedPolicy::Skip),
+            items,
+            None,
+        )
+        .unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
         assert!(
@@ -2909,7 +2931,10 @@ mod tests {
                 intended("C:\\s\\new.txt", "C:\\d\\new.txt", false),
             ];
             assert_eq!(
-                expand_colliding_folders(handling, items).kept.len(),
+                expand_colliding_folders(handling, items, None)
+                    .unwrap()
+                    .kept
+                    .len(),
                 2,
                 "{handling:?} dropped an item"
             );
@@ -2934,23 +2959,27 @@ mod tests {
         put(r"d\plain\inner\a.txt");
         put(r"d\mixed\calm\b.txt");
         put(r"d\mixed\hot\x");
-        let items = vec![
-            intended(
-                at(r"s\plain").to_str().unwrap(),
-                at(r"d\plain").to_str().unwrap(),
-                true,
-            ),
-            intended(
-                at(r"s\mixed").to_str().unwrap(),
-                at(r"d\mixed").to_str().unwrap(),
-                true,
-            ),
-        ];
+        let items = || {
+            vec![
+                intended(
+                    at(r"s\plain").to_str().unwrap(),
+                    at(r"d\plain").to_str().unwrap(),
+                    true,
+                ),
+                intended(
+                    at(r"s\mixed").to_str().unwrap(),
+                    at(r"d\mixed").to_str().unwrap(),
+                    true,
+                ),
+            ]
+        };
 
         let out = expand_colliding_folders(
             ConflictHandling::unattended(UnattendedPolicy::Overwrite),
-            items,
-        );
+            items(),
+            None,
+        )
+        .unwrap();
 
         let mut kept: Vec<PathBuf> = out.kept.iter().map(|item| item.src.clone()).collect();
         kept.sort();
@@ -2964,6 +2993,17 @@ mod tests {
         assert_eq!(opened, expected_opened);
         assert_eq!(out.other_kind, vec![at(r"s\mixed\hot\x")]);
         assert!(out.skipped.is_empty() && out.unresolved.is_empty());
+
+        // The look into the merged folders stops when the transfer is cancelled.
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(matches!(
+            expand_colliding_folders(
+                ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+                items(),
+                Some(&cancelled),
+            ),
+            Err(AppError::OperationCancelled)
+        ));
     }
 
     /// Fails when: the text Windows finds for a number of the copy engine is shown (#3409). For
