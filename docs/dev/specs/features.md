@@ -445,7 +445,10 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
 - **Persisting view settings**: the view mode, sort, hidden files, visible columns and column widths
   are saved per folder and resolved by the hierarchical fallback "per-folder → global default →
   hard-coded default". The settings of the current folder can also be applied recursively to
-  everything below it.
+  everything below it. Search results are never saved: the tab remembers what the user changed
+  (sort, grouping, columns, column widths, view mode, icon size) for as long as it shows the same
+  search, so sorting and refreshing keep it, and forgets it when the tab moves elsewhere, back and
+  forward and re-running the search included (#3411).
 - **Remembering the cursor position**: remembers the last row the cursor was on for each folder, and
   returns to that row when you **enter the folder from another place** by back / forward, direct
   navigation, restoring tabs at startup and so on (#1405). If the item has gone, it falls to the row at

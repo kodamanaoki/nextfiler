@@ -1,4 +1,5 @@
 use crate::application::auth_services::AuthServices;
+use crate::application::item_model::{SortRole, SortSpec};
 use crate::application::job_manager::JobId;
 use crate::application::navigator::{CloudFileSystems, Navigator};
 use crate::application::roles_updater::ViewId;
@@ -13,6 +14,8 @@ use crate::infrastructure::sftp_filesystem::SftpConnections;
 use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::infrastructure::wpd_filesystem::WpdDevices;
 use crate::presentation::components::specs::ListViewOperation;
+use crate::presentation::itemviews::columns::ColumnId;
+use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -120,6 +123,12 @@ pub struct Tab {
     /// to another folder/another search (no explicit clearing needed). A toggle in an ordinary
     /// folder is persisted to the config, and here it is cleared to `None`.
     pub show_hidden_override: Option<(String, bool)>,
+    /// The view settings remembered for the search this tab is showing (#3411). Like
+    /// `show_hidden_override` it is keyed by the canonical URL, but it is also discarded
+    /// explicitly when a move elsewhere (anything but a refresh) is committed, i.e. when the
+    /// listing lands, so that a new search starts with the default view. A move that fails or is
+    /// cancelled leaves the tab on the search and keeps it. Never saved to the config.
+    pub search_view: Option<SearchViewMemory>,
     /// The name to put the cursor on after the next re-listing (#1049). On a rename commit, the
     /// **name after the rename** is pushed, and the re-listing right after (`navigate_refresh`)
     /// takes it out exactly once and puts it in the restore hint.
@@ -558,6 +567,27 @@ pub struct TabSeed {
     pub selection: SelectionRestore,
 }
 
+/// The view settings a tab remembers while it keeps showing the same search (#3411).
+///
+/// Search results (`search://`) have no per-folder key in the config, so a change of sort,
+/// grouping, columns, column widths, view mode or icon size would otherwise be reverted by the
+/// next re-seed or refresh. These values live only in the tab and are never written to the config
+/// file. `key` is the canonical URL of the search; the memory is used only while the tab's current
+/// path has the same key, and is dropped when the tab navigates elsewhere. A `None` field means
+/// "not changed": the usual resolution applies.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchViewMemory {
+    /// The canonical URL of the search this memory belongs to.
+    pub key: String,
+    pub sort: Option<SortSpec>,
+    /// Outer `None` = not set; `Some(None)` = grouping was turned off explicitly.
+    pub group_role: Option<Option<SortRole>>,
+    pub visible_columns: Option<Vec<ColumnId>>,
+    pub column_widths: Option<std::collections::BTreeMap<String, i32>>,
+    pub view_mode: Option<ViewMode>,
+    pub icon_size: Option<IconSize>,
+}
+
 /// The global counter of the `ViewId` issued when a `Tab` is created. To separate the namespaces
 /// of LV and TV, the initial value on the ListView side is 1 (the TreeView side has a separate
 /// counter).
@@ -579,6 +609,27 @@ impl Drop for Tab {
 }
 
 impl Tab {
+    /// The remembered search view for `path` (#3411). `Some` only when `path` is a search and
+    /// the memory was made for the same search.
+    pub fn search_view_for(&self, path: &VirtualPath) -> Option<&SearchViewMemory> {
+        path.search_base()?;
+        let key = path.to_canonical_url();
+        self.search_view.as_ref().filter(|m| m.key == key)
+    }
+
+    /// The remembered search view for `path` for writing (#3411). A memory of another search is
+    /// replaced by a fresh one. The caller must pass a search path.
+    pub fn search_view_mut_for(&mut self, path: &VirtualPath) -> &mut SearchViewMemory {
+        let key = path.to_canonical_url();
+        if self.search_view.as_ref().is_none_or(|m| m.key != key) {
+            self.search_view = Some(SearchViewMemory {
+                key,
+                ..SearchViewMemory::default()
+            });
+        }
+        self.search_view.as_mut().expect("just ensured")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: VirtualPath,
@@ -627,6 +678,7 @@ impl Tab {
             pending_metadata_mark: None,
             sort_generation: 0,
             show_hidden_override: None,
+            search_view: None,
             select_after_op: None,
             pending_selection: None,
             pending_inline_rename: None,
