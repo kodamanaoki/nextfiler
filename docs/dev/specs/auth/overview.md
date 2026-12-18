@@ -278,7 +278,10 @@ never replaces or clears the stored sign-in (#3164; see
 ### Storage file
 
 Each `AuthService` is given `DpapiTokenStorage::with_key(<STORAGE_KEY>)` and saves to
-`%APPDATA%\nextfiler\<STORAGE_KEY>.dat`. The key constants are in
+`%APPDATA%\nextfiler\<STORAGE_KEY>.dat`. That folder can be replaced per launch with
+`NEXTFILER_USER_DATA_DIR`; the token-storage mutex is then named
+`Local\NextFiler.TokenStorage.<id>.<key>` with the folder's identifier (rules in
+[credentials.md](credentials.md) §2). The key constants are in
 [dpapi_token_storage.rs](../../../../src/infrastructure/auth/dpapi_token_storage.rs), and the
 assignment to services is in [src/main.rs](../../../../src/main.rs).
 

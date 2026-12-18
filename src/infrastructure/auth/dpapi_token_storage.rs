@@ -52,9 +52,8 @@ struct SignOutMarker {
 
 impl SignOutMarker {
     fn with_key(key: &str) -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        path.push("nextfiler");
-        path.push(format!("{key}.signed_out"));
+        let path =
+            crate::infrastructure::app_paths::user_data_dir().join(format!("{key}.signed_out"));
         Self { path }
     }
 
@@ -161,12 +160,23 @@ impl Drop for StorageLock {
     }
 }
 
-/// The lock name of `key`: one per file, in this session's namespace.
+/// The lock name of `key`: one per file, in this session's namespace. A launch on an overridden
+/// per-user data folder (#3418) keeps other files, so its locks carry the folder's identifier.
 fn lock_name(key: &str) -> Vec<u16> {
-    format!("Local\\NextFiler.TokenStorage.{key}")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect()
+    format_lock_name(
+        key,
+        crate::infrastructure::app_paths::user_data_instance_id(),
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect()
+}
+
+fn format_lock_name(key: &str, folder_id: Option<&str>) -> String {
+    match folder_id {
+        None => format!("Local\\NextFiler.TokenStorage.{key}"),
+        Some(id) => format!("Local\\NextFiler.TokenStorage.{id}.{key}"),
+    }
 }
 
 impl Default for DpapiTokenStorage {
@@ -315,6 +325,26 @@ impl TokenStorage for DpapiTokenStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without an overridden data folder the lock name is the one every build used before #3418,
+    /// so a default launch still excludes an older build writing the same file.
+    #[test]
+    fn lock_name_is_unchanged_without_an_override() {
+        assert_eq!(
+            format_lock_name("dropbox_token", None),
+            r"Local\NextFiler.TokenStorage.dropbox_token"
+        );
+    }
+
+    /// An overridden data folder keeps other files, so its lock carries the folder's identifier
+    /// and does not wait on the default instance (#3418).
+    #[test]
+    fn lock_name_carries_the_folder_id_when_overridden() {
+        assert_eq!(
+            format_lock_name("dropbox_token", Some("0123456789abcdef")),
+            r"Local\NextFiler.TokenStorage.0123456789abcdef.dropbox_token"
+        );
+    }
 
     /// `then` runs after the delete and while the lock is still held (#3181 review): another
     /// instance's save cannot land between them.

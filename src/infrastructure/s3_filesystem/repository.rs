@@ -30,7 +30,7 @@ impl Default for S3ConnectionRepository {
 }
 
 impl S3ConnectionRepository {
-    /// Uses the default save locations (`<data_dir>/nextfiler/connections/s3.json` and the DPAPI
+    /// Uses the default save locations (`<user data dir>/connections/s3.json` and the DPAPI
     /// default path).
     pub fn new() -> Self {
         Self {

@@ -26,7 +26,7 @@ impl Default for SftpConnectionRepository {
 }
 
 impl SftpConnectionRepository {
-    /// Uses the default storage locations (`<data_dir>/nextfiler/connections/sftp.json` and the
+    /// Uses the default storage locations (`<user data dir>/connections/sftp.json` and the
     /// default DPAPI path).
     pub fn new() -> Self {
         Self {

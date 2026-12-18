@@ -1962,6 +1962,11 @@ error-mutex-poison-history = Die gemeinsam genutzten Verlaufsdaten (Mutex) sind 
 error-mutex-poison-registered = Die gemeinsam genutzten Lesezeichendaten (Mutex) sind vergiftet.
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = Die Anforderung konnte nicht an die laufende NextFiler-Instanz gesendet werden.
+
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — Benutzerdaten: { $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = Ein NextFiler aus diesem Ordner läuft bereits mit einem anderen Benutzerdatenordner. Schließen Sie ihn zuerst, oder starten Sie diesen aus einer Kopie von NextFiler in einem anderen Ordner.
 error-sp-login-title = SharePoint-Anmeldefehler
 error-odp-login-title = OneDrive-Personal-Anmeldefehler
 status-odp-connected = OneDrive (Personal): {$user}

@@ -1444,7 +1444,7 @@ pub unsafe fn handle(
         };
         // --- 2. Building: zero borrows ---
         match crate::presentation::windows::main_window::MainWindow::new(
-            crate::infrastructure::i18n::APP_NAME,
+            &crate::presentation::window_title::window_title(),
             shared,
             open,
             crate::presentation::windows::main_window::Placement::CascadeFrom(hwnd),

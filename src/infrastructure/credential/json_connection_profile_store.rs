@@ -9,17 +9,16 @@ use std::path::PathBuf;
 ///
 /// It contains no secret part (passwords and the like are encrypted and saved separately by
 /// [`super::DpapiCredentialStore`]), so plain text is fine. It is saved per scheme to
-/// `<data_dir>/nextfiler/connections/<scheme>.json`.
+/// `<user data dir>/connections/<scheme>.json`.
 pub struct JsonConnectionProfileStore {
     file_path: PathBuf,
 }
 
 impl JsonConnectionProfileStore {
-    /// Uses `<data_dir>/nextfiler/connections/<scheme>.json` for the scheme name as the save
+    /// Uses `<user data dir>/connections/<scheme>.json` for the scheme name as the save
     /// destination.
     pub fn for_scheme(scheme: &str) -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
+        let mut path = crate::infrastructure::app_paths::user_data_dir();
         path.push("connections");
         path.push(format!("{}.json", scheme));
         Self { file_path: path }

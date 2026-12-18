@@ -1828,6 +1828,11 @@ error-mutex-poison-history = 기록 공유 데이터(Mutex)가 손상되었습�
 error-mutex-poison-registered = 책갈피 공유 데이터(Mutex)가 손상되었습니다.
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = 실행 중인 NextFiler 인스턴스에 요청을 보내지 못했습니다.
+
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — 사용자 데이터: { $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = 이 폴더의 NextFiler가 다른 사용자 데이터 폴더로 이미 실행 중입니다. 먼저 그것을 닫거나, 다른 폴더에 둔 NextFiler 사본에서 실행하세요.
 error-sp-login-title = SharePoint 로그인 오류
 error-odp-login-title = OneDrive Personal 로그인 오류
 status-odp-connected = OneDrive (Personal): {$user}

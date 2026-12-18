@@ -40,6 +40,24 @@ fn make_auth_service(
     ))
 }
 
+/// Tells the user why this launch stops: another primary of the same executable folder runs on a
+/// different per-user data folder (#3418). There is no window yet, so a modal `MessageBox`, after
+/// i18n initialization like [`show_forward_error`].
+fn show_exe_folder_in_use() {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    let message = nextfiler::fl!("exe-folder-in-use-message");
+    // SAFETY: Valid NUL-terminated wide strings are passed. Application-modal, without an hwnd.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(infrastructure::i18n::APP_NAME),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 /// Makes visible to the user that forwarding the request to the existing instance failed (#487
 /// P2 re-review). The second instance has no window, so it notifies with a modal `MessageBox`.
 /// Call it after i18n initialization (the call site has already initialized i18n before the
@@ -64,9 +82,14 @@ fn show_forward_error() {
 /// GUI subsystem stderr reaches a terminal only when the app was started from one, so the line
 /// also goes to the debugger output (`OutputDebugStringW`, readable with a debugger or DebugView).
 fn report_logging_disabled(reason: &str) {
+    report_without_window(&format!("logging is disabled: {reason}"));
+}
+
+/// Writes a line where it can be read before any window exists: stderr (a terminal, when started
+/// from one) and the debugger output.
+fn report_without_window(line: &str) {
     use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
     use windows::core::HSTRING;
-    let line = format!("logging is disabled: {reason}");
     eprintln!("{line}");
     // SAFETY: a valid NUL-terminated wide string that lives during the call.
     unsafe { OutputDebugStringW(&HSTRING::from(format!("nextfiler: {line}\n"))) };
@@ -97,6 +120,27 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
     logging::install_panic_hook();
     if let Err(e) = dll_search {
         log::warn!("could not restrict the DLL search to System32: {e}");
+    }
+
+    // The per-user data folder (sign-ins, connections, trusted keys) is decided before anything
+    // can read it — the settings migration, the single-instance pipe and every store (#3418). An
+    // override that cannot be used stops the launch: falling back to the user's folder would put
+    // a launch meant to be isolated on the user's real sign-ins. Only developers set the variable,
+    // and i18n is not up yet, so the reason goes to the log, stderr and the debugger output.
+    match infrastructure::app_paths::init_user_data_dir() {
+        Ok(dir) => match dir.instance_id() {
+            None => log::info!("Per-user data folder: {}", dir.path().display()),
+            Some(id) => log::warn!(
+                "Per-user data folder overridden by {}: {} (instance id {id})",
+                infrastructure::app_paths::USER_DATA_DIR_ENV,
+                dir.path().display()
+            ),
+        },
+        Err(e) => {
+            log::error!("Not starting: {e}");
+            report_without_window(&format!("not starting: {e}"));
+            return Err(e.into());
+        }
     }
 
     // Initialize the settings and i18n first. To show an i18n-ized error dialog when forwarding
@@ -182,6 +226,29 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
         single_instance::Launch::ExitWithError(e) => {
             log::error!("Failed to forward to existing instance: {e}");
             show_forward_error();
+            return Ok(());
+        }
+    };
+    // One primary per executable folder (#3418). A launch on another per-user data folder does not
+    // forward (its pipe name differs), but the files next to the executable are shared, and two
+    // primaries would save their `config.toml` and tags over each other. Taken here, before the
+    // first write next to the executable (the set-aside of an unreadable config below). Held until
+    // the process exits.
+    let _exe_folder_lock = match single_instance::claim_exe_folder() {
+        single_instance::ExeFolderClaim::Held(lock) => Some(lock),
+        single_instance::ExeFolderClaim::Unavailable => None,
+        single_instance::ExeFolderClaim::Taken => {
+            // Let go of this data folder's pipe first: while the dialog is open, a valid launch on
+            // the same data folder from another executable folder would otherwise connect to it,
+            // hand over its command and exit, and the command would be lost (no receive loop runs
+            // here).
+            drop(ipc_server);
+            log::error!(
+                "Not starting: another NextFiler of this executable folder runs on a different \
+                 per-user data folder ({})",
+                infrastructure::app_paths::user_data_dir().display()
+            );
+            show_exe_folder_in_use();
             return Ok(());
         }
     };
@@ -636,7 +703,7 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
         infrastructure::network_reachability::note_unreachable(host);
     }
     let window = MainWindow::new(
-        infrastructure::i18n::APP_NAME,
+        &nextfiler::presentation::window_title::window_title(),
         shared,
         first_open,
         nextfiler::presentation::windows::main_window::Placement::FromConfig { start_hidden },

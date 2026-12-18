@@ -2008,6 +2008,11 @@ error-mutex-poison-registered = Bookmark shared data (Mutex) is poisoned.
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = Could not send the request to the running NextFiler instance.
 
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — user data: { $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = Another NextFiler started from this folder is already running with a different user data folder. Close it first, or start this one from a copy of NextFiler in another folder.
+
 # SharePoint login error dialogs
 error-sp-login-title = SharePoint Sign-in Error
 

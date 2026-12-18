@@ -1996,6 +1996,11 @@ error-mutex-poison-history = Os dados compartilhados do histórico (Mutex) estã
 error-mutex-poison-registered = Os dados compartilhados dos favoritos (Mutex) estão em estado inválido (poisoned).
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = Não foi possível enviar a solicitação à instância do NextFiler em execução.
+
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — dados do usuário: { $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = Um NextFiler desta pasta já está em execução com outra pasta de dados do usuário. Feche-o primeiro ou inicie este a partir de uma cópia do NextFiler em outra pasta.
 error-sp-login-title = Erro ao entrar no SharePoint
 error-odp-login-title = Erro ao entrar no OneDrive Pessoal
 status-odp-connected = OneDrive (Pessoal): {$user}

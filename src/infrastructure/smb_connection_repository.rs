@@ -12,8 +12,7 @@ const SMB_SCHEME: &str = "smb";
 /// The old storage location of the connection settings metadata (`smb_connections.json`). It is
 /// read in order to migrate to the new format.
 fn default_legacy_connections_path() -> PathBuf {
-    let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    path.push("nextfiler");
+    let mut path = crate::infrastructure::app_paths::user_data_dir();
     path.push("smb_connections.json");
     path
 }

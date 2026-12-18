@@ -141,6 +141,41 @@ are redirected to a package-specific location, so the VHDX is placed in `%USERPR
 
 ---
 
+### Launching the app for verification with a separate user data folder
+
+**Purpose:** a verification launch must not read, refresh or delete the sign-in data of the usual
+`%APPDATA%\nextfiler`. Set `NEXTFILER_USER_DATA_DIR` for that launch only (rules:
+`docs/dev/specs/auth/credentials.md` §2).
+
+```powershell
+$env:NEXTFILER_USER_DATA_DIR = 'C:\tmp\nf-verify-a'
+Start-Process <path-to-nextfiler.exe>
+Remove-Item Env:NEXTFILER_USER_DATA_DIR
+```
+
+Set it in the launching shell and remove it afterwards, so it reaches only the child process.
+
+- The value must be an absolute path. An empty, relative or uncreatable value stops the launch
+  (see the log or standard error); it never falls back to the usual folder.
+- Confirm the window title is `NextFiler — user data: <path>` and the log shows the folder and its
+  identifier. A title without the suffix means the usual folder is in use.
+- Launches with different folders run at the same time (the pipe and token mutex names carry the
+  folder identifier); launches with the same folder forward to one window. But they must be
+  **different executables in different folders** (a worktree's `target\debug` is): the files next
+  to the executable (`config.toml`, tags) are shared, so a second launch of the same executable
+  folder on another data folder stops with a message box and a log line.
+- **Do not copy token files from the usual folder.** A refresh rotates the refresh token, which
+  makes the copy left in the usual folder unusable. Sign in again with a test account instead.
+- An executable built before this change does not read the variable and is not protected.
+- HKCU registrations are not redirected. Do not turn on the startup entry or the Explorer verbs
+  from a verification launch. The jump list cannot be avoided: the app refreshes it on its own, and
+  its items start the executable **without** the variable, so a launch from the jump list uses the
+  usual folder.
+- The variable is inherited by every process the launch starts (a terminal opened from it, for
+  example), so NextFiler started from there also uses the separate folder.
+
+---
+
 ## How to use MockFileSystem
 
 It is defined in `src/tests/mocks/file_system_mock.rs`.

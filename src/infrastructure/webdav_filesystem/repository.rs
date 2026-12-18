@@ -31,7 +31,7 @@ impl Default for WebDavConnectionRepository {
 }
 
 impl WebDavConnectionRepository {
-    /// Uses the default locations (`<data_dir>/nextfiler/connections/webdav.json` and the default
+    /// Uses the default locations (`<user data dir>/connections/webdav.json` and the default
     /// DPAPI path).
     pub fn new() -> Self {
         Self {

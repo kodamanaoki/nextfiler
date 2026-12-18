@@ -1949,6 +1949,11 @@ error-mutex-poison-registered = 登録フォルダーの共有データ(Mutex)�
 ipc-forward-failed-title = NextFiler
 ipc-forward-failed-message = 起動中の NextFiler にリクエストを送信できませんでした。
 
+# #3418: window title when the user data folder is overridden (shows the folder).
+window-title-separate-user-data = { $app } — 利用者データ: { $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = このフォルダーの NextFiler が、別の利用者データのフォルダーで既に動いています。先にそちらを閉じるか、別のフォルダーに置いた NextFiler から起動してください。
+
 # SharePoint login error dialogs
 error-sp-login-title = SharePointログインエラー
 

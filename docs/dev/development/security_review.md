@@ -99,8 +99,12 @@ Hardening in place:
   `Debug` with a test, and `Credential` is
   destructured without `..` so a new field does not compile until it is decided.
 - Tokens and secrets live in `%APPDATA%\nextfiler\*.dat` under DPAPI, outside the portable folder,
-  and are excluded from settings export. Connection profiles hold no secrets. The sign-out marker
-  stores a SHA-256, not the token.
+  and are excluded from settings export. The folder can be replaced for one launch only through the
+  environment variable `NEXTFILER_USER_DATA_DIR`, not a `config.toml` key (an imported settings
+  file must not move where secrets are kept); an empty, relative or uncreatable value stops the
+  launch instead of falling back to the usual folder, and the single-instance pipe and token mutex
+  names carry a folder identifier (see `specs/auth/credentials.md` §2). Connection profiles hold no
+  secrets. The sign-out marker stores a SHA-256, not the token.
 - MEGA errors drop the URL (`without_url()`) so the `sid` never reaches a message; the Google Drive
   bearer is attached only for Google hosts.
 - Only public client identifiers are embedded (the Microsoft public client with PKCE, the pCloud

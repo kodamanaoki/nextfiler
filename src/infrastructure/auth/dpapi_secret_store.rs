@@ -18,10 +18,9 @@ pub struct DpapiSecretStore {
 }
 
 impl DpapiSecretStore {
-    /// Creates a store whose destination is `<data_dir>/nextfiler/<key>.dat` for the given key.
+    /// Creates a store whose destination is `<user data dir>/<key>.dat` for the given key.
     pub fn with_key(key: &str) -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
+        let mut path = crate::infrastructure::app_paths::user_data_dir();
         path.push(format!("{}.dat", key));
         Self::at_path(path)
     }

@@ -54,11 +54,10 @@ pub struct KnownHostsStore {
 }
 
 impl KnownHostsStore {
-    /// Builds a store that uses the default location `<data_dir>/nextfiler/known_hosts.json` and
+    /// Builds a store that uses the default location `<user data dir>/known_hosts.json` and
     /// loads the existing contents.
     pub fn new() -> Self {
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("nextfiler");
+        let mut path = crate::infrastructure::app_paths::user_data_dir();
         path.push("known_hosts.json");
         Self::with_path(path)
     }

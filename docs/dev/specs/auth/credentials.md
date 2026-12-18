@@ -51,6 +51,43 @@ decrypting anything). The two correspond through the same key, derived by
 | Credential | `%APPDATA%\nextfiler\<credential_key>.dat` | DPAPI-encrypted JSON (`Credential`) |
 | OAuth token | `%APPDATA%\nextfiler\<STORAGE_KEY>.dat` | DPAPI-encrypted JSON (`Credential::Oauth`) |
 
+`%APPDATA%\nextfiler` is the default of the per-user data folder. The single source is
+`app_paths::user_data_dir()` (`src/infrastructure/app_paths.rs`); no other module may call
+`dirs::data_dir` (pinned by `tests/user_data_dir_scan_test.rs`). The folder next to the executable
+(`app_paths::data_dir`: `config.toml`, tags, logs) is a different folder and does not move.
+
+### Using a separate per-user data folder
+
+The environment variable `NEXTFILER_USER_DATA_DIR` (`USER_DATA_DIR_ENV`) replaces the folder for one
+launch. It is read by release builds too.
+
+- The value must be an absolute path; a missing folder is created.
+- An empty value, a relative path, or a folder that cannot be created **stops the launch**. It never
+  falls back to the usual folder, because a verification run that silently used the real sign-in
+  data is the accident this variable exists to prevent. The reason goes to the log, standard error
+  and the debugger output; there is no dialog.
+- A value that points at the usual folder (differing in case or through `..`; compared after
+  `canonicalize`) is treated as the default.
+- It is deliberately not a `config.toml` key: an imported settings file must not be able to move
+  where secrets are kept.
+- Only when the folder is replaced, an identifier (FNV-1a 64-bit of the normalized path as UTF-16,
+  16 hex digits) is added to the single-instance pipe name
+  `\\.\pipe\nextfiler-<SID>-<session>-<id>` and to the token-storage mutex name
+  `Local\NextFiler.TokenStorage.<id>.<key>`. The names of a default launch are unchanged. Launches
+  with different folders therefore run at the same time, and launches with the same folder forward
+  to one window.
+- The files next to the executable are not moved, so two primaries of **one executable folder**
+  would save `config.toml` and tags over each other. Every primary holds the mutex
+  `Local\NextFiler.ExeFolder.<SID>.<exe folder id>` (`single_instance::exe_folder`), and a later
+  launch of the same executable folder on another data folder stops with a message box and a log
+  line. Different builds (different folders) are not affected.
+- The main window title becomes `NextFiler — user data: <path>`, and the log records the folder and
+  the identifier.
+- Not covered: HKCU registrations (startup entry, Explorer verbs, jump list) are not redirected —
+  the jump list is refreshed by the app on its own, and its items start the executable without the
+  variable, i.e. on the usual folder — and executables built before this change do not read the
+  variable.
+
 `Credential` is serialized to JSON with the adjacently tagged form `#[serde(tag = "type", content = "data")]`.
 As a result its structure is clearly different from the old "bare `AuthToken` JSON" and similar
 formats (the `type` field is present or absent), so the reading side can tell old from new and

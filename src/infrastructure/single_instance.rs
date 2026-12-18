@@ -8,10 +8,14 @@
 //! - [`protocol`] — the command type [`IpcCommand`](protocol::IpcCommand) that is transported
 //!   (JSON).
 //! - [`pipe`] — the single-instance decision (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and send / receive.
+//! - [`exe_folder`] — one primary instance per executable folder across per-user data folders
+//!   (#3418).
 
+pub mod exe_folder;
 pub mod pipe;
 pub mod protocol;
 
+pub use exe_folder::{ExeFolderClaim, claim_exe_folder};
 pub use pipe::{Launch, PipeServer, pipe_name, settle};
 pub use protocol::{IpcCommand, IpcHint};
 
