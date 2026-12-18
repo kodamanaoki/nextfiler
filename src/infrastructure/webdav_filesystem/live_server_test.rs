@@ -1211,8 +1211,29 @@ fn live_items_of_one_job_do_not_overwrite_each_other() {
                         let (_, row) = row.split_at(from.len() + 1);
                         rel == row || rel.starts_with(&format!("{row}/"))
                     });
-                    if text != "new" {
-                        assert_eq!(!has(text), listed, "{label}: {rel} is listed if it stays");
+                    // Also `old.txt` ("new"): under Skip it stays beside the one at the destination
+                    // and is listed as skipped (#3420).
+                    assert_eq!(!has(text), listed, "{label}: {rel} is listed if it stays");
+                    if rel.ends_with("old.txt") && !has(text) {
+                        let kinds: Vec<_> = report
+                            .unfinished
+                            .iter()
+                            .filter(|row| {
+                                row.src
+                                    .display()
+                                    .to_string()
+                                    .replace('\\', "/")
+                                    .ends_with("old.txt")
+                            })
+                            .map(|row| row.kind.clone())
+                            .collect();
+                        assert!(
+                            matches!(
+                                kinds.as_slice(),
+                                [crate::domain::file_system::UnfinishedKind::Skipped]
+                            ),
+                            "{label}: {rel} is listed once as skipped: {kinds:?}"
+                        );
                     }
                     // A move keeps the whole source folder if something in it stays.
                     assert!(

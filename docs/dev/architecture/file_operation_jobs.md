@@ -730,6 +730,16 @@ items that differ only in case, because they meet only when the second one's tur
 - With the confirmation, folders of the same name are not merged beforehand. A server-side transfer
   refuses the second one, Google Drive gets two folders, and Box refuses, as before.
 
+## Items skipped against an existing item (#3420)
+
+A server-side (native) transfer resolves conflicts through `ConflictResolver::resolve`, only for the
+top-level items of each call and with the name it gives them at the destination. The resolver records
+the names it left as they are (`left_names`), and after each native call `same_name::list_skipped`
+turns the skipped ones into `UnfinishedKind::Skipped` rows, so that they appear in the "not carried"
+list. An item is not listed here when the FS already reported it in `unfinished`, when the same-name
+handling listed it (`list_kept_repeat`), or when the destination settles conflicts itself (the local
+FS, which reports its own skips). "Keep both" and overwrites are not skips and list nothing.
+
 ## UI delegation interface (#446)
 
 Only the overwrite confirmation, when a file of the same name exists at the copy/move destination,
