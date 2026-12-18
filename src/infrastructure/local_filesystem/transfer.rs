@@ -457,9 +457,10 @@ fn expand_colliding_folders(
             });
         }
     };
-    // The source folders whose subtree has a collision of the other kind. Only these are opened
-    // under `GuardKinds`.
-    let mut branches: HashSet<PathBuf> = HashSet::new();
+    // The merges, as `(source, destination)`, whose subtree has a collision of the other kind.
+    // Only these are opened under `GuardKinds`. Keyed by both: one transfer can carry a folder and
+    // one inside it to two places, and only the merge with the collision is taken apart.
+    let mut branches: HashSet<(PathBuf, PathBuf)> = HashSet::new();
     if leaves == Leaves::GuardKinds {
         for item in &intended {
             if item.pre_existed && is_plain_dir(&item.src) && item.intended_dest.is_dir() {
@@ -480,6 +481,9 @@ fn expand_colliding_folders(
     let mut stack = intended;
     stack.reverse();
     while let Some(item) = stack.pop() {
+        if leaves == Leaves::GuardKinds && is_cancelled(cancel) {
+            return Err(AppError::OperationCancelled);
+        }
         if !item.pre_existed {
             kept.push(item);
             continue;
@@ -494,7 +498,7 @@ fn expand_colliding_folders(
                 other_kind.push(item.src);
                 continue;
             }
-            if !branches.contains(&item.src) {
+            if !branches.contains(&(item.src.clone(), item.intended_dest.clone())) {
                 // No collision of the other kind below: the shell merges it as before.
                 kept.push(item);
                 continue;
@@ -606,8 +610,9 @@ fn is_other_kind(src: &Path, dest: &Path) -> bool {
     }
 }
 
-/// The folders below the source folder `src` (itself included) that lead to an item of the other
-/// kind with the same name, when `src` is merged into the existing folder `dest` (#3409).
+/// The merges below `src` → `dest` (itself included), as `(source, destination)`, that lead to an
+/// item of the other kind with the same name, when the source folder `src` is merged into the
+/// existing folder `dest` (#3409).
 ///
 /// Only folders on both sides are descended into, the same as [`expand_colliding_folders`]; a
 /// source reparse point is not. A folder that cannot be read is skipped here — it is handed to the
@@ -616,18 +621,19 @@ fn other_kind_branches(
     src: &Path,
     dest: &Path,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<HashSet<PathBuf>, AppError> {
+) -> Result<HashSet<(PathBuf, PathBuf)>, AppError> {
     let mut branches = HashSet::new();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
     while let Some((src_dir, dest_dir)) = stack.pop() {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(AppError::OperationCancelled);
-        }
         let Ok(entries) = std::fs::read_dir(&src_dir) else {
             log::debug!("cannot look into {src_dir:?} for items of the other kind");
             continue;
         };
         for child in entries.flatten().map(|entry| entry.path()) {
+            // Per item: a wide folder on a share is slow to look through.
+            if is_cancelled(cancel) {
+                return Err(AppError::OperationCancelled);
+            }
             let Some(name) = child.file_name() else {
                 continue;
             };
@@ -636,13 +642,13 @@ fn other_kind_branches(
                 continue;
             }
             if is_other_kind(&child, &child_dest) {
-                // Every folder from here up to `src` has to be opened to leave this one out.
-                let mut dir = child.parent();
-                while let Some(d) = dir {
-                    if !branches.insert(d.to_path_buf()) || d == src {
+                // Every merge from here up to `src` has to be opened to leave this one out.
+                for (above, above_dest) in src_dir.ancestors().zip(dest_dir.ancestors()) {
+                    if !branches.insert((above.to_path_buf(), above_dest.to_path_buf()))
+                        || above == src
+                    {
                         break;
                     }
-                    dir = d.parent();
                 }
             } else if is_plain_dir(&child) && child_dest.is_dir() {
                 stack.push((child, child_dest));
@@ -650,6 +656,11 @@ fn other_kind_branches(
         }
     }
     Ok(branches)
+}
+
+/// Whether the transfer has been cancelled.
+fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The reason in the list for an item of the other kind with the same name (#3409).
@@ -3004,6 +3015,54 @@ mod tests {
             ),
             Err(AppError::OperationCancelled)
         ));
+    }
+
+    /// Fails when: a folder that goes to two places is taken apart for a collision that is only at
+    /// one of them (PR#3425 review P3). `s\parent` and `s\parent\child` are carried together, so
+    /// `child` merges into `d\parent\child` and into `d\child`; only `d\child` has a file where
+    /// `child` has a folder.
+    #[test]
+    fn a_merge_is_opened_only_for_a_collision_at_its_own_destination() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let at = |rel: &str| root.path().join(rel);
+        let put = |rel: &str| {
+            let path = at(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        };
+        put(r"s\parent\m\a.txt");
+        put(r"s\parent\child\x\b.txt");
+        put(r"d\parent\m");
+        put(r"d\parent\child\x\b.txt");
+        put(r"d\child\x");
+        let item = |src: &str, dest: &str| {
+            intended(at(src).to_str().unwrap(), at(dest).to_str().unwrap(), true)
+        };
+        let items = vec![
+            item(r"s\parent", r"d\parent"),
+            item(r"s\parent\child", r"d\child"),
+        ];
+
+        let out = expand_colliding_folders(
+            ConflictHandling::unattended(UnattendedPolicy::Overwrite),
+            items,
+            None,
+        )
+        .unwrap();
+
+        let kept: Vec<(PathBuf, PathBuf)> = out
+            .kept
+            .iter()
+            .map(|item| (item.src.clone(), item.intended_dest.clone()))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![(at(r"s\parent\child"), at(r"d\parent\child"))],
+            "the clean merge into d\\parent\\child is handed over whole"
+        );
+        let mut other_kind = out.other_kind.clone();
+        other_kind.sort();
+        assert_eq!(other_kind, vec![at(r"s\parent\child\x"), at(r"s\parent\m")]);
     }
 
     /// Fails when: the text Windows finds for a number of the copy engine is shown (#3409). For
