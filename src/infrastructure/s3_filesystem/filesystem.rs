@@ -932,6 +932,11 @@ impl WritableFileSystem for S3FileSystem {
         Ok(crate::domain::file_system::EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],

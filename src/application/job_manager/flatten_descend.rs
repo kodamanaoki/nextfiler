@@ -205,7 +205,7 @@ pub(super) struct OpenedSource {
 /// itself. Leaning toward the strict side would make the Undo of the whole batch vanish silently
 /// just because one `a*b.txt` (which really exists on Google Drive / WebDAV) is mixed in (the
 /// self-review medium of #2030).
-fn origin_of(rel_dir: &[String], name: &str, folded: bool) -> Option<DescendOrigin> {
+pub(super) fn origin_of(rel_dir: &[String], name: &str, folded: bool) -> Option<DescendOrigin> {
     if folded {
         return None;
     }
@@ -1529,7 +1529,7 @@ fn failed_listing_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
 /// would not be an interruption of the enumeration cost that the Issue is concerned about. The
 /// implementation side looks at it inside the enumeration loop (`local_filesystem::query` / Graph's
 /// `check_cancellation`), so passing it actually takes effect.
-fn list_children(
+pub(super) fn list_children(
     fs: &dyn crate::domain::FileSystem,
     dir: &std::path::Path,
     cancellation_token: &AtomicBool,

@@ -529,6 +529,10 @@ fn can_move_to_trash_with(path: &Path, drive_type: impl Fn(char) -> u32) -> bool
 }
 
 impl WritableFileSystem for LocalFileSystem {
+    fn settles_same_names(&self) -> bool {
+        true
+    }
+
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
         // wording (#2343).
@@ -857,6 +861,11 @@ impl WritableFileSystem for LocalFileSystem {
         path: &Path,
     ) -> Result<crate::domain::file_system::EmptyDirRemoval, AppError> {
         crud::remove_empty_dir(path).map(|()| crate::domain::file_system::EmptyDirRemoval::Removed)
+    }
+
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
     }
 
     fn duplicate_item(

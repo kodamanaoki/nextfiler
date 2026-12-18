@@ -345,6 +345,11 @@ impl ConnectionProvider for SftpProvider {
             .map(|()| EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     /// **Does not send when something other than the modified time cannot be left alone.**
     /// `SSH_FXP_SETSTAT` applies all the items whose flags are set together, so in a situation
     /// where "only the modified time" cannot be protected, the only option is to stop. There are

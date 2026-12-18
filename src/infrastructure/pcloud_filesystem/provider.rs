@@ -769,6 +769,11 @@ impl CloudProvider for PCloudProvider {
         Ok(EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     /// Files only (`copies_folders()` is false, so for a folder the common layer substitutes the
     /// creation of a container plus a copy of each child one by one). 2004 if an item exists, with
     /// `noover=1`. If `modified` is given it becomes the modification time of the copy through

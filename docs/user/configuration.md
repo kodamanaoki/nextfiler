@@ -1081,9 +1081,16 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
   `"skip"` the first one is carried, with `"newer"` the one with the newer modified time. The other
   one stays where it was and appears in the list at the end. `"keep-both"` carries both. If one of
   them already is in the destination folder under that name, it stays there and the others are not
-  carried. This holds for copy / move within the PC and to network shares; with the cloud or a
-  connection target, a later item can still overwrite an earlier one. The same exception applies to a
-  copy / move with exclude patterns when you carry several folders with the same name.
+  carried. Folders with the same name are merged into one. If the destination already has that folder
+  and the service does not add to existing folders (usually a transfer within one account, and one to
+  Google Drive, Box, pCloud or MEGA), the folders are not merged: only the first one is tried, and the
+  others are listed. A **move** from Google Drive, OneDrive, SharePoint, Dropbox, WebDAV or MEGA does
+  not merge either, because these services cannot remove the folders that would be left empty: the
+  first folder is moved whole, and the others stay and are listed.
+- **In the confirmation, *Overwrite all* does not cover the items you carry together either.** With the
+  cloud, a connection target or an archive, once you have chosen it, an item that would replace an
+  earlier one of the same copy / move stays where it was and is listed. If you are asked about such an
+  item itself, your answer is carried out. Within the PC, the confirmation is the one of Windows.
 - **Undo (Ctrl+Z) asks regardless of this setting.** If something is in the place being restored to,
   the operation you want to undo had overwritten it, and handling that silently would make the Undo a
   second accident. "Redo (Ctrl+Y)" is a redo of a copy / move, so it follows this setting.

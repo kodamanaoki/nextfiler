@@ -439,6 +439,11 @@ impl ConnectionProvider for MockConnectionProvider {
         Ok(EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     fn copy_one(
         &self,
         session: &Self::Session,

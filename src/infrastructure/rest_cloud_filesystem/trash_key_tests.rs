@@ -169,6 +169,10 @@ impl CloudProvider for KeyStub {
     fn duplicate_parent<'a>(&self, src: &'a Path, _dest_dir: &'a Path) -> &'a Path {
         src
     }
+
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
 }
 
 fn stub_fs() -> RestCloudFileSystem<KeyStub> {
@@ -232,4 +236,13 @@ fn restore_trashed_passes_src_and_trash_to_untrash_one() {
     );
     assert_eq!(outcome.restored, vec![PathBuf::from("key://1")]);
     assert!(outcome.gone.is_empty());
+}
+
+/// `RestCloudFileSystem` forwards the provider's `removes_empty_dirs` declaration (#3404). The stub
+/// declares `true` while the trait default is `false`. Fails when: the forwarding is missing (the
+/// `WritableFileSystem` default `false` is returned).
+#[test]
+fn removes_empty_dirs_forwards_the_provider_declaration() {
+    use crate::domain::file_system::WritableFileSystem;
+    assert!(WritableFileSystem::removes_empty_dirs(&stub_fs()));
 }

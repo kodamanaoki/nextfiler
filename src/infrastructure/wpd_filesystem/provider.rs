@@ -468,6 +468,11 @@ impl ConnectionProvider for WpdProvider {
         Ok(EmptyDirRemoval::Removed)
     }
 
+    /// Has a real `remove_empty_dir` primitive (#3404).
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     /// A failed start does not retry (a transfer's lease has no second round); a session that
     /// failed with a disconnection or a jam is discarded instead of going back to the pool
     /// ([`discard_if_fatal`], #3331). The next transfer's lease comes from the pool's `checkout`:

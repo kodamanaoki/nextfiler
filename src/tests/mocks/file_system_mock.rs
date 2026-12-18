@@ -1808,6 +1808,10 @@ impl WritableFileSystem for MockFileSystem {
         Ok(true)
     }
 
+    fn removes_empty_dirs(&self) -> bool {
+        true
+    }
+
     /// Returns `Err` only for paths registered in `nonempty_dirs` (#2029). Otherwise it is
     /// always `Ok(EmptyDirRemoval::Removed)` — it does not look at `should_fail` (the tests of
     /// #2029 are meant to stay independent of the existing failure tests that use

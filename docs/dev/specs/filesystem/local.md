@@ -167,8 +167,8 @@ which renames the second one.
   one keeps them; if that fails, it is not carried.
 - A successful transfer that left an item behind or took a folder apart cannot be undone, like a merge
   into an existing folder.
-- It sees the items of one call only. With exclude patterns the job makes one call per folder below
-  the destination, and a later call can still overwrite what an earlier one placed (#3404).
+- It sees the items of one call only. A job that makes several calls (exclude patterns, several source
+  file systems) settles the names before the first one (`job_manager::same_name`, #3404).
 - Whether a folder distinguishes case is decided per destination folder
   (`query::directory_name_equivalence`); a folder that does not exist yet takes over the rule of its
   parent. A share that cannot tell counts as ignoring case, so an item it could have held may be left
