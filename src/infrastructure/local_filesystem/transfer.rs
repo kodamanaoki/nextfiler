@@ -1371,10 +1371,12 @@ fn transfer_items(
         // Skips are excluded — they are the result the user chose, so they must not be reported
         // as a miss (`ItemsNotTransferred`).
         .or_else(|| {
+            // By the row's name (the real one): the `src` of a submitted item's own row keeps the
+            // submitted spelling, which can be an 8.3 short name (#3399).
             let failed: Vec<PathBuf> = unfinished
                 .iter()
                 .filter(|u| matches!(u.kind, UnfinishedKind::Failed { .. }))
-                .map(|u| u.src.clone())
+                .map(|u| PathBuf::from(&u.name))
                 .collect();
             (!failed.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&failed)))
         });
@@ -1572,12 +1574,18 @@ fn attribute_to_top_level(
     let rel_dir = placements
         .placed_dir(&src, depth)
         .unwrap_or_else(|| relative_dir_segments(&src, depth, dest_name.as_deref()));
+    let name = src
+        .file_name()
+        .unwrap_or(src.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    // **The row of a submitted item itself is spelled as it was submitted** (#3399). The shell
+    // reports the real spelling (`src\A.txt` for a submitted `SRC\A.txt`), and the retry tells
+    // "the item itself" by `src == top_src` — the item would keep its place but lose the name it
+    // was planned to go by (`dest_name`). The name stays the real one.
+    let src = if depth == 1 { top.clone() } else { src };
     UnfinishedItem {
-        name: src
-            .file_name()
-            .unwrap_or(src.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
+        name,
         top_src: top.clone(),
         rel_dir,
         src,
@@ -1593,13 +1601,13 @@ fn attribute_to_top_level(
 /// submission keep the spelling the user passed (8.3 short names and case differences are
 /// possible). Looking up by literal containment alone would fail to find the owner and fall to
 /// `from_path`, `top_src` would disagree with the submitted item, and **the retry would discard
-/// the row**. The difference is absorbed with [`match_key`], which cannot tell apart two items whose
-/// names differ only in case (unlike [`build_outcomes`]; #3387).
+/// the row**. The difference is absorbed with [`PairKey`]: the folded key finds the candidates, and
+/// the spelling tells apart two items whose names differ only in case (#3399).
 struct TopLevels {
     items: Vec<NamedSrc>,
     /// The collation keys in the same order as `items`. If the spellings agree they need not be
     /// looked up, so they are not made until needed (each calls `GetLongPathNameW`; #2042).
-    keys: std::cell::OnceCell<Vec<Vec<u16>>>,
+    keys: std::cell::OnceCell<Vec<PairKey>>,
 }
 
 impl TopLevels {
@@ -1648,26 +1656,34 @@ impl TopLevels {
     /// The side of [`Self::owner_of`] that absorbs spelling differences. An item that matches
     /// literally also matches by key (they align to the same long form), so "the deepest" is
     /// decided by this alone.
+    ///
+    /// **Items with the same key are told apart by spelling** (#3399). `a.txt` and `A.txt` in a
+    /// case-sensitive folder fold to one key, and the owner is the one spelled closest to `src`
+    /// ([`PairKey::closeness`], as in [`pair_by_spelling`]) — taking the last would give the row of
+    /// `A.txt` the name planned for `a.txt`. This also holds when the folder above them was
+    /// submitted in another case, where neither is spelled exactly like `src`.
     fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         const SEP: u16 = b'\\' as u16;
         let keys = self
             .keys
-            .get_or_init(|| self.items.iter().map(|(top, _)| match_key(top)).collect());
-        let src_key = match_key(src);
+            .get_or_init(|| self.items.iter().map(|(top, _)| PairKey::of(top)).collect());
+        let src_key = PairKey::of(src);
         self.items
             .iter()
             .zip(keys)
             .filter_map(|(top, key)| {
-                let rest = src_key.strip_prefix(key.as_slice())?;
+                let rest = src_key.folded.strip_prefix(key.folded.as_slice())?;
                 // Count it as a match only at a separator position, so that `box` does not pick
                 // up `box2\a.txt`.
                 if rest.first().is_some_and(|&c| c != SEP) {
                     return None;
                 }
                 let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
-                Some((top, key.len(), below + 1))
+                // The components of `key` line up with the head of `src_key` (folding keeps the
+                // length), so the closeness counts only the owner's own components.
+                Some((top, (key.folded.len(), key.closeness(&src_key)), below + 1))
             })
-            .max_by_key(|(_, len, _)| *len)
+            .max_by_key(|(_, rank, _)| *rank)
             .map(|(top, _, depth)| (top, depth))
     }
 }
@@ -3546,6 +3562,138 @@ mod tests {
         );
         assert_eq!(item.top_src, PathBuf::from("C:\\SRC\\BOX\\inner"));
         assert_eq!(item.rel_dir, segs(&["inner"]));
+    }
+
+    /// Top levels carried under the names a flatten copy gives them (#3399).
+    fn flattened(paths: &[&str]) -> TopLevels {
+        TopLevels::new(
+            paths
+                .iter()
+                .map(|p| {
+                    let rel = p.split_once("\\s\\").map_or(*p, |(_, rel)| rel);
+                    (PathBuf::from(p), Some(rel.replace('\\', "_")))
+                })
+                .collect(),
+        )
+    }
+
+    /// The owner of each row, as `(top_src, src, name)`.
+    fn owners(tops: &TopLevels, rows: &[&str]) -> Vec<(PathBuf, PathBuf, String)> {
+        rows.iter()
+            .map(|row| {
+                let item = attribute_to_top_level(
+                    tops,
+                    &nothing_captured(),
+                    PathBuf::from(row),
+                    UnfinishedKind::Skipped,
+                );
+                (item.top_src, item.src, item.name)
+            })
+            .collect()
+    }
+
+    fn owned(triples: &[(&str, &str, &str)]) -> Vec<(PathBuf, PathBuf, String)> {
+        triples
+            .iter()
+            .map(|(top, src, name)| (PathBuf::from(top), PathBuf::from(src), name.to_string()))
+            .collect()
+    }
+
+    /// Fails when: two items whose names differ only in case share an owner — the last or the
+    /// first one submitted — because a deeper item sends the lookup to the folded key.
+    #[test]
+    fn a_case_twin_owns_its_own_row_among_deeper_items() {
+        let rows = ["C:\\s\\sub\\A.txt", "C:\\s\\sub\\a.txt"];
+        let expected = owned(&[
+            ("C:\\s\\sub\\A.txt", "C:\\s\\sub\\A.txt", "A.txt"),
+            ("C:\\s\\sub\\a.txt", "C:\\s\\sub\\a.txt", "a.txt"),
+        ]);
+        for order in [
+            [
+                "C:\\s\\sub\\A.txt",
+                "C:\\s\\sub\\a.txt",
+                "C:\\s\\sub\\deep\\x.txt",
+            ],
+            [
+                "C:\\s\\sub\\deep\\x.txt",
+                "C:\\s\\sub\\a.txt",
+                "C:\\s\\sub\\A.txt",
+            ],
+        ] {
+            assert_eq!(owners(&flattened(&order), &rows), expected, "{order:?}");
+        }
+    }
+
+    /// The folder was opened in another case than it is stored, and the shell reports the stored
+    /// spelling. The row of the item itself is spelled as submitted, so the retry knows it is the
+    /// item itself and keeps the name planned for it.
+    ///
+    /// Fails when: the owner is taken by the folded key alone, or the row keeps the shell's
+    /// spelling (`src != top_src`).
+    #[test]
+    fn a_case_twin_owns_its_own_row_when_the_folder_was_typed_in_another_case() {
+        let rows = ["C:\\s\\sub\\A.txt", "C:\\s\\sub\\a.txt"];
+        let expected = owned(&[
+            ("C:\\s\\SUB\\A.txt", "C:\\s\\SUB\\A.txt", "A.txt"),
+            ("C:\\s\\SUB\\a.txt", "C:\\s\\SUB\\a.txt", "a.txt"),
+        ]);
+        for order in [
+            ["C:\\s\\SUB\\A.txt", "C:\\s\\SUB\\a.txt"],
+            ["C:\\s\\SUB\\a.txt", "C:\\s\\SUB\\A.txt"],
+        ] {
+            assert_eq!(owners(&flattened(&order), &rows), expected, "{order:?}");
+        }
+    }
+
+    /// Two folders whose names differ only in case: a file below each belongs to its own folder,
+    /// with a deeper item among the items and with the parent folder typed in another case.
+    ///
+    /// Fails when: the rows of both folders go to one of them.
+    #[test]
+    fn case_twin_folders_own_their_own_rows() {
+        for tops in [
+            unnamed(&["C:\\s\\Box", "C:\\s\\box", "C:\\s\\x\\deep"]),
+            unnamed(&["C:\\S\\Box", "C:\\S\\box"]),
+            unnamed(&["C:\\S\\box", "C:\\S\\Box"]),
+        ] {
+            for (row, name) in [("C:\\s\\Box\\f.txt", "Box"), ("C:\\s\\box\\f.txt", "box")] {
+                let item = attribute_to_top_level(
+                    &tops,
+                    &nothing_captured(),
+                    PathBuf::from(row),
+                    UnfinishedKind::Skipped,
+                );
+                assert_eq!(
+                    item.top_src.file_name().unwrap().to_string_lossy(),
+                    name,
+                    "{row}"
+                );
+                assert_eq!(item.rel_dir, segs(&[name]), "{row}");
+                assert_eq!(
+                    item.src,
+                    PathBuf::from(row),
+                    "a row below keeps its own path"
+                );
+            }
+        }
+    }
+
+    /// Fails when: the destination expected for a locked file is built with the name planned for
+    /// its case twin.
+    #[test]
+    fn expected_dest_of_a_case_twin_uses_its_own_name() {
+        let tops = flattened(&[
+            "C:\\s\\sub\\A.txt",
+            "C:\\s\\sub\\a.txt",
+            "C:\\s\\sub\\deep\\x.txt",
+        ]);
+        for (row, name) in [
+            ("C:\\s\\sub\\A.txt", "sub_A.txt"),
+            ("C:\\s\\sub\\a.txt", "sub_a.txt"),
+        ] {
+            let dest = expected_dest(&tops, Path::new("C:\\dest"), Path::new(row));
+            assert_eq!(dest, Some(Path::new("C:\\dest").join(name)), "{row}");
+        }
     }
 
     /// **A mapping outside the container is not looked at.** The row of the top-level item itself

@@ -191,3 +191,70 @@ fn a_batch_rename_of_both_goes_back_and_forth() {
     rename(&back, ["x.txt", "X.txt"], NewName);
     assert_eq!(contents(&src), after);
 }
+
+/// A failed item keeps its own owner, so its retry goes by the name planned for it (#3399). `A.txt`
+/// is held open, and the items are named as a flatten copy names them.
+///
+/// Fails when: the row of `A.txt` belongs to `a.txt` (a deeper item among the items, or the folder
+/// typed in another case), or its `src` is not spelled as submitted, so the retry does not know it
+/// is the item itself.
+#[test]
+fn a_failed_case_twin_keeps_its_own_owner() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _com = ComScope::new();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let Some((src, dest)) = sides(temp.path()) else {
+        return;
+    };
+    std::fs::create_dir(src.join("deep")).expect("folder");
+    std::fs::write(src.join("deep").join("x.txt"), "x").expect("file");
+
+    for (folder, deep) in [(src.clone(), true), (temp.path().join("SRC"), false)] {
+        let mut items = vec![
+            (folder.join("A.txt"), "sub_A.txt"),
+            (folder.join("a.txt"), "sub_a.txt"),
+        ];
+        if deep {
+            items.push((folder.join("deep").join("x.txt"), "sub_deep_x.txt"));
+        }
+        let srcs: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<Option<String>> = items.iter().map(|(_, n)| Some(n.to_string())).collect();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(src.join("A.txt"))
+            .expect("hold the file");
+        let handling = transfer::ConflictHandling {
+            preapproved: false,
+            unattended: Some(crate::domain::job_ui::UnattendedPolicy::Overwrite),
+        };
+        let (outcome, result) = transfer::copy_items_partial(
+            &srcs,
+            Some(&names),
+            &dest,
+            None,
+            None,
+            None,
+            handling,
+            false,
+        );
+        drop(hold);
+        assert!(result.is_err(), "the held file is not copied");
+        let rows: Vec<(PathBuf, PathBuf, String)> = outcome
+            .unfinished
+            .into_iter()
+            .map(|u| (u.top_src, u.src, u.name))
+            .collect();
+        let held = folder.join("A.txt");
+        assert_eq!(
+            rows,
+            [(held.clone(), held, "A.txt".to_string())],
+            "{folder:?}"
+        );
+        let arrived = contents(&dest);
+        assert!(arrived.contains(&("sub_a.txt".to_string(), "a.txt".to_string())));
+        for (name, _) in &arrived {
+            std::fs::remove_file(dest.join(name)).expect("clear the destination");
+        }
+    }
+}
