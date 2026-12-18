@@ -47,7 +47,11 @@ fn only_app_paths_reads_the_platform_data_dir() {
                 continue;
             }
             if rel == SINGLE_SOURCE {
-                in_single_source += 1;
+                // Only a real read counts: the module's own doc comment names the call too, and
+                // would keep this check green after the call itself moved away.
+                if common::fn_scan::code_part(line).contains(FORBIDDEN) {
+                    in_single_source += 1;
+                }
             } else {
                 let _ = writeln!(violations, "  {rel}:{}: {}", i + 1, line.trim());
             }

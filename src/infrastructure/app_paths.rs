@@ -176,6 +176,15 @@ pub fn user_data_instance_id() -> Option<&'static str> {
     user_data().instance_id()
 }
 
+/// The identifier of the executable's folder ([`data_dir`], canonicalized when possible), in the
+/// same form as [`UserDataDir::instance_id`]. Two primary instances of one folder would save the
+/// same `config.toml` and tags over each other, so the single-instance arrangement holds one lock
+/// per folder (#3418).
+pub fn exe_folder_id() -> String {
+    let dir = data_dir();
+    folder_id(&std::fs::canonicalize(&dir).unwrap_or(dir))
+}
+
 /// The directory where the app's data files are kept (where the executable is). Not to be
 /// confused with [`user_data_dir`], the per-user folder of sign-ins and connections.
 pub fn data_dir() -> PathBuf {
@@ -340,6 +349,18 @@ mod tests {
             assert_eq!(dir.path(), default, "{}", spelling.display());
             assert!(!dir.is_overridden(), "{}", spelling.display());
         }
+    }
+
+    /// The default folder does not exist yet (before the first launch): an override that names it
+    /// in another case is still the default. The comparison runs after the override's folder is
+    /// created, so the default resolves to that same folder.
+    #[test]
+    fn user_data_dir_override_naming_a_missing_default_is_the_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let spelling = temp.path().join("NextFiler");
+        let dir = resolve_user_data_dir(Some(spelling.as_os_str()), Some(temp.path())).unwrap();
+        assert_eq!(dir.path(), temp.path().join("nextfiler"));
+        assert!(!dir.is_overridden());
     }
 
     /// The identifier is the same for the same folder in every process and build (a fixed hash,

@@ -76,10 +76,17 @@ launch. It is read by release builds too.
   `Local\NextFiler.TokenStorage.<id>.<key>`. The names of a default launch are unchanged. Launches
   with different folders therefore run at the same time, and launches with the same folder forward
   to one window.
+- The files next to the executable are not moved, so two primaries of **one executable folder**
+  would save `config.toml` and tags over each other. Every primary holds the mutex
+  `Local\NextFiler.ExeFolder.<SID>.<exe folder id>` (`single_instance::exe_folder`), and a later
+  launch of the same executable folder on another data folder stops with a message box and a log
+  line. Different builds (different folders) are not affected.
 - The main window title becomes `NextFiler — user data: <path>`, and the log records the folder and
   the identifier.
-- Not covered: HKCU registrations (startup entry, Explorer verbs, jump list) are not redirected, and
-  executables built before this change do not read the variable.
+- Not covered: HKCU registrations (startup entry, Explorer verbs, jump list) are not redirected —
+  the jump list is refreshed by the app on its own, and its items start the executable without the
+  variable, i.e. on the usual folder — and executables built before this change do not read the
+  variable.
 
 `Credential` is serialized to JSON with the adjacently tagged form `#[serde(tag = "type", content = "data")]`.
 As a result its structure is clearly different from the old "bare `AuthToken` JSON" and similar

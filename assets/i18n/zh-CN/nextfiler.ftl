@@ -1796,6 +1796,8 @@ ipc-forward-failed-message = 无法将请求发送到正在运行的 NextFiler �
 
 # #3418: window title when the user data folder is overridden (shows the folder).
 window-title-separate-user-data = { $app } — 用户数据：{ $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = 此文件夹中的 NextFiler 已在使用另一个用户数据文件夹运行。请先关闭它，或从放在其他文件夹中的 NextFiler 副本启动。
 error-sp-login-title = SharePoint 登录错误
 error-odp-login-title = OneDrive Personal 登录错误
 status-odp-connected = OneDrive (Personal)：{$user}

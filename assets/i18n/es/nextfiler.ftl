@@ -1957,6 +1957,8 @@ ipc-forward-failed-message = No se pudo enviar la solicitud a la instancia de Ne
 
 # #3418: window title when the user data folder is overridden (shows the folder).
 window-title-separate-user-data = { $app } — datos de usuario: { $path }
+# #3418: a second launch of the same executable folder on another user data folder stops.
+exe-folder-in-use-message = Ya se está ejecutando un NextFiler de esta carpeta con otra carpeta de datos de usuario. Ciérrelo primero o inicie este desde una copia de NextFiler en otra carpeta.
 error-sp-login-title = Error de inicio de sesión en SharePoint
 error-odp-login-title = Error de inicio de sesión en OneDrive Personal
 status-odp-connected = OneDrive (Personal): {$user}

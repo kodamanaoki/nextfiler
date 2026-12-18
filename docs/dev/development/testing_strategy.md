@@ -160,12 +160,19 @@ Set it in the launching shell and remove it afterwards, so it reaches only the c
 - Confirm the window title is `NextFiler — user data: <path>` and the log shows the folder and its
   identifier. A title without the suffix means the usual folder is in use.
 - Launches with different folders run at the same time (the pipe and token mutex names carry the
-  folder identifier); launches with the same folder forward to one window.
+  folder identifier); launches with the same folder forward to one window. But they must be
+  **different executables in different folders** (a worktree's `target\debug` is): the files next
+  to the executable (`config.toml`, tags) are shared, so a second launch of the same executable
+  folder on another data folder stops with a message box and a log line.
 - **Do not copy token files from the usual folder.** A refresh rotates the refresh token, which
   makes the copy left in the usual folder unusable. Sign in again with a test account instead.
 - An executable built before this change does not read the variable and is not protected.
-- HKCU registrations (startup entry, Explorer verbs, jump list) are not redirected; do not register
-  from a verification launch.
+- HKCU registrations are not redirected. Do not turn on the startup entry or the Explorer verbs
+  from a verification launch. The jump list cannot be avoided: the app refreshes it on its own, and
+  its items start the executable **without** the variable, so a launch from the jump list uses the
+  usual folder.
+- The variable is inherited by every process the launch starts (a terminal opened from it, for
+  example), so NextFiler started from there also uses the separate folder.
 
 ---
 

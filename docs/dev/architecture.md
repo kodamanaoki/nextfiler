@@ -292,7 +292,7 @@ src/
 │   ├── keyboard_layout.rs         # Determining the installed keyboard layout (#1529)
 │   ├── jump_list.rs               # Registering the taskbar Jump List (#799)
 │   ├── registry.rs                # Shared wrapper for reading the Windows registry
-│   ├── single_instance.rs         # Single instance + named-pipe IPC (+ pipe / protocol)
+│   ├── single_instance.rs         # Single instance + named-pipe IPC (+ pipe / protocol / exe_folder)
 │   ├── app_paths.rs               # Where the app's data files (`config.toml` etc.) live; `user_data_dir()` is the separate per-user folder (`%APPDATA%\nextfiler`, overridable by `NEXTFILER_USER_DATA_DIR`)
 │   ├── config_repository.rs / config_migration.rs # Reading and writing config.toml, schema migration
 │   ├── tag_repository.rs          # Persistence of file tags (`tags.toml`)

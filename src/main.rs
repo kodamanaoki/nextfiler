@@ -40,6 +40,24 @@ fn make_auth_service(
     ))
 }
 
+/// Tells the user why this launch stops: another primary of the same executable folder runs on a
+/// different per-user data folder (#3418). There is no window yet, so a modal `MessageBox`, after
+/// i18n initialization like [`show_forward_error`].
+fn show_exe_folder_in_use() {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    let message = nextfiler::fl!("exe-folder-in-use-message");
+    // SAFETY: Valid NUL-terminated wide strings are passed. Application-modal, without an hwnd.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(infrastructure::i18n::APP_NAME),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 /// Makes visible to the user that forwarding the request to the existing instance failed (#487
 /// P2 re-review). The second instance has no window, so it notifies with a modal `MessageBox`.
 /// Call it after i18n initialization (the call site has already initialized i18n before the
@@ -208,6 +226,24 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
         single_instance::Launch::ExitWithError(e) => {
             log::error!("Failed to forward to existing instance: {e}");
             show_forward_error();
+            return Ok(());
+        }
+    };
+    // One primary per executable folder (#3418). A launch on another per-user data folder does not
+    // forward (its pipe name differs), but the files next to the executable are shared, and two
+    // primaries would save their `config.toml` and tags over each other. Taken here, before the
+    // first write next to the executable (the set-aside of an unreadable config below). Held until
+    // the process exits.
+    let _exe_folder_lock = match single_instance::claim_exe_folder() {
+        single_instance::ExeFolderClaim::Held(lock) => Some(lock),
+        single_instance::ExeFolderClaim::Unavailable => None,
+        single_instance::ExeFolderClaim::Taken => {
+            log::error!(
+                "Not starting: another NextFiler of this executable folder runs on a different \
+                 per-user data folder ({})",
+                infrastructure::app_paths::user_data_dir().display()
+            );
+            show_exe_folder_in_use();
             return Ok(());
         }
     };
