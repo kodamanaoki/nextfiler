@@ -238,6 +238,11 @@ async fn run(dll_search: windows::core::Result<()>) -> Result<(), Box<dyn std::e
         single_instance::ExeFolderClaim::Held(lock) => Some(lock),
         single_instance::ExeFolderClaim::Unavailable => None,
         single_instance::ExeFolderClaim::Taken => {
+            // Let go of this data folder's pipe first: while the dialog is open, a valid launch on
+            // the same data folder from another executable folder would otherwise connect to it,
+            // hand over its command and exit, and the command would be lost (no receive loop runs
+            // here).
+            drop(ipc_server);
             log::error!(
                 "Not starting: another NextFiler of this executable folder runs on a different \
                  per-user data folder ({})",
