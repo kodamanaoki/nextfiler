@@ -3242,8 +3242,8 @@ fn move_step_fates(
 /// keeping them would let the next operation cancel the re-pointing). When the spans are
 /// inconsistent, it cannot be decided which changes belong to the merged items, so nothing is
 /// applied. Nothing is applied either when the source remained (`split_move` does not split).
-/// The changes of the files under a merged item that did not arrive
-/// (`TransferUndoInfo::unarrived`: skipped or failed) are left out (#3403).
+/// The changes of the files under it that did not arrive are left out by the caller
+/// ([`history_applied_tag_changes`], #3403).
 fn landed_move_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -3257,17 +3257,12 @@ fn landed_move_tag_changes(
     if !spans_ok {
         return Vec::new();
     }
-    let landed: Vec<TagKeyChange> = fates
+    fates
         .iter()
         .zip(slices)
         .filter(|(fate, _)| matches!(fate, TransferStepFate::Landed))
         .flat_map(|(_, slice)| slice.iter().cloned())
-        .collect();
-    // The files of a merged folder that were skipped or failed stay on the sending side, and so do
-    // their tags (#3403). The record holds a single file system per side, so the rows are matched
-    // by path alone.
-    let unarrived = tag_follow::unarrived_urls(info.unarrived.iter().map(|(_, p)| p.as_path()));
-    tag_follow::drop_changes_from_unarrived(landed, &unarrived, undo)
+        .collect()
 }
 
 /// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
@@ -3281,7 +3276,7 @@ fn history_applied_tag_changes(
     undo_info: Option<&TransferUndoInfo>,
 ) -> Vec<TagKeyChange> {
     let mut changes = match split_history_outcome(entry, undo, success, undo_info) {
-        HistoryOutcome::Whole => return history_tag_changes(entry, undo, undo_info),
+        HistoryOutcome::Whole => history_tag_changes(entry, undo, undo_info),
         HistoryOutcome::Partial { done, .. } | HistoryOutcome::Rewritten { done } => {
             history_tag_changes(&done, undo, undo_info)
         }
@@ -3290,10 +3285,17 @@ fn history_applied_tag_changes(
             .unwrap_or_default(),
         HistoryOutcome::Unchanged => Vec::new(),
     };
-    if let Some(info) = undo_info {
-        changes.extend(landed_move_tag_changes(entry, undo, info));
-    }
-    changes
+    let Some(info) = undo_info else {
+        return changes;
+    };
+    changes.extend(landed_move_tag_changes(entry, undo, info));
+    // The files that were skipped or failed stay on the sending side, and so do their tags
+    // (#3403): under a merged item, the shell reports the folder as carried, and under a carried
+    // one a child can still fail. The record holds a single file system per side, so the rows are
+    // matched by path alone. What is pushed to the other stack keeps these changes; applying them
+    // again later finds the tags already where they point, so the two do not drift apart.
+    tag_follow::UnarrivedRows::new(info.unarrived.iter().map(|(_, p)| p.as_path()))
+        .drop_changes(changes, undo)
 }
 
 /// How to split the record when the Undo (return transfer) / Redo of a move ended with only some
@@ -16382,6 +16384,22 @@ mod tests {
         assert_eq!(
             history_applied_tag_changes(&entry, true, true, Some(&info)),
             vec![dir, a, b]
+        );
+    }
+
+    /// #3403: an Undo that did not merge (the folder was carried back whole) can still leave a
+    /// child behind (in use). That file stays at `D\a`, and so does its tag. Fails when: only the
+    /// merged items are filtered.
+    #[test]
+    fn move_undo_keeps_tags_of_a_child_that_failed_under_a_carried_folder() {
+        let (entry, [dir, _a, b, c]) = move_dir_entry_with_children();
+        let info = with_unarrived(
+            move_info(vec![(move_dir_dest(), move_dir_src())], Vec::new()),
+            &[move_dir_dest().join("A.txt")],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, true, true, Some(&info)),
+            vec![dir, b, c]
         );
     }
 
