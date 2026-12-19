@@ -12,9 +12,11 @@
 //! | `SetLength(4 GiB - 1)` | Succeeds |
 //!
 //! So a file that cannot fit is refused **before the first byte is written**, per file, with its
-//! own wording. A transfer goes on with the other files; an extraction stops there, as it does on
-//! any failure. [`check_fits`] takes only the destination folder, the name and the length, so both
-//! writers call it.
+//! own wording. Both writers then keep their rule of stopping at the first failure (the owner's
+//! decision): a transfer lists the file as failed and the items after it as not attempted, which
+//! Retry carries; an extraction shows a modal naming the entry. [`check_fits`] takes only the
+//! destination folder, the name and the length, so both writers call it. A length that is not
+//! known in advance (`None`) is not judged, and such a write still ends in OS error 112.
 
 use std::path::Path;
 
@@ -61,7 +63,42 @@ fn file_system_of(dir: &Path) -> Option<String> {
 /// Refuses a file of `len` bytes named `name` that the volume of `dir` cannot hold.
 /// The OS is not asked when `len` is unknown or within the limit.
 pub fn check_fits(dir: &Path, name: &str, len: Option<u64>) -> Result<(), AppError> {
+    #[cfg(test)]
+    if let Some(forced) = test_override::current() {
+        return check_fits_with(dir, name, len, |_| Some(forced));
+    }
     check_fits_with(dir, name, len, file_system_of)
+}
+
+/// A test-only replacement of the volume query, so the wiring of the callers can be guarded in CI
+/// without a FAT32 volume. It is per thread, so parallel tests do not see each other's.
+#[cfg(test)]
+pub(crate) mod test_override {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static FORCED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<String> {
+        FORCED.with(|f| f.borrow().clone())
+    }
+
+    /// Makes `check_fits` see `file_system` as the destination's file system on this thread until
+    /// dropped.
+    pub(crate) struct ForcedFileSystem(Option<String>);
+
+    impl ForcedFileSystem {
+        pub(crate) fn new(file_system: &str) -> Self {
+            Self(FORCED.with(|f| f.borrow_mut().replace(file_system.to_string())))
+        }
+    }
+
+    impl Drop for ForcedFileSystem {
+        fn drop(&mut self) {
+            FORCED.with(|f| *f.borrow_mut() = self.0.take());
+        }
+    }
 }
 
 fn check_fits_with(
@@ -125,13 +162,34 @@ mod tests {
         assert!(check_fits_with(Path::new("W:\\"), "a", big, |_| None).is_ok());
     }
 
-    /// Needs a FAT32 folder in `NEXTFILER_TEST_FAT32_DIR`; does nothing without it.
+    /// Fails when: `open_write` does not call `check_fits` (then the file is created, or the
+    /// error is not the dedicated one), or calls it after creating the file.
+    #[test]
+    fn open_write_on_fat32_refuses_before_creating() {
+        use super::test_override::ForcedFileSystem;
+        use crate::domain::file_system::WritableFileSystem;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big.bin");
+        let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
+        let _forced = ForcedFileSystem::new("FAT32");
+        let r = fs.open_write(&target, Some(0x1_0000_0000), None, None);
+        assert!(
+            matches!(r, Err(AppError::FileTooLargeForFileSystem { .. })),
+            "{:?}",
+            r.err()
+        );
+        assert!(!target.exists(), "the file must not be created");
+        let ok = fs.open_write(&target, Some(0xFFFF_FFFF), None, None);
+        assert!(ok.is_ok(), "{:?}", ok.err());
+    }
+
+    /// Needs a FAT32 folder in `NEXTFILER_TEST_FAT32_DIR`; panics without it.
     #[test]
     #[ignore = "needs a FAT32 folder in NEXTFILER_TEST_FAT32_DIR"]
     fn open_write_refuses_a_large_file_on_a_real_fat32() {
         use crate::domain::file_system::WritableFileSystem;
         let Some(dir) = std::env::var_os("NEXTFILER_TEST_FAT32_DIR") else {
-            return;
+            panic!("NEXTFILER_TEST_FAT32_DIR is not set: nothing was measured");
         };
         let target = Path::new(&dir).join("nf3375.bin");
         let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
@@ -156,7 +214,9 @@ mod tests {
             std::env::var_os("NEXTFILER_TEST_FAT32_DIR"),
             std::env::var_os("NEXTFILER_TEST_BIG_ZIP"),
         ) else {
-            return;
+            panic!(
+                "NEXTFILER_TEST_FAT32_DIR / NEXTFILER_TEST_BIG_ZIP is not set: nothing was measured"
+            );
         };
         let dest = Path::new(&dir).join("nf3375-extract");
         let _ = std::fs::remove_dir_all(&dest);

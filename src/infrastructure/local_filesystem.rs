@@ -970,8 +970,9 @@ impl WritableFileSystem for LocalFileSystem {
         // writes to it** — the place written to is different, so the transfer looks successful
         // while one of the user's files is destroyed.
         ensure_contained_write_path(path)?;
-        // A file the FAT family cannot hold is refused before the first byte (#3375). `path`, not
-        // `resolved`, is named so that `\\?\` does not appear in the wording.
+        // A file the FAT family cannot hold is refused before the first byte, and before an
+        // existing file is truncated (#3375). Only the volume is asked of the parent, so the
+        // ordinary form of the path is enough.
         if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
             fat_limit::check_fits(dir, &name.to_string_lossy(), size_hint)?;
         }

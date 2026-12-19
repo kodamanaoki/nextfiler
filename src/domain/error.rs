@@ -878,6 +878,9 @@ pub enum AppError {
     /// A file of 4 GiB or more was to be written to a FAT / FAT32 destination (#3375). It is
     /// refused before the first byte: measured, the write otherwise runs about 4 GB and fails with
     /// OS error 112 (`ERROR_DISK_FULL`, misleading), leaving a half file at the destination.
+    /// It is `Blocking` (a modal with the file name): an extraction stops here and the user has to
+    /// be told which entry did not fit. A transfer shows it in the result list instead
+    /// (`report_will_explain`).
     #[error("{name} is too large for the {file_system} destination")]
     FileTooLargeForFileSystem { name: String, file_system: String },
 
@@ -1713,7 +1716,6 @@ impl AppError {
             | AppError::Unsupported
             | AppError::SearchUnsupported(_)
             | AppError::OverwriteUnsupported(_)
-            | AppError::FileTooLargeForFileSystem { .. }
             | AppError::ShellEnumUnsupported(_)
             | AppError::RecycleBinItemNotOpenable
             | AppError::ExternalOpenFailed(_)
