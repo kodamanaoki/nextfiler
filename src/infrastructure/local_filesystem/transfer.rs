@@ -122,6 +122,20 @@ impl PairKey {
         }
     }
 
+    /// The length of the folded key, which tells how deep a path is among keys that are folded
+    /// prefixes of one another (#3400).
+    pub(crate) fn folded_len(&self) -> usize {
+        self.folded.len()
+    }
+
+    /// What follows `self` in `other`'s folded key when `self` is `other` or a folder above it,
+    /// starting at the separator (empty for `other` itself). Only a separator position counts,
+    /// so that `box` does not pick up `box2\a.txt`.
+    pub(crate) fn folded_rest<'k>(&self, other: &'k Self) -> Option<&'k [u16]> {
+        let rest = other.folded.strip_prefix(self.folded.as_slice())?;
+        (rest.first().is_none_or(|&c| c == u16::from(b'\\'))).then_some(rest)
+    }
+
     /// Whether the long forms are spelled identically.
     pub(crate) fn same_spelling(&self, other: &Self) -> bool {
         self.spelled == other.spelled
@@ -1700,64 +1714,75 @@ impl TopLevels {
     /// But in a case-sensitive folder, `C:\src\box\f.txt` submitted next to `C:\src\Box` is
     /// another file than `C:\src\Box\f.txt`, and taking it would make the retry carry it instead
     /// of the one that failed. The two are compared by file identity (volume and file ID; see
-    /// [`Self::another_file`]), and only a proven difference passes the candidate over (`None`
+    /// [`another_file`]), and only a proven difference passes the candidate over (`None`
     /// proves nothing; #3387).
     fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
-        const SEP: u16 = b'\\' as u16;
         let keys = self
             .keys
             .get_or_init(|| self.items.iter().map(|(top, _)| PairKey::of(top)).collect());
-        let src_key = PairKey::of(src);
-        let mut candidates: Vec<_> = self
-            .items
-            .iter()
-            .zip(keys)
-            .filter_map(|(top, key)| {
-                let rest = src_key.folded.strip_prefix(key.folded.as_slice())?;
-                // Count it as a match only at a separator position, so that `box` does not pick
-                // up `box2\a.txt`.
-                if rest.first().is_some_and(|&c| c != SEP) {
-                    return None;
-                }
-                let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
-                let rank = (key.folded.len(), key.spelled_from_the_end(&src_key));
-                let spelled_alike = src_key.spelled.starts_with(&key.spelled);
-                Some((top, rank, below, spelled_alike))
-            })
-            .collect();
-        // The best first; among equals the one submitted last, as before.
-        candidates.reverse();
-        candidates.sort_by(|(_, a, ..), (_, b, ..)| b.cmp(a));
-        candidates
-            .into_iter()
-            .find(|(top, _, below, spelled_alike)| {
-                *spelled_alike || !Self::another_file(&top.0, src.ancestors().nth(*below))
-            })
-            .map(|(top, _, below, _)| (top, below + 1))
+        let tops: Vec<&Path> = self.items.iter().map(|(top, _)| top.as_path()).collect();
+        let keys: Vec<&PairKey> = keys.iter().collect();
+        owner_among(&tops, &keys, src, &PairKey::of(src))
+            .map(|(at, levels)| (&self.items[at], levels))
     }
+}
 
-    /// Whether `top` and `at` (the place in the row's path that its key matched) are shown to be
-    /// two files.
-    ///
-    /// Where an identity cannot be read on both sides, the folders above them are compared,
-    /// level by level, until one can: in a move, `box\f.txt` is gone by the time a skipped
-    /// `Box\f.txt` is attributed, but `box` and `Box` remain (the second review of PR#3427). The
-    /// walk stops at the first level spelled alike, which is one place.
-    fn another_file(top: &Path, at: Option<&Path>) -> bool {
-        use crate::infrastructure::local_filesystem::query::file_identity;
-        let Some(at) = at else {
+/// The top-level item that `src` (a path an operation reported) belongs to, and how many levels
+/// `src` is counted from that item's parent (1 for the item itself). `keys` are the [`PairKey`]s
+/// of `tops` in the same order, and `src_key` the one of `src`. The rules are written on
+/// [`TopLevels::owner_by_key`] (#3399); deletion uses the same ones to tell which item a denied
+/// outcome belongs to (#3400).
+pub(crate) fn owner_among(
+    tops: &[&Path],
+    keys: &[&PairKey],
+    src: &Path,
+    src_key: &PairKey,
+) -> Option<(usize, usize)> {
+    const SEP: u16 = b'\\' as u16;
+    let mut candidates: Vec<_> = tops
+        .iter()
+        .zip(keys)
+        .enumerate()
+        .filter_map(|(at, (top, key))| {
+            let rest = key.folded_rest(src_key)?;
+            let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
+            let rank = (key.folded.len(), key.spelled_from_the_end(src_key));
+            let spelled_alike = src_key.spelled.starts_with(&key.spelled);
+            Some((at, *top, rank, below, spelled_alike))
+        })
+        .collect();
+    // The best first; among equals the one submitted last, as before.
+    candidates.reverse();
+    candidates.sort_by(|(_, _, a, ..), (_, _, b, ..)| b.cmp(a));
+    candidates
+        .into_iter()
+        .find(|(_, top, _, below, spelled_alike)| {
+            *spelled_alike || !another_file(top, src.ancestors().nth(*below))
+        })
+        .map(|(at, _, _, below, _)| (at, below + 1))
+}
+
+/// Whether `top` and `at` (the place in the row's path that its key matched) are shown to be two
+/// files.
+///
+/// Where an identity cannot be read on both sides, the folders above them are compared, level by
+/// level, until one can: in a move, `box\f.txt` is gone by the time a skipped `Box\f.txt` is
+/// attributed, but `box` and `Box` remain (the second review of PR#3427). The walk stops at the
+/// first level spelled alike, which is one place.
+fn another_file(top: &Path, at: Option<&Path>) -> bool {
+    use crate::infrastructure::local_filesystem::query::file_identity;
+    let Some(at) = at else {
+        return false;
+    };
+    for (top, at) in top.ancestors().zip(at.ancestors()) {
+        if top == at {
             return false;
-        };
-        for (top, at) in top.ancestors().zip(at.ancestors()) {
-            if top == at {
-                return false;
-            }
-            if let (Some(a), Some(b)) = (file_identity(top), file_identity(at)) {
-                return a != b;
-            }
         }
-        false
+        if let (Some(a), Some(b)) = (file_identity(top), file_identity(at)) {
+            return a != b;
+        }
     }
+    false
 }
 
 /// The names of the last `depth` levels of `src` (from the owner's name to `src`'s own name).
