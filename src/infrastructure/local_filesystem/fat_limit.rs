@@ -7,12 +7,14 @@
 //! | --- | --- |
 //! | Local to local through `IFileOperation` without confirmation (`FOF_NOERRORUI`) | The list had only "0x8027000D" (`COPYENGINE_E_FILE_TOO_LARGE`) |
 //! | Our own write (`LocalFileSystem::open_write`) | About 4 GB were written, then OS error 112 (`ERROR_DISK_FULL`, misleading), and a half file of about 4 GB stayed at the destination |
+//! | Extracting an archive | About 4 GB were written, then OS error 112 in an error dialog; the extraction stopped there |
 //! | `SetLength(4 GiB)` | `ERROR_DISK_FULL` |
 //! | `SetLength(4 GiB - 1)` | Succeeds |
 //!
 //! So a file that cannot fit is refused **before the first byte is written**, per file, with its
-//! own wording; the other files go on. [`check_fits`] takes only the destination folder, the name
-//! and the length so that other writers (the extraction of an archive) can call it too.
+//! own wording. A transfer goes on with the other files; an extraction stops there, as it does on
+//! any failure. [`check_fits`] takes only the destination folder, the name and the length, so both
+//! writers call it.
 
 use std::path::Path;
 
@@ -140,5 +142,44 @@ mod tests {
         assert!(ok.is_ok());
         drop(ok);
         let _ = std::fs::remove_file(&target);
+    }
+
+    /// Needs a FAT32 folder in `NEXTFILER_TEST_FAT32_DIR` and, in `NEXTFILER_TEST_BIG_ZIP`, a zip
+    /// whose first file entry is larger than 4 GiB - 1 byte; does nothing without them.
+    ///
+    /// Fails when: the extraction writes before refusing (the measured failure ran about 4 GB and
+    /// ended in OS error 112), or leaves anything of the entry behind.
+    #[test]
+    #[ignore = "needs NEXTFILER_TEST_FAT32_DIR and NEXTFILER_TEST_BIG_ZIP"]
+    fn extraction_refuses_a_large_entry_on_a_real_fat32() {
+        let (Some(dir), Some(zip)) = (
+            std::env::var_os("NEXTFILER_TEST_FAT32_DIR"),
+            std::env::var_os("NEXTFILER_TEST_BIG_ZIP"),
+        ) else {
+            return;
+        };
+        let dest = Path::new(&dir).join("nf3375-extract");
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        let started = std::time::Instant::now();
+        let r = crate::infrastructure::local_filesystem::archive::extract_items(
+            Path::new(&zip),
+            &dest,
+            None,
+            65001,
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let elapsed = started.elapsed();
+        let left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
+        let _ = std::fs::remove_dir_all(&dest);
+        assert!(
+            matches!(r, Err(AppError::FileTooLargeForFileSystem { .. })),
+            "{r:?}"
+        );
+        assert!(left.is_empty(), "left behind: {left:?}");
+        assert!(elapsed.as_secs() < 5, "refused only after {elapsed:?}");
     }
 }

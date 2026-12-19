@@ -7,6 +7,7 @@ use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, Sou
 use crate::infrastructure::local_filesystem::extract_output::{
     ExtractOutput, OutputMode, OutputOpener, retry_transient_io,
 };
+use crate::infrastructure::local_filesystem::fat_limit;
 use crate::infrastructure::local_filesystem::write_denied;
 use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
@@ -1173,6 +1174,13 @@ fn extract_entry(
                 .map_err(|e| write_denied::admin_required_or(io(e), &outpath))?;
         }
         (Some(outpath), EntryBody::File(reader)) => {
+            // A file the FAT family cannot hold stops the extraction before anything of it is
+            // created (#3375). Measured, the write otherwise ran about 4 GB and failed with OS
+            // error 112 ("not enough space on the disk"), which is misleading. The extraction
+            // keeps its rule of stopping at the first failure (the owner's decision); the volume
+            // is asked of the real destination, which exists, rather than of a parent folder
+            // that may not yet.
+            fat_limit::check_fits(&ctx.dest_real, name, Some(size))?;
             if let Some(parent) = outpath.parent()
                 && !parent.exists()
             {
