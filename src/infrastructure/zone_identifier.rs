@@ -196,6 +196,7 @@ const MAX_CARRIED_MARK: usize = 64 * 1024;
 /// still exists is never touched.** The bytes are copied as they are (`HostUrl` and the rest are
 /// kept), replacing what `to` had (only a mark left by an earlier, deleted item of the same name
 /// can be there: `to` did not exist before the rename), and the mark under `from` is then deleted.
+/// If the write fails, the incomplete mark under `to` is removed and the one under `from` stays.
 ///
 /// `Ok(true)` if a mark was moved, `Ok(false)` if there was nothing to move.
 pub fn carry_detached(from: &Path, to: &Path) -> Result<bool, AppError> {
@@ -212,7 +213,14 @@ pub fn carry_detached(from: &Path, to: &Path) -> Result<bool, AppError> {
             }));
         }
     };
-    write_bytes(to, &body)?;
+    // `CREATE_ALWAYS` has already created or truncated the mark under `to` when the write fails
+    // (out of space on the share), so an empty or cut-off mark would be left on the duplicate. It
+    // is removed, leaving the mark under `from` as the only one — the state before the fix (PR#3434
+    // review).
+    if let Err(e) = write_bytes(to, &body) {
+        let _ = remove_stream(to);
+        return Err(e);
+    }
     remove_stream(from)?;
     Ok(true)
 }
