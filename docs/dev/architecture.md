@@ -605,7 +605,7 @@ caller's side.
 | `file_signature.rs`            | Types for the result of verifying a digital signature (Authenticode) and the request entry (#1240). Implemented in `infrastructure::authenticode` |
 | `copy_verify.rs`               | Verification after a copy (#1387). Gathers and matches the `(source, landing)` of the files the job actually wrote in the transfer |
 | `duplicate_finder.rs`          | Staged comparison for finding duplicate files (#879). Narrows down in the order size → first block → whole file |
-| `file_split.rs`                | Splitting and joining files (#868). It deals only with `open_read` / `open_write`, so it works from any FS. For file systems that cannot write until the read is closed (WPD), it reads the source fully with `source_spool.rs` before writing (#2800) |
+| `file_split.rs`                | Splitting and joining files (#868). It deals only with `open_read` / `open_write`, so it works from any FS. Names are compared by the rule of the folder (`name_equivalence_in`; in an ordinary local folder Windows decides through `path_identity::ordinal_key`, #3395). For file systems that cannot write until the read is closed (WPD), it reads the source fully with `source_spool.rs` before writing (#2800) |
 | `source_spool.rs`              | Reads the source fully into a temporary file (#2796). Shared by transfers within the same terminal (`job_manager`) and by splitting and joining (`file_split.rs`) |
 | `file_type_summary.rs`         | File type summary (#1467). Counts the items of the list by extension |
 | `folder_size.rs` / `folder_size_cache.rs` | On-demand computation of folder sizes (#39) and its persistent cache (#1415. Persistence is done by `folder_size_cache_repository` in infrastructure) |
@@ -1128,7 +1128,7 @@ only on Domain and touch neither Win32 nor concrete file systems, so they can be
 with `MockFileSystem` alone.
 
 Note that `grep -rl "crate::infrastructure" src/application/` returns **46 files**.
-Of these, 21 are test code under `job_manager_test/`, and of the remaining 25 files, **7 files** (`preview.rs` /
+Of these, 21 are test code (20 under `job_manager_test/` and `file_split/case_tests.rs`), and of the remaining 25 files, **7 files** (`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`) are
 **only doc-comment links** that point at default backend implementations and the like, and are not dependencies in code.

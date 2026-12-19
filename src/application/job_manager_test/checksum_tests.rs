@@ -740,6 +740,10 @@ fn verify_prefers_the_exact_name_among_same_key_candidates() {
         ("a.txt", b"abc"),
         ("sums.sha256", sums.as_bytes()),
     ]);
+    // A folder that does not distinguish case (OneDrive, Dropbox), so that both spellings are
+    // candidates of one key. Without this the mock takes the pair as proof of a case-sensitive
+    // folder, and only one candidate would ever reach the choice (#3395 self-review).
+    fs.set_name_equivalence_in(PathBuf::from(DIR), NameEquivalence::IgnoreCase);
     let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
     run(&job).unwrap();
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
