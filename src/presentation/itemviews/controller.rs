@@ -1766,8 +1766,7 @@ mod tests {
             (NameEquivalence::Exact, vec![1, 3]),
             (NameEquivalence::IgnoreCaseAsWindows, vec![1, 2, 3]),
         ] {
-            let (mut sel, m) =
-                setup_kinds(&[("r.txt", false), ("R.log", false), ("r.log", false)]);
+            let (mut sel, m) = setup_kinds(&[("r.txt", false), ("R.log", false), ("r.log", false)]);
             sel.select_single(1); // r.txt
             let matched =
                 ItemListController::on_mark_similar(&mut sel, &m, SimilarKind::BaseName, case);
