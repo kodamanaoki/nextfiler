@@ -1,8 +1,10 @@
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
+use crate::infrastructure::local_filesystem::sparse::{self, SparseSnapshot};
 use crate::infrastructure::local_filesystem::total_bytes::{ScanStatus, TotalBytesScan};
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -100,6 +102,10 @@ pub struct ProgressSink {
     /// The computation of the real total byte count of the transfer targets (#904 / #1234). `None`
     /// for an operation that involves no transfer (delete).
     total_bytes_scan: Option<Arc<TotalBytesScan>>,
+    /// The sparse sources noted at `Pre{Copy,Move}Item`, by source path, until their
+    /// `Post{Copy,Move}Item` punches the holes back into the destination (#3377). `None` for an
+    /// operation that does not carry file contents (create, rename, delete).
+    sparse: Option<RefCell<HashMap<OsString, SparseSnapshot>>>,
 }
 
 // SAFETY: windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync`; these impls
@@ -148,6 +154,74 @@ impl ProgressSink {
             }),
             capture,
             total_bytes_scan,
+            sparse: None,
+        }
+    }
+
+    /// Keeps the sparse files this operation copies or moves sparse (#3377; see
+    /// [`sparse`](crate::infrastructure::local_filesystem::sparse)). For the sinks of a copy, a
+    /// move and a duplicate.
+    pub fn keeping_sparse(mut self) -> Self {
+        self.sparse = Some(RefCell::new(HashMap::new()));
+        self
+    }
+
+    /// `Pre{Copy,Move}Item`: notes the source while it is still there (#3377). In a move to
+    /// another volume it is gone by `PostMoveItem` (measured).
+    fn note_sparse(&self, src_item: windows::core::Result<&IShellItem>) {
+        let Some(noted) = &self.sparse else { return };
+        let src = Self::get_item_path(src_item);
+        if src.is_empty() {
+            return;
+        }
+        if let Some(snapshot) = sparse::snapshot(std::path::Path::new(&src)) {
+            noted.borrow_mut().insert(src, snapshot);
+        }
+    }
+
+    /// `Post{Copy,Move}Item`: punches the holes of a noted sparse source back into the
+    /// destination it was carried to (#3377). `source_remains` is true for a copy, whose source is
+    /// noted again so that only the gaps it kept through the copy are punched.
+    ///
+    /// A failure only goes to the log: the destination already holds the right contents and only
+    /// takes more space than the source (the owner's decision in #3377).
+    fn restore_sparse(
+        &self,
+        src_item: windows::core::Result<&IShellItem>,
+        new_item: windows::core::Result<&IShellItem>,
+        hr: HRESULT,
+        source_remains: bool,
+    ) {
+        let Some(noted) = &self.sparse else { return };
+        let dest = Self::get_item_path(new_item);
+        // Several Post events can come for an item (`COPYENGINE_S_PENDING` while a confirmation
+        // is shown, then the real outcome), so the note is kept until the item arrives.
+        if win32_error_codes::classify_post_item(hr.0 as u32, !dest.is_empty())
+            != PostItemVerdict::Transferred
+        {
+            return;
+        }
+        let src = Self::get_item_path(src_item);
+        let Some(before) = noted.borrow_mut().remove(&src) else {
+            return;
+        };
+        let src = std::path::Path::new(&src);
+        let dest = std::path::Path::new(&dest);
+        let after = if source_remains {
+            match sparse::snapshot(src) {
+                Some(after) => Some(after),
+                None => {
+                    log::info!("sparse: {src:?} is no longer sparse; leaving {dest:?} as copied");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match sparse::restore_holes(&before, after.as_ref(), dest) {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => log::info!("sparse: left {dest:?} as copied ({reason:?})"),
+            Err(e) => log::warn!("sparse: cannot punch the holes back into {dest:?}: {e}"),
         }
     }
 
@@ -414,6 +488,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
             None,
             Some(ProgressSink::get_item_display(psiitem.ok())),
         );
+        self.note_sparse(psiitem.ok());
         Ok(())
     }
 
@@ -427,6 +502,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrmove);
+        self.restore_sparse(psiitem.ok(), psinewlycreated.ok(), hrmove, false);
         self.check_cancel()
     }
 
@@ -443,6 +519,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
             None,
             Some(ProgressSink::get_item_display(psiitem.ok())),
         );
+        self.note_sparse(psiitem.ok());
         Ok(())
     }
 
@@ -456,6 +533,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrcopy);
+        self.restore_sparse(psiitem.ok(), psinewlycreated.ok(), hrcopy, true);
         self.check_cancel()
     }
 

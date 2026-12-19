@@ -1,0 +1,357 @@
+//! Keeping a sparse file sparse through a local copy / move / duplicate (#3377).
+//!
+//! The sparse files are made in a temp dir on NTFS (no administrator rights needed). Each has one
+//! 64 KiB run of data in the middle of 8 MiB, so the source has exactly one allocated range and
+//! two gaps. What has to hold at the destination: the sparse mark, the same allocated range, the
+//! same bytes and the same modification time.
+
+use super::sparse::{self, SparseSnapshot, Untouched};
+use super::transfer;
+use crate::infrastructure::com_scope::ComScope;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+const LEN: u64 = 8 * 1024 * 1024;
+const DATA_AT: u64 = 4 * 1024 * 1024;
+const DATA_LEN: usize = 64 * 1024;
+const SPARSE_ATTRIBUTE: u32 = 0x200;
+
+/// Writes an 8 MiB sparse file with 64 KiB of data in the middle.
+fn make_sparse(path: &Path) {
+    let mut file = File::create(path).expect("create");
+    let mut returned = 0u32;
+    // SAFETY: the handle belongs to `file`, which outlives the call.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .expect("FSCTL_SET_SPARSE");
+    file.set_len(LEN).expect("set_len");
+    file.seek(SeekFrom::Start(DATA_AT)).expect("seek");
+    let data: Vec<u8> = (0..DATA_LEN).map(|i| (i % 251) as u8 + 1).collect();
+    file.write_all(&data).expect("write");
+}
+
+fn is_sparse(path: &Path) -> bool {
+    std::fs::metadata(path).expect("metadata").file_attributes() & SPARSE_ATTRIBUTE != 0
+}
+
+/// Asserts that `dest` is a sparse copy of `src`: the mark, the ranges, the bytes, the time.
+fn assert_sparse_copy(src_snapshot: &SparseSnapshot, src_bytes: &[u8], dest: &Path) {
+    assert!(is_sparse(dest), "{dest:?} must stay sparse");
+    let dest_snapshot = sparse::snapshot(dest).expect("the destination can be noted");
+    assert_eq!(
+        dest_snapshot.allocated, src_snapshot.allocated,
+        "{dest:?} must allocate only what the source allocates"
+    );
+    assert_eq!(
+        dest_snapshot.modified, src_snapshot.modified,
+        "punching the holes must not change the modification time of {dest:?}"
+    );
+    assert!(
+        std::fs::read(dest).expect("read") == src_bytes,
+        "{dest:?} must hold the same bytes"
+    );
+}
+
+/// `path` over `\\localhost\C$\…`, which the shell treats as another volume. `None` where the
+/// administrative share cannot be reached.
+fn over_the_share(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    let (drive, rest) = text.split_once(":\\")?;
+    let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    if !share.is_dir() {
+        eprintln!("skipped: the administrative share cannot be reached");
+        return None;
+    }
+    Some(share)
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    _com: ComScope,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir(root.path().join("s")).expect("source");
+        std::fs::create_dir(root.path().join("d")).expect("destination");
+        Self {
+            root,
+            _com: ComScope::new(),
+        }
+    }
+
+    fn at(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    /// The destination, directly and over the administrative share.
+    fn destinations(&self) -> Vec<PathBuf> {
+        let mut found = vec![self.at("d")];
+        found.extend(over_the_share(&self.at("d")));
+        found
+    }
+}
+
+#[test]
+fn holes_are_the_gaps_between_allocated_ranges() {
+    assert_eq!(sparse::holes(&[], 100), vec![(0, 100)], "nothing allocated");
+    assert_eq!(sparse::holes(&[(0, 100)], 100), vec![], "all allocated");
+    assert_eq!(
+        sparse::holes(&[(10, 20), (50, 10)], 100),
+        vec![(0, 10), (30, 50), (60, 100)],
+        "a gap at the start, between and at the end"
+    );
+    assert_eq!(
+        sparse::holes(&[(0, 30), (30, 70)], 100),
+        vec![],
+        "touching ranges leave no gap"
+    );
+    assert_eq!(
+        sparse::holes(&[(90, 64)], 100),
+        vec![(0, 90)],
+        "a range past the end does not reach beyond it"
+    );
+    assert_eq!(sparse::holes(&[], 0), vec![], "an empty file");
+}
+
+#[test]
+fn only_the_gaps_both_snapshots_have_are_common() {
+    assert_eq!(
+        sparse::common(&[(0, 50), (60, 100)], &[(0, 40), (70, 100)]),
+        vec![(0, 40), (70, 100)]
+    );
+    assert_eq!(
+        sparse::common(&[(0, 100)], &[(10, 20), (30, 40)]),
+        vec![(10, 20), (30, 40)]
+    );
+    assert_eq!(
+        sparse::common(&[(0, 10)], &[(10, 20)]),
+        vec![],
+        "touching only"
+    );
+    assert_eq!(sparse::common(&[], &[(0, 10)]), vec![]);
+}
+
+#[test]
+fn copy_keeps_a_sparse_file_sparse() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("the source is sparse");
+    assert_eq!(before.allocated.len(), 1, "the fixture has one run of data");
+    let bytes = std::fs::read(&src).expect("read");
+
+    for dest in fx.destinations() {
+        transfer::copy_items(
+            std::slice::from_ref(&src),
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::default(),
+        )
+        .expect("copy");
+        assert_sparse_copy(&before, &bytes, &dest.join("disk.bin"));
+        std::fs::remove_file(dest.join("disk.bin")).expect("clean");
+    }
+}
+
+#[test]
+fn copy_keeps_sparse_files_inside_a_folder_sparse() {
+    let fx = Fixture::new();
+    let deep = fx.at(r"s\box\inner");
+    std::fs::create_dir_all(&deep).expect("folders");
+    make_sparse(&deep.join("disk.bin"));
+    std::fs::write(fx.at(r"s\box\plain.txt"), b"plain").expect("write");
+    let before = sparse::snapshot(&deep.join("disk.bin")).expect("sparse");
+    let bytes = std::fs::read(deep.join("disk.bin")).expect("read");
+
+    for dest in fx.destinations() {
+        transfer::copy_items(
+            &[fx.at(r"s\box")],
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::default(),
+        )
+        .expect("copy");
+        assert_sparse_copy(&before, &bytes, &dest.join(r"box\inner\disk.bin"));
+        assert!(
+            !is_sparse(&dest.join(r"box\plain.txt")),
+            "an ordinary file next to it stays as it was"
+        );
+        std::fs::remove_dir_all(dest.join("box")).expect("clean");
+    }
+}
+
+/// In a move to another volume the source is gone when `PostMoveItem` arrives (measured), so the
+/// ranges have to come from the note taken at `PreMoveItem`.
+#[test]
+fn move_to_another_volume_keeps_a_sparse_file_sparse() {
+    let fx = Fixture::new();
+    let Some(dest) = over_the_share(&fx.at("d")) else {
+        return;
+    };
+    let folder = fx.at(r"s\box");
+    std::fs::create_dir(&folder).expect("folder");
+    make_sparse(&folder.join("disk.bin"));
+    let top = fx.at(r"s\top.bin");
+    make_sparse(&top);
+    let before = sparse::snapshot(&top).expect("sparse");
+    let bytes = std::fs::read(&top).expect("read");
+
+    transfer::move_items(
+        &[top.clone(), folder.clone()],
+        &dest,
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::default(),
+    )
+    .expect("move");
+    assert!(!top.exists() && !folder.exists(), "the sources are moved");
+    // Both files were made the same way, so they have the same ranges and bytes; only the time
+    // can differ.
+    assert_sparse_copy(&before, &bytes, &dest.join("top.bin"));
+    let inner = dest.join(r"box\disk.bin");
+    assert!(
+        is_sparse(&inner),
+        "a sparse file inside a moved folder stays sparse"
+    );
+    assert_eq!(
+        sparse::snapshot(&inner).expect("sparse").allocated,
+        before.allocated
+    );
+    assert!(std::fs::read(&inner).expect("read") == bytes);
+}
+
+#[test]
+fn duplicate_keeps_a_sparse_file_sparse() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("sparse");
+    let bytes = std::fs::read(&src).expect("read");
+
+    let (made, result) = transfer::duplicate_item(&src, "disk - copy.bin", None, None);
+    result.expect("duplicate");
+    let made = made.expect("the duplicate is reported");
+    assert_sparse_copy(&before, &bytes, &made);
+}
+
+/// A file that only holds zeros, without the sparse mark, is copied as it is: the zeros are data
+/// the user wrote, not gaps.
+#[test]
+fn a_plain_file_is_not_made_sparse() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\zeros.bin");
+    std::fs::write(&src, vec![0u8; 1024 * 1024]).expect("write");
+    assert!(
+        sparse::snapshot(&src).is_none(),
+        "an ordinary file is not noted"
+    );
+
+    for dest in fx.destinations() {
+        transfer::copy_items(
+            std::slice::from_ref(&src),
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::default(),
+        )
+        .expect("copy");
+        assert!(!is_sparse(&dest.join("zeros.bin")), "{dest:?}");
+        std::fs::remove_file(dest.join("zeros.bin")).expect("clean");
+    }
+}
+
+/// Zeroing must never hit data: a destination that is not the copy of the noted source, or a
+/// source that changed after it was noted, is left as it is.
+#[test]
+fn a_destination_unlike_the_note_is_left_alone() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("sparse");
+    // A full copy of the same bytes, as the shell makes it, but with a time of its own.
+    let dest = fx.at(r"d\disk.bin");
+    std::fs::copy(&src, &dest).expect("copy");
+    OpenOptions::new()
+        .write(true)
+        .open(&dest)
+        .expect("open")
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .expect("set time");
+    let full = std::fs::read(&dest).expect("read");
+
+    assert_eq!(
+        sparse::restore_holes(&before, None, &dest).expect("no I/O error"),
+        Err(Untouched::Changed),
+        "another modification time"
+    );
+    assert!(!is_sparse(&dest));
+
+    let changed = SparseSnapshot {
+        modified: before.modified + 1,
+        ..before.clone()
+    };
+    assert_eq!(
+        sparse::restore_holes(&before, Some(&changed), &dest).expect("no I/O error"),
+        Err(Untouched::Changed),
+        "the source changed during the copy"
+    );
+    assert!(!is_sparse(&dest));
+    assert!(
+        std::fs::read(&dest).expect("read") == full,
+        "nothing was zeroed"
+    );
+}
+
+/// The same source and destination, but with the noted time given to the destination: the holes
+/// are punched, which is the positive control of the test above.
+#[test]
+fn a_destination_like_the_note_gets_its_holes_back() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("sparse");
+    let bytes = std::fs::read(&src).expect("read");
+    let dest = fx.at(r"d\disk.bin");
+    std::fs::copy(&src, &dest).expect("copy");
+    let src_time = std::fs::metadata(&src)
+        .expect("metadata")
+        .modified()
+        .expect("time");
+    OpenOptions::new()
+        .write(true)
+        .open(&dest)
+        .expect("open")
+        .set_modified(src_time)
+        .expect("set time");
+    assert!(!is_sparse(&dest), "std::fs::copy writes every byte");
+
+    assert_eq!(
+        sparse::restore_holes(&before, Some(&before), &dest).expect("no I/O error"),
+        Ok(())
+    );
+    assert_sparse_copy(&before, &bytes, &dest);
+}

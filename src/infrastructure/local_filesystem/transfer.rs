@@ -1076,6 +1076,7 @@ fn transfer_items(
                 transfer_capture,
                 Some(total_bytes_scan.handle()),
             )
+            .keeping_sparse()
             .into();
             let cookie = file_op.Advise(&sink).unwrap_or(0);
 
@@ -2401,7 +2402,8 @@ pub fn duplicate_item(
         // progress dialog (the progress notification). A failure of `Advise` (cookie 0) is ignored
         // — only the flag fails to reach, and the duplicate itself still works.
         let cancel_ptr = cancellation_token.map(|t| t as *const _);
-        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, None).into();
+        let sink: IFileOperationProgressSink =
+            ProgressSink::new(cancel_ptr, None).keeping_sparse().into();
         let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         let src_wide = to_wide(src.as_os_str());
