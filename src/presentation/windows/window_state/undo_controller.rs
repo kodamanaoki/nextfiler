@@ -2239,7 +2239,8 @@ fn retargeted_history_tag_changes(
     {
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
-            .filter_map(|(src, dest)| {
+            .zip(item_tag_ranges(entry, items.len()))
+            .filter_map(|((src, dest), change_range)| {
                 let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
                 let at = actual.get(sent.as_path())?;
                 // A difference only in letter case is the same landing (the same view as
@@ -2248,15 +2249,19 @@ fn retargeted_history_tag_changes(
                     tag_follow::MoveLanding {
                         planned: planned.clone(),
                         actual: (*at).clone(),
+                        change_range,
                     }
                 })
             })
             .collect();
         // Descendants restored to a flat-ID cloud (#2531) or MEGA (#2764) are recreated and their
         // IDs / handles change. Re-pointing the top does not fix that, so the landings of the
-        // descendants that the job noted are added.
+        // descendants that the job noted are added. The changes of the files that did not go back
+        // are left out, so that a carried `a.txt` does not stand in for an `A.txt` left behind
+        // (#3401).
         landings.extend(tag_follow::descendant_flat_landings(
-            &entry.tag_changes,
+            &tag_follow::UnarrivedRows::new(&info.unarrived)
+                .drop_changes(entry.tag_changes.clone(), undo),
             info.descendant_items.values().flatten(),
             !undo,
         ));
@@ -2275,6 +2280,7 @@ fn retargeted_history_tag_changes(
                 (actual != &d.path).then(|| tag_follow::MoveLanding {
                     planned: d.path.clone(),
                     actual: actual.clone(),
+                    change_range: None,
                 })
             })
             .collect();
@@ -2293,7 +2299,8 @@ fn retargeted_history_tag_changes(
     {
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
-            .filter_map(|(src, dest)| {
+            .zip(item_tag_ranges(entry, items.len()))
+            .filter_map(|((src, dest), change_range)| {
                 let at = actual.get(src.as_path())?;
                 // A difference only in letter case is the same landing (the same view as
                 // `rebuild_copy_landings`; a move does the same).
@@ -2301,6 +2308,7 @@ fn retargeted_history_tag_changes(
                     tag_follow::MoveLanding {
                         planned: dest.clone(),
                         actual: (*at).clone(),
+                        change_range,
                     }
                 })
             })
@@ -3418,6 +3426,7 @@ fn split_move(
         );
     }
 
+    let unarrived = tag_follow::UnarrivedRows::new(&info.unarrived);
     let mut done = TransferStepSide::default();
     let mut rest = TransferStepSide::default();
     // Maps the accompanying information of an item (placements) to one side together with the
@@ -3472,7 +3481,11 @@ fn split_move(
                     .iter()
                     .map(|(c_src, c_dest)| if undo { c_src } else { c_dest }.clone())
                     .collect();
-                let groups = tag_follow::partition_moves_under(slice, &tops, !undo);
+                // The changes of the children that stayed on the sending side are left out first: an
+                // `A.txt` that was skipped beside a carried `a.txt` would be taken for it with case
+                // folded (#3401).
+                let carried = unarrived.drop_changes(slice.to_vec(), undo);
+                let groups = tag_follow::partition_moves_under(&carried, &tops, !undo);
                 let sent = if undo { dest } else { src };
                 let forward_name = placements
                     .dest_names
@@ -4077,7 +4090,11 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
             }
             TransferStepFate::Expanded(children) => {
                 let tops: Vec<PathBuf> = children.iter().map(|(_, at)| at.clone()).collect();
-                let groups = tag_follow::partition_copies_under(slice, &tops);
+                // The copies for the children that did not arrive are left out first, as in
+                // `split_move` (#3401).
+                let carried = tag_follow::UnarrivedRows::arriving_at(&info.unarrived, src, dest)
+                    .drop_copies(slice.to_vec());
+                let groups = tag_follow::partition_copies_under(&carried, &tops);
                 let mut base = placements.rel_dirs.get(src).cloned().unwrap_or_default();
                 base.push(name_of(dest, String::new()));
                 for ((child_src, child_dest), group) in children.iter().zip(groups) {
@@ -4121,25 +4138,34 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     )
 }
 
-/// The per-item slices of tag changes of the record (in the order of `tag_spans`), and whether the
-/// spans were consistent. If they are not (missing, or the item count or total does not match),
-/// it cannot be decided which change belongs to which item, so all slices are empty and it is
-/// `false`.
-fn item_tag_slices(entry: &HistoryEntry, item_count: usize) -> (bool, Vec<&[TagKeyChange]>) {
+/// Where the tag changes of each item are in the record (in the order of `tag_spans`). All `None`
+/// if the spans are not consistent (missing, or the item count or total does not match): it cannot
+/// be decided which change belongs to which item.
+fn item_tag_ranges(entry: &HistoryEntry, item_count: usize) -> Vec<Option<std::ops::Range<usize>>> {
     let spans = entry
         .tag_spans
         .as_ref()
         .filter(|s| s.len() == item_count && s.iter().sum::<usize>() == entry.tag_changes.len());
     let mut offset = 0;
-    let slices = (0..item_count)
+    (0..item_count)
         .map(|i| {
-            let n = spans.map_or(0, |s| s[i]);
-            let range = &entry.tag_changes[offset..offset + n];
-            offset += n;
-            range
+            let start = offset;
+            offset += spans?[i];
+            Some(start..offset)
         })
+        .collect()
+}
+
+/// The per-item slices of tag changes of the record ([`item_tag_ranges`]), and whether the spans
+/// were consistent. If they are not, all slices are empty and it is `false`.
+fn item_tag_slices(entry: &HistoryEntry, item_count: usize) -> (bool, Vec<&[TagKeyChange]>) {
+    let ranges = item_tag_ranges(entry, item_count);
+    let consistent = ranges.iter().all(Option::is_some);
+    let slices = ranges
+        .into_iter()
+        .map(|range| &entry.tag_changes[range.unwrap_or(0..0)])
         .collect();
-    (spans.is_some(), slices)
+    (consistent, slices)
 }
 
 /// Decides the result from the records of both sides built by [`split_copy_redo`] /
@@ -16224,6 +16250,144 @@ mod tests {
         assert_eq!(done.tag_changes, vec![x]);
         assert_eq!(done.tag_spans, Some(vec![1]));
         assert_eq!(applied, done.tag_changes);
+    }
+
+    /// The rows of children that stayed on the sending side, in folders that tell names apart by
+    /// case.
+    fn case_sensitive_rows(
+        paths: &[PathBuf],
+    ) -> Vec<crate::application::job_manager::UnarrivedItem> {
+        paths
+            .iter()
+            .map(|p| crate::application::job_manager::UnarrivedItem {
+                fs: crate::application::job_manager::SourceFs(local_fs()),
+                path: p.clone(),
+                exact_components: vec![true; p.components().count()],
+            })
+            .collect()
+    }
+
+    /// #3401: the Redo of a move descended into `D\a` and carried `x.txt`, and skipped `X.txt`
+    /// because an unrelated one is there. The change of `X.txt` is neither applied nor pushed to
+    /// the Undo — the next `Z` would take its tag off the unrelated file. The same holds when the
+    /// carried `x.txt` has no tag. Fails when: the change of `X.txt` goes to `x.txt` with case
+    /// folded.
+    #[test]
+    fn move_redo_descended_drops_the_skipped_case_twin() {
+        let moved = |name: &str| TagKeyChange::Moved {
+            from: path_key(&move_dir_src().join(name)),
+            to: path_key(&move_dir_dest().join(name)),
+            tags: Vec::new(),
+        };
+        for carried in [vec![moved("x.txt")], Vec::new()] {
+            let mut tag_changes = vec![moved("X.txt")];
+            tag_changes.extend(carried.clone());
+            let entry = HistoryEntry {
+                meta: EntryMeta::default(),
+                tag_spans: Some(vec![tag_changes.len()]),
+                tag_changes,
+                ..move_dir_entry()
+            };
+            let mut info = move_redo_descended_info(&["x.txt"]);
+            info.unarrived = case_sensitive_rows(&[move_dir_src().join("X.txt")]);
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, true, Some(&info)),
+                carried
+            );
+            let mut s = UndoState::default();
+            complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+            assert_eq!(s.undo_stack[0].tag_changes, carried);
+            assert_eq!(s.undo_stack[0].tag_spans, Some(vec![carried.len()]));
+        }
+    }
+
+    /// #3401: the same for the Redo of a copy, whose changes hold only the arriving side. Fails
+    /// when: the rows are not moved to the arriving side, or the tag of the skipped `X.txt` goes to
+    /// the unrelated `X.txt` at the destination.
+    #[test]
+    fn copy_redo_descended_drops_the_skipped_case_twin() {
+        let copied = |p: PathBuf| TagKeyChange::Copied {
+            to: path_key(&p),
+            tags: Vec::new(),
+        };
+        for carried in [vec![copied(dest_of(0).join("x.txt"))], Vec::new()] {
+            let mut tag_changes = vec![copied(dest_of(0).join("X.txt"))];
+            tag_changes.extend(carried.clone());
+            let entry = HistoryEntry {
+                meta: EntryMeta::default(),
+                tag_spans: Some(vec![tag_changes.len(), 0, 0]),
+                tag_changes,
+                ..copy3(Vec::new(), None)
+            };
+            let mut info = copy_redo_descended_progress(&["x.txt"]);
+            info.unarrived = case_sensitive_rows(&[src_of(0).join("X.txt")]);
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, true, Some(&info)),
+                carried
+            );
+            let mut s = UndoState::default();
+            complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+            assert_eq!(s.undo_stack[0].tag_changes, carried);
+        }
+    }
+
+    /// #3401: `x.txt` (untagged) lands under another name and `X.txt` (tagged) as planned, for the
+    /// Undo and the Redo of a move and the Redo of a copy. The tag of `X.txt` stays with it. Fails
+    /// when: the renamed item is looked up among the changes of the other items.
+    #[test]
+    fn a_renamed_untagged_item_leaves_its_case_twin_alone() {
+        let src = |name: &str| PathBuf::from("C:\\src").join(name);
+        let dst = |name: &str| PathBuf::from("C:\\dst").join(name);
+        let items = vec![(src("x.txt"), dst("x.txt")), (src("X.txt"), dst("X.txt"))];
+        for undo in [true, false] {
+            let change = moved_keys("C:\\src\\X.txt", "C:\\dst\\X.txt");
+            let mut entry = move3(vec![change.clone()], Some(vec![0, 1]));
+            let OperationRecord::Move {
+                items: recorded, ..
+            } = &mut entry.record
+            else {
+                panic!("a Move should be returned");
+            };
+            *recorded = items.clone();
+            let mut info = renamed_info(0, false);
+            info.items = if undo {
+                vec![
+                    (dst("x.txt"), src("x (2).txt")),
+                    (dst("X.txt"), src("X.txt")),
+                ]
+            } else {
+                vec![
+                    (src("x.txt"), dst("x (2).txt")),
+                    (src("X.txt"), dst("X.txt")),
+                ]
+            };
+            assert_eq!(
+                history_tag_changes(&entry, undo, Some(&info)),
+                vec![change],
+                "undo={undo}"
+            );
+        }
+        let change = TagKeyChange::Copied {
+            to: path_key(&dst("X.txt")),
+            tags: Vec::new(),
+        };
+        let mut entry = copy3(vec![change.clone()], Some(vec![0, 1]));
+        let OperationRecord::Copy {
+            items: recorded, ..
+        } = &mut entry.record
+        else {
+            panic!("a Copy should be returned");
+        };
+        *recorded = items;
+        let mut info = renamed_info(0, false);
+        info.items = vec![
+            (src("x.txt"), dst("x (2).txt")),
+            (src("X.txt"), dst("X.txt")),
+        ];
+        assert_eq!(
+            history_tag_changes(&entry, false, Some(&info)),
+            vec![change]
+        );
     }
 
     /// A move record of `S\a -> D\a` carrying, for one item, the re-keying of the folder itself and
