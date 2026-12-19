@@ -37,7 +37,13 @@ pub fn exceeds_limit(file_system: &str, len: u64) -> bool {
 
 /// The file system name of the volume holding `dir`. `None` if it cannot be obtained (then no
 /// judgment is made and the write goes on as before).
-fn file_system_of(dir: &Path) -> Option<String> {
+///
+/// A `subst` drive (what the app's drive assignment creates) is read as its real folder first:
+/// it is not a mount point of a volume, so `GetVolumePathNameW` fails on it (the same as
+/// `resource_key`), and a FAT32 folder reached through an assigned letter would skip the check
+/// (PR#3433 review P2).
+pub(crate) fn file_system_of(dir: &Path) -> Option<String> {
+    let dir = crate::infrastructure::dos_device::resolve_subst_chain(dir);
     let dir = HSTRING::from(dir.as_os_str());
     let mut root = [0u16; 261];
     // SAFETY: `dir` is null-terminated UTF-16 and `root` is a MAX_PATH+1 destination.
@@ -183,48 +189,48 @@ mod tests {
         assert!(ok.is_ok(), "{:?}", ok.err());
     }
 
+    /// A fresh folder of this test's own inside the FAT32 folder the user named, so that nothing
+    /// the user already keeps there is overwritten or removed (PR#3433 review P2). It is removed
+    /// with what the test created when dropped.
+    fn own_scratch(var: &str) -> tempfile::TempDir {
+        let Some(dir) = std::env::var_os(var) else {
+            panic!("{var} is not set: nothing was measured");
+        };
+        tempfile::tempdir_in(dir).expect("a scratch folder inside the FAT32 folder")
+    }
+
     /// Needs a FAT32 folder in `NEXTFILER_TEST_FAT32_DIR`; panics without it.
     #[test]
     #[ignore = "needs a FAT32 folder in NEXTFILER_TEST_FAT32_DIR"]
     fn open_write_refuses_a_large_file_on_a_real_fat32() {
         use crate::domain::file_system::WritableFileSystem;
-        let Some(dir) = std::env::var_os("NEXTFILER_TEST_FAT32_DIR") else {
-            panic!("NEXTFILER_TEST_FAT32_DIR is not set: nothing was measured");
-        };
-        let target = Path::new(&dir).join("nf3375.bin");
+        let scratch = own_scratch("NEXTFILER_TEST_FAT32_DIR");
+        let target = scratch.path().join("nf3375.bin");
         let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
         let r = fs.open_write(&target, Some(0x1_0000_0000), None, None);
         assert!(matches!(r, Err(AppError::FileTooLargeForFileSystem { .. })));
         assert!(!target.exists(), "the file must not be created");
         let ok = fs.open_write(&target, Some(0xFFFF_FFFF), None, None);
         assert!(ok.is_ok());
-        drop(ok);
-        let _ = std::fs::remove_file(&target);
     }
 
     /// Needs a FAT32 folder in `NEXTFILER_TEST_FAT32_DIR` and, in `NEXTFILER_TEST_BIG_ZIP`, a zip
-    /// whose first file entry is larger than 4 GiB - 1 byte; does nothing without them.
+    /// whose first file entry is larger than 4 GiB - 1 byte; panics without them.
     ///
     /// Fails when: the extraction writes before refusing (the measured failure ran about 4 GB and
     /// ended in OS error 112), or leaves anything of the entry behind.
     #[test]
     #[ignore = "needs NEXTFILER_TEST_FAT32_DIR and NEXTFILER_TEST_BIG_ZIP"]
     fn extraction_refuses_a_large_entry_on_a_real_fat32() {
-        let (Some(dir), Some(zip)) = (
-            std::env::var_os("NEXTFILER_TEST_FAT32_DIR"),
-            std::env::var_os("NEXTFILER_TEST_BIG_ZIP"),
-        ) else {
-            panic!(
-                "NEXTFILER_TEST_FAT32_DIR / NEXTFILER_TEST_BIG_ZIP is not set: nothing was measured"
-            );
+        let Some(zip) = std::env::var_os("NEXTFILER_TEST_BIG_ZIP") else {
+            panic!("NEXTFILER_TEST_BIG_ZIP is not set: nothing was measured");
         };
-        let dest = Path::new(&dir).join("nf3375-extract");
-        let _ = std::fs::remove_dir_all(&dest);
-        std::fs::create_dir_all(&dest).unwrap();
+        let scratch = own_scratch("NEXTFILER_TEST_FAT32_DIR");
+        let dest = scratch.path();
         let started = std::time::Instant::now();
         let r = crate::infrastructure::local_filesystem::archive::extract_items(
             Path::new(&zip),
-            &dest,
+            dest,
             None,
             65001,
             None,
@@ -233,8 +239,7 @@ mod tests {
             None,
         );
         let elapsed = started.elapsed();
-        let left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
-        let _ = std::fs::remove_dir_all(&dest);
+        let left: Vec<_> = std::fs::read_dir(dest).unwrap().flatten().collect();
         assert!(
             matches!(r, Err(AppError::FileTooLargeForFileSystem { .. })),
             "{r:?}"
