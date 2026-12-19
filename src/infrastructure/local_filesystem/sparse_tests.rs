@@ -408,3 +408,110 @@ fn a_file_with_more_ranges_than_one_query_keeps_all_its_data() {
     .expect("copy");
     assert_sparse_copy(&before, &bytes, &fx.at(r"d\many.bin"));
 }
+
+/// A sparse file without gaps still copies as a sparse file (review P3 of PR#3432): an empty file
+/// marked sparse, and one whose every range holds data.
+#[test]
+fn a_sparse_file_without_holes_stays_sparse() {
+    let fx = Fixture::new();
+    let empty = fx.at(r"s\empty.bin");
+    let full = fx.at(r"s\full.bin");
+    for (path, data) in [(&empty, Vec::new()), (&full, vec![7u8; 128 * 1024])] {
+        let mut file = File::create(path).expect("create");
+        let mut returned = 0u32;
+        // SAFETY: the handle belongs to `file`, which outlives the call.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_SET_SPARSE,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .expect("FSCTL_SET_SPARSE");
+        file.write_all(&data).expect("write");
+    }
+    let full_note = sparse::snapshot(&full).expect("sparse");
+    assert!(
+        sparse::holes(&full_note.allocated, full_note.len).is_empty(),
+        "the fixture has no gap"
+    );
+
+    for dest in fx.destinations() {
+        transfer::copy_items(
+            &[empty.clone(), full.clone()],
+            &dest,
+            None,
+            None,
+            None,
+            transfer::ConflictHandling::default(),
+        )
+        .expect("copy");
+        for name in ["empty.bin", "full.bin"] {
+            assert!(
+                is_sparse(&dest.join(name)),
+                "{dest:?}\\{name} keeps the mark"
+            );
+            std::fs::remove_file(dest.join(name)).expect("clean");
+        }
+    }
+}
+
+/// The source is held without write sharing from the note until its copy has been punched, so
+/// the noted ranges are what the copy read even if a writer would keep the modification time
+/// (review P2 of PR#3432). A source someone already writes to is not noted.
+#[test]
+fn a_noted_source_cannot_be_written_until_it_is_let_go() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+
+    let held = sparse::hold(&src).expect("a sparse file is held");
+    let err = OpenOptions::new()
+        .write(true)
+        .open(&src)
+        .expect_err("no writer while it is held");
+    assert_eq!(err.raw_os_error(), Some(32), "a sharing violation: {err}");
+    assert!(
+        std::fs::read(&src).is_ok(),
+        "readers (the shell's copy) are still let in"
+    );
+    drop(held);
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(&src)
+        .expect("a writer once it is let go");
+
+    assert!(
+        sparse::hold(&src).is_none(),
+        "a source open for writing is not noted"
+    );
+    drop(writer);
+}
+
+/// A move within a volume is a rename, which needs delete sharing from every open handle. The
+/// source held between `PreMoveItem` and `PostMoveItem` must not get in its way.
+#[test]
+fn a_move_within_the_volume_is_not_blocked_by_the_held_source() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("sparse");
+    let bytes = std::fs::read(&src).expect("read");
+
+    transfer::move_items(
+        std::slice::from_ref(&src),
+        &fx.at("d"),
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::default(),
+    )
+    .expect("move");
+    assert!(!src.exists(), "the source is moved");
+    assert_sparse_copy(&before, &bytes, &fx.at(r"d\disk.bin"));
+}

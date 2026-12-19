@@ -1,5 +1,5 @@
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
-use crate::infrastructure::local_filesystem::sparse::{self, SparseSnapshot};
+use crate::infrastructure::local_filesystem::sparse::{self, HeldSource};
 use crate::infrastructure::local_filesystem::total_bytes::{ScanStatus, TotalBytesScan};
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use crate::infrastructure::local_filesystem::win32_error_codes::PostItemVerdict;
@@ -103,9 +103,10 @@ pub struct ProgressSink {
     /// for an operation that involves no transfer (delete).
     total_bytes_scan: Option<Arc<TotalBytesScan>>,
     /// The sparse sources noted at `Pre{Copy,Move}Item`, by source path, until their
-    /// `Post{Copy,Move}Item` punches the holes back into the destination (#3377). `None` for an
-    /// operation that does not carry file contents (create, rename, delete).
-    sparse: Option<RefCell<HashMap<OsString, SparseSnapshot>>>,
+    /// `Post{Copy,Move}Item` punches the holes back into the destination (#3377). Each is held
+    /// open without write sharing until then ([`HeldSource`]). `None` for an operation that does
+    /// not carry file contents (create, rename, delete).
+    sparse: Option<RefCell<HashMap<OsString, HeldSource>>>,
 }
 
 // SAFETY: windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync`; these impls
@@ -174,8 +175,8 @@ impl ProgressSink {
         if src.is_empty() {
             return;
         }
-        if let Some(snapshot) = sparse::snapshot(std::path::Path::new(&src)) {
-            noted.borrow_mut().insert(src, snapshot);
+        if let Some(held) = sparse::hold(std::path::Path::new(&src)) {
+            noted.borrow_mut().insert(src, held);
         }
     }
 
@@ -202,9 +203,12 @@ impl ProgressSink {
             return;
         }
         let src = Self::get_item_path(src_item);
-        let Some(before) = noted.borrow_mut().remove(&src) else {
+        // Held until the end of this function: the source stays unwritable until its copy has
+        // been punched.
+        let Some(held) = noted.borrow_mut().remove(&src) else {
             return;
         };
+        let before = &held.snapshot;
         let src = std::path::Path::new(&src);
         let dest = std::path::Path::new(&dest);
         let after = if source_remains {
@@ -218,7 +222,7 @@ impl ProgressSink {
         } else {
             None
         };
-        match sparse::restore_holes(&before, after.as_ref(), dest) {
+        match sparse::restore_holes(before, after.as_ref(), dest) {
             Ok(Ok(())) => {}
             Ok(Err(reason)) => log::info!("sparse: left {dest:?} as copied ({reason:?})"),
             Err(e) => log::warn!("sparse: cannot punch the holes back into {dest:?}: {e}"),

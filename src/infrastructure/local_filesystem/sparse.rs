@@ -19,16 +19,22 @@
 //! The destination takes its full size while the shell writes it, and stays that way when the
 //! holes cannot be punched back (a FAT32 / exFAT destination, one written through UAC elevation,
 //! one another process holds open, a read-only one: the copy engine carries the read-only
-//! attribute over, and the attribute is not taken off to punch). The contents are right in every case, so the failure is only
-//! logged (the owner's decision).
+//! attribute over, and the attribute is not taken off to punch). The contents are right in every
+//! case, so the failure is only logged (the owner's decision).
 //!
 //! # Zeroing must never hit data
 //!
 //! A gap is zeroed only if it was a gap **when the bytes were copied**. Ranges noted before the
-//! copy may be stale if the source was written in between, so the destination is punched only
-//! when its size and modification time still equal the ones noted from the source (the copy
-//! engine carries the modification time over; a write to the source in between changes it), and,
-//! when the source is still there (a copy), only in the gaps it has both before and after.
+//! copy would be stale if the source were written in between, and the modification time does
+//! not tell — a writer can keep it (`SetFileTime` with `0xFFFF_FFFF`; review P2 of PR#3432). So
+//! the source is **held open without write sharing from the note until the item has arrived**
+//! ([`HeldSource`]): nobody can open it for writing in between, and a source someone already
+//! has open for writing cannot be held, so it is not noted at all. The shell can still read it,
+//! and delete it at the end of a move (delete sharing is granted).
+//!
+//! The destination is then punched only when its size and modification time equal the note (it
+//! is the copy of that source), through a handle without write sharing, and, when the source is
+//! still there (a copy), only in the gaps it has both before and after.
 
 use std::io;
 use std::path::Path;
@@ -36,9 +42,8 @@ use windows::Win32::Foundation::{ERROR_MORE_DATA, FILETIME, GENERIC_READ, GENERI
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
-    GetFileInformationByHandle, GetVolumeInformationByHandleW, INVALID_FILE_ATTRIBUTES,
-    OPEN_EXISTING, SetFileTime,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, GetFileAttributesW, GetFileInformationByHandle,
+    GetVolumeInformationByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -61,11 +66,16 @@ pub(crate) struct SparseSnapshot {
     pub(crate) allocated: Vec<(u64, u64)>,
 }
 
+/// A sparse source noted before it is carried, **held open without write sharing** until the
+/// holes have been punched into its copy (see the module documentation). Dropping it lets go.
+pub(crate) struct HeldSource {
+    pub(crate) snapshot: SparseSnapshot,
+    _handle: Owned<HANDLE>,
+}
+
 /// Why [`restore_holes`] left a destination as it was (for the log only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Untouched {
-    /// The source has no gap (or none it kept through the copy).
-    NoHoles,
     /// Already sparse — a move within a volume is a rename and keeps the file as it was.
     AlreadySparse,
     /// The destination volume has no sparse files (FAT32 / exFAT, …).
@@ -77,12 +87,18 @@ pub(crate) enum Untouched {
     NotAFile,
 }
 
-/// Notes the allocated ranges of `path` when it is a sparse file; `None` for anything else (a
-/// folder, a file without the sparse mark, one that cannot be read).
+/// Notes the allocated ranges of `path` once and lets it go (see [`hold`]).
+pub(crate) fn snapshot(path: &Path) -> Option<SparseSnapshot> {
+    hold(path).map(|held| held.snapshot)
+}
+
+/// Notes the allocated ranges of `path` when it is a sparse file and keeps it open without
+/// write sharing; `None` for anything else (a folder, a file without the sparse mark, one that
+/// cannot be read, one another process has open for writing).
 ///
 /// The attribute is read first so that an ordinary file costs a single `GetFileAttributesW` —
 /// this runs for every item of a transfer, also on a NAS.
-pub(crate) fn snapshot(path: &Path) -> Option<SparseSnapshot> {
+pub(crate) fn hold(path: &Path) -> Option<HeldSource> {
     let wide = crate::infrastructure::win32_path::existing_item_wide(path);
     // SAFETY: `wide` is NUL-terminated and outlives the call.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
@@ -93,22 +109,22 @@ pub(crate) fn snapshot(path: &Path) -> Option<SparseSnapshot> {
     {
         return None;
     }
-    let handle = open(
-        &wide,
-        GENERIC_READ.0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-    )
-    .map_err(|e| log::warn!("sparse: cannot open the source {path:?}: {e}"))
-    .ok()?;
+    // No write sharing: the ranges must stay what the copy reads (see the module documentation).
+    let handle = open(&wide, GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .map_err(|e| log::info!("sparse: cannot hold the source {path:?}: {e}"))
+        .ok()?;
     let info = file_info(*handle).ok()?;
     let len = info_len(&info);
     let allocated = allocated_ranges(*handle, len)
         .map_err(|e| log::warn!("sparse: cannot query the ranges of {path:?}: {e}"))
         .ok()?;
-    Some(SparseSnapshot {
-        len,
-        modified: filetime(info.ftLastWriteTime),
-        allocated,
+    Some(HeldSource {
+        snapshot: SparseSnapshot {
+            len,
+            modified: filetime(info.ftLastWriteTime),
+            allocated,
+        },
+        _handle: handle,
     })
 }
 
@@ -116,6 +132,9 @@ pub(crate) fn snapshot(path: &Path) -> Option<SparseSnapshot> {
 ///
 /// `after` is the source noted again after the copy, when it is still there; only the gaps both
 /// have are punched, and a source that changed in between leaves `dest` alone.
+///
+/// A source without gaps (an empty file marked sparse, one with every range allocated) still
+/// gives its copy the sparse mark (review P3 of PR#3432); there is just nothing to zero.
 pub(crate) fn restore_holes(
     before: &SparseSnapshot,
     after: Option<&SparseSnapshot>,
@@ -127,9 +146,6 @@ pub(crate) fn restore_holes(
             return Ok(Err(Untouched::Changed));
         }
         holes = common(&holes, &self::holes(&after.allocated, after.len));
-    }
-    if holes.is_empty() {
-        return Ok(Err(Untouched::NoHoles));
     }
 
     let wide = crate::infrastructure::win32_path::existing_item_wide(dest);
