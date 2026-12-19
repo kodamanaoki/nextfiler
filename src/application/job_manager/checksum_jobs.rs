@@ -39,7 +39,7 @@ use crate::application::checksum_file::{
     per_file_output_name, split_relative_entry,
 };
 use crate::application::file_hash::{HashAlgorithm, HashOutcome, HashTarget, hash_stream};
-use crate::application::file_split::{DirEntry, cleanup, index_directory, writable};
+use crate::application::file_split::{DirEntry, DirIndex, cleanup, index_directory, writable};
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
@@ -92,16 +92,18 @@ impl CreateChecksumJob {
     /// Checks collisions among the output names and with the existing items in the output folder
     /// all together, **before starting to write**.
     fn ensure_names_free(&self, names: &[String]) -> Result<(), AppError> {
-        let equivalence = self.fs.name_equivalence();
+        // The rule is the one of the output folder (#3395): in a case-sensitive folder `A.sha256`
+        // and `a.sha256` are two files, so neither the outputs among themselves nor an existing
+        // item may be folded by the rule of the whole FS.
+        let existing = index_directory(self.fs.as_ref(), &self.dest_dir)?;
         let mut seen: HashSet<String> = HashSet::new();
         for name in names {
-            if !seen.insert(equivalence.name_key(name)) {
+            if !seen.insert(existing.key(name)) {
                 return Err(AppError::AlreadyExists(name.clone()));
             }
         }
-        let existing = index_directory(self.fs.as_ref(), &self.dest_dir)?;
         for name in names {
-            if existing.contains_key(&equivalence.name_key(name)) {
+            if existing.contains(name) {
                 return Err(AppError::AlreadyExists(name.clone()));
             }
         }
@@ -364,8 +366,7 @@ fn pick_candidate<'a>(candidates: &'a [DirEntry], segment: &str) -> Option<&'a D
 }
 
 /// The listing per directory path (taken only once). A failure is held as wording.
-type ListingCache =
-    HashMap<PathBuf, Result<HashMap<String, Vec<DirEntry>>, crate::domain::error::ErrorDetail>>;
+type ListingCache = HashMap<PathBuf, Result<DirIndex, crate::domain::error::ErrorDetail>>;
 
 /// Reads the content of a checksum file up to `limit` bytes. `Ok(Err(..))` is a problem with that
 /// file; the outer `Err` is cancellation (an abort of the whole job).
@@ -398,7 +399,7 @@ impl VerifyChecksumJob {
         &self,
         cache: &'a mut ListingCache,
         dir: &Path,
-    ) -> &'a Result<HashMap<String, Vec<DirEntry>>, crate::domain::error::ErrorDetail> {
+    ) -> &'a Result<DirIndex, crate::domain::error::ErrorDetail> {
         cache
             .entry(dir.to_path_buf())
             .or_insert_with(|| index_directory(self.fs.as_ref(), dir).map_err(|e| e.as_detail()))
@@ -407,14 +408,13 @@ impl VerifyChecksumJob {
     /// Resolves the segments of a relative path by descending from the base folder one at a time,
     /// matching against the name keys of the listing.
     fn resolve(&self, cache: &mut ListingCache, segments: &[String]) -> Resolution {
-        let equivalence = self.fs.name_equivalence();
         let mut dir = self.base_dir.clone();
         for (i, segment) in segments.iter().enumerate() {
             let index = match self.listing(cache, &dir) {
                 Ok(index) => index,
                 Err(message) => return Resolution::Unreadable(message.clone()),
             };
-            let Some(candidates) = index.get(&equivalence.name_key(segment)) else {
+            let Some(candidates) = index.get(segment) else {
                 return Resolution::Missing;
             };
             let Some(entry) = pick_candidate(candidates, segment) else {

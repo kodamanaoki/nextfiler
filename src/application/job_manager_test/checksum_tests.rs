@@ -251,6 +251,9 @@ fn create_refuses_when_name_taken_without_writing() {
 #[test]
 fn create_refuses_output_names_that_collide_with_each_other() {
     let fs = mock_with_files(&[("a.txt", b"abc"), ("A.TXT", b"abd")]);
+    // The mock reads two spellings in one listing as evidence of a case-sensitive folder; this
+    // test is about an ordinary one.
+    fs.set_name_equivalence_in(PathBuf::from(DIR), NameEquivalence::IgnoreCase);
     let (job, _) = create_job(
         fs.clone(),
         vec![target("a.txt", 3), target("A.TXT", 3)],
@@ -1188,4 +1191,100 @@ fn verify_does_not_follow_a_real_junction_or_symlink() {
         expected.push(ChecksumVerdict::Unresolvable);
     }
     assert_eq!(verdicts(&outcome), expected);
+}
+
+// ---- Names that differ only in case, per folder (#3395) ----
+
+use crate::domain::file_system::NameEquivalence;
+
+/// Combined output `A.sha256` next to an existing `a.sha256` in a case-sensitive folder.
+///
+/// Fails when: the output name is folded by the rule of the whole FS and refused as taken.
+#[test]
+fn create_in_a_case_sensitive_folder_ignores_a_case_variant() {
+    let fs = mock_with_files(&[("x.txt", b"abc"), ("a.sha256", b"old")]);
+    fs.set_name_equivalence_in(PathBuf::from(DIR), NameEquivalence::Exact);
+    let (job, _outcome) = create_job(
+        fs.clone(),
+        vec![target("x.txt", 3)],
+        ChecksumFormat::Sha256,
+        ChecksumCreateMode::Combined {
+            name: "A.sha256".to_string(),
+        },
+    );
+    run(&job).expect("A.sha256 is another file");
+    assert!(fs.get_write_data(&path("A.sha256")).is_some());
+    assert!(
+        fs.get_write_data(&path("a.sha256")).is_none(),
+        "the existing one is not rewritten"
+    );
+}
+
+/// Per-file outputs of `A.txt` and `a.txt` in a case-sensitive folder.
+///
+/// Fails when: the outputs `A.txt.sha256` and `a.txt.sha256` are seen as a duplicate of each other.
+#[test]
+fn create_per_file_in_a_case_sensitive_folder_keeps_case_variant_outputs_apart() {
+    let fs = mock_with_files(&[("A.txt", b"abc"), ("a.txt", b"hello")]);
+    fs.set_name_equivalence_in(PathBuf::from(DIR), NameEquivalence::Exact);
+    let (job, outcome) = create_job(
+        fs.clone(),
+        vec![target("A.txt", 3), target("a.txt", 5)],
+        ChecksumFormat::Sha256,
+        ChecksumCreateMode::PerFile,
+    );
+    run(&job).expect("two different names");
+    assert_eq!(
+        outcome.lock().unwrap().as_ref().unwrap().written,
+        vec![path("A.txt.sha256"), path("a.txt.sha256")]
+    );
+}
+
+/// A row naming `A.txt` where only `a.txt` exists, in a case-sensitive folder.
+///
+/// Fails when: the row is matched to `a.txt` (a Match or a read of the other file) instead of
+/// being reported as missing.
+#[test]
+fn verify_in_a_case_sensitive_folder_reports_a_missing_name_as_missing() {
+    let sums = sums_line(HashAlgorithm::Sha256, b"abc", "A.txt");
+    let fs = mock_with_files(&[("a.txt", b"abc"), ("sums.sha256", sums.as_bytes())]);
+    fs.set_name_equivalence_in(PathBuf::from(DIR), NameEquivalence::Exact);
+    let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
+    run(&job).unwrap();
+    assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Missing]);
+    assert_eq!(open_reads(&fs, &path("a.txt")), 0, "a.txt is not opened");
+}
+
+/// The base folder is ordinary (`SUB` finds `sub`), the subfolder is case-sensitive.
+///
+/// Fails when: one rule is used for the whole descent: `SUB` is not found (exact everywhere), or
+/// `A.txt` is matched to `a.txt` inside `sub` (ignore-case everywhere).
+#[test]
+fn verify_decides_the_rule_per_folder_of_a_relative_path() {
+    let sums = [
+        sums_line(HashAlgorithm::Sha256, b"abc", "SUB/A.txt"),
+        sums_line(HashAlgorithm::Sha256, b"abc", "SUB/a.txt"),
+    ]
+    .concat();
+    let fs = mock_with_files(&[("sums.sha256", sums.as_bytes())]);
+    fs.set_directory_listing(
+        PathBuf::from(DIR),
+        vec![
+            dir_item(DIR, "sub"),
+            file_item(DIR, "sums.sha256", sums.len() as u64),
+        ],
+    );
+    fs.set_directory_listing(
+        PathBuf::from("C:/work/sub"),
+        vec![file_item("C:/work/sub", "a.txt", 3)],
+    );
+    fs.set_read_data(PathBuf::from("C:/work/sub/a.txt"), b"abc".to_vec());
+    fs.set_name_equivalence_in(PathBuf::from(DIR), NameEquivalence::IgnoreCase);
+    fs.set_name_equivalence_in(PathBuf::from("C:/work/sub"), NameEquivalence::Exact);
+    let (job, outcome) = verify_job(fs, vec![target("sums.sha256", sums.len() as u64)]);
+    run(&job).unwrap();
+    assert_eq!(
+        verdicts(&outcome),
+        vec![ChecksumVerdict::Missing, ChecksumVerdict::Match]
+    );
 }
