@@ -350,6 +350,11 @@ Only when the attribute is unknown does the listing (`names`) decide: the folder
 `IgnoreCaseAsWindows` ignores case, but only as far as Windows does (#3391): `Å` U+212B and `å`, or `K` U+212A and `k`, share a lowercase form and
 still coexist in an ordinary folder. The key is the one of `IgnoreCase` and only gathers the candidates; `path_identity::same_name` decides.
 Folder sync, folder comparison and copying marks ask it. Batch rename still compares the keys.
+The check that refuses a sync whose two folders are the same place or nested (`folder_sync::paths_overlap`) compares the two paths one part at a time
+from the root, each part by the rule of the folder that holds it (#3397), so `dir` and `DIR` in a case-sensitive folder are two places while the same
+folder reached by another spelling above it is still refused. In an ordinary folder Windows decides alone, without the key in front, so the final sigma
+(`ΟΔΟΣ` and `οδοσ`) counts as one name there. On a network folder, whose rule cannot be read, two names that share a lowercase form also count as
+one: a server may take them for one name, and the mirror would then delete the sync source.
 The whole local file system is not declared `Exact`, because in an ordinary folder the two spellings are the same file.
 
 The comparison key is made by `NameEquivalence::key`, and for `IgnoreCase` it lowercases after aligning the separators. File systems that distinguish case
