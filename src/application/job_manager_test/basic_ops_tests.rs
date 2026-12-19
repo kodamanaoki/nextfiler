@@ -445,7 +445,7 @@ fn test_request_rename_passes_the_intent_to_the_fs() {
         &[(PathBuf::from("C:\\d\\old1.txt"), "old1.txt".to_string())],
         &FixedStringReplace::new("old", "new"),
         ExtensionScope::Stem,
-        &|_| NameEquivalence::IgnoreCase,
+        &NameEquivalence::IgnoreCase,
         |_| false,
         &|_| crate::application::rename_tokens::TokenLookup::EMPTY,
     );
@@ -477,7 +477,7 @@ fn test_request_batch_rename() {
         &items,
         &rule,
         ExtensionScope::Stem,
-        &|_| NameEquivalence::IgnoreCase,
+        &NameEquivalence::IgnoreCase,
         |_| false,
         &|_| crate::application::rename_tokens::TokenLookup::EMPTY,
     );
@@ -541,7 +541,7 @@ fn test_request_batch_rename_no_applicable_returns_none() {
         &items,
         &rule,
         ExtensionScope::Stem,
-        &|_| NameEquivalence::IgnoreCase,
+        &NameEquivalence::IgnoreCase,
         |_| false,
         &|_| crate::application::rename_tokens::TokenLookup::EMPTY,
     );

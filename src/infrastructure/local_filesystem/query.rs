@@ -1053,6 +1053,20 @@ pub fn directory_name_equivalence(dir: &Path, names: &[&str]) -> NameEquivalence
     )
 }
 
+/// Whether `dir` stays on the local volumes once the links among its components are followed
+/// (#3394), so that opening it cannot wait on a share. `C:\work\nas\dir` with `C:\work\nas` a link
+/// to `\\server\share` is not local, although its spelling is. Only the links themselves are read,
+/// and following stops as soon as the location leaves the local volumes, as for
+/// [`directory_name_equivalence`]. A loop of links is not local (the safe answer).
+pub fn stays_on_local_volumes(dir: &Path) -> bool {
+    stays_on_local_volumes_with(dir, |link| std::fs::read_link(link).ok())
+}
+
+fn stays_on_local_volumes_with(dir: &Path, read_link: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+    follow_local_links(dir, read_link)
+        .is_some_and(|dir| !crate::infrastructure::network_path::is_network_path(&dir))
+}
+
 /// Whether `names` holds two different spellings that Windows takes for the same file name.
 ///
 /// The decision is the OS's own ([`path_identity::same_wide`]), not Unicode lowercasing: lowercasing
@@ -1920,6 +1934,33 @@ mod tests {
             |p| panic!("must not open {p:?}"),
         );
         assert_eq!(looped, NameEquivalence::IgnoreCaseAsWindows);
+    }
+
+    /// A local spelling that a link leads to a share is not local (#3394, PR review).
+    ///
+    /// Fails when: only the spelling is tested (a link to a share passes as local and the identity
+    /// lookup opens the share on the UI thread), or a loop of links passes as local.
+    #[test]
+    fn stays_on_local_volumes_follows_links() {
+        let via = |target: &'static str| {
+            move |p: &Path| (p == Path::new(r"C:\work\nas")).then(|| PathBuf::from(target))
+        };
+        let dir = Path::new(r"C:\work\nas\dir");
+        assert!(!stays_on_local_volumes_with(dir, via(r"\\server\share")));
+        assert!(!stays_on_local_volumes_with(
+            dir,
+            via(r"\\?\UNC\server\share")
+        ));
+        assert!(stays_on_local_volumes_with(dir, via(r"C:\data")));
+        assert!(stays_on_local_volumes_with(dir, |_| None));
+        assert!(!stays_on_local_volumes_with(
+            Path::new(r"\\server\share\dir"),
+            |_| None
+        ));
+        assert!(!stays_on_local_volumes_with(
+            Path::new(r"C:\a"),
+            |p: &Path| (p == Path::new(r"C:\a")).then(|| PathBuf::from("a"))
+        ));
     }
 
     /// Fails when: the listing overrules an attribute that was read, is not looked at where the
