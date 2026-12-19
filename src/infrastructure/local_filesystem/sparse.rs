@@ -177,7 +177,7 @@ pub(crate) fn restore_holes(
 
     let wide = crate::infrastructure::win32_path::existing_item_wide(dest);
     // No write sharing: nobody may write into a gap between the check below and the zeroing.
-    let handle = open(&wide, GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ)?;
+    let handle = open_dest(&wide)?;
     // Keep the times the copy engine gave the destination: without this, zeroing makes the
     // modification time "now" (measured). `0xFFFF_FFFF` in both halves tells the file system not
     // to update that time for any operation through this handle.
@@ -303,6 +303,27 @@ fn open(
         .map(|h| Owned::new(h))
     }
     .map_err(io::Error::from)
+}
+
+/// Opens the destination for punching, waiting briefly while someone else still has it open.
+///
+/// Right after the shell closes a destination on another volume, it can still be open elsewhere
+/// for a moment: in the app, a copy to `\\localhost\C$` once got a sharing violation here
+/// (measured) while the same copy had succeeded in two earlier runs. A short retry only on a
+/// sharing violation; anything else, or a violation that lasts, leaves the file as copied.
+fn open_dest(wide: &[u16]) -> io::Result<Owned<HANDLE>> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 1;
+    loop {
+        match open(wide, GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn file_info(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
