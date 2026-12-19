@@ -121,7 +121,7 @@ share this number.
 | Home / End | To the first / last card |
 | Enter / Space | Open the focused card |
 | PageUp / PageDown | Scroll by one screen |
-| Wheel | Scroll by the Windows "lines to scroll" setting (`wheel::notch_distance`, #3417): a line is 20 px at 96 DPI (scaled), at most one page (the client height); 0 turns it off. A notch sent in small parts scrolls as far as a whole one (`wheel_pixels`, #3385) |
+| Wheel | Scroll by the Windows "lines to scroll" setting (`wheel::notch_distance`, #3417): a line is 20 px at 96 DPI (scaled), at most one page (the client height); 0 turns it off; Ctrl+wheel keeps the fixed 3 lines (60 px at 96 DPI) whatever the setting. A notch sent in small parts scrolls as far as a whole one (`wheel_pixels`, #3385) |
 
 It activates only when the press and the release happen **on the same card** (the usual manner of a button: if pressed by mistake, it can be
 canceled by sliding out of the card).

@@ -165,7 +165,7 @@ Even for a drag armed within the Pinned section (#1899), if the drop target is o
 
 On the route where a right-button drag shows the drop-time menu (copy / move / create shortcut), `drop_assigns_tag` decides the destination first, and if true it assigns directly without showing the menu. For the details of the assignment itself, such as deriving and confirming the identity key of the assigned target and the absence of history, see [tags.md, dropping onto the tag node in the tree](tags.md#drag-and-drop-onto-a-tag-node-in-the-tree-1770).
 
-The wheel scrolls the tree by the same rule as the list (the Windows "lines to scroll" setting, one row per line, capped at one page; Ctrl+wheel is plain scrolling here): see [listview.md, Scrolling](listview.md#scrolling-1661).
+The wheel scrolls the tree by the same rule as the list (the Windows "lines to scroll" setting, one row per line, capped at one page; Ctrl+wheel is plain scrolling here and keeps 3 rows regardless of the setting): see [listview.md, Scrolling](listview.md#scrolling-1661).
 
 Auto-scroll at the edge of the view during a drag, and spring loading at 700ms of dwelling on a folder (auto-expansion for the tree, #590 / screen transition for the list, #902), are closed within the view side. The tree does not send `ILVN_SPRING_NAVIGATE` and is completed by expansion alone. For details, see [spring loading in listview.md](listview.md#spring-loading-590--902).
 

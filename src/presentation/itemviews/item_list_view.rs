@@ -45,7 +45,7 @@ use crate::presentation::itemviews::selection_manager::{
 use crate::presentation::keyboard::binding;
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
-use crate::presentation::wheel::{notch_distance, wheel_lines, wheel_pixels};
+use crate::presentation::wheel::{FIXED_NOTCH_LINES, notch_distance, wheel_lines, wheel_pixels};
 use crate::presentation::windows::window_state::{
     CaptureUndo, FileOperationController, MarkMemoryController, WindowState,
 };
@@ -3166,7 +3166,14 @@ unsafe extern "system" fn dispatch(
                         state.metrics.row_height
                     };
                     let page = input::page_rows(state) as i32 * state.metrics.row_height;
-                    let notch = notch_distance(wheel_lines(), line, page);
+                    // Only the tree reaches here with Ctrl (the arm above takes the other
+                    // modes), where Ctrl+wheel is plain scrolling. It is outside the Windows
+                    // setting (#3417), so it keeps the fixed distance: no page cap, never 0.
+                    let notch = if wparam.0 & MK_CONTROL_BIT != 0 {
+                        FIXED_NOTCH_LINES * line
+                    } else {
+                        notch_distance(wheel_lines(), line, page)
+                    };
                     // The wheel is turned off in Windows: nothing moves, not even the rest.
                     if notch == 0 {
                         return LRESULT(0);
@@ -9256,19 +9263,22 @@ mod tests {
             }
         }
         assert!(capped, "ten lines must exceed the page in some case");
-        // In the tree (the last mode above) Ctrl+wheel has no tiers and is plain scrolling, so it
-        // follows the setting like the plain wheel and is off at 0 too.
-        for (lines, moved) in [(3, 3 * state().metrics.row_height), (0, 0)] {
+        // In the tree (the last mode above) Ctrl+wheel has no tiers and is plain scrolling, but it
+        // is outside the setting (#3417): it keeps 3 rows whatever the lines, also at 0 and past
+        // the page.
+        for lines in [0, 1, 10, WHEEL_PAGESCROLL] {
             test_support::set_wheel_lines(lines);
-            view.set_scroll_offset(1000);
-            state().wheel_rest = 0;
-            let before = state().layouter.scroll_offset();
-            send(-120, 0x0008);
-            assert_eq!(
-                state().layouter.scroll_offset(),
-                before + moved,
-                "tree Ctrl+wheel, {lines} lines"
-            );
+            for sign in [-1, 1] {
+                view.set_scroll_offset(1000);
+                state().wheel_rest = 0;
+                let before = state().layouter.scroll_offset();
+                send(sign * 120, 0x0008);
+                assert_eq!(
+                    state().layouter.scroll_offset(),
+                    before - sign * 3 * state().metrics.row_height,
+                    "tree Ctrl+wheel, {lines} lines, direction {sign}"
+                );
+            }
         }
         // Turned off: Ctrl+wheel still changes the display tier in the list.
         state().mode = ViewMode::List;

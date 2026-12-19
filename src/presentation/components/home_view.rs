@@ -575,6 +575,28 @@ mod tests {
                 );
             }
         }
+        // Ctrl+wheel is outside the setting (#3417): it keeps the 60 px (at 96 DPI) of old.
+        let send_ctrl = |delta: i32| unsafe {
+            SendMessageW(
+                view.handle(),
+                WM_MOUSEWHEEL,
+                Some(WPARAM(((delta as i16 as u16 as usize) << 16) | 0x0008)),
+                Some(LPARAM(0)),
+            );
+        };
+        for lines in [0, 1, 10, WHEEL_PAGESCROLL] {
+            test_support::set_wheel_lines(lines);
+            for sign in [-1, 1] {
+                view.state.scroll_offset.set(500);
+                view.state.wheel_rest.set(0);
+                send_ctrl(sign * 120);
+                assert_eq!(
+                    view.state.scroll_offset.get(),
+                    500 - sign * (60 * dpi / 96),
+                    "Ctrl, {lines} lines, direction {sign}"
+                );
+            }
+        }
         unsafe {
             let _ = DestroyWindow(parent);
         }

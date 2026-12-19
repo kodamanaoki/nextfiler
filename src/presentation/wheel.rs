@@ -6,6 +6,11 @@ use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 /// the `windows` crate does not define).
 pub(crate) const WHEEL_PAGESCROLL: u32 = u32::MAX;
 
+/// The distance, in lines, that Ctrl+wheel keeps where it is plain scrolling: Ctrl+wheel is outside
+/// the Windows setting (#3417), so it neither follows it nor stops at 0. It equals the Windows
+/// default.
+pub(crate) const FIXED_NOTCH_LINES: i32 = 3;
+
 /// The number of lines per notch of the wheel set in Windows ([`WHEEL_PAGESCROLL`] means a page).
 /// A failed read gives the Windows default, 3.
 ///
