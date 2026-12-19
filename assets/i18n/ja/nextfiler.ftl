@@ -1473,6 +1473,8 @@ search-unsupported-in-not-local = 検索フォルダー（in:）にはローカ�
 # クラウドで除外（`exclude:`）と内容検索を同時に指定した（#1400）。
 search-unsupported-cloud-exclude-content = クラウドでは除外パターン（exclude:）と内容検索を同時に使えません
 error-overwrite-unsupported = 保存先が上書きに対応していないため、{$name} を上書きできません。別名でコピー／移動するか、宛先の項目を先に削除してください。
+# FAT / FAT32 の宛先に 4 GB 以上のファイルを置こうとした（#3375）。
+error-file-too-large-for-fs = 「{$name}」は 4 GB 以上のため、{$fs} の宛先には置けません
 # 列挙に対応しないシェル名前空間の項目（#1572）。トーストは折り返して読ませる（8 行を超えた分は省略される）ので、省略で消えてよい
 # 項目名を後ろに置く（理由が先に読めるようにする）。
 error-shell-enum-unsupported = 内容を表示できません: {$name}
@@ -3083,6 +3085,8 @@ transfer-report-retry = 再試行(&R)
 transfer-report-detail-not-queued = 転送を開始できませんでした
 transfer-report-detail-same-name = 同じ転送の別の項目と同じ名前です
 transfer-report-detail-other-kind = 宛先に同じ名前の別の種類の項目（ファイルかフォルダー）があります
+# コピーエンジンが COPYENGINE_E_FILE_TOO_LARGE を返した（#3375）。
+transfer-report-detail-too-large = 宛先のファイル システムには大きすぎるファイルです
 # 使用中コードの失敗で、Restart Manager が保持者を名指しできた場合（#1348）。
 transfer-report-detail-in-use = {$reason}（開いているアプリ: {$apps}）
 

@@ -26,6 +26,7 @@ mod elevation_probe;
 #[cfg(test)]
 mod extract_nas_probe;
 pub mod extract_output;
+pub mod fat_limit;
 pub mod link;
 // A live check that measures where a send to the Recycle Bin silently turns into a permanent
 // deletion because of path length (`#[ignore]`, not run in CI; #3048).
@@ -959,7 +960,7 @@ impl WritableFileSystem for LocalFileSystem {
     fn open_write(
         &self,
         path: &Path,
-        _size_hint: Option<u64>,
+        size_hint: Option<u64>,
         _progress_callback: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
         _cancellation_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
@@ -969,6 +970,11 @@ impl WritableFileSystem for LocalFileSystem {
         // writes to it** — the place written to is different, so the transfer looks successful
         // while one of the user's files is destroyed.
         ensure_contained_write_path(path)?;
+        // A file the FAT family cannot hold is refused before the first byte (#3375). `path`, not
+        // `resolved`, is named so that `\\?\` does not appear in the wording.
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            fat_limit::check_fits(dir, &name.to_string_lossy(), size_hint)?;
+        }
         let resolved = crud::resolved_item_path(path);
         let file = std::fs::File::create(&resolved).map_err(|e| {
             // If it can be named as in use, a dedicated type (#1348). The remaining access denial

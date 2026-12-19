@@ -1511,6 +1511,8 @@ search-unsupported-in-not-local = Only local folders can be specified as search 
 # Exclude (`exclude:`) combined with content search in the cloud (#1400).
 search-unsupported-cloud-exclude-content = Exclude patterns (exclude:) cannot be combined with content search in the cloud
 error-overwrite-unsupported = Cannot overwrite { $name } because the destination does not support overwriting. Copy or move it under a different name, or delete the destination item first.
+# #3375: a file of 4 GB or more on a FAT / FAT32 destination.
+error-file-too-large-for-fs = "{$name}" is 4 GB or larger and cannot be placed on a {$fs} destination
 # A shell namespace item that does not support enumeration (#1572). Toasts wrap and end-ellipsize past
 # 8 lines, so the item name goes last — the reason must stay readable when the text is truncated.
 error-shell-enum-unsupported = Cannot display the contents of: {$name}
@@ -3160,6 +3162,8 @@ transfer-report-retry = &Retry
 transfer-report-detail-not-queued = Could not start the transfer
 transfer-report-detail-same-name = Another item in the same transfer has the same name
 transfer-report-detail-other-kind = An item of the other kind (a file or a folder) with this name is at the destination
+# #3375: the copy engine reported COPYENGINE_E_FILE_TOO_LARGE.
+transfer-report-detail-too-large = The file is too large for the destination's file system
 # An in-use failure for which Restart Manager could name who holds it (#1348).
 transfer-report-detail-in-use = {$reason} (open in: {$apps})
 

@@ -18,6 +18,9 @@ pub const COPYENGINE_E_ACCESS_DENIED_DEST: u32 = 0x8027_0022;
 pub const COPYENGINE_E_FLD_IS_FILE_DEST: u32 = 0x8027_000B;
 /// A file was to be carried where the destination has a **folder** of the same name (#3409).
 pub const COPYENGINE_E_FILE_IS_FLD_DEST: u32 = 0x8027_000C;
+/// A file does not fit the destination's file system, e.g. 4 GiB + 1 byte onto FAT32 (#3375).
+/// Measured: without confirmation (`FOF_NOERRORUI`) the list showed only this number.
+pub const COPYENGINE_E_FILE_TOO_LARGE: u32 = 0x8027_000D;
 
 /// Whether `hr` is in the number range of the shell's copy engine (`COPYENGINE_S_*` /
 /// `COPYENGINE_E_*`, facility `0x27`).
