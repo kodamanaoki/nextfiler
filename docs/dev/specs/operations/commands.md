@@ -5539,13 +5539,16 @@ local side is passed as it is.
   - The extensions are compared by the name rule (`NameEquivalence`) of **the folder shown in the active
     pane** (#3396), the same rule as [Copy Marks to Other Pane](#copy-marks-to-other-pane) and folder
     comparison (`FolderCompareController::folder_rule`). In an ordinary Windows folder `.txt` and `.TXT` are
-    the same extension; in a folder that distinguishes case (a case-sensitive NTFS folder, a WSL share, or
-    a folder whose listing holds two spellings that differ only in case) and on a file system that
-    distinguishes case (SFTP, WebDAV, S3, Google Drive, inside an archive, …) they are different kinds. Such
-    a folder exists to keep them apart, and a following delete or move would include a file never meant.
+    the same extension; in a folder that distinguishes case (a case-sensitive NTFS folder or a WSL share)
+    and on a file system that distinguishes case (SFTP, WebDAV, S3, Google Drive, inside an archive, …)
+    they are different kinds. Such a folder exists to keep them apart, and a following delete or move would
+    include a file never meant. The listing decides only as a fallback, when the folder's own rule cannot be
+    read (a network share): two names in it that Windows compares as one name prove that the folder
+    distinguishes case (#3386). Two names that merely differ in case are no such proof — in an ordinary
+    folder `a.k` and `a.K` can coexist and the folder still folds case.
     Windows decides which spellings are one name (`path_identity::same_name`), so a pair it keeps apart in
-    an ordinary folder (the Kelvin sign `K` U+212A and `k`, #3391) is not marked. The judging side does not
-    fold case on its own (#970).
+    an ordinary folder (the Kelvin sign `K` U+212A and `k`, #3391) is not marked. The judging side does
+    not fold case on its own (#970).
   - A list that is not a real folder (search results, tag views, the Recycle Bin, …) has rows from many
     folders, so it keeps the rule of the whole file system instead.
   - Only displayed rows are the target, and rows hidden by the instant filter are not marked. The origin of
