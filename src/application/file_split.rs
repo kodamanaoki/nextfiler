@@ -139,9 +139,9 @@ impl DirIndex {
         self.entries.contains_key(&self.key(name))
     }
 
-    /// All the enumerated items.
-    fn all_entries(&self) -> impl Iterator<Item = &DirEntry> {
-        self.entries.values().flatten()
+    /// The keys of the enumerated items, one per name of this folder.
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
     }
 }
 
@@ -586,13 +586,15 @@ pub fn join_files(
     // all, and in the end it would be mistaken for "that is all there is" and truncated. An entity
     // that cannot be read is treated as a missing number in the matching below.
     //
-    // The real name of each item is parsed and only then folded: parsing a folded key would break
-    // when the rule folds the digits or the dot, and the base name must be compared by the rule of
-    // this folder (#3395).
+    // The keys are parsed, not the real names, so that the count sees the same parts as the
+    // lookup below: on Box `archive.bin.002` followed by a combining mark is found as part 2 by
+    // its key, while its real name does not parse, and the output would end at part 1 (#3395
+    // review). No rule folds the digits or the dot, and each rule folds a name one character at a
+    // time, so the base of a parsed key is the key of the base.
     let max_index = entries
-        .all_entries()
-        .filter_map(|e| parse_part_name(&e.name))
-        .filter(|(b, _)| entries.key(b) == base_key)
+        .keys()
+        .filter_map(parse_part_name)
+        .filter(|(b, _)| *b == base_key)
         .map(|(_, i)| i)
         .max()
         .unwrap_or(1);
@@ -1512,6 +1514,38 @@ mod tests {
             None,
         )
         .expect("Joins across the case");
+
+        assert_eq!(
+            fs.get_write_data(&target).unwrap(),
+            [1, 1, 1, 1, 2, 2, 2, 2]
+        );
+    }
+
+    /// On a FS that ignores accents (Box), a part whose number is followed by a combining mark is
+    /// still counted.
+    ///
+    /// Fails when: the highest part number is taken from the real names, where
+    /// `archive.bin.002\u{301}` does not parse, so the join ends at part 1 and reports success
+    /// with a truncated output.
+    #[test]
+    fn join_counts_a_part_whose_key_drops_a_combining_mark() {
+        let fs = mock_folder(
+            &[
+                ("archive.bin.001", &[1u8; 4]),
+                ("archive.bin.002\u{301}", &[2u8; 4]),
+            ],
+            NameEquivalence::IgnoreCaseAndAccents,
+        );
+
+        let target = join_files(
+            &fs,
+            "archive.bin.001",
+            Path::new("C:/work"),
+            "archive.bin",
+            None,
+            None,
+        )
+        .expect("Both parts are found");
 
         assert_eq!(
             fs.get_write_data(&target).unwrap(),
