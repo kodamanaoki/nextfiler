@@ -128,6 +128,14 @@ impl PairKey {
         self.folded.len()
     }
 
+    /// What follows `self` in `other`'s folded key when `self` is `other` or a folder above it,
+    /// starting at the separator (empty for `other` itself). Only a separator position counts,
+    /// so that `box` does not pick up `box2\a.txt`.
+    pub(crate) fn folded_rest<'k>(&self, other: &'k Self) -> Option<&'k [u16]> {
+        let rest = other.folded.strip_prefix(self.folded.as_slice())?;
+        (rest.first().is_none_or(|&c| c == u16::from(b'\\'))).then_some(rest)
+    }
+
     /// Whether the long forms are spelled identically.
     pub(crate) fn same_spelling(&self, other: &Self) -> bool {
         self.spelled == other.spelled
@@ -1713,7 +1721,8 @@ impl TopLevels {
             .keys
             .get_or_init(|| self.items.iter().map(|(top, _)| PairKey::of(top)).collect());
         let tops: Vec<&Path> = self.items.iter().map(|(top, _)| top.as_path()).collect();
-        owner_among(&tops, keys, src, &PairKey::of(src))
+        let keys: Vec<&PairKey> = keys.iter().collect();
+        owner_among(&tops, &keys, src, &PairKey::of(src))
             .map(|(at, levels)| (&self.items[at], levels))
     }
 }
@@ -1725,7 +1734,7 @@ impl TopLevels {
 /// outcome belongs to (#3400).
 pub(crate) fn owner_among(
     tops: &[&Path],
-    keys: &[PairKey],
+    keys: &[&PairKey],
     src: &Path,
     src_key: &PairKey,
 ) -> Option<(usize, usize)> {
@@ -1735,12 +1744,7 @@ pub(crate) fn owner_among(
         .zip(keys)
         .enumerate()
         .filter_map(|(at, (top, key))| {
-            let rest = src_key.folded.strip_prefix(key.folded.as_slice())?;
-            // Count it as a match only at a separator position, so that `box` does not pick up
-            // `box2\a.txt`.
-            if rest.first().is_some_and(|&c| c != SEP) {
-                return None;
-            }
+            let rest = key.folded_rest(src_key)?;
             let below = rest.split(|&c| c == SEP).filter(|s| !s.is_empty()).count();
             let rank = (key.folded.len(), key.spelled_from_the_end(src_key));
             let spelled_alike = src_key.spelled.starts_with(&key.spelled);

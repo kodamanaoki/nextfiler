@@ -1753,12 +1753,16 @@ fn elevation_retry_targets(
     let mut owned = vec![false; tops.len()];
     for (path, _, _) in std::iter::once(first).chain(denied) {
         let path_key = key(path);
+        // Only the items that are the denied path or above it by the folded key take part; the
+        // rest are left out once, without copying a key.
+        let mut shallower: Vec<usize> = (0..tops.len())
+            .filter(|&i| keys[i].folded_rest(&path_key).is_some())
+            .collect();
         // An item above the owner that was also submitted (a nested selection) is left with the
         // denied child too, so one owner is taken per level, each by the same rules.
-        let mut shallower: Vec<usize> = (0..tops.len()).collect();
         loop {
             let level_tops: Vec<&Path> = shallower.iter().map(|&i| tops[i]).collect();
-            let level_keys: Vec<_> = shallower.iter().map(|&i| keys[i].clone()).collect();
+            let level_keys: Vec<_> = shallower.iter().map(|&i| &keys[i]).collect();
             let Some((at, _)) = owner_among(&level_tops, &level_keys, path, &path_key) else {
                 break;
             };
