@@ -995,8 +995,9 @@ pub trait FolderRules {
     /// The name rule of the folder that holds `path`.
     fn rule_at(&self, path: &Path) -> NameEquivalence;
 
-    /// The identity key of the folder `parent` itself: two keys are equal if and only if the two
-    /// folders are treated as the same folder.
+    /// The identity key of the folder `parent` itself: [`build_plan`] treats two folders as the
+    /// same folder exactly when their keys are equal. When the identity is not known, the key is
+    /// the best guess from the path (the safe side of the rule of that folder).
     fn folder_key(&self, parent: &Path) -> String;
 }
 
@@ -1023,9 +1024,9 @@ impl FolderRules for NameEquivalence {
 /// its folder (#3394), so `DIR\a.txt` and `dir\a.txt` in a case-sensitive folder are not mixed
 /// up, and one folder reached by two spellings is still one folder. Duplicates in the
 /// batch, collisions with existing items, and the decision of "is it a rename to itself" are all
-/// made with that key (the folder key plus [`NameEquivalence::name_key`]), so in a folder that distinguishes case,
-/// `readme.txt` -> `README.TXT` is treated as a different path and becomes a target of the check
-/// for collisions with existing items (#970). A caller that builds `exists` as a set lookup must
+/// made with that key (the folder key plus [`NameEquivalence::name_key`]), so in a folder that
+/// distinguishes case, `readme.txt` -> `README.TXT` is treated as a different path and becomes a
+/// target of the check for collisions with existing items (#970). A caller that builds `exists` as a set lookup must
 /// normalize that set with **the same rule** as well. If they diverge, an existing file differing
 /// only in case is missed.
 ///

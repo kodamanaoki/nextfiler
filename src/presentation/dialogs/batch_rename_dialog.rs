@@ -1158,8 +1158,8 @@ struct ParentSnapshot {
     /// The set of existing paths (normalized by `case`). `None` when the enumeration failed.
     existing: Option<HashSet<String>>,
     /// The identity key of this folder (#3394), compared by [`build_plan`] instead of the folded
-    /// path. Two spellings that differ only in case get different keys only when their file
-    /// identities prove they are different folders.
+    /// path. Spellings that differ only in case and whose file identities are all known share a
+    /// key exactly when the identities are equal; otherwise it is the path under `case`, as before.
     folder_key: String,
 }
 
@@ -1226,10 +1226,17 @@ impl FolderRules for SnapshotRules<'_> {
 /// (#3394). In a case-sensitive folder `DIR` and `dir` can be different folders whose listings are
 /// identical, so the listing cannot tell them apart; the identity is the only way. When every
 /// spelling of such a group has an identity, equal identities share one folder key and different
-/// ones get different keys. When any identity is `None` the whole group stays folded: `None` does
-/// not mean "different", and folding is the safe side (a real duplicate is never missed).
-/// `file_identity` is called only for a group of two or more spellings, so the usual case costs no
-/// extra I/O.
+/// ones get different keys, whatever the rule of each folder. When any identity is `None`, the
+/// group keeps the key of the earlier behavior, the path under the rule of each folder: `None`
+/// does not mean "different", so the identity neither joins nor splits anything then. An ordinary
+/// folder stays folded (the safe side); a case-sensitive one stays compared as spelled, as before.
+///
+/// `file_identity` opens a handle, and its contract says not to call it on the UI thread, where
+/// this runs. It is called anyway, and only for a group of two or more spellings, so the usual
+/// case costs no extra I/O: each such folder was enumerated by `collect_directory` on this same
+/// thread just above, so the call adds one handle open to a folder that has just answered, not a
+/// new kind of wait. Skipping network folders instead would leave the false duplicate on a share,
+/// where the case-sensitivity of a folder is usually unknown.
 ///
 /// It used to enumerate only when "all items are under the same folder", and otherwise fell back
 /// to `fs.exists` for every item. The premise was "the targets of this UI are the selected files
@@ -3327,6 +3334,50 @@ mod tests {
                 e.status,
                 EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
             );
+        }
+    }
+
+    /// Case-sensitive folders (`Exact`, the attribute a folder made inside a case-sensitive folder
+    /// inherits) are joined and split by identity too, and keep comparing as spelled without one
+    /// (#3394).
+    ///
+    /// Fails when: the identity is applied only to ordinary folders (two spellings of one
+    /// case-sensitive folder miss the duplicate), or a missing identity folds case-sensitive
+    /// folders (a false duplicate that did not exist before).
+    #[test]
+    fn snapshot_compares_case_sensitive_folders_by_identity() {
+        let rule = crate::application::batch_rename::build_replace_rule(&ReplaceSpec {
+            mode: SearchMode::Regex,
+            search: "^.*$".to_string(),
+            replace: "z.txt".to_string(),
+            ..ReplaceSpec::default()
+        })
+        .unwrap();
+        let items = [
+            (PathBuf::from("C:\\x\\DIR\\a.txt"), "a.txt".to_string()),
+            (PathBuf::from("C:\\x\\dir\\c.txt"), "c.txt".to_string()),
+        ];
+        let duplicate = EntryStatus::Conflict(ConflictKind::DuplicateInBatch);
+        for (ids, expected) in [
+            ([Some(1), Some(2)], EntryStatus::Ok),
+            ([Some(7), Some(7)], duplicate.clone()),
+            ([Some(1), None], EntryStatus::Ok),
+        ] {
+            let mock = MockFileSystem::new(vec![]);
+            for (dir, id) in ["C:\\x\\DIR", "C:\\x\\dir"].into_iter().zip(ids) {
+                mock.set_directory_listing(PathBuf::from(dir), listing(dir, &["a.txt", "c.txt"]));
+                mock.set_name_equivalence_in(PathBuf::from(dir), NameEquivalence::Exact);
+                if let Some(id) = id {
+                    mock.set_file_identity(PathBuf::from(dir), identity(id));
+                }
+            }
+            let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+            let plan = rule_plan(&fs, &items, rule.as_ref());
+
+            for e in &plan.entries {
+                assert_eq!(e.status, expected, "identities {ids:?}");
+            }
         }
     }
 
