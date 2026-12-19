@@ -5536,8 +5536,18 @@ local side is passed as it is.
   - The kind is also matched because the extension is often used as "a proxy for the kind of the item." Even
     if a folder and a file happen to have the same string in the extension field, they are treated as
     different kinds.
-  - The comparison of names follows the name identity rule (`NameEquivalence`) that the active pane's file
-    system returns. The judging side does not fold case on its own (#970).
+  - The extensions are compared by the name rule (`NameEquivalence`) of **the folder shown in the active
+    pane** (#3396), the same rule as [Copy Marks to Other Pane](#copy-marks-to-other-pane) and folder
+    comparison (`FolderCompareController::folder_rule`). In an ordinary Windows folder `.txt` and `.TXT` are
+    the same extension; in a folder that distinguishes case (a case-sensitive NTFS folder, a WSL share, or
+    a folder whose listing holds two spellings that differ only in case) and on a file system that
+    distinguishes case (SFTP, WebDAV, S3, Google Drive, inside an archive, …) they are different kinds. Such
+    a folder exists to keep them apart, and a following delete or move would include a file never meant.
+    Windows decides which spellings are one name (`path_identity::same_name`), so a pair it keeps apart in
+    an ordinary folder (the Kelvin sign `K` U+212A and `k`, #3391) is not marked. The judging side does not
+    fold case on its own (#970).
+  - A list that is not a real folder (search results, tag views, the Recycle Bin, …) has rows from many
+    folders, so it keeps the rule of the whole file system instead.
   - Only displayed rows are the target, and rows hidden by the instant filter are not marked. The origin of
     the range mark ([last mark position](#mark-range-from-last-mark)) is not moved.
   - When there is no cursor, or the cursor row is `..`, nothing is marked and `toast-mark-similar-no-cursor`
@@ -5558,7 +5568,10 @@ local side is passed as it is.
   - The kind is not asked because items whose base names match are assumed to be "derivatives of the same
     thing (a file saved in another format, the folder it came from, etc.)," which makes the handling
     asymmetric to [Mark Same Extension](#mark-same-extension).
-  - Name comparison, limiting to displayed rows, and not moving the origin are the same as [Mark Same
+  - The base names are compared by the same rule as [Mark Same Extension](#mark-same-extension) (the rule of
+    the folder shown, #3396): in a folder that distinguishes case, the cursor on `r.txt` marks `r.log` but
+    not `R.log`; in an ordinary Windows folder it marks both.
+  - Limiting to displayed rows and not moving the origin are the same as [Mark Same
     Extension](#mark-same-extension). Likewise, when there is no cursor or the cursor row is `..`, nothing is
     marked and `toast-mark-similar-no-cursor` reports it.
 

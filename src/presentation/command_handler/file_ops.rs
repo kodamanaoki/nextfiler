@@ -616,8 +616,8 @@ dispatch_commands! {
         }
         StatusUiController::update_status_bar(state);
     }
-    // Mark the same kind (#1459 M2). Name identity follows the rule the active pane's FS returns
-    // (#970).
+    // Mark the same kind (#1459 M2). Name identity follows the rule of the folder shown in the
+    // active pane (#3396).
     menu::IDM_MARK_SAME_EXTENSION | menu::IDM_MARK_SAME_BASENAME => {
         use crate::presentation::itemviews::controller::SimilarKind;
         let kind = if id_val == menu::IDM_MARK_SAME_EXTENSION {
@@ -626,7 +626,7 @@ dispatch_commands! {
             SimilarKind::BaseName
         };
         let matched = state.ui.pane_manager.panes.get(active_idx).and_then(|pane| {
-            let case = pane.get_current_fs().name_equivalence();
+            let case = MarkCopyController::similar_rule(state, active_idx);
             pane.active_tab()
                 .list_view
                 .as_ref()

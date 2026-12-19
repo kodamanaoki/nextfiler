@@ -226,11 +226,11 @@ impl FolderCompareController {
 
     /// The name rule of the folder shown in a pane (#3386). It looks at **all items, ignoring the
     /// filter**: a hidden case variant proves that the folder distinguishes case just the same.
-    /// Copying marks between the panes uses it too (#3392).
+    /// Copying marks between the panes (#3392) and marking the same kind (#3396) use it too.
     ///
     /// This runs on the UI thread. The local file system answers for a network path without
     /// touching it, so an unresponsive NAS does not stall here.
-    pub(super) fn folder_rule(state: &WindowState, pane_index: usize) -> NameEquivalence {
+    pub(crate) fn folder_rule(state: &WindowState, pane_index: usize) -> NameEquivalence {
         let pane = &state.ui.pane_manager.panes[pane_index];
         let mut names: Vec<String> = Vec::new();
         if let Some(view) = pane.active_tab().list_view.as_ref() {
