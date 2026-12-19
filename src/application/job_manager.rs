@@ -4274,6 +4274,17 @@ fn copy_one_item(
                 PlannedWriteTarget::Resolved(target_path.clone())
             };
 
+            // A file the destination cannot hold is refused **before the source is read** (#3375): a
+            // zip entry or a cloud file would otherwise be decompressed / downloaded in full only to
+            // be turned away by `open_write`. It comes after the conflict resolution (a skipped file
+            // or a cancel is never asked) and before `create_file`, so nothing is created. The name
+            // is the landing one (`landed_name`: the unique name of "keep both", else `dest_name`).
+            // A converted item (`export`) has no known size, so it is left to `open_write`.
+            if export.is_none() {
+                ctx.w_dest_fs
+                    .check_fits(&current_dest_dir, &landed_name, item.size)?;
+            }
+
             // copy file content (per-file progress)
             // **The denominator for an item to be converted is not filled with the list's `size`**
             // (#1874). Drive returns a `size` even for native formats, but it is not the amount of

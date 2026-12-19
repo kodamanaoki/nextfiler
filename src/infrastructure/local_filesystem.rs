@@ -543,6 +543,10 @@ impl WritableFileSystem for LocalFileSystem {
         true
     }
 
+    fn check_fits(&self, dest_dir: &Path, name: &str, len: u64) -> Result<(), AppError> {
+        fat_limit::check_fits(dest_dir, name, Some(len))
+    }
+
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
         // wording (#2343).

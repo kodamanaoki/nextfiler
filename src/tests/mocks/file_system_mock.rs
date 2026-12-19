@@ -69,6 +69,8 @@ pub struct MockFileSystem {
     /// rule, the UI's check would go green thanks to the mock's cleverness. Here the test only
     /// declares the fact "this item cannot be sent".
     pub untrashable_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// Names for which `check_fits` answers `FileTooLargeForFileSystem` (#3375).
+    pub too_large_names: Arc<Mutex<Vec<String>>>,
     /// The paths for which `try_exists` returns `Err(AppError::Io(os error 59))` (#2140).
     /// Imitates the state where the local FS answers "unknown" on a momentary NAS drop. `exists`
     /// has no registration, so it is `false` = the same answer as the production `exists`, which
@@ -580,6 +582,7 @@ impl MockFileSystem {
             item_location_base: Arc::new(Mutex::new(None)),
             exclusive_create_supported: Arc::new(Mutex::new(true)),
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
+            too_large_names: Arc::new(Mutex::new(Vec::new())),
             unknown_presence: Arc::new(Mutex::new(Vec::new())),
             trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
@@ -1709,6 +1712,22 @@ impl ShellActionFileSystem for MockFileSystem {
 }
 
 impl WritableFileSystem for MockFileSystem {
+    fn check_fits(&self, _dest_dir: &Path, name: &str, _len: u64) -> Result<(), AppError> {
+        if self
+            .too_large_names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == name)
+        {
+            return Err(AppError::FileTooLargeForFileSystem {
+                name: name.to_string(),
+                file_system: "FAT32".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn begin_write_batch(&self) -> Result<(), AppError> {
         *self.begin_batch_calls.lock().unwrap() += 1;
         if *self.begin_batch_fail.lock().unwrap() {

@@ -891,3 +891,91 @@ fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
         );
     }
 }
+
+/// #3375: a file the destination cannot hold is refused **before the source is read** and before
+/// anything is created at the destination; it is listed as failed with the dedicated reason and
+/// the rest of the transfer as not attempted.
+///
+/// Fails when: the `check_fits` call moves behind `open_read` (the source `OpenRead` appears for
+/// the refused file), moves behind `create_file` / `open_write`, or is not called (the refused
+/// file is written, so no `Failed` row appears).
+#[test]
+fn test_cross_fs_copy_refuses_too_large_file_before_reading_source() {
+    let src = MockFileSystem::new(vec![]);
+    let ok = PathBuf::from("C:\\src\\a.txt");
+    let big = PathBuf::from("C:\\src\\big.bin");
+    let rest = PathBuf::from("C:\\src\\c.txt");
+    for p in [&ok, &big, &rest] {
+        src.set_read_data(p.clone(), b"data".to_vec());
+    }
+    let src = Arc::new(src);
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    dest_inner
+        .too_large_names
+        .lock()
+        .unwrap()
+        .push("big.bin".to_string());
+    let src_fs: Arc<dyn FileSystem> = src.clone();
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let (_outcomes, unfinished, result) = cross_fs_copy_items(
+        vec![ok.clone(), big.clone(), rest.clone()],
+        None,
+        None,
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(
+        result.is_err(),
+        "the refusal stops the transfer (fail-fast)"
+    );
+    assert!(
+        !src.get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::OpenRead(p) if *p == big)),
+        "the refused file must not be opened on the source side"
+    );
+    let dest_calls = dest_inner.get_calls();
+    assert_eq!(
+        open_write_paths(&dest_calls),
+        vec![PathBuf::from("C:\\dest\\a.txt")],
+        "only the file before the refused one is written"
+    );
+    assert!(
+        !dest_calls
+            .iter()
+            .any(|c| matches!(c, CallLog::CreateFile(_, n) if n == "big.bin")),
+        "nothing is created for the refused file"
+    );
+    let failed: Vec<_> = unfinished
+        .iter()
+        .filter(|u| {
+            matches!(
+                &u.kind,
+                crate::domain::file_system::UnfinishedKind::Failed {
+                    detail: crate::domain::file_system::FailureDetail::Localized {
+                        key: "error-file-too-large-for-fs",
+                        ..
+                    }
+                }
+            )
+        })
+        .map(|u| u.src.clone())
+        .collect();
+    assert_eq!(failed, vec![big]);
+    assert!(unfinished.iter().any(|u| u.src == rest
+        && matches!(
+            u.kind,
+            crate::domain::file_system::UnfinishedKind::NotAttempted
+        )));
+}
