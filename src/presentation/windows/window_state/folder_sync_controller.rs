@@ -15,9 +15,9 @@
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
 use super::{FileOperationController, OpLabel, WindowState, popup_host};
-use crate::application::folder_sync::{SyncOverrides, SyncScan, paths_overlap};
+use crate::application::folder_sync::{FolderNameRule, SyncOverrides, SyncScan, paths_overlap};
 use crate::domain::FileSystem;
-use crate::domain::file_system::is_same_filesystem;
+use crate::domain::file_system::{NameEquivalence, is_same_filesystem};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::dialogs::sync_preview_dialog::{SyncPreviewOutcome, SyncPreviewRequest};
@@ -25,8 +25,24 @@ use crate::presentation::utils::is_non_folder_listing;
 use crate::presentation::windows::main_window::app_message::{
     AppMessage, ModalDialogKind, post_app_message,
 };
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
+
+/// The rule of `dir` for the overlap check (#3397).
+///
+/// [`NameEquivalence::IgnoreCaseAsWindows`] is also what the local file system answers for a
+/// network folder whose rule it cannot read, so that rule alone is checked for where the folder
+/// leads (`stays_on_local_volumes` reads only the links on the local volumes). The other rules are
+/// declared by their file system and need no such test.
+fn folder_name_rule(fs: &dyn FileSystem, dir: &Path) -> FolderNameRule {
+    let rule = fs.name_equivalence_in(dir, &[]);
+    FolderNameRule {
+        rule,
+        known: rule != NameEquivalence::IgnoreCaseAsWindows
+            || crate::infrastructure::local_filesystem::query::stays_on_local_volumes(dir),
+    }
+}
 
 /// The information looked up on the completion of the scan job: the collection destination shared
 /// with the scan worker, and the identity of the left and right sides needed for execution.
@@ -188,15 +204,19 @@ impl FolderSyncController {
         // parent it would **send the sync source itself to the Recycle Bin** (execution deletes
         // first). The check is meaningful only for the same file system (with different file
         // systems, even identical paths are different locations).
+        //
+        // Each part of the paths is compared by the rule of its own folder (#3397), so `dir` and
+        // `DIR` in a case-sensitive folder are two places. Both sides are the same file system, so
+        // its answer holds for both. This runs on the UI thread: the local file system answers
+        // for a network folder without touching it, and only the links on the local volumes are
+        // read to tell whether a folder leads to the network.
         let source_fs = source.get_current_fs();
         let target_fs = target.get_current_fs();
         if is_same_filesystem(source_fs.as_ref(), target_fs.as_ref())
             && paths_overlap(
                 source.get_current_path(),
                 target.get_current_path(),
-                source_fs
-                    .name_equivalence()
-                    .stricter(target_fs.name_equivalence()),
+                |dir: &Path| folder_name_rule(source_fs.as_ref(), dir),
             )
         {
             if let Some(toast) = &mut state.ui.toast_manager {
@@ -546,6 +566,47 @@ mod tests {
             1,
             "a scan job should be submitted when no synthetic view is involved"
         );
+    }
+
+    /// `dir` and `DIR` in a case-sensitive folder are two folders, and the sync starts (#3397).
+    /// The control: where the folder does not distinguish case they are one folder, and the
+    /// overlap check refuses them.
+    #[test]
+    fn sync_starts_for_case_variants_in_a_case_sensitive_folder() {
+        for (sensitive, expected) in [(true, 1usize), (false, 0usize)] {
+            let base = Arc::new(MockFileSystem::new(vec![
+                "C:\\cs",
+                "C:\\cs\\dir",
+                "C:\\cs\\DIR",
+            ]));
+            if sensitive {
+                base.set_name_equivalence_in(PathBuf::from("C:\\cs"), NameEquivalence::Exact);
+            }
+            let mut state = create_test_state_with_fs(base);
+            push_second_pane(&mut state);
+            state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
+                state.services.file_operation_notifier.clone(),
+            ));
+            for (index, dir) in [(0usize, "C:\\cs\\dir"), (1usize, "C:\\cs\\DIR")] {
+                state.ui.pane_manager.panes[index]
+                    .active_tab_mut()
+                    .navigator
+                    .begin_navigation(NavCommit {
+                        path: VirtualPath::from_physical(PathBuf::from(dir)),
+                        fs: state.services.file_system.clone(),
+                        kind: NavKind::Push,
+                        target_name: None,
+                    });
+            }
+
+            FolderSyncController::start(&mut state);
+
+            assert_eq!(
+                state.ui.pending_folder_sync.len(),
+                expected,
+                "case-sensitive folder: {sensitive}"
+            );
+        }
     }
 
     /// If the current location of the counterpart pane (the opposite pane) is search results, no
