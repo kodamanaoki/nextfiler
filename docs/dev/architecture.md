@@ -605,7 +605,7 @@ caller's side.
 | `file_signature.rs`            | Types for the result of verifying a digital signature (Authenticode) and the request entry (#1240). Implemented in `infrastructure::authenticode` |
 | `copy_verify.rs`               | Verification after a copy (#1387). Gathers and matches the `(source, landing)` of the files the job actually wrote in the transfer |
 | `duplicate_finder.rs`          | Staged comparison for finding duplicate files (#879). Narrows down in the order size → first block → whole file |
-| `file_split.rs`                | Splitting and joining files (#868). It deals only with `open_read` / `open_write`, so it works from any FS. For file systems that cannot write until the read is closed (WPD), it reads the source fully with `source_spool.rs` before writing (#2800) |
+| `file_split.rs`                | Splitting and joining files (#868). It deals only with `open_read` / `open_write`, so it works from any FS. Names are compared by the rule of the folder (`name_equivalence_in`; in an ordinary local folder Windows decides through `path_identity::ordinal_key`, #3395). For file systems that cannot write until the read is closed (WPD), it reads the source fully with `source_spool.rs` before writing (#2800) |
 | `source_spool.rs`              | Reads the source fully into a temporary file (#2796). Shared by transfers within the same terminal (`job_manager`) and by splitting and joining (`file_split.rs`) |
 | `file_type_summary.rs`         | File type summary (#1467). Counts the items of the list by extension |
 | `folder_size.rs` / `folder_size_cache.rs` | On-demand computation of folder sizes (#39) and its persistent cache (#1415. Persistence is done by `folder_size_cache_repository` in infrastructure) |
@@ -1100,7 +1100,7 @@ Exception: the Infrastructure layer implements traits of the Domain layer, so it
 #### Exceptions to Principle 2 (Intended Dependencies)
 
 Among the Application layer, **the places that are themselves responsible for creating and wiring file systems or for executing OS functions** need to know
-concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 17 modules**, test code excluded
+concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 18 modules**, test code excluded
 (measured from the production code in `src/application/` that references `crate::infrastructure`).
 
 | Dependent                                  | Dependency and reason                                               |
@@ -1113,6 +1113,7 @@ concrete types, so they depend on the Infrastructure layer intentionally. Below 
 | `job_manager/jobs.rs`                      | The places where a job body calls OS functions directly (`shell_new::create_from_template` / `shortcut::create_shortcut`); the production reader that reads the values of metadata conditions (`item_metadata::MetadataResolver`. Handed to conditional operations, expanding descents, and narrowing by folder size, #2577 / #1984); the judgment that keeps the recursion of the Shell namespace from descending into items that do not point at a real folder (PC, Network, etc.) (`shell_filesystem::shell_location_is_filesystem`, #2298); the direct stat used to record folder sizes (`local_filesystem::query::direct_modified`. The mtime shown in the list does not follow changes in the contents on NTFS, #2327); the acquisition of the allocation used by the disk usage computation (`local_filesystem::query::file_allocation`. The AllocationSize of enumeration is wrong with WOF compression and hard links, #1481); and the mapping of access denial at the place where the list export writes a temporary file directly (`local_filesystem::write_denied::admin_required_or`, and `temp_file_denied_or` for creating the temporary file. It reports writes that cannot be elevated with dedicated wording, #2343 / #2725); and whether a left item of a folder sync would land on a right item that is kept (`path_identity::same_name`, #3391) |
 | `job_manager/diff_fetch.rs`                | Writing the Mark of the Web on the copy fetched for opening (`zone_identifier::write`. An NTFS alternate data stream written with `CreateFileW`; the zone itself comes from the source through the Domain trait, `FileSystem::fetched_copy_zone`). #2896 |
 | `job_manager/same_name.rs`                 | Whether two items of one transfer land on the same name in a local folder (`path_identity::ordinal_key`). A pair that is missed would be overwritten, so Windows decides, as for `folder_compare.rs`. #3404 |
+| `file_split.rs`                            | Whether two part or output names are the same in a local folder (`path_identity::ordinal_key`). In an ordinary folder Windows decides, so names that only a Unicode lowercase form shares stay apart; a case-sensitive folder compares exactly, decided per folder by `name_equivalence_in`. #3395 |
 | `job_manager/scheduler.rs`                 | Identity check of resource keys (`path_identity::same_wide`. A Win32 ordinal comparison that compares volume GUIDs and `\\server\share` case-insensitively). #1475 |
 | `item_model.rs`                            | The placeholder index when an icon is unresolved (`system_icon::placeholder_icon_index`), and the identity check of rows (`path_identity`. In the differencing keyed by the path of search results, it treats rows from the Everything route and watch events that differ only in the case of the spelling as the same row, #2250) |
 | `smb_connection_service.rs`                | Executing SMB connections (`SmbConnectionManager`) and persisting connection information |
@@ -1126,12 +1127,12 @@ The Application modules other than the above (`batch_rename` / `folder_sync` /
 only on Domain and touch neither Win32 nor concrete file systems, so they can be unit-tested
 with `MockFileSystem` alone.
 
-Note that `grep -rl "crate::infrastructure" src/application/` returns **44 files**.
-Of these, 20 are test code under `job_manager_test/`, and of the remaining 24 files, **7 files** (`preview.rs` /
+Note that `grep -rl "crate::infrastructure" src/application/` returns **46 files**.
+Of these, 21 are test code (20 under `job_manager_test/` and `file_split/case_tests.rs`), and of the remaining 25 files, **7 files** (`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`) are
 **only doc-comment links** that point at default backend implementations and the like, and are not dependencies in code.
-The real dependencies are exactly the 17 modules in the table above.
+The real dependencies are exactly the 18 modules in the table above.
 
 The "Dependent" column of the table is written as a path relative to `src/application/`. This list and the counts in the prose of this section are
 checked against the actual references by `tests/architecture_dependency_doc_test.rs`, so if modules are added or removed and

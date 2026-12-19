@@ -27,10 +27,12 @@
 use crate::application::source_spool::{spool_into, spool_source};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    ByteProgressScope, FileSystem, FileType, ProgressInfo, WritableFileSystem, collect_directory,
+    ByteProgressScope, FileSystem, FileType, NameEquivalence, ProgressInfo, WritableFileSystem,
+    collect_directory,
 };
 use crate::domain::fs_boundary_path::{is_plain_child_name, join_child};
 use crate::domain::split_size::{MAX_PARTS, parse_part_name, part_name};
+use crate::infrastructure::path_identity;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -100,17 +102,61 @@ pub(crate) fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
     }
 }
 
-/// Turns the items directly under `dir` into a table that can be looked up as "name key →
-/// [`DirEntry`]".
+/// The items directly under one folder, as a table "name key → [`DirEntry`]" together with the name
+/// rule of that folder.
+///
+/// The rule is decided **per folder** ([`FileSystem::name_equivalence_in`], #3395): on NTFS a folder
+/// can be case-sensitive, and there `A.bin.001` and `a.bin.001` are two different files. A rule of
+/// the whole FS would see them as one and refuse a split that is safe, or mix the parts of two
+/// different sequences in a join. Every comparison of a name against the folder goes through
+/// [`DirIndex::key`], so the table and the lookups can never disagree on the rule.
+pub(crate) struct DirIndex {
+    rule: NameEquivalence,
+    entries: HashMap<String, Vec<DirEntry>>,
+}
+
+impl DirIndex {
+    /// The key under which `name` is looked up in this folder. Two names with the same key are one
+    /// name here.
+    ///
+    /// Here a pair that is missed is overwritten, so on an ordinary Windows folder Windows decides
+    /// ([`path_identity::ordinal_key`]) instead of `to_lowercase` (which folds `K` U+212A into `k`,
+    /// although Windows keeps them apart). The same shape as `collision_key` of the transfer.
+    pub(crate) fn key(&self, name: &str) -> String {
+        match self.rule {
+            NameEquivalence::IgnoreCaseAsWindows => path_identity::ordinal_key(name),
+            rule => rule.name_key(name),
+        }
+    }
+
+    /// The items that are the same name as `name` in this folder.
+    pub(crate) fn get(&self, name: &str) -> Option<&Vec<DirEntry>> {
+        self.entries.get(&self.key(name))
+    }
+
+    /// Whether an item with the same name as `name` exists in this folder.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(&self.key(name))
+    }
+
+    /// The keys of the enumerated items, one per name of this folder.
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+}
+
+/// Turns the items directly under `dir` into a [`DirIndex`].
 ///
 /// The reason it does not settle with [`exists`](FileSystem::exists) on a composed path is that on
 /// a flat-id FS (`gdrive://{id}` / `box://{id}`), `{dir}/{name}` does not become a valid id and
 /// **always answers that it does not exist** (the same kind as #774). With one enumeration, round
 /// trips do not increase even on an FS with hierarchical paths.
 ///
-/// The key is folded by the name rule of the FS ([`NameEquivalence`]). If `A.TXT.001` and
-/// `a.txt.001` were seen as different on Windows local, it would slip past the detection of
-/// existing parts and overwrite.
+/// The key is folded by the name rule of **this folder** ([`NameEquivalence`], decided after the
+/// listing is collected so that the names can serve as evidence for a share whose attribute cannot
+/// be read). If `A.TXT.001` and `a.txt.001` were seen as different in an ordinary Windows folder, it
+/// would slip past the detection of existing parts and overwrite; in a case-sensitive folder they
+/// are different files and must not be merged (#3395).
 ///
 /// Folders are also included. The conflict decision of names is not limited to files, and
 /// conversely **the input of joining must be narrowed to files only** (if a folder named
@@ -123,32 +169,30 @@ pub(crate) fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
 /// order, and a "broken output that looks like it succeeded" with parts of different splits mixed
 /// would be made (#868 review P1). The count is checked by the caller so as not to proceed while
 /// ambiguous.
-///
-/// [`NameEquivalence`]: crate::domain::file_system::NameEquivalence
-pub(crate) fn index_directory(
-    fs: &dyn FileSystem,
-    dir: &Path,
-) -> Result<HashMap<String, Vec<DirEntry>>, AppError> {
-    let equivalence = fs.name_equivalence();
-    let mut index: HashMap<String, Vec<DirEntry>> = HashMap::new();
-    for item in collect_directory(fs, dir)? {
-        if item.file_type == FileType::ParentDir {
-            continue;
-        }
+pub(crate) fn index_directory(fs: &dyn FileSystem, dir: &Path) -> Result<DirIndex, AppError> {
+    let listing: Vec<_> = collect_directory(fs, dir)?
+        .into_iter()
+        .filter(|item| item.file_type != FileType::ParentDir)
+        .collect();
+    let names: Vec<&str> = listing.iter().map(|item| item.name.as_str()).collect();
+    let rule = fs.name_equivalence_in(dir, &names);
+    let mut index = DirIndex {
+        rule,
+        entries: HashMap::new(),
+    };
+    for item in listing {
         let is_link = item.file_type == FileType::Symlink || item.is_opaque_reparse_point();
-        index
-            .entry(equivalence.name_key(&item.name))
-            .or_default()
-            .push(DirEntry {
-                is_link,
-                name: item.name,
-                path: item.path,
-                size: item.size,
-                // Decide by "not a directory", not by "is a file". An archive
-                // ([`FileType::Archive`]) or a symlink is also an entity whose content can be read,
-                // and narrowing to `File` only would miss a part like `report.zip.001`.
-                is_file: !item.file_type.is_dir(),
-            });
+        let key = index.key(&item.name);
+        index.entries.entry(key).or_default().push(DirEntry {
+            is_link,
+            name: item.name,
+            path: item.path,
+            size: item.size,
+            // Decide by "not a directory", not by "is a file". An archive
+            // ([`FileType::Archive`]) or a symlink is also an entity whose content can be read,
+            // and narrowing to `File` only would miss a part like `report.zip.001`.
+            is_file: !item.file_type.is_dir(),
+        });
     }
     Ok(index)
 }
@@ -229,9 +273,8 @@ pub fn split_file(
         return Err(AppError::SplitTooManyParts(size_display.to_string()));
     }
 
-    let equivalence = fs.name_equivalence();
     let existing = index_directory(fs, dest_dir)?;
-    let taken = |name: &str| existing.contains_key(&equivalence.name_key(name));
+    let taken = |name: &str| existing.contains(name);
 
     // Before starting to write, confirm **all at once** that the names to be made are free. If
     // confirmed one by one while proceeding, by the time a collision is noticed midway the parts
@@ -531,9 +574,8 @@ pub fn join_files(
         return Err(AppError::InvalidFileName(out_name.to_string().into()));
     }
 
-    let equivalence = fs.name_equivalence();
     let entries = index_directory(fs, dest_dir)?;
-    let base_key = equivalence.name_key(base);
+    let base_key = entries.key(base);
 
     // Find the **maximum number** of the parts that have the same base name. If it stops at "until
     // it is no longer found", a sequence with a missing middle is mistaken for "that is all there
@@ -543,9 +585,15 @@ pub fn join_files(
     // numbers, when there is a folder with the same name as a part that number would not exist at
     // all, and in the end it would be mistaken for "that is all there is" and truncated. An entity
     // that cannot be read is treated as a missing number in the matching below.
+    //
+    // The keys are parsed, not the real names, so that the count sees the same parts as the
+    // lookup below: on Box `archive.bin.002` followed by a combining mark is found as part 2 by
+    // its key, while its real name does not parse, and the output would end at part 1 (#3395
+    // review). No rule folds the digits or the dot, and each rule folds a name one character at a
+    // time, so the base of a parsed key is the key of the base.
     let max_index = entries
         .keys()
-        .filter_map(|key| parse_part_name(key))
+        .filter_map(parse_part_name)
         .filter(|(b, _)| *b == base_key)
         .map(|(_, i)| i)
         .max()
@@ -558,7 +606,7 @@ pub fn join_files(
     let mut parts: Vec<(PathBuf, u64)> = Vec::new();
     for index in 1..=max_index {
         let name = part_name(base, index);
-        match entries.get(&equivalence.name_key(&name)) {
+        match entries.get(&name) {
             // When there are multiple with the same name, **it cannot be decided which to read**
             // (Google Drive allows the same name to coexist). If one is chosen by the enumeration
             // order, a broken output with parts of different splits mixed is completed as a
@@ -574,7 +622,7 @@ pub fn join_files(
         }
     }
 
-    if entries.contains_key(&equivalence.name_key(out_name)) {
+    if entries.contains(out_name) {
         return Err(AppError::AlreadyExists(out_name.to_string()));
     }
 
@@ -1342,4 +1390,169 @@ mod tests {
             Err(AppError::Unsupported)
         ));
     }
+
+    // ---- Names that differ only in case, per folder (#3395) ----
+
+    /// A mock folder `C:/work` with the given files (name, content), whose rule is `rule`.
+    fn mock_folder(files: &[(&str, &[u8])], rule: NameEquivalence) -> MockFileSystem {
+        let fs = MockFileSystem::new(vec!["C:/work"]);
+        let mut items = Vec::new();
+        for (name, data) in files {
+            fs.set_read_data(PathBuf::from(format!("C:/work/{name}")), data.to_vec());
+            items.push(file_item("C:/work", name, data.len() as u64));
+        }
+        fs.set_directory_listing(PathBuf::from("C:/work"), items);
+        fs.set_name_equivalence_in(PathBuf::from("C:/work"), rule);
+        fs
+    }
+
+    /// In a case-sensitive folder a part that differs only in case is another file.
+    ///
+    /// Fails when: the existing `A.bin.001` is taken as `a.bin.001`, and the split of `a.bin` is
+    /// refused with `AlreadyExists` although no part of it exists.
+    #[test]
+    fn split_in_a_case_sensitive_folder_ignores_a_case_variant_part() {
+        let fs = mock_folder(
+            &[("a.bin", &[7u8; 10]), ("A.bin.001", &[1u8; 4])],
+            NameEquivalence::Exact,
+        );
+
+        let parts = split_file(
+            &fs,
+            Path::new("C:/work/a.bin"),
+            "a.bin",
+            Path::new("C:/work"),
+            10,
+            100,
+            "100",
+            None,
+            None,
+        )
+        .expect("The case variant is a different file");
+
+        assert_eq!(parts, vec![PathBuf::from("C:/work/a.bin.001")]);
+    }
+
+    /// In a case-sensitive folder `a.bin.002` is not a part of the sequence of `A.bin`.
+    ///
+    /// Fails when: the foreign `a.bin.002` raises the maximum number or is read as `A.bin.002`
+    /// (the output would contain its bytes, or the join would fail on a hole), or `A.bin.001` is
+    /// not joined.
+    #[test]
+    fn join_in_a_case_sensitive_folder_does_not_mix_a_case_variant_part() {
+        let fs = mock_folder(
+            &[("A.bin.001", &[1u8; 4]), ("a.bin.002", &[2u8; 4])],
+            NameEquivalence::Exact,
+        );
+
+        let target = join_files(
+            &fs,
+            "A.bin.001",
+            Path::new("C:/work"),
+            "out.bin",
+            None,
+            None,
+        )
+        .expect("A.bin is a sequence of one part here");
+
+        assert_eq!(fs.get_write_data(&target).unwrap(), [1, 1, 1, 1]);
+    }
+
+    /// In a case-sensitive folder a sequence with a hole is still refused, whatever else is there.
+    ///
+    /// Fails when: the hole at `A.bin.002` is filled by `a.bin.002`, or not noticed.
+    #[test]
+    fn join_in_a_case_sensitive_folder_still_refuses_a_hole() {
+        let fs = mock_folder(
+            &[
+                ("A.bin.001", &[1u8; 4]),
+                ("a.bin.002", &[2u8; 4]),
+                ("A.bin.003", &[3u8; 4]),
+            ],
+            NameEquivalence::Exact,
+        );
+
+        let err = join_files(
+            &fs,
+            "A.bin.001",
+            Path::new("C:/work"),
+            "out.bin",
+            None,
+            None,
+        )
+        .expect_err("A.bin.002 does not exist here");
+
+        assert!(
+            matches!(err, AppError::SplitPartsMissing(ref n) if n == "A.bin.002"),
+            "{err:?}"
+        );
+        assert!(
+            !fs.get_calls()
+                .iter()
+                .any(|c| matches!(c, CallLog::OpenWrite(..))),
+            "Nothing is written"
+        );
+    }
+
+    /// In an ordinary folder the parts are still found whatever their case.
+    ///
+    /// Fails when: the part numbers are not compared by the folder's rule (the base name of
+    /// `a.bin.002` is not folded onto `A.bin`), or the lookup of a part becomes exact.
+    #[test]
+    fn join_in_an_ordinary_folder_still_matches_case_variants() {
+        let fs = mock_folder(
+            &[("A.bin.001", &[1u8; 4]), ("a.bin.002", &[2u8; 4])],
+            NameEquivalence::IgnoreCase,
+        );
+
+        let target = join_files(
+            &fs,
+            "A.bin.001",
+            Path::new("C:/work"),
+            "out.bin",
+            None,
+            None,
+        )
+        .expect("Joins across the case");
+
+        assert_eq!(
+            fs.get_write_data(&target).unwrap(),
+            [1, 1, 1, 1, 2, 2, 2, 2]
+        );
+    }
+
+    /// On a FS that ignores accents (Box), a part whose number is followed by a combining mark is
+    /// still counted.
+    ///
+    /// Fails when: the highest part number is taken from the real names, where
+    /// `archive.bin.002\u{301}` does not parse, so the join ends at part 1 and reports success
+    /// with a truncated output.
+    #[test]
+    fn join_counts_a_part_whose_key_drops_a_combining_mark() {
+        let fs = mock_folder(
+            &[
+                ("archive.bin.001", &[1u8; 4]),
+                ("archive.bin.002\u{301}", &[2u8; 4]),
+            ],
+            NameEquivalence::IgnoreCaseAndAccents,
+        );
+
+        let target = join_files(
+            &fs,
+            "archive.bin.001",
+            Path::new("C:/work"),
+            "archive.bin",
+            None,
+            None,
+        )
+        .expect("Both parts are found");
+
+        assert_eq!(
+            fs.get_write_data(&target).unwrap(),
+            [1, 1, 1, 1, 2, 2, 2, 2]
+        );
+    }
 }
+
+#[cfg(test)]
+mod case_tests;
