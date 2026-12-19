@@ -37,6 +37,7 @@
 //! [`SyncScanJob`]: crate::application::job_manager::jobs::SyncScanJob
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::application::folder_compare::{
@@ -324,11 +325,15 @@ pub struct LevelOutcome {
 /// folder. A case-sensitivity attribute belongs to one folder, so the rule of the whole FS would
 /// take `dir` and `DIR` in a case-sensitive folder for one place and refuse two separate folders.
 /// The parts are compared as long as they are the same; once one path has run out, the other is
-/// the same place or below it. The drive or share name (`C:` and `c:`) is compared the way Windows
-/// does, and the separators and a trailing separator do not take part.
+/// the same place or below it. The separators and a trailing separator do not take part.
+///
+/// Where Windows decides which spellings are one name (the drive or share name, `C:` and `c:`, and
+/// every part in a folder of [`NameEquivalence::IgnoreCaseAsWindows`]), `same_as_windows` is asked.
+/// It is passed in because the comparison is the OS's own, and this layer depends only on the
+/// domain.
 ///
 /// The rule is asked only where the two spellings differ (the same spelling is the same name under
-/// every rule), so two folders that branch off by different names cost one question.
+/// every rule), so two folders that branch off by different names ask for one folder only.
 ///
 /// The caller must use this judgment **only for the same FS**. On a different FS, even if the
 /// strings match it is a different place, and an overlap does not occur.
@@ -336,12 +341,13 @@ pub fn paths_overlap(
     source: &VirtualPath,
     target: &VirtualPath,
     rule_at: impl Fn(&Path) -> FolderNameRule,
+    same_as_windows: impl Fn(&OsStr, &OsStr) -> bool,
 ) -> bool {
     let source = source.to_fs_path();
     let target = target.to_fs_path();
     let mut parent = PathBuf::new();
     for (left, right) in source.components().zip(target.components()) {
-        if !same_part(&parent, left, right, &rule_at) {
+        if !same_part(&parent, left, right, &rule_at, &same_as_windows) {
             return false;
         }
         parent.push(left.as_os_str());
@@ -371,8 +377,8 @@ fn same_part(
     left: Component<'_>,
     right: Component<'_>,
     rule_at: &impl Fn(&Path) -> FolderNameRule,
+    same_as_windows: &impl Fn(&OsStr, &OsStr) -> bool,
 ) -> bool {
-    use crate::infrastructure::path_identity::{same_wide, wide};
     match (left, right) {
         (Component::Normal(l), Component::Normal(r)) => {
             if l == r {
@@ -388,16 +394,15 @@ fn same_part(
                 // Windows takes for one name (the final sigma, `ΟΔΟΣ` and `οδοσ`), and missing an
                 // overlap is the failure this check exists for.
                 NameEquivalence::IgnoreCaseAsWindows => {
-                    same_wide(&wide(Path::new(l)), &wide(Path::new(r)))
+                    same_as_windows(l, r)
                         || (!folder.known && same_key(NameEquivalence::IgnoreCase))
                 }
                 rule => same_key(rule),
             }
         }
-        (Component::Prefix(l), Component::Prefix(r)) => same_wide(
-            &wide(Path::new(l.as_os_str())),
-            &wide(Path::new(r.as_os_str())),
-        ),
+        (Component::Prefix(l), Component::Prefix(r)) => {
+            same_as_windows(l.as_os_str(), r.as_os_str())
+        }
         (l, r) => l == r,
     }
 }
@@ -969,6 +974,21 @@ mod tests {
         }
     }
 
+    /// A stand-in for the comparison of Windows: case-insensitive for ASCII only. The real one
+    /// (`CompareStringOrdinal`) is outside this layer, and the controller's tests use it.
+    fn ascii_windows(left: &OsStr, right: &OsStr) -> bool {
+        left.eq_ignore_ascii_case(right)
+    }
+
+    /// [`paths_overlap`] with [`ascii_windows`].
+    fn overlap(
+        source: &VirtualPath,
+        target: &VirtualPath,
+        rule_at: impl Fn(&Path) -> FolderNameRule,
+    ) -> bool {
+        paths_overlap(source, target, rule_at, ascii_windows)
+    }
+
     /// Every folder has `rule`, and its rule is known.
     fn everywhere(rule: NameEquivalence) -> impl Fn(&Path) -> FolderNameRule {
         move |_: &Path| FolderNameRule { rule, known: true }
@@ -998,16 +1018,10 @@ mod tests {
             NameEquivalence::IgnoreCaseAsWindows,
             NameEquivalence::Exact,
         ] {
+            assert!(overlap(&inner, &outer, everywhere(case)), "case={case:?}");
+            assert!(overlap(&outer, &inner, everywhere(case)), "case={case:?}");
             assert!(
-                paths_overlap(&inner, &outer, everywhere(case)),
-                "case={case:?}"
-            );
-            assert!(
-                paths_overlap(&outer, &inner, everywhere(case)),
-                "case={case:?}"
-            );
-            assert!(
-                paths_overlap(&outer, &outer, everywhere(case)),
+                overlap(&outer, &outer, everywhere(case)),
                 "identical also counts as overlapping"
             );
         }
@@ -1017,12 +1031,12 @@ mod tests {
     fn sibling_roots_do_not_overlap() {
         // A sibling whose name is merely a prefix is not misjudged as a parent and child.
         let case = NameEquivalence::IgnoreCase;
-        assert!(!paths_overlap(
+        assert!(!overlap(
             &vpath(r"C:\root"),
             &vpath(r"C:\rootx"),
             everywhere(case)
         ));
-        assert!(!paths_overlap(
+        assert!(!overlap(
             &vpath(r"C:\a\src"),
             &vpath(r"C:\b\dst"),
             everywhere(case)
@@ -1033,11 +1047,11 @@ mod tests {
     fn drive_root_contains_its_children() {
         // Unless the trailing separator is dropped, what is below `C:\` cannot be judged as below.
         let case = everywhere(NameEquivalence::IgnoreCase);
-        assert!(paths_overlap(&vpath(r"C:\src"), &vpath(r"C:\"), &case));
-        assert!(paths_overlap(&vpath(r"C:\src\"), &vpath(r"C:\src"), &case));
+        assert!(overlap(&vpath(r"C:\src"), &vpath(r"C:\"), &case));
+        assert!(overlap(&vpath(r"C:\src\"), &vpath(r"C:\src"), &case));
         // The drive letter is the same drive in either case, whatever the rule of the folders.
         let exact = everywhere(NameEquivalence::Exact);
-        assert!(paths_overlap(&vpath(r"c:\x"), &vpath(r"C:\x\y"), exact));
+        assert!(overlap(&vpath(r"c:\x"), &vpath(r"C:\x\y"), exact));
     }
 
     #[test]
@@ -1046,16 +1060,12 @@ mod tests {
         // not, they are the same.
         let upper = vpath(r"C:\root\SRC");
         let lower = vpath(r"C:\root\src");
-        assert!(paths_overlap(
+        assert!(overlap(
             &upper,
             &lower,
             everywhere(NameEquivalence::IgnoreCase)
         ));
-        assert!(!paths_overlap(
-            &upper,
-            &lower,
-            everywhere(NameEquivalence::Exact)
-        ));
+        assert!(!overlap(&upper, &lower, everywhere(NameEquivalence::Exact)));
     }
 
     /// `dir` and `DIR` in a case-sensitive folder are two folders, side by side (#3397). Comparing
@@ -1063,12 +1073,8 @@ mod tests {
     #[test]
     fn overlap_keeps_case_variants_apart_in_a_case_sensitive_folder() {
         let rule = sensitive_at(&[r"C:\cs"]);
-        assert!(!paths_overlap(
-            &vpath(r"C:\cs\dir"),
-            &vpath(r"C:\cs\DIR"),
-            &rule
-        ));
-        assert!(!paths_overlap(
+        assert!(!overlap(&vpath(r"C:\cs\dir"), &vpath(r"C:\cs\DIR"), &rule));
+        assert!(!overlap(
             &vpath(r"C:\cs\DIR\sub"),
             &vpath(r"C:\cs\dir"),
             &rule
@@ -1080,12 +1086,12 @@ mod tests {
     #[test]
     fn overlap_still_catches_another_spelling_above_a_case_sensitive_folder() {
         let rule = sensitive_at(&[r"C:\cs"]);
-        assert!(paths_overlap(
+        assert!(overlap(
             &vpath(r"C:\cs\dir"),
             &vpath(r"C:\CS\dir\sub"),
             &rule
         ));
-        assert!(paths_overlap(
+        assert!(overlap(
             &vpath(r"C:\Work\cs\dir"),
             &vpath(r"C:\work\cs\dir"),
             &rule
@@ -1097,28 +1103,38 @@ mod tests {
     #[test]
     fn overlap_uses_the_rule_of_each_level() {
         let rule = sensitive_at(&[r"C:\cs"]);
-        assert!(paths_overlap(
+        assert!(overlap(
             &vpath(r"C:\cs\dir\a"),
             &vpath(r"C:\cs\dir\A\sub"),
             &rule
         ));
     }
 
-    /// In an ordinary folder Windows decides (#3391 / #3397): `K` U+212A and `k` share a lowercase
-    /// form and still coexist, and the final sigma is one name to Windows although lowercasing
-    /// keeps it apart. The key alone gets both wrong.
+    /// In an ordinary folder the comparison of Windows decides alone (#3391 / #3397), in both
+    /// directions: `K` U+212A and `k` share a lowercase form and still coexist, and the final sigma
+    /// is one name to Windows although lowercasing keeps it apart. The key gets both wrong, whether
+    /// it replaces the comparison or gates it. The real comparison is in the controller's tests.
     #[test]
-    fn overlap_asks_windows_in_an_ordinary_folder() {
+    fn overlap_lets_windows_decide_in_an_ordinary_folder() {
+        let kelvin = "C:\\w\\\u{212A}";
+        let upper_sigma = "\u{39F}\u{394}\u{39F}\u{3A3}";
+        let lower_sigma = "\u{3BF}\u{3B4}\u{3BF}\u{3C3}";
+        let windows = |l: &OsStr, r: &OsStr| {
+            l.eq_ignore_ascii_case(r)
+                || (l == OsStr::new(upper_sigma) && r == OsStr::new(lower_sigma))
+        };
         let rule = everywhere(NameEquivalence::IgnoreCaseAsWindows);
         assert!(!paths_overlap(
-            &vpath("C:\\w\\\u{212A}"),
+            &vpath(kelvin),
             &vpath(r"C:\w\k"),
-            &rule
+            &rule,
+            windows
         ));
         assert!(paths_overlap(
-            &vpath("C:\\w\\\u{39F}\u{394}\u{39F}\u{3A3}"),
-            &vpath("C:\\w\\\u{3BF}\u{3B4}\u{3BF}\u{3C3}\\sub"),
-            &rule
+            &vpath(&format!(r"C:\w\{upper_sigma}")),
+            &vpath(&format!(r"C:\w\{lower_sigma}\sub")),
+            &rule,
+            windows
         ));
     }
 
@@ -1131,21 +1147,17 @@ mod tests {
             rule: NameEquivalence::IgnoreCaseAsWindows,
             known: false,
         };
-        assert!(paths_overlap(
+        assert!(overlap(
             &vpath("\\\\nas\\x\\\u{212A}\\sub"),
             &vpath(r"\\nas\x\k"),
             rule
         ));
-        assert!(paths_overlap(
+        assert!(overlap(
             &vpath(r"\\nas\x\dir"),
             &vpath(r"\\NAS\X\DIR\sub"),
             rule
         ));
-        assert!(!paths_overlap(
-            &vpath(r"\\nas\x\a"),
-            &vpath(r"\\nas\x\b"),
-            rule
-        ));
+        assert!(!overlap(&vpath(r"\\nas\x\a"), &vpath(r"\\nas\x\b"), rule));
     }
 
     /// The rule is asked only for the folder where the spellings first differ, so the usual
@@ -1160,7 +1172,7 @@ mod tests {
                 known: true,
             }
         };
-        assert!(!paths_overlap(
+        assert!(!overlap(
             &vpath(r"C:\root\deep\a"),
             &vpath(r"C:\root\deep\b"),
             rule
