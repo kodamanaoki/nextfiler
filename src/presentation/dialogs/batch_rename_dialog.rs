@@ -1234,8 +1234,11 @@ impl FolderRules for SnapshotRules<'_> {
 /// `file_identity` opens a handle, and its contract says not to call it on the UI thread, where
 /// this runs. So it is asked only for a group of two or more spellings (the usual case costs no
 /// extra I/O), only for a folder whose enumeration just succeeded on this thread, and never for a
-/// network folder (decided without I/O, `network_path::is_network_path`), where a share that drops
-/// after the enumeration would block the UI for tens of seconds (#1198). Such a folder counts as
+/// folder that is on the network or that a link leads there (`query::stays_on_local_volumes`,
+/// which reads only the links on the local volumes, as the case-sensitivity query does), where a
+/// share that drops after the enumeration would block the UI for tens of seconds (#1198). The
+/// cheap enumeration test comes first, so a folder of another file system (not a local path) is
+/// usually not looked at. Such a folder counts as
 /// one without an identity: its group keeps the earlier key, so a share keeps the earlier, safe
 /// false duplicate rather than a new wait.
 ///
@@ -1273,14 +1276,13 @@ impl FolderRules for SnapshotRules<'_> {
 /// open time and does not ride on the input operation. The idea of switching the route by the
 /// number of items is not adopted because it adds branches for a small gain.
 fn collect_existing(fs: &Arc<dyn FileSystem>, items: &[(PathBuf, String)]) -> ExistingSnapshot {
-    collect_existing_with(
-        fs,
-        items,
-        &crate::infrastructure::network_path::is_network_path,
-    )
+    collect_existing_with(fs, items, &|dir: &Path| {
+        !crate::infrastructure::local_filesystem::query::stays_on_local_volumes(dir)
+    })
 }
 
-/// [`collect_existing`] with the network test injected (the tests have no network folder).
+/// [`collect_existing`] with the network test (on the network, or led there by a link) injected:
+/// the tests have no network folder.
 fn collect_existing_with(
     fs: &Arc<dyn FileSystem>,
     items: &[(PathBuf, String)],
