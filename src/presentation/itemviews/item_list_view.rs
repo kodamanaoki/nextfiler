@@ -9280,7 +9280,9 @@ mod tests {
                 );
             }
         }
-        // Turned off: Ctrl+wheel still changes the display tier in the list.
+        // Turned off: Ctrl+wheel still changes the display tier in the list (the loop above left
+        // another setting behind, review of PR#3435).
+        test_support::set_wheel_lines(0);
         state().mode = ViewMode::List;
         let tier = || (state().mode, state().icon_size);
         let before = tier();
