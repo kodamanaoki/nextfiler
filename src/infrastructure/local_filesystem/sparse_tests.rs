@@ -559,3 +559,46 @@ fn a_moved_destination_with_data_in_a_noted_gap_is_left_alone() {
         "nothing was zeroed"
     );
 }
+
+/// A destination someone else still has open when it is to be punched is waited for, and the
+/// other opener may be a writer that puts data into a gap and keeps the size and time (review
+/// P2 of PR#3432). Even for a copy, whose note can otherwise be trusted, such a destination is
+/// read back and left alone.
+#[test]
+fn a_destination_written_while_it_was_waited_for_is_left_alone() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("sparse");
+    let dest = fx.at(r"d\disk.bin");
+    std::fs::copy(&src, &dest).expect("copy");
+    let src_time = std::fs::metadata(&src)
+        .expect("metadata")
+        .modified()
+        .expect("time");
+
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let writer = {
+        let dest = dest.clone();
+        std::thread::spawn(move || {
+            let mut file = OpenOptions::new().write(true).open(&dest).expect("open");
+            opened_tx.send(()).expect("signal");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            file.seek(SeekFrom::Start(1024)).expect("seek");
+            file.write_all(b"data in a gap").expect("write");
+            file.set_modified(src_time).expect("keep the time");
+        })
+    };
+    opened_rx.recv().expect("the writer has it open");
+
+    let result = sparse::restore_holes(&before, Some(&before), &dest).expect("no I/O error");
+    writer.join().expect("writer");
+    assert_eq!(result, Err(Untouched::Changed));
+    assert!(!is_sparse(&dest));
+    let bytes = std::fs::read(&dest).expect("read");
+    assert_eq!(
+        &bytes[1024..1024 + 13],
+        b"data in a gap",
+        "nothing was zeroed"
+    );
+}

@@ -43,6 +43,9 @@
 //!   destination is left alone unless every one of them holds only zeros. That costs a read of
 //!   the gaps, for moves of sparse files to another volume only.
 //!
+//! A destination that someone else still had open when it was to be punched is read back too,
+//! whatever the transfer: the other opener may have written into a gap.
+//!
 //! The destination is punched only when its size and modification time equal the note (it is
 //! the copy of that source), through a handle without write sharing, and, when the source is
 //! still there (a copy), only in the gaps it has both before and after.
@@ -177,7 +180,7 @@ pub(crate) fn restore_holes(
 
     let wide = crate::infrastructure::win32_path::existing_item_wide(dest);
     // No write sharing: nobody may write into a gap between the check below and the zeroing.
-    let handle = open_dest(&wide)?;
+    let (handle, waited) = open_dest(&wide)?;
     // Keep the times the copy engine gave the destination: without this, zeroing makes the
     // modification time "now" (measured). `0xFFFF_FFFF` in both halves tells the file system not
     // to update that time for any operation through this handle.
@@ -199,14 +202,20 @@ pub(crate) fn restore_holes(
     if (info_len(&info), filetime(info.ftLastWriteTime)) != (before.len, before.modified) {
         return Ok(Err(Untouched::Changed));
     }
-    if after.is_none() && !only_zeros(*handle, &holes)? {
-        return Ok(Err(Untouched::Changed));
-    }
+    // Before any read-back: on a volume without sparse files it could not lead to a punch
+    // (review P3 of PR#3432).
     let mut fs_flags = 0u32;
     // SAFETY: `handle` is open; `fs_flags` outlives the call.
     unsafe { GetVolumeInformationByHandleW(*handle, None, None, None, Some(&mut fs_flags), None) }?;
     if fs_flags & FILE_SUPPORTS_SPARSE_FILES == 0 {
         return Ok(Err(Untouched::Unsupported));
+    }
+    // Read the gaps back when the note cannot vouch for the destination: a move (the source path
+    // could have been given another file), or a destination someone else had open while it was
+    // being opened here — a writer may have put data into a gap and kept the size and time
+    // (review P2 of PR#3432).
+    if (after.is_none() || waited) && !only_zeros(*handle, &holes)? {
+        return Ok(Err(Untouched::Changed));
     }
 
     let mut returned = 0u32;
@@ -305,13 +314,16 @@ fn open(
     .map_err(io::Error::from)
 }
 
-/// Opens the destination for punching, waiting briefly while someone else still has it open.
+/// Opens the destination for punching, waiting briefly while someone else still has it open;
+/// the flag tells whether it had to wait.
 ///
 /// Right after the shell closes a destination on another volume, it can still be open elsewhere
 /// for a moment: in the app, a copy to `\\localhost\C$` once got a sharing violation here
 /// (measured) while the same copy had succeeded in two earlier runs. A short retry only on a
-/// sharing violation; anything else, or a violation that lasts, leaves the file as copied.
-fn open_dest(wide: &[u16]) -> io::Result<Owned<HANDLE>> {
+/// sharing violation; anything else, or a violation that lasts, leaves the file as copied. The
+/// other opener may have been a writer, so a destination that had to be waited for is read back
+/// before it is punched (see [`restore_holes`]).
+fn open_dest(wide: &[u16]) -> io::Result<(Owned<HANDLE>, bool)> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ATTEMPTS: u32 = 10;
     let mut attempt = 1;
@@ -321,7 +333,7 @@ fn open_dest(wide: &[u16]) -> io::Result<Owned<HANDLE>> {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            result => return result,
+            result => return result.map(|handle| (handle, attempt > 1)),
         }
     }
 }
