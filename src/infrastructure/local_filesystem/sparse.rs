@@ -312,13 +312,11 @@ fn allocated_ranges(handle: HANDLE, len: u64) -> io::Result<Vec<(u64, u64)>> {
             break;
         }
         match ranges.last() {
-            // Continue after the last range returned; a call that returned nothing cannot advance.
+            // Continue after the last range returned. A call that returned nothing cannot advance,
+            // and stopping with what was read would leave the rest to be taken for gaps (zeroed),
+            // so the source is given up on. It only reaches the log.
             Some(&(offset, length)) if count > 0 => from = offset + length,
-            _ => {
-                return Err(io::Error::other(
-                    "FSCTL_QUERY_ALLOCATED_RANGES returned no range with ERROR_MORE_DATA",
-                ));
-            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
         }
     }
     Ok(ranges)
