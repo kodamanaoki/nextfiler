@@ -695,6 +695,14 @@ fn other_kind_detail() -> FailureDetail {
     }
 }
 
+/// The reason in the list for a file too large for the destination's file system (#3375).
+fn too_large_detail() -> FailureDetail {
+    FailureDetail::Localized {
+        key: "transfer-report-detail-too-large",
+        args: Vec::new(),
+    }
+}
+
 /// Deletes, among the source folders [`expand_colliding_folders`] opened, **only those that became
 /// empty** (the cleanup of a move; P2 of PR#1909).
 ///
@@ -1986,7 +1994,7 @@ fn unfinished_from_verdicts(
 ) -> Vec<UnfinishedItem> {
     use crate::infrastructure::local_filesystem::win32_error_codes::{
         COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
-        COPYENGINE_E_FILE_IS_FLD_DEST, COPYENGINE_E_FLD_IS_FILE_DEST,
+        COPYENGINE_E_FILE_IS_FLD_DEST, COPYENGINE_E_FILE_TOO_LARGE, COPYENGINE_E_FLD_IS_FILE_DEST,
         COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC,
     };
 
@@ -2006,6 +2014,12 @@ fn unfinished_from_verdicts(
                 {
                     UnfinishedKind::Failed {
                         detail: other_kind_detail(),
+                    }
+                }
+                // The copy engine does not say which file system (#3375).
+                PostItemVerdict::Failed if *hr == COPYENGINE_E_FILE_TOO_LARGE => {
+                    UnfinishedKind::Failed {
+                        detail: too_large_detail(),
                     }
                 }
                 PostItemVerdict::Failed => {
@@ -3236,6 +3250,25 @@ mod tests {
                 "{row:?}"
             );
         }
+    }
+
+    /// Fails when: the list shows the bare number for a file too large for the destination (#3375).
+    #[test]
+    fn the_shell_reporting_a_too_large_file_is_listed_with_that_reason() {
+        let tops = unnamed(&["C:\\s\\big.bin"]);
+        let folded = vec![(
+            PathBuf::from("C:\\s\\big.bin"),
+            PostItemVerdict::Failed,
+            win32_error_codes::COPYENGINE_E_FILE_TOO_LARGE,
+        )];
+        let rows = unfinished_from_verdicts(&folded, &tops, Path::new("C:\\d"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].kind,
+            UnfinishedKind::Failed {
+                detail: too_large_detail()
+            }
+        );
     }
 
     // ─── Relating to the top level at submission (#1904) ──────────────────

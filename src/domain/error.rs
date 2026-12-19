@@ -875,6 +875,15 @@ pub enum AppError {
     #[error("Overwrite is not supported for: {0}")]
     OverwriteUnsupported(String),
 
+    /// A file of 4 GiB or more was to be written to a FAT / FAT32 destination (#3375). It is
+    /// refused before the first byte: measured, the write otherwise runs about 4 GB and fails with
+    /// OS error 112 (`ERROR_DISK_FULL`, misleading), leaving a half file at the destination.
+    /// It is `Blocking` (a modal with the file name): an extraction stops here and the user has to
+    /// be told which entry did not fit. A transfer shows it in the result list instead
+    /// (`report_will_explain`).
+    #[error("{name} is too large for the {file_system} destination")]
+    FileTooLargeForFileSystem { name: String, file_system: String },
+
     /// A shell namespace item is **not enumerable** (#1572). `0` is the display name (the parsing
     /// name if it cannot be obtained).
     ///
@@ -1394,6 +1403,7 @@ impl AppError {
             AppError::Unsupported => "error-unsupported",
             AppError::SearchUnsupported(_) => "error-search-unsupported",
             AppError::OverwriteUnsupported(_) => "error-overwrite-unsupported",
+            AppError::FileTooLargeForFileSystem { .. } => "error-file-too-large-for-fs",
             AppError::ShellEnumUnsupported(_) => "error-shell-enum-unsupported",
             AppError::RecycleBinItemNotOpenable => "error-recycle-bin-item-not-openable",
             AppError::RestoreFailed(_) => "error-restore-failed",
@@ -1629,6 +1639,12 @@ impl AppError {
             AppError::Unsupported => vec![],
             AppError::SearchUnsupported(reason) => vec![("message", reason.clone())],
             AppError::OverwriteUnsupported(name) => vec![("name", name.clone().into())],
+            AppError::FileTooLargeForFileSystem { name, file_system } => {
+                vec![
+                    ("name", name.clone().into()),
+                    ("fs", file_system.clone().into()),
+                ]
+            }
             AppError::ShellEnumUnsupported(name) => vec![("name", name.clone().into())],
             AppError::RecycleBinItemNotOpenable => vec![],
             AppError::RestoreFailed(count) => vec![("count", count.to_string().into())],

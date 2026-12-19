@@ -7,6 +7,7 @@ use crate::infrastructure::local_filesystem::archive_source::{ArchiveSource, Sou
 use crate::infrastructure::local_filesystem::extract_output::{
     ExtractOutput, OutputMode, OutputOpener, retry_transient_io,
 };
+use crate::infrastructure::local_filesystem::fat_limit;
 use crate::infrastructure::local_filesystem::write_denied;
 use crate::infrastructure::sevenz_provider::sevenz_failure_or_io;
 use crate::infrastructure::transfer_utils::{
@@ -1173,6 +1174,13 @@ fn extract_entry(
                 .map_err(|e| write_denied::admin_required_or(io(e), &outpath))?;
         }
         (Some(outpath), EntryBody::File(reader)) => {
+            // A file the FAT family cannot hold stops the extraction before anything of it is
+            // created (#3375). Measured, the write otherwise ran about 4 GB and failed with OS
+            // error 112 ("not enough space on the disk"), which is misleading. The extraction
+            // keeps its rule of stopping at the first failure (the owner's decision); the volume
+            // is asked of the real destination, which exists, rather than of a parent folder
+            // that may not yet.
+            fat_limit::check_fits(&ctx.dest_real, name, Some(size))?;
             if let Some(parent) = outpath.parent()
                 && !parent.exists()
             {
@@ -5251,6 +5259,70 @@ mod tests {
             EntryBody::File(&mut body),
         )
         .expect("rejects even a body that is as declared");
+    }
+
+    /// **An entry FAT32 cannot hold is refused before anything is created** (#3375).
+    ///
+    /// Fails when: `extract_entry` does not call `fat_limit::check_fits` (or calls it after the
+    /// parent folder / the output file are created), or the control (NTFS) is refused too.
+    #[test]
+    fn extract_entry_refuses_a_large_entry_on_fat32_before_creating_anything() {
+        use crate::infrastructure::local_filesystem::fat_limit::test_override::ForcedFileSystem;
+        const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let src = temp.path().join("big.zip");
+        let req = ExtractRequest {
+            src: &src,
+            dest: &dest,
+            dest_real: fs::canonicalize(&dest).unwrap(),
+            zip_code_page: CP_UTF8,
+            password_source: None,
+            options: ExtractOptions::default(),
+            progress_callback: None,
+            cancellation_token: None,
+        };
+        let ctx = req.context(1, SingleRootProbe::new());
+        let mut processed = 0;
+
+        {
+            let _forced = ForcedFileSystem::new("FAT32");
+            let mut body = &b""[..];
+            let err = extract_entry(
+                &ctx,
+                &mut processed,
+                "sub/big.bin",
+                FIVE_GIB,
+                EntryBody::File(&mut body),
+            )
+            .expect_err("a 5 GiB entry was accepted for FAT32");
+            assert!(
+                matches!(&err, AppError::FileTooLargeForFileSystem { .. }),
+                "{err:?}"
+            );
+            assert!(!dest.join("sub").exists(), "the parent folder was created");
+            assert!(!dest.join("sub").join("big.bin").exists());
+        }
+
+        // The control: on NTFS the same call is not refused for its size (it fails later, as the
+        // body is shorter than declared).
+        {
+            let _forced = ForcedFileSystem::new("NTFS");
+            let mut body = &b""[..];
+            let err = extract_entry(
+                &ctx,
+                &mut processed,
+                "sub/big.bin",
+                FIVE_GIB,
+                EntryBody::File(&mut body),
+            )
+            .expect_err("an empty body against 5 GiB succeeded");
+            assert!(
+                !matches!(&err, AppError::FileTooLargeForFileSystem { .. }),
+                "{err:?}"
+            );
+        }
     }
 
     /// A `Read` whose reading fails midway. It returns 1024 bytes three times, and returns os error

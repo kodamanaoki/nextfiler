@@ -195,7 +195,7 @@ src/
 │   ├── local_filesystem/          # query / crud / link / transfer / archive / archive_source / validation /
 │   │                              #   progress_sink / shell_action / win32_error_codes / acl / ntfs_attributes /
 │   │                              #   resource_key / write_denied / total_bytes / unbuffered_read / sparse /
-│   │                              #   extract_output / elevation_probe / tests
+│   │                              #   extract_output / fat_limit / elevation_probe / tests
 │   ├── archive_filesystem.rs      # Archive FS implementation (only ZIP among physical archives is writable. + writable)
 │   ├── archive_wiring.rs          # Wires per-archive values (encoding, key) to the provider (#1972)
 │   ├── zip_provider.rs            # ZIP format
@@ -810,6 +810,7 @@ each operation goes through, and how it handles the Recycle Bin, elevation and p
 | `unbuffered_read.rs`     | Reading that bypasses the OS file cache (for verification after a copy, #1387) |
 | `sparse.rs`              | Keeping a sparse file sparse through a local copy / move / duplicate (#3377). Notes the source's allocated ranges before the shell carries an item and punches the gaps back into the destination after it |
 | `extract_output.rs`      | Writing out to the extraction destination (#2081) |
+| `fat_limit.rs`           | Refusing a file over 4 GiB - 1 byte before the first byte is written when the destination is FAT / FAT32 (#3375). Called by `open_write`, by the extraction of an entry, and through `WritableFileSystem::check_fits` by the streaming transfer before it reads the source |
 | `elevation_probe.rs`     | A live check that measures the behavior of each route when a non-elevated process writes to a place only administrators can write (#1450. `#[ignore]`, not run in CI) |
 | `tests.rs`               | Unit tests of LocalFileSystem                |
 

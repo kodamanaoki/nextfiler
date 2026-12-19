@@ -311,6 +311,24 @@ mod tests {
         assert!(matches!(unmount(letter), Err(UnmountError::NotMounted)));
     }
 
+    /// The FAT32 check of #3375 asks the file system through an assigned letter too.
+    ///
+    /// Fails when: the volume query is made on the `subst` letter itself, where
+    /// `GetVolumePathNameW` fails and the check is skipped (PR#3433 review P2).
+    #[test]
+    fn the_file_system_is_found_through_a_subst_letter() {
+        use crate::infrastructure::local_filesystem::fat_limit::file_system_of;
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let real = file_system_of(dir.path()).expect("the temp folder has a file system");
+        let Some(m) = Mounted::new(dir.path()) else {
+            eprintln!("cannot measure because there is no free drive letter");
+            return;
+        };
+        let through_letter = file_system_of(&PathBuf::from(format!(r"{}:\", m.0)));
+        assert_eq!(through_letter.as_deref(), Some(real.as_str()));
+    }
+
     #[test]
     fn mount_refuses_taken_letter() {
         let _serial = serial();

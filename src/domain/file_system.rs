@@ -3340,6 +3340,16 @@ pub trait WritableFileSystem: Send + Sync {
         false
     }
 
+    /// Refuses a file the destination cannot hold, before the source is read (#3375).
+    ///
+    /// `len` is the size of the file to be written into `dest_dir` as `name`. The streaming
+    /// transfer asks this before `open_read`, so a file that cannot fit is turned away without
+    /// first reading (or downloading) the whole source. Default: accepts everything.
+    fn check_fits(&self, dest_dir: &Path, name: &str, len: u64) -> Result<(), AppError> {
+        let _ = (dest_dir, name, len);
+        Ok(())
+    }
+
     /// Whether a native [`move_items`](Self::move_items) of `srcs` into `dest`
     /// rewrites the data (copy then delete) instead of relinking it in place
     /// (#2621).
