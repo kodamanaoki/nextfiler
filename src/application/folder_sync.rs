@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::application::folder_compare::{
     ContentComparePair, ContentCompareResult, FolderIndex, ItemDiff,
@@ -401,9 +401,44 @@ fn same_part(
             }
         }
         (Component::Prefix(l), Component::Prefix(r)) => {
-            same_as_windows(l.as_os_str(), r.as_os_str())
+            same_prefix(l.kind(), r.kind(), same_as_windows)
+                || same_as_windows(l.as_os_str(), r.as_os_str())
         }
         (l, r) => l == r,
+    }
+}
+
+/// Whether two path prefixes name the same drive or share, compared by their parsed parts.
+///
+/// The raw prefix carries the separator between the server and the share, and Windows accepts
+/// either (`\\nas/share` and `\\nas\share` are one share), so comparing the raw strings would let
+/// a nested pair through. The verbatim forms (`\\?\C:`, `\\?\UNC\nas\share`) name the same drive
+/// or share as the plain ones: refusing an overlap they spell differently is the safe side.
+fn same_prefix(
+    left: Prefix<'_>,
+    right: Prefix<'_>,
+    same_as_windows: &impl Fn(&OsStr, &OsStr) -> bool,
+) -> bool {
+    fn share(prefix: Prefix<'_>) -> Option<(&OsStr, &OsStr)> {
+        match prefix {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some((server, share))
+            }
+            _ => None,
+        }
+    }
+    fn disk(prefix: Prefix<'_>) -> Option<u8> {
+        match prefix {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+            _ => None,
+        }
+    }
+    match (share(left), share(right), disk(left), disk(right)) {
+        (Some((ls, lh)), Some((rs, rh)), _, _) => {
+            same_as_windows(ls, rs) && same_as_windows(lh, rh)
+        }
+        (_, _, Some(l), Some(r)) => l.eq_ignore_ascii_case(&r),
+        _ => false,
     }
 }
 
@@ -1158,6 +1193,41 @@ mod tests {
             rule
         ));
         assert!(!overlap(&vpath(r"\\nas\x\a"), &vpath(r"\\nas\x\b"), rule));
+    }
+
+    /// The server and the share are compared apart (PR#3439 review): Windows takes `\\nas/share`
+    /// for `\\nas\share`, and a nested pair spelled with mixed separators must still be refused.
+    /// The verbatim forms name the same drive and share too.
+    #[test]
+    fn overlap_compares_the_parts_of_a_unc_prefix() {
+        let rule = everywhere(NameEquivalence::IgnoreCaseAsWindows);
+        assert!(overlap(
+            &vpath(r"\\nas/share\parent\child"),
+            &vpath(r"\\nas\share\parent"),
+            &rule
+        ));
+        assert!(overlap(
+            &vpath(r"\\NAS\Share\parent"),
+            &vpath(r"\\nas/share\parent\child"),
+            &rule
+        ));
+        assert!(overlap(
+            &vpath(r"\\?\UNC\nas\share\parent\child"),
+            &vpath(r"\\nas\share\parent"),
+            &rule
+        ));
+        assert!(overlap(&vpath(r"\\?\C:\x\y"), &vpath(r"c:\x"), &rule));
+        // The control: another share or another server on the same spelling is another place.
+        assert!(!overlap(
+            &vpath(r"\\nas/other\parent\child"),
+            &vpath(r"\\nas\share\parent"),
+            &rule
+        ));
+        assert!(!overlap(
+            &vpath(r"\\nas2\share\parent\child"),
+            &vpath(r"\\nas\share\parent"),
+            &rule
+        ));
     }
 
     /// The rule is asked only for the folder where the spellings first differ, so the usual
