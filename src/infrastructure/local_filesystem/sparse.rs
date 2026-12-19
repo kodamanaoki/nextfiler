@@ -18,7 +18,8 @@
 //!
 //! The destination takes its full size while the shell writes it, and stays that way when the
 //! holes cannot be punched back (a FAT32 / exFAT destination, one written through UAC elevation,
-//! one another process holds open). The contents are right in every case, so the failure is only
+//! one another process holds open, a read-only one: the copy engine carries the read-only
+//! attribute over, and the attribute is not taken off to punch). The contents are right in every case, so the failure is only
 //! logged (the owner's decision).
 //!
 //! # Zeroing must never hit data

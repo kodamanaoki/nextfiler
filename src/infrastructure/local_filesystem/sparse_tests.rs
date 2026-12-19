@@ -355,3 +355,56 @@ fn a_destination_like_the_note_gets_its_holes_back() {
     );
     assert_sparse_copy(&before, &bytes, &dest);
 }
+
+/// More allocated ranges than one query returns (512), as in a virtual disk or a database file.
+/// If the ranges after the first answer were lost, they would be taken for gaps and the data in
+/// them zeroed at the destination.
+#[test]
+fn a_file_with_more_ranges_than_one_query_keeps_all_its_data() {
+    const STRIDE: u64 = 128 * 1024;
+    const RUNS: u64 = 600;
+    let fx = Fixture::new();
+    let src = fx.at(r"s\many.bin");
+    {
+        let mut file = File::create(&src).expect("create");
+        let mut returned = 0u32;
+        // SAFETY: the handle belongs to `file`, which outlives the call.
+        unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_SET_SPARSE,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .expect("FSCTL_SET_SPARSE");
+        file.set_len(STRIDE * RUNS).expect("set_len");
+        for run in 0..RUNS {
+            file.seek(SeekFrom::Start(run * STRIDE)).expect("seek");
+            file.write_all(&[(run % 255) as u8 + 1; 4096])
+                .expect("write");
+        }
+    }
+    let before = sparse::snapshot(&src).expect("sparse");
+    assert!(
+        before.allocated.len() > 512,
+        "the fixture must need more than one query: {} ranges",
+        before.allocated.len()
+    );
+    let bytes = std::fs::read(&src).expect("read");
+
+    transfer::copy_items(
+        std::slice::from_ref(&src),
+        &fx.at("d"),
+        None,
+        None,
+        None,
+        transfer::ConflictHandling::default(),
+    )
+    .expect("copy");
+    assert_sparse_copy(&before, &bytes, &fx.at(r"d\many.bin"));
+}
