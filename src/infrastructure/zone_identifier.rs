@@ -140,11 +140,15 @@ fn read_stream(path: &Path) -> Result<ZoneId, Option<u32>> {
 /// The body is only `[ZoneTransfer]` and `ZoneId=<n>` (`HostUrl` is not written). `path` is an
 /// absolute path already resolved by the caller (the same premise as [`read`]).
 pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
-    write_bytes(path, zone.stream_body().as_bytes())
+    write_bytes(path, zone.stream_body().as_bytes(), false)
 }
 
 /// Writes `body` as the whole `Zone.Identifier` stream of `path`, replacing an existing one.
-fn write_bytes(path: &Path, body: &[u8]) -> Result<(), AppError> {
+///
+/// With `discard_partial`, a write that fails **after the stream was opened** (and so already
+/// created or truncated by `CREATE_ALWAYS`) also removes the stream, so no empty or cut-off mark is
+/// left. A failure to open touches nothing, so an existing mark is kept then (PR#3434 review).
+fn write_bytes(path: &Path, body: &[u8], discard_partial: bool) -> Result<(), AppError> {
     let wide = stream_wide(path);
     // SAFETY: `wide` is NUL-terminated UTF-16 and stays alive during the call.
     let handle = unsafe {
@@ -166,15 +170,24 @@ fn write_bytes(path: &Path, body: &[u8]) -> Result<(), AppError> {
     let mut written: u32 = 0;
     // SAFETY: `handle` is a valid handle opened just before, and `body` is a buffer that stays
     // alive during the call.
-    unsafe { WriteFile(*handle, Some(body), Some(&mut written), None) }
-        .map_err(|e| AppError::Io(e.into()))?;
-    // Do not leave a body cut off midway (one missing the digit of `ZoneId=`) as a success.
-    if written as usize != body.len() {
-        return Err(AppError::Io(std::io::Error::from(
-            std::io::ErrorKind::WriteZero,
-        )));
+    let result = unsafe { WriteFile(*handle, Some(body), Some(&mut written), None) }
+        .map_err(|e| AppError::Io(e.into()))
+        .and_then(|()| {
+            // Do not leave a body cut off midway (one missing the digit of `ZoneId=`) as a success.
+            if written as usize == body.len() {
+                Ok(())
+            } else {
+                Err(AppError::Io(std::io::Error::from(
+                    std::io::ErrorKind::WriteZero,
+                )))
+            }
+        });
+    if result.is_err() && discard_partial {
+        // Close our handle first: it does not share delete access.
+        drop(handle);
+        let _ = remove_stream(path);
     }
-    Ok(())
+    result
 }
 
 /// The upper bound of a mark read by [`carry_detached`]. A real mark is a few hundred bytes
@@ -196,7 +209,8 @@ const MAX_CARRIED_MARK: usize = 64 * 1024;
 /// still exists is never touched.** The bytes are copied as they are (`HostUrl` and the rest are
 /// kept), replacing what `to` had (only a mark left by an earlier, deleted item of the same name
 /// can be there: `to` did not exist before the rename), and the mark under `from` is then deleted.
-/// If the write fails, the incomplete mark under `to` is removed and the one under `from` stays.
+/// If the write fails after `to` was opened, the incomplete mark under `to` is removed; on any
+/// failure the one under `from` stays.
 ///
 /// `Ok(true)` if a mark was moved, `Ok(false)` if there was nothing to move.
 pub fn carry_detached(from: &Path, to: &Path) -> Result<bool, AppError> {
@@ -213,14 +227,10 @@ pub fn carry_detached(from: &Path, to: &Path) -> Result<bool, AppError> {
             }));
         }
     };
-    // `CREATE_ALWAYS` has already created or truncated the mark under `to` when the write fails
-    // (out of space on the share), so an empty or cut-off mark would be left on the duplicate. It
-    // is removed, leaving the mark under `from` as the only one — the state before the fix (PR#3434
-    // review).
-    if let Err(e) = write_bytes(to, &body) {
-        let _ = remove_stream(to);
-        return Err(e);
-    }
+    // A write that fails after `to` was opened (out of space on the share) would leave an empty or
+    // cut-off mark on the duplicate; it is removed, leaving the mark under `from` as the only one —
+    // the state before the fix. A failure to open `to` leaves whatever was there (PR#3434 review).
+    write_bytes(to, &body, true)?;
     remove_stream(from)?;
     Ok(true)
 }
@@ -403,6 +413,30 @@ mod tests {
         assert!(!carry_detached(&from, &to).unwrap());
         assert_eq!(read(&from), Some(ZoneId::Internet));
         assert_eq!(read(&to), None);
+    }
+
+    /// PR#3434 review: when the destination mark cannot even be opened for writing, the cleanup of
+    /// a partial write must not run — nothing was truncated, and the existing mark is kept. Fails
+    /// if the cleanup is tied to every failure of `write_bytes` (the mark would be deleted).
+    #[test]
+    fn write_bytes_keeps_an_existing_mark_it_could_not_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("to.txt");
+        std::fs::write(&path, b"y").unwrap();
+        write_zone_identifier(&path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        // A reader that allows deletion but not writing blocks the write-open only.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(format!("{}:Zone.Identifier", path.display()))
+            .expect("open the mark for reading");
+
+        assert!(write_bytes(&path, b"[ZoneTransfer]\r\nZoneId=4\r\n", true).is_err());
+        drop(reader);
+        assert_eq!(read(&path), Some(ZoneId::Internet));
     }
 
     /// #3389: after an ordinary NTFS rename nothing is left under the old name, so nothing is
