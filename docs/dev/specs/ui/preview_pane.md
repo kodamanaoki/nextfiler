@@ -300,7 +300,7 @@ right-click "Copy Selection", `preview-copy-text`) joins the rows with `\r\n`; w
 
 - **Zoom and pan** (`image_view.rs`, pure): `Ctrl+wheel` zooms around the cursor from 25% to 800%
   (`MIN_SCALE` / `MAX_SCALE`, step ×1.25); double-click toggles fit / actual size; once the image is
-  larger than the frame, dragging pans and the plain wheel pans vertically (a notch sent in small
+  larger than the frame, dragging pans and the plain wheel pans vertically by the Windows "lines to scroll" setting (16 px per line at 96 DPI, scaled; at most the frame height; 0 turns it off; #3417) (a notch sent in small
   parts pans as far as a whole one, #3385). "Fit" is stored as "no
   scale" and recomputed from the frame, so it follows the pane width while dragging the divider. A
   new file returns to fit.

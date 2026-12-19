@@ -457,7 +457,7 @@ src/
 │   ├── key_event_filter.rs        # Filtering of key events
 │   ├── keyboard_handler.rs        # Integration of keyboard handlers
 │   ├── utils.rs                   # Presentation layer utilities
-│   └── wheel.rs                   # Wheel rotation to scroll distance, carrying the rest over
+│   └── wheel.rs                   # Wheel rotation to scroll distance (Windows setting), carrying the rest over
 ├── tests/                          # Common test mocks
 │   ├── mocks.rs                   # Mock module definitions
 │   ├── mocks/                     # file_system_mock / archive_mock / service_mock /
@@ -1060,7 +1060,7 @@ The canonical source of the key bindings is the `BINDINGS` table in `binding.rs`
 | `text_ellipsis.rs`      | Middle ellipsis that keeps the extension (built by hand because `DT_*` has none, #1470 / #1554) |
 | `error_notification.rs` | Displaying error notifications |
 | `utils.rs`              | Presentation layer utilities |
-| `wheel.rs`              | Turns the wheel rotation into a scroll distance and carries the part of less than a pixel over to the next message (#3385) |
+| `wheel.rs`              | Reads the Windows "lines to scroll" setting and turns the wheel rotation into a scroll distance (`notch_distance`, #3417), and carries the part of less than a pixel over to the next message (#3385) |
 | `constants.rs`          | Constant definitions (layout, timers, etc.) |
 
 ---
