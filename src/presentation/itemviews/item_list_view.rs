@@ -45,7 +45,7 @@ use crate::presentation::itemviews::selection_manager::{
 use crate::presentation::keyboard::binding;
 use crate::presentation::motion::{self, FadeClock, HoverFade};
 use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
-use crate::presentation::wheel::wheel_pixels;
+use crate::presentation::wheel::{notch_distance, wheel_lines, wheel_pixels};
 use crate::presentation::windows::window_state::{
     CaptureUndo, FileOperationController, MarkMemoryController, WindowState,
 };
@@ -164,8 +164,6 @@ const BACKPLATE_RADIUS: i32 = 2;
 /// that the rounded corners are not cut off at the row edge and the plate "floats inside the row".
 /// It matches the measurement of Explorer's navigation pane (2px on the left).
 const BACKPLATE_INSET: i32 = 2;
-/// The number of rows to scroll per notch of the wheel.
-const WHEEL_ROWS_PER_NOTCH: i32 = 3;
 /// The opacity (0-255) of the fill of the selection rectangle of the rubber band (#838). As with
 /// Explorer's selection rectangle, the accent color is laid on thinly enough that the enclosed
 /// rows show through. The border is an opaque 1px.
@@ -2024,10 +2022,11 @@ fn effective_icon(
 }
 
 /// Finds the difference of the scroll offset (px) from the wheel rotation amount (a signed value
-/// equivalent to `GET_WHEEL_DELTA_WPARAM`), and the rest to pass in next time ([`wheel_pixels`]).
-/// A positive delta (rolling away from the user) is upward = the offset decreases.
-fn wheel_offset_delta(wheel_delta: i32, row_height: i32, rest: i32) -> (i32, i32) {
-    let (pixels, rest) = wheel_pixels(wheel_delta, row_height * WHEEL_ROWS_PER_NOTCH, rest);
+/// equivalent to `GET_WHEEL_DELTA_WPARAM`) for a notch of `notch` px ([`notch_distance`]), and the
+/// rest to pass in next time ([`wheel_pixels`]). A positive delta (rolling away from the user) is
+/// upward = the offset decreases.
+fn wheel_offset_delta(wheel_delta: i32, notch: i32, rest: i32) -> (i32, i32) {
+    let (pixels, rest) = wheel_pixels(wheel_delta, notch, rest);
     (-pixels, rest)
 }
 
@@ -3157,16 +3156,23 @@ unsafe extern "system" fn dispatch(
             WM_MOUSEWHEEL => {
                 if let Some(state) = state_mut(hwnd) {
                     let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    // The grid has a large cell height, and 3 cells per notch as they are would be
-                    // too fast, so one step is made the equivalent of one row of the details
-                    // display (the scaled ROW_HEIGHT) (#535).
-                    let row_h = if state.mode == ViewMode::Grid {
+                    // The grid has a large cell height, and a line per notch as it is would be
+                    // too fast, so a line is the equivalent of one row of the details display
+                    // (the scaled ROW_HEIGHT) (#535). A notch is the lines set in Windows, up to
+                    // a page (the distance of the PageDown key).
+                    let line = if state.mode == ViewMode::Grid {
                         (ROW_HEIGHT * state.dpi as i32 / 96).max(1)
                     } else {
                         state.metrics.row_height
                     };
+                    let page = input::page_rows(state) as i32 * state.metrics.row_height;
+                    let notch = notch_distance(wheel_lines(), line, page);
+                    // The wheel is turned off in Windows: nothing moves, not even the rest.
+                    if notch == 0 {
+                        return LRESULT(0);
+                    }
                     let prev_offset = state.layouter.scroll_offset();
-                    let (moved, rest) = wheel_offset_delta(wheel_delta, row_h, state.wheel_rest);
+                    let (moved, rest) = wheel_offset_delta(wheel_delta, notch, state.wheel_rest);
                     state.wheel_rest = rest;
                     state.layouter.set_scroll_offset(prev_offset + moved);
                     sync_scroll_pos_scrolled(hwnd, state, prev_offset);
@@ -9084,15 +9090,9 @@ mod tests {
     #[test]
     fn wheel_scrolls_up_on_positive_delta() {
         // One notch away (+120) → upward = the offset decreases.
-        assert_eq!(
-            wheel_offset_delta(120, 20, 0),
-            (-(20 * WHEEL_ROWS_PER_NOTCH), 0)
-        );
+        assert_eq!(wheel_offset_delta(120, 60, 0), (-60, 0));
         // One notch toward you (-120) → downward = the offset increases.
-        assert_eq!(
-            wheel_offset_delta(-120, 20, 0),
-            (20 * WHEEL_ROWS_PER_NOTCH, 0)
-        );
+        assert_eq!(wheel_offset_delta(-120, 60, 0), (60, 0));
     }
 
     /// A notch sent in small parts scrolls the list and the tree as far as a whole one (#3385).
@@ -9101,7 +9101,8 @@ mod tests {
         use crate::application::item_model::FileItemModel;
         use crate::presentation::wheel::test_support;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            WS_CLIPCHILDREN, WS_POPUP,
         };
         use windows::core::{PCWSTR, w};
 
@@ -9132,6 +9133,8 @@ mod tests {
             })
             .collect();
         view.set_model(Box::new(FileItemModel::new(files)));
+        // The page caps a notch, so the view must be tall enough for three lines.
+        unsafe { SetWindowPos(view.handle, None, 0, 0, 800, 600, SWP_NOZORDER) }.expect("resize");
         view.set_scroll_offset(1000);
         let state = || unsafe { state_mut(view.handle) }.expect("view state");
         // Only the grid takes another distance.
@@ -9141,11 +9144,118 @@ mod tests {
                 ViewMode::Grid => (ROW_HEIGHT * state().dpi as i32 / 96).max(1),
                 _ => state().metrics.row_height,
             };
-            let notch = row * WHEEL_ROWS_PER_NOTCH;
+            let notch = row * 3;
             test_support::assert_small_rotations_add_up(view.handle, notch, || {
                 state().layouter.scroll_offset()
             });
         }
+        unsafe {
+            let _ = DestroyWindow(host);
+        }
+    }
+
+    /// A notch follows the Windows setting in the list, the tree and the grid, up to a page
+    /// (#3417). With the wheel turned off (0 lines) plain wheel does not move the view, and
+    /// Ctrl+wheel still changes the display tier.
+    #[test]
+    fn the_wheel_follows_the_setting() {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::wheel::{WHEEL_PAGESCROLL, test_support};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOZORDER, SendMessageW, SetWindowPos,
+            WINDOW_EX_STYLE, WM_MOUSEWHEEL, WS_CLIPCHILDREN, WS_POPUP,
+        };
+        use windows::core::{PCWSTR, w};
+
+        let host = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("failed to create the test window");
+        let view =
+            ItemListView::new(host, 1, &Theme::new(&None)).expect("failed to create the list view");
+        let files = (0..500)
+            .map(|i| {
+                let name = format!("{i}.txt");
+                let path = PathBuf::from(format!(r"C:\{name}"));
+                FileItem::new(name, path, crate::domain::FileType::File, 0, None, 0)
+            })
+            .collect();
+        view.set_model(Box::new(FileItemModel::new(files)));
+        let state = || unsafe { state_mut(view.handle) }.expect("view state");
+        let send = |delta: i32, keys: usize| unsafe {
+            SendMessageW(
+                view.handle,
+                WM_MOUSEWHEEL,
+                Some(WPARAM(((delta as i16 as u16 as usize) << 16) | keys)),
+                Some(LPARAM(0)),
+            );
+        };
+        let mut capped = false;
+        for mode in [ViewMode::List, ViewMode::Tree, ViewMode::Grid] {
+            // Through the real mode switch, so that the grid has its cell height as a row and
+            // a line (the scaled ROW_HEIGHT) differs from a row.
+            view.set_view_mode(mode);
+            if mode == ViewMode::Grid {
+                assert!(state().metrics.row_height > (ROW_HEIGHT * state().dpi as i32 / 96));
+            }
+            // A page of six rows: more than three lines, less than ten.
+            let height = state().metrics.header_height + 6 * state().metrics.row_height + 1;
+            unsafe { SetWindowPos(view.handle, None, 0, 0, 800, height, SWP_NOZORDER) }
+                .expect("resize");
+            let line = match mode {
+                ViewMode::Grid => (ROW_HEIGHT * state().dpi as i32 / 96).max(1),
+                _ => state().metrics.row_height,
+            };
+            let page = input::page_rows(state()) as i32 * state().metrics.row_height;
+            assert!(3 * line < page, "{mode:?}: three lines are within a page");
+            // The default of 3 lines is what the views always scrolled.
+            assert_eq!(notch_distance(3, line, page), 3 * line);
+            if mode == ViewMode::Grid {
+                assert_eq!(3 * line, 3 * (ROW_HEIGHT * state().dpi as i32 / 96).max(1));
+            } else {
+                assert_eq!(3 * line, 3 * state().metrics.row_height);
+            }
+            capped |= 10 * line > page;
+            for lines in [0, 1, 3, 10, WHEEL_PAGESCROLL] {
+                test_support::set_wheel_lines(lines);
+                let expected = match lines {
+                    WHEEL_PAGESCROLL => page,
+                    _ => (lines as i32 * line).min(page),
+                };
+                for sign in [-1, 1] {
+                    view.set_scroll_offset(3000);
+                    state().wheel_rest = 0;
+                    let before = state().layouter.scroll_offset();
+                    send(sign * 120, 0);
+                    assert_eq!(
+                        state().layouter.scroll_offset(),
+                        before - sign * expected,
+                        "{mode:?}, {lines} lines, direction {sign}"
+                    );
+                }
+            }
+        }
+        assert!(capped, "ten lines must exceed the page in some case");
+        // Turned off: Ctrl+wheel still changes the display tier in the list.
+        test_support::set_wheel_lines(0);
+        view.set_view_mode(ViewMode::List);
+        let tier = || (state().mode, state().icon_size);
+        let before = tier();
+        send(120, 0x0008);
+        assert_ne!(tier(), before, "Ctrl+wheel changes the display tier");
         unsafe {
             let _ = DestroyWindow(host);
         }

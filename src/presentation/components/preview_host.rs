@@ -38,7 +38,7 @@ use crate::application::preview::PreviewBitmap;
 use crate::domain::config::SidePaneTab;
 use crate::presentation::theme::ColorTokens;
 use crate::presentation::theme::typography::TextStyle;
-use crate::presentation::wheel::wheel_pixels;
+use crate::presentation::wheel::{notch_distance, wheel_lines, wheel_pixels};
 use std::sync::Once;
 
 mod accessible;
@@ -91,9 +91,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SB_BOTTOM, SB_CTL, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
-    SB_THUMBTRACK, SB_TOP, SBS_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
-    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_VSCROLL,
+    SB_THUMBTRACK, SB_TOP, SBS_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -2477,9 +2476,9 @@ fn find_status_width(dpi: u32) -> i32 {
     88 * dpi as i32 / 96
 }
 
-/// The image pan amount for one wheel notch (px).
-fn wheel_pan_step(dpi: u32) -> i32 {
-    48 * dpi as i32 / 96
+/// The image pan amount for one line of the wheel (px); a notch pans the lines set in Windows.
+fn pan_line(dpi: u32) -> i32 {
+    16 * dpi as i32 / 96
 }
 
 /// Allocates the client rectangle to each region.
@@ -3106,8 +3105,12 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
             let factor = image_view::ZOOM_STEP.powf(delta as f64 / WHEEL_DELTA as f64);
             state.image.zoom_at(geo.view, geo.image, cursor, factor);
         } else {
-            let (pixels, rest) =
-                wheel_pixels(delta, wheel_pan_step(state.dpi), state.image_wheel_rest);
+            let notch = notch_distance(wheel_lines(), pan_line(state.dpi), geo.view.1);
+            // The wheel is turned off in Windows: nothing pans and no rest is kept.
+            if notch == 0 {
+                return LRESULT(0);
+            }
+            let (pixels, rest) = wheel_pixels(delta, notch, state.image_wheel_rest);
             state.image_wheel_rest = rest;
             state.image.pan(geo.view, geo.image, (0, pixels));
         }
@@ -3130,27 +3133,14 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     LRESULT(0)
 }
 
-/// The number of lines per notch of the wheel set in Windows. `u32::MAX` (`WHEEL_PAGESCROLL`, which
-/// the `windows` crate does not define) means a page.
-fn wheel_lines() -> u32 {
-    let mut lines: u32 = 3;
-    // SAFETY: the parameter points to the u32 this action writes.
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            Some(&mut lines as *mut u32 as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
-    lines
-}
-
 /// How far one notch of the wheel scrolls the rows of the Details tab, for the setting
 /// [`wheel_lines`]. However many lines are set, a notch does not skip past a page.
 fn wheel_scroll_distance(lines: u32, dpi: u32, page: i32) -> i32 {
-    let page = info_view::InfoScroll::PageDown.distance(dpi, page);
-    (lines.min(1000) as i32 * line_height(dpi)).min(page)
+    notch_distance(
+        lines,
+        line_height(dpi),
+        info_view::InfoScroll::PageDown.distance(dpi, page),
+    )
 }
 
 /// Creates the scroll bar of the Details tab, hidden.
@@ -3924,9 +3914,102 @@ mod tests {
             (*state).image.zoom_at(geo.view, geo.image, (0, 0), 10.0);
             (*state).image.pan(geo.view, geo.image, (0, -300));
         }
-        test_support::assert_small_rotations_add_up(host.hwnd, wheel_pan_step(96), || {
+        test_support::assert_small_rotations_add_up(host.hwnd, 3 * pan_line(96), || {
             -unsafe { (*state).image.dest_rect(geo.view, geo.image) }.1
         });
+        drop(host);
+        let _ = unsafe { DestroyWindow(parent) };
+    }
+
+    /// A notch pans the image by the lines set in Windows (16 px each) up to the height of the
+    /// frame (#3417). With the wheel turned off nothing pans and Ctrl+wheel still zooms.
+    #[test]
+    fn the_image_pan_follows_the_setting() {
+        use crate::presentation::wheel::{WHEEL_PAGESCROLL, test_support};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
+
+        #[derive(Debug)]
+        struct Tall;
+        impl PreviewBitmap for Tall {
+            fn hbitmap(&self) -> isize {
+                0
+            }
+            fn width(&self) -> i32 {
+                100
+            }
+            fn height(&self) -> i32 {
+                1000
+            }
+        }
+
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only parent window");
+        let mut host = PreviewHost::create(parent, light()).expect("preview host");
+        host.update_dpi(96);
+        unsafe { MoveWindow(host.hwnd, 0, 0, 300, 110, false) }.expect("resize");
+        host.set_tab(SidePaneTab::Preview);
+        host.set_content(PreviewContent::Image(Box::new(Tall)));
+        let geo = unsafe { image_geometry(host.hwnd, &*host.state) }.expect("geometry");
+        let state = host.state;
+        // Larger than the frame and away from both ends, so that it can pan both ways.
+        unsafe {
+            (*state).image.zoom_at(geo.view, geo.image, (0, 0), 10.0);
+            (*state).image.pan(geo.view, geo.image, (0, -300));
+        }
+        let line = pan_line(96);
+        let page = geo.view.1;
+        assert_eq!(3 * line, 48, "3 lines are the 48 px a notch always was");
+        assert!(
+            3 * line < page && page < 10 * line,
+            "page {page}, line {line}"
+        );
+        let top = move || -unsafe { (*state).image.dest_rect(geo.view, geo.image) }.1;
+        let send = |delta: i32, keys: usize| unsafe {
+            SendMessageW(
+                host.hwnd,
+                WM_MOUSEWHEEL,
+                Some(WPARAM(((delta as i16 as u16 as usize) << 16) | keys)),
+                Some(LPARAM(0)),
+            );
+        };
+        for lines in [0, 1, 3, 10, WHEEL_PAGESCROLL] {
+            test_support::set_wheel_lines(lines);
+            let expected = match lines {
+                WHEEL_PAGESCROLL => page,
+                _ => (lines as i32 * line).min(page),
+            };
+            for sign in [-1, 1] {
+                unsafe { (*state).image_wheel_rest = 0 };
+                let before = top();
+                send(sign * 120, 0);
+                assert_eq!(
+                    top(),
+                    before - sign * expected,
+                    "{lines} lines, direction {sign}"
+                );
+            }
+        }
+        // Turned off: Ctrl+wheel still zooms.
+        test_support::set_wheel_lines(0);
+        let size = move || unsafe { (*state).image.dest_rect(geo.view, geo.image) }.3;
+        let before = size();
+        send(120, MK_CONTROL.0 as usize);
+        assert_ne!(size(), before, "Ctrl+wheel zooms");
         drop(host);
         let _ = unsafe { DestroyWindow(parent) };
     }

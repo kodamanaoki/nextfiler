@@ -9,7 +9,7 @@
 //! usual button etiquette: a mistaken press can be canceled by sliding off the card).
 
 use super::state::HomeViewState;
-use crate::presentation::wheel::wheel_pixels;
+use crate::presentation::wheel::{notch_distance, wheel_lines, wheel_pixels};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Controls::SetScrollInfo;
@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SIF_RANGE,
 };
 
-/// The scroll amount per wheel notch (logical px at the 96 DPI baseline). It does not move by a
-/// whole card (that overshoots). Apportioned in units of `WHEEL_DELTA`.
-const WHEEL_STEP: i32 = 60;
+/// The scroll amount per line of the wheel (logical px at the 96 DPI baseline). A notch scrolls the
+/// lines set in Windows, up to a page, so it does not move by a whole card (that overshoots).
+const WHEEL_LINE: i32 = 20;
 /// The movement per step of the arrow keys and the scrollbar (logical px).
 const LINE_STEP: i32 = 40;
 
@@ -144,7 +144,13 @@ pub(crate) fn handle_lbutton_up(state: &HomeViewState, lparam: LPARAM) -> Option
 /// Wheel. Scrolls, apportioned in units of `WHEEL_DELTA`.
 pub(crate) fn handle_mouse_wheel(state: &HomeViewState, window: HWND, wparam: WPARAM) -> LRESULT {
     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    let (step, rest) = wheel_pixels(delta, scaled(state, WHEEL_STEP), state.wheel_rest.get());
+    let page = state.client_height.get().max(0);
+    let notch = notch_distance(wheel_lines(), scaled(state, WHEEL_LINE), page);
+    // The wheel is turned off in Windows: nothing scrolls, not even the rest.
+    if notch == 0 {
+        return LRESULT(0);
+    }
+    let (step, rest) = wheel_pixels(delta, notch, state.wheel_rest.get());
     state.wheel_rest.set(rest);
     scroll_to(window, state, state.scroll_offset.get() - step);
     LRESULT(0)

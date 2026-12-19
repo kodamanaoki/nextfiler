@@ -508,6 +508,78 @@ mod tests {
         }
     }
 
+    /// A notch follows the Windows setting (20 px per line) up to the height of the view (#3417).
+    #[test]
+    fn the_wheel_follows_the_setting() {
+        use crate::application::home_model::{HomeCard, HomeModel, HomeSection, HomeSectionId};
+        use crate::presentation::wheel::{WHEEL_PAGESCROLL, test_support};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEWHEEL};
+
+        let parent = hidden_parent();
+        let view =
+            HomeView::new(parent, 1, &Theme::new(&None)).expect("cannot create the home view");
+        // A page of 150 px: more than three lines (60), less than ten (200).
+        unsafe {
+            MoveWindow(view.handle(), 0, 0, 400, 150, false).expect("resize");
+        }
+        let cards = (0..100)
+            .map(|i| HomeCard {
+                title: i.to_string(),
+                target: PathBuf::from(format!(r"C:\{i}")),
+                kind: HomeCardKind::Folder,
+            })
+            .collect();
+        view.set_content(HomeContent {
+            loaded: true,
+            model: HomeModel {
+                sections: vec![HomeSection {
+                    id: HomeSectionId::Pinned,
+                    cards,
+                }],
+            },
+            icons: vec![],
+        });
+        assert!(view.state.max_scroll() > 1000);
+        let dpi = view.state.dpi.get() as i32;
+        let line = 20 * dpi / 96;
+        let page = view.state.client_height.get();
+        assert!(
+            3 * line < page && page < 10 * line,
+            "page {page}, line {line}"
+        );
+        // 3 lines are the 60 px a notch always was.
+        assert_eq!(3 * line, 60 * dpi / 96);
+        let send = |delta: i32| unsafe {
+            SendMessageW(
+                view.handle(),
+                WM_MOUSEWHEEL,
+                Some(WPARAM((delta as i16 as u16 as usize) << 16)),
+                Some(LPARAM(0)),
+            );
+        };
+        for lines in [0, 1, 3, 10, WHEEL_PAGESCROLL] {
+            test_support::set_wheel_lines(lines);
+            let expected = match lines {
+                WHEEL_PAGESCROLL => page,
+                _ => (lines as i32 * line).min(page),
+            };
+            for sign in [-1, 1] {
+                view.state.scroll_offset.set(500);
+                view.state.wheel_rest.set(0);
+                send(sign * 120);
+                assert_eq!(
+                    view.state.scroll_offset.get(),
+                    500 - sign * expected,
+                    "{lines} lines, direction {sign}"
+                );
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
     /// #681: It does not take focus while retracted. `SetFocus` also goes through to hidden
     /// windows, so if this is missing, **an invisible view eats the arrow keys**.
     #[test]

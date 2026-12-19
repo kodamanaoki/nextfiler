@@ -404,7 +404,7 @@ fn apply_nav(hwnd: HWND, state: &mut ViewState, nav: NavKey, shift: bool, page: 
 /// The number of rows in one page, obtained from the current viewport height (PageUp/PageDown,
 /// #1390). Both the Details / grid and the tree `handle_*_keydown` did the same calculation, so it
 /// is gathered here.
-fn page_rows(state: &ViewState) -> usize {
+pub(super) fn page_rows(state: &ViewState) -> usize {
     let row_h = state.metrics.row_height;
     if row_h > 0 {
         (state.rows_viewport_height() / row_h).max(1) as usize
