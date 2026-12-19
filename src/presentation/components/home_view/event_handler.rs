@@ -9,7 +9,7 @@
 //! usual button etiquette: a mistaken press can be canceled by sliding off the card).
 
 use super::state::HomeViewState;
-use crate::presentation::wheel::{notch_distance, wheel_lines, wheel_pixels};
+use crate::presentation::wheel::{scaled_notch_distance, wheel_lines, wheel_pixels};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Controls::SetScrollInfo;
@@ -145,7 +145,7 @@ pub(crate) fn handle_lbutton_up(state: &HomeViewState, lparam: LPARAM) -> Option
 pub(crate) fn handle_mouse_wheel(state: &HomeViewState, window: HWND, wparam: WPARAM) -> LRESULT {
     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let page = state.client_height.get().max(0);
-    let notch = notch_distance(wheel_lines(), scaled(state, WHEEL_LINE), page);
+    let notch = scaled_notch_distance(wheel_lines(), WHEEL_LINE, state.dpi.get(), page);
     // The wheel is turned off in Windows: nothing scrolls, not even the rest.
     if notch == 0 {
         return LRESULT(0);

@@ -49,6 +49,14 @@ pub(crate) fn notch_distance(lines: u32, line: i32, page: i32) -> i32 {
     distance.max(0)
 }
 
+/// [`notch_distance`] for a line given in logical px at 96 DPI, scaled to `dpi` once for the whole
+/// notch rather than per line, so that the default of 3 lines is exactly the scaled distance the
+/// views always moved (`60 * dpi / 96`, not `3 * (20 * dpi / 96)`, which differs at 110%). `page`
+/// is in physical px.
+pub(crate) fn scaled_notch_distance(lines: u32, logical_line: i32, dpi: u32, page: i32) -> i32 {
+    notch_distance(lines, logical_line * dpi as i32, page.saturating_mul(96)) / 96
+}
+
 /// The pixels for a rotation of `delta` at `notch` pixels per notch, and the rest to pass in next
 /// time. A high-resolution wheel sends a notch in small parts, and without the rest parts of less
 /// than a pixel would never move anything.
@@ -169,6 +177,25 @@ mod tests {
         assert_eq!(notch_distance(WHEEL_PAGESCROLL, line, 500), 500);
         assert_eq!(notch_distance(3, line, -5), 0);
         assert_eq!(notch_distance(WHEEL_PAGESCROLL, line, -5), 0);
+    }
+
+    /// The scaled distance rounds once per notch, so 3 lines of 20 px are what 60 px always was at
+    /// every DPI (at 110%, rounding per line gave 63 px instead of 65 px; self-review of #3417).
+    #[test]
+    fn a_scaled_notch_rounds_once() {
+        for dpi in [96, 105, 120, 144, 168, 192] {
+            assert_eq!(
+                scaled_notch_distance(3, 20, dpi, 10_000),
+                60 * dpi as i32 / 96
+            );
+            assert_eq!(
+                scaled_notch_distance(3, 16, dpi, 10_000),
+                48 * dpi as i32 / 96
+            );
+            assert_eq!(scaled_notch_distance(10, 20, dpi, 150), 150);
+            assert_eq!(scaled_notch_distance(WHEEL_PAGESCROLL, 20, dpi, 150), 150);
+            assert_eq!(scaled_notch_distance(0, 20, dpi, 150), 0);
+        }
     }
 
     /// After a small turn the other way, a whole notch is not a pixel short (review of PR#3416).

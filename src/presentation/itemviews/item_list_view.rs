@@ -9204,10 +9204,17 @@ mod tests {
             );
         };
         let mut capped = false;
-        for mode in [ViewMode::List, ViewMode::Tree, ViewMode::Grid] {
+        for mode in [ViewMode::List, ViewMode::Grid, ViewMode::Tree] {
             // Through the real mode switch, so that the grid has its cell height as a row and
-            // a line (the scaled ROW_HEIGHT) differs from a row.
-            view.set_view_mode(mode);
+            // a line (the scaled ROW_HEIGHT) differs from a row. The switch does not reach the
+            // tree, which is set directly on the metrics of the list.
+            if mode == ViewMode::Tree {
+                view.set_view_mode(ViewMode::List);
+                state().mode = ViewMode::Tree;
+            } else {
+                view.set_view_mode(mode);
+            }
+            assert_eq!(state().mode, mode);
             if mode == ViewMode::Grid {
                 assert!(state().metrics.row_height > (ROW_HEIGHT * state().dpi as i32 / 96));
             }
@@ -9249,9 +9256,22 @@ mod tests {
             }
         }
         assert!(capped, "ten lines must exceed the page in some case");
+        // In the tree (the last mode above) Ctrl+wheel has no tiers and is plain scrolling, so it
+        // follows the setting like the plain wheel and is off at 0 too.
+        for (lines, moved) in [(3, 3 * state().metrics.row_height), (0, 0)] {
+            test_support::set_wheel_lines(lines);
+            view.set_scroll_offset(1000);
+            state().wheel_rest = 0;
+            let before = state().layouter.scroll_offset();
+            send(-120, 0x0008);
+            assert_eq!(
+                state().layouter.scroll_offset(),
+                before + moved,
+                "tree Ctrl+wheel, {lines} lines"
+            );
+        }
         // Turned off: Ctrl+wheel still changes the display tier in the list.
-        test_support::set_wheel_lines(0);
-        view.set_view_mode(ViewMode::List);
+        state().mode = ViewMode::List;
         let tier = || (state().mode, state().icon_size);
         let before = tier();
         send(120, 0x0008);

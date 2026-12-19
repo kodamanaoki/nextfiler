@@ -38,7 +38,9 @@ use crate::application::preview::PreviewBitmap;
 use crate::domain::config::SidePaneTab;
 use crate::presentation::theme::ColorTokens;
 use crate::presentation::theme::typography::TextStyle;
-use crate::presentation::wheel::{notch_distance, wheel_lines, wheel_pixels};
+use crate::presentation::wheel::{
+    notch_distance, scaled_notch_distance, wheel_lines, wheel_pixels,
+};
 use std::sync::Once;
 
 mod accessible;
@@ -2476,10 +2478,9 @@ fn find_status_width(dpi: u32) -> i32 {
     88 * dpi as i32 / 96
 }
 
-/// The image pan amount for one line of the wheel (px); a notch pans the lines set in Windows.
-fn pan_line(dpi: u32) -> i32 {
-    16 * dpi as i32 / 96
-}
+/// The image pan amount for one line of the wheel (logical px at 96 DPI); a notch pans the lines
+/// set in Windows, scaled once per notch ([`scaled_notch_distance`]).
+const PAN_LINE: i32 = 16;
 
 /// Allocates the client rectangle to each region.
 ///
@@ -3105,7 +3106,7 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
             let factor = image_view::ZOOM_STEP.powf(delta as f64 / WHEEL_DELTA as f64);
             state.image.zoom_at(geo.view, geo.image, cursor, factor);
         } else {
-            let notch = notch_distance(wheel_lines(), pan_line(state.dpi), geo.view.1);
+            let notch = scaled_notch_distance(wheel_lines(), PAN_LINE, state.dpi, geo.view.1);
             // The wheel is turned off in Windows: nothing pans and no rest is kept.
             if notch == 0 {
                 return LRESULT(0);
@@ -3914,7 +3915,7 @@ mod tests {
             (*state).image.zoom_at(geo.view, geo.image, (0, 0), 10.0);
             (*state).image.pan(geo.view, geo.image, (0, -300));
         }
-        test_support::assert_small_rotations_add_up(host.hwnd, 3 * pan_line(96), || {
+        test_support::assert_small_rotations_add_up(host.hwnd, 3 * PAN_LINE, || {
             -unsafe { (*state).image.dest_rect(geo.view, geo.image) }.1
         });
         drop(host);
@@ -3971,7 +3972,7 @@ mod tests {
             (*state).image.zoom_at(geo.view, geo.image, (0, 0), 10.0);
             (*state).image.pan(geo.view, geo.image, (0, -300));
         }
-        let line = pan_line(96);
+        let line = PAN_LINE;
         let page = geo.view.1;
         assert_eq!(3 * line, 48, "3 lines are the 48 px a notch always was");
         assert!(
