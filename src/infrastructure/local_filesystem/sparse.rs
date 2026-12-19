@@ -29,11 +29,22 @@
 //! not tell — a writer can keep it (`SetFileTime` with `0xFFFF_FFFF`; review P2 of PR#3432). So
 //! the source is **held open without write sharing from the note until the item has arrived**
 //! ([`HeldSource`]): nobody can open it for writing in between, and a source someone already
-//! has open for writing cannot be held, so it is not noted at all. The shell can still read it,
-//! and delete it at the end of a move (delete sharing is granted).
+//! has open for writing cannot be held, so it is not noted at all. The shell can still read it.
 //!
-//! The destination is then punched only when its size and modification time equal the note (it
-//! is the copy of that source), through a handle without write sharing, and, when the source is
+//! What is held must also be what the shell reads, at the same path:
+//!
+//! - **A copy** holds it without delete sharing as well, so neither the file nor a folder above
+//!   it can be renamed away and replaced while it is held (measured: both are refused). The
+//!   punch then relies on the note.
+//! - **A move** has to grant delete sharing — the shell deletes the source at the end — so the
+//!   path could be given another file (rename the held one away, put a replacement there; a
+//!   sync tool that stages an update does that; review of PR#3432). The note then cannot tell
+//!   what was carried, so the gaps are **read back through the destination handle** and the
+//!   destination is left alone unless every one of them holds only zeros. That costs a read of
+//!   the gaps, for moves of sparse files to another volume only.
+//!
+//! The destination is punched only when its size and modification time equal the note (it is
+//! the copy of that source), through a handle without write sharing, and, when the source is
 //! still there (a copy), only in the gaps it has both before and after.
 
 use std::io;
@@ -87,18 +98,28 @@ pub(crate) enum Untouched {
     NotAFile,
 }
 
+/// How long a [`HeldSource`] may be shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// For a copy: no write and no delete sharing, so the path keeps pointing at this file.
+    Copy,
+    /// For a move: delete sharing, which the shell needs to delete the source at the end.
+    Move,
+}
+
 /// Notes the allocated ranges of `path` once and lets it go (see [`hold`]).
 pub(crate) fn snapshot(path: &Path) -> Option<SparseSnapshot> {
-    hold(path).map(|held| held.snapshot)
+    hold(path, Hold::Move).map(|held| held.snapshot)
 }
 
 /// Notes the allocated ranges of `path` when it is a sparse file and keeps it open without
-/// write sharing; `None` for anything else (a folder, a file without the sparse mark, one that
-/// cannot be read, one another process has open for writing).
+/// write sharing (see [`Hold`] for delete sharing); `None` for anything else (a folder, a file
+/// without the sparse mark, one that cannot be read, one another process has open for writing
+/// or, for a copy, for deleting).
 ///
 /// The attribute is read first so that an ordinary file costs a single `GetFileAttributesW` —
 /// this runs for every item of a transfer, also on a NAS.
-pub(crate) fn hold(path: &Path) -> Option<HeldSource> {
+pub(crate) fn hold(path: &Path, how: Hold) -> Option<HeldSource> {
     let wide = crate::infrastructure::win32_path::existing_item_wide(path);
     // SAFETY: `wide` is NUL-terminated and outlives the call.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
@@ -110,7 +131,11 @@ pub(crate) fn hold(path: &Path) -> Option<HeldSource> {
         return None;
     }
     // No write sharing: the ranges must stay what the copy reads (see the module documentation).
-    let handle = open(&wide, GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_DELETE)
+    let share = match how {
+        Hold::Copy => FILE_SHARE_READ,
+        Hold::Move => FILE_SHARE_READ | FILE_SHARE_DELETE,
+    };
+    let handle = open(&wide, GENERIC_READ.0, share)
         .map_err(|e| log::info!("sparse: cannot hold the source {path:?}: {e}"))
         .ok()?;
     let info = file_info(*handle).ok()?;
@@ -131,7 +156,9 @@ pub(crate) fn hold(path: &Path) -> Option<HeldSource> {
 /// Punches the holes of `before` back into `dest` (see the module documentation).
 ///
 /// `after` is the source noted again after the copy, when it is still there; only the gaps both
-/// have are punched, and a source that changed in between leaves `dest` alone.
+/// have are punched, and a source that changed in between leaves `dest` alone. Without it (a
+/// move) the gaps are read back from `dest` first, and any byte that is not zero leaves `dest`
+/// alone.
 ///
 /// A source without gaps (an empty file marked sparse, one with every range allocated) still
 /// gives its copy the sparse mark (review P3 of PR#3432); there is just nothing to zero.
@@ -170,6 +197,9 @@ pub(crate) fn restore_holes(
         return Ok(Err(Untouched::AlreadySparse));
     }
     if (info_len(&info), filetime(info.ftLastWriteTime)) != (before.len, before.modified) {
+        return Ok(Err(Untouched::Changed));
+    }
+    if after.is_none() && !only_zeros(*handle, &holes)? {
         return Ok(Err(Untouched::Changed));
     }
     let mut fs_flags = 0u32;
@@ -280,6 +310,31 @@ fn file_info(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: `handle` is open; `info` outlives the call.
     unsafe { GetFileInformationByHandle(handle, &mut info) }?;
     Ok(info)
+}
+
+/// Whether every byte of `ranges` (`[start, end)`) in the file behind `handle` is zero.
+fn only_zeros(handle: HANDLE, ranges: &[(u64, u64)]) -> io::Result<bool> {
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::FromRawHandle;
+    // SAFETY: `handle` is an open file handle that outlives `file`; `ManuallyDrop` keeps `File`
+    // from closing it (the `Owned` of the caller does).
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle.0) });
+    let mut buf = vec![0u8; 1024 * 1024];
+    for &(start, end) in ranges {
+        let mut pos = start;
+        while pos < end {
+            let want = ((end - pos) as usize).min(buf.len());
+            let read = file.seek_read(&mut buf[..want], pos)?;
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if buf[..read].iter().any(|&b| b != 0) {
+                return Ok(false);
+            }
+            pos += read as u64;
+        }
+    }
+    Ok(true)
 }
 
 fn info_len(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {

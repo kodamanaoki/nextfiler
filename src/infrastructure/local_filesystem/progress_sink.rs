@@ -168,14 +168,15 @@ impl ProgressSink {
     }
 
     /// `Pre{Copy,Move}Item`: notes the source while it is still there (#3377). In a move to
-    /// another volume it is gone by `PostMoveItem` (measured).
-    fn note_sparse(&self, src_item: windows::core::Result<&IShellItem>) {
+    /// another volume it is gone by `PostMoveItem` (measured). `how` decides whether the shell may
+    /// delete it while it is held (a move).
+    fn note_sparse(&self, src_item: windows::core::Result<&IShellItem>, how: sparse::Hold) {
         let Some(noted) = &self.sparse else { return };
         let src = Self::get_item_path(src_item);
         if src.is_empty() {
             return;
         }
-        if let Some(held) = sparse::hold(std::path::Path::new(&src)) {
+        if let Some(held) = sparse::hold(std::path::Path::new(&src), how) {
             noted.borrow_mut().insert(src, held);
         }
     }
@@ -492,7 +493,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
             None,
             Some(ProgressSink::get_item_display(psiitem.ok())),
         );
-        self.note_sparse(psiitem.ok());
+        self.note_sparse(psiitem.ok(), sparse::Hold::Move);
         Ok(())
     }
 
@@ -523,7 +524,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
             None,
             Some(ProgressSink::get_item_display(psiitem.ok())),
         );
-        self.note_sparse(psiitem.ok());
+        self.note_sparse(psiitem.ok(), sparse::Hold::Copy);
         Ok(())
     }
 

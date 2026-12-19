@@ -470,7 +470,7 @@ fn a_noted_source_cannot_be_written_until_it_is_let_go() {
     let src = fx.at(r"s\disk.bin");
     make_sparse(&src);
 
-    let held = sparse::hold(&src).expect("a sparse file is held");
+    let held = sparse::hold(&src, sparse::Hold::Copy).expect("a sparse file is held");
     let err = OpenOptions::new()
         .write(true)
         .open(&src)
@@ -480,6 +480,15 @@ fn a_noted_source_cannot_be_written_until_it_is_let_go() {
         std::fs::read(&src).is_ok(),
         "readers (the shell's copy) are still let in"
     );
+    // A copy's source cannot be swapped: neither it nor its folder can be renamed away.
+    assert!(
+        std::fs::rename(&src, fx.at(r"s\away.bin")).is_err(),
+        "the held file cannot be renamed"
+    );
+    assert!(
+        std::fs::rename(fx.at("s"), fx.at("s2")).is_err(),
+        "nor its folder"
+    );
     drop(held);
     let writer = OpenOptions::new()
         .write(true)
@@ -487,7 +496,7 @@ fn a_noted_source_cannot_be_written_until_it_is_let_go() {
         .expect("a writer once it is let go");
 
     assert!(
-        sparse::hold(&src).is_none(),
+        sparse::hold(&src, sparse::Hold::Copy).is_none(),
         "a source open for writing is not noted"
     );
     drop(writer);
@@ -514,4 +523,39 @@ fn a_move_within_the_volume_is_not_blocked_by_the_held_source() {
     .expect("move");
     assert!(!src.exists(), "the source is moved");
     assert_sparse_copy(&before, &bytes, &fx.at(r"d\disk.bin"));
+}
+
+/// A move holds its source with delete sharing, so another file can take its path before the
+/// shell reads it (review of PR#3432). Without a second look at the source, the destination's
+/// gaps are read back: data in a noted gap, with the size and modification time unchanged,
+/// leaves the destination alone.
+#[test]
+fn a_moved_destination_with_data_in_a_noted_gap_is_left_alone() {
+    let fx = Fixture::new();
+    let src = fx.at(r"s\disk.bin");
+    make_sparse(&src);
+    let before = sparse::snapshot(&src).expect("sparse");
+    let dest = fx.at(r"d\disk.bin");
+    std::fs::copy(&src, &dest).expect("copy");
+    let src_time = std::fs::metadata(&src)
+        .expect("metadata")
+        .modified()
+        .expect("time");
+    {
+        let mut file = OpenOptions::new().write(true).open(&dest).expect("open");
+        file.seek(SeekFrom::Start(1024)).expect("seek");
+        file.write_all(b"data in a gap").expect("write");
+        file.set_modified(src_time).expect("keep the time");
+    }
+    let written = std::fs::read(&dest).expect("read");
+
+    assert_eq!(
+        sparse::restore_holes(&before, None, &dest).expect("no I/O error"),
+        Err(Untouched::Changed)
+    );
+    assert!(!is_sparse(&dest));
+    assert!(
+        std::fs::read(&dest).expect("read") == written,
+        "nothing was zeroed"
+    );
 }
