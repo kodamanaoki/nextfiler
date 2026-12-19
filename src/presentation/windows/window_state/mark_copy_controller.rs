@@ -18,6 +18,7 @@
 //! [`path_identity::same_name`]: crate::infrastructure::path_identity::same_name
 
 use super::{FolderCompareController, StatusUiController, WindowState};
+use crate::domain::file_system::NameEquivalence;
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::utils::is_non_folder_listing;
 
@@ -110,6 +111,23 @@ impl MarkCopyController {
             ToastOptions::info(crate::fl!("toast-mark-copy-marked", count = matched)),
         );
         StatusUiController::update_status_bar(state);
+    }
+
+    /// The name rule of the same-kind marks (`mark-same-extension` / `mark-same-basename`, #3396):
+    /// the rule of the folder shown in the pane ([`FolderCompareController::folder_rule`]), the same
+    /// one as copying marks. In a case-sensitive folder `.TXT` is another kind than `.txt`, and
+    /// `R.log` another base name than `r.txt`: such a folder exists to keep them apart, and a
+    /// following delete or move would include a file the user never meant.
+    ///
+    /// A list that is not a real folder (search results, tags, the Recycle Bin, …; see
+    /// `is_non_folder_listing`) has no folder of its own, and its rows come from many folders, so a
+    /// case variant in another folder is no evidence: it keeps the rule of the whole file system.
+    pub fn similar_rule(state: &WindowState, pane_index: usize) -> NameEquivalence {
+        let pane = &state.ui.pane_manager.panes[pane_index];
+        if is_non_folder_listing(pane.get_current_path()) {
+            return pane.get_current_fs().name_equivalence();
+        }
+        FolderCompareController::folder_rule(state, pane_index)
     }
 
     fn toast(state: &mut WindowState, options: ToastOptions) {
@@ -462,5 +480,61 @@ mod tests {
         let (src, dst) = (&["A.txt", "a.txt"], &["A.txt"]);
         let marked = copy_between(fs, MarkCopyDirection::ToOther, src, &[1], dst, &[]);
         assert!(marked.is_empty(), "{marked:?}");
+    }
+
+    /// A single pane on `C:\l` that lists `names`, with `fs` as its file system.
+    fn single_pane_on(fs: Arc<MockFileSystem>, names: &[&str]) -> WindowState {
+        let mut state = create_test_state_with_fs(fs);
+        let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+        tab.list_view = Some(lv_with_names(names, &[]));
+        tab.navigator
+            .set_current_path_for_test(VirtualPath::from_physical(r"C:\l".into()));
+        state
+    }
+
+    /// The same-kind marks take the rule of the folder shown (#3396): a folder set to distinguish
+    /// case, or a listing with both spellings, makes `.TXT` another kind than `.txt`.
+    ///
+    /// Fails when: the rule of the whole file system is taken (it stays `IgnoreCase` throughout).
+    #[test]
+    fn similar_rule_follows_the_shown_folder() {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let state = single_pane_on(fs, &["t.txt", "s.TXT"]);
+        assert_eq!(
+            MarkCopyController::similar_rule(&state, 0),
+            NameEquivalence::IgnoreCase,
+            "an ordinary folder folds case as before"
+        );
+
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        fs.set_name_equivalence_in(r"C:\l".into(), NameEquivalence::Exact);
+        let state = single_pane_on(fs, &["t.txt", "s.TXT"]);
+        assert_eq!(
+            MarkCopyController::similar_rule(&state, 0),
+            NameEquivalence::Exact
+        );
+
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let state = single_pane_on(fs, &["a.txt", "A.txt"]);
+        assert_eq!(
+            MarkCopyController::similar_rule(&state, 0),
+            NameEquivalence::Exact,
+            "both spellings in the listing prove the folder distinguishes case"
+        );
+    }
+
+    /// A list that is not a real folder has rows from many folders, so `a.txt` and `A.txt` there
+    /// prove nothing: the rule of the whole file system stays (#3396).
+    ///
+    /// Fails when: the guard is dropped and the listing turns the rule into `Exact`.
+    #[test]
+    fn similar_rule_keeps_the_fs_rule_in_a_non_folder_listing() {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut state = single_pane_on(fs, &["a.txt", "A.txt"]);
+        navigate_pane_to_section(&mut state, 0);
+        assert_eq!(
+            MarkCopyController::similar_rule(&state, 0),
+            NameEquivalence::IgnoreCase
+        );
     }
 }

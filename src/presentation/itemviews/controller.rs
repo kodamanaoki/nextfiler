@@ -663,27 +663,40 @@ impl ItemListController {
     ///
     /// If `kind` is [`SimilarKind::Extension`], the criterion is "the same kind (file / folder) and
     /// the same extension"; if [`SimilarKind::BaseName`], "the same base name" (the kind does not
-    /// matter). The name comparison follows `case` (the [`NameEquivalence`] returned by the active
-    /// pane's FS), and the caller does not fold case on its own (the convention of #970).
+    /// matter). The name comparison follows `case` (the rule of the folder shown in the active
+    /// pane, #3396), and the caller does not fold case on its own (the convention of #970). As in
+    /// [`on_mark_by_names`](Self::on_mark_by_names), [`path_identity::same_name`] decides: an
+    /// ordinary Windows folder keeps some spellings apart that share a lowercase form (`K` U+212A
+    /// and `k`, #3391).
     ///
     /// When there is no cursor or the cursor row is `..`, does nothing and returns `None`.
     /// Otherwise returns the number of matching rows (including the cursor row itself and rows
     /// already marked) as `Some`. The anchor of the range mark is not moved.
+    ///
+    /// [`path_identity::same_name`]: crate::infrastructure::path_identity::same_name
     pub fn on_mark_similar(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
         kind: SimilarKind,
         case: NameEquivalence,
     ) -> Option<usize> {
+        use crate::infrastructure::path_identity::same_name;
         let cursor = sel.current()?;
         if is_protected(model, cursor) {
             return None;
         }
         let cursor_item = model.item_at(cursor)?;
         let cursor_is_dir = cursor_item.is_dir();
-        let cursor_key = match kind {
-            SimilarKind::Extension => cursor_item.extension_str().map(|ext| case.name_key(ext)),
-            SimilarKind::BaseName => Some(case.name_key(base_name(&cursor_item.name))),
+        let cursor_part = match kind {
+            SimilarKind::Extension => cursor_item.extension_str().map(str::to_string),
+            SimilarKind::BaseName => Some(base_name(&cursor_item.name).to_string()),
+        };
+        // Two parts are alike when both are absent (no extension) or Windows / the rule takes them
+        // for one name.
+        let alike = |part: Option<&str>| match (part, cursor_part.as_deref()) {
+            (Some(part), Some(cursor)) => same_name(case, part, cursor),
+            (None, None) => true,
+            _ => false,
         };
 
         let mut matched = 0usize;
@@ -696,10 +709,9 @@ impl ItemListController {
             };
             let is_match = match kind {
                 SimilarKind::Extension => {
-                    item.is_dir() == cursor_is_dir
-                        && item.extension_str().map(|ext| case.name_key(ext)) == cursor_key
+                    item.is_dir() == cursor_is_dir && alike(item.extension_str())
                 }
-                SimilarKind::BaseName => Some(case.name_key(base_name(&item.name))) == cursor_key,
+                SimilarKind::BaseName => alike(Some(base_name(&item.name))),
             };
             if is_match {
                 sel.set_checked(index, true);
@@ -1742,6 +1754,60 @@ mod tests {
         );
         assert_eq!(matched, Some(1));
         assert_eq!(sel.checked_indices(), vec![1]);
+    }
+
+    /// The same base name follows the rule too (#3396): in a case-sensitive folder (`Exact`) the
+    /// cursor `r.txt` marks `r.log` and not `R.log`; in an ordinary one both.
+    ///
+    /// Fails when: the base name is compared case-insensitively whatever the rule is.
+    #[test]
+    fn mark_same_basename_follows_name_equivalence() {
+        for (case, expected) in [
+            (NameEquivalence::Exact, vec![1, 3]),
+            (NameEquivalence::IgnoreCaseAsWindows, vec![1, 2, 3]),
+        ] {
+            let (mut sel, m) = setup_kinds(&[("r.txt", false), ("R.log", false), ("r.log", false)]);
+            sel.select_single(1); // r.txt
+            let matched =
+                ItemListController::on_mark_similar(&mut sel, &m, SimilarKind::BaseName, case);
+            assert_eq!(matched, Some(expected.len()), "{case:?}");
+            assert_eq!(sel.checked_indices(), expected, "{case:?}");
+        }
+    }
+
+    /// In an ordinary Windows folder, Windows decides which spellings are one name (#3396, the
+    /// same as copying marks in #3392): the Kelvin sign `K` (U+212A) lowercases to `k`, yet Windows
+    /// keeps `x.\u{212A}` and `y.k` apart, while the ASCII `z.K` is the same extension as `y.k`.
+    ///
+    /// Fails when: the lowercase keys alone decide, so `x.\u{212A}` is marked too.
+    #[test]
+    fn mark_similar_keeps_apart_what_windows_keeps_apart() {
+        let (mut sel, m) = setup_kinds(&[
+            ("y.k", false),
+            ("x.\u{212A}", false),
+            ("z.K", false),
+            ("\u{212A}.txt", false),
+            ("k.log", false),
+        ]);
+        sel.select_single(1); // y.k
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::Extension,
+            NameEquivalence::IgnoreCaseAsWindows,
+        );
+        assert_eq!(matched, Some(2));
+        assert_eq!(sel.checked_indices(), vec![1, 3]);
+
+        let (mut sel, m) = setup_kinds(&[("k.log", false), ("\u{212A}.txt", false)]);
+        sel.select_single(1); // k.log
+        let matched = ItemListController::on_mark_similar(
+            &mut sel,
+            &m,
+            SimilarKind::BaseName,
+            NameEquivalence::IgnoreCaseAsWindows,
+        );
+        assert_eq!(matched, Some(1), "`\u{212A}` is another base name than `k`");
     }
 
     /// Files with no extension are treated alike (#1459 M2). For the cursor `README` (no
