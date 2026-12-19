@@ -481,13 +481,15 @@ pub fn retarget_copy_landings(
 /// folder descended into are siblings, or under a different folder).
 ///
 /// A change that matches a top only with case folded can still belong to another item that was not
-/// carried (`A.txt` skipped beside a carried `a.txt`). The caller leaves those out beforehand with
-/// [`UnarrivedRows`].
+/// carried (`A.txt` skipped beside a carried `a.txt`). `exact` holds, for each top in the same
+/// order, one flag per component of its path: whether that component must be spelled the same
+/// (`TransferUndoInfo::descended_exact`). Missing flags fold.
 pub fn partition_copies_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
+    exact: &[Vec<bool>],
 ) -> Vec<Vec<TagKeyChange>> {
-    partition_under(changes, tops, LandingSide::Copied)
+    partition_under(changes, tops, exact, LandingSide::Copied)
 }
 
 /// Sorts a move's re-pointing (`Moved`) by which of `tops` the landing-side key is under (including
@@ -498,6 +500,7 @@ pub fn partition_copies_under(
 pub fn partition_moves_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
+    exact: &[Vec<bool>],
     landing_is_to: bool,
 ) -> Vec<Vec<TagKeyChange>> {
     let side = if landing_is_to {
@@ -505,13 +508,14 @@ pub fn partition_moves_under(
     } else {
         LandingSide::MovedFrom
     };
-    partition_under(changes, tops, side)
+    partition_under(changes, tops, exact, side)
 }
 
 /// The body of [`partition_copies_under`] / [`partition_moves_under`].
 fn partition_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
+    exact: &[Vec<bool>],
     side: LandingSide,
 ) -> Vec<Vec<TagKeyChange>> {
     let urls: Vec<String> = tops.iter().map(|t| boundary_url(t)).collect();
@@ -526,8 +530,13 @@ fn partition_under(
                 tops.iter().position(|top| at == *top)
             })
             .or_else(|| {
-                key_and_ancestors(key)
-                    .find_map(|a| urls.iter().position(|url| same_location(a, url)))
+                key_and_ancestors(key).find_map(|a| {
+                    let at = VirtualPath::from_string(a).fs_boundary_path();
+                    (0..tops.len()).find(|&i| {
+                        same_location(a, &urls[i])
+                            && spelled_like(&at, &tops[i], exact.get(i).map_or(&[], Vec::as_slice))
+                    })
+                })
             });
         if let Some(i) = hit {
             out[i].push(change.clone());
@@ -584,36 +593,6 @@ impl UnarrivedRows {
         }
     }
 
-    /// The rows under the item `from`, at the places they would have had under its landing `to`
-    /// (#3401). A copied tag (`Copied`) records only the arriving side, so the rows are moved there
-    /// to be compared with it. Whether a component below the item is matched as spelled still
-    /// follows the sending folder: that is where the two names exist side by side. The components
-    /// of `to` fold case.
-    pub fn arriving_at<'a>(
-        items: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
-        from: &Path,
-        to: &Path,
-    ) -> Self {
-        let depth = from.components().count();
-        let moved: Vec<_> = items
-            .into_iter()
-            .filter_map(|u| {
-                let rel = u.path.strip_prefix(from).ok()?;
-                if rel.as_os_str().is_empty() {
-                    return None;
-                }
-                let mut exact_components = vec![false; to.components().count()];
-                exact_components.extend(u.exact_components.iter().skip(depth));
-                Some(crate::application::job_manager::UnarrivedItem {
-                    fs: u.fs.clone(),
-                    path: to.join(rel),
-                    exact_components,
-                })
-            })
-            .collect();
-        Self::new(&moved)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -643,24 +622,14 @@ impl UnarrivedRows {
         changes: Vec<TagKeyChange>,
         sending_is_to: bool,
     ) -> Vec<TagKeyChange> {
+        if self.rows.is_empty() {
+            return changes;
+        }
         let side = if sending_is_to {
             LandingSide::MovedTo
         } else {
             LandingSide::MovedFrom
         };
-        self.drop_side(changes, side)
-    }
-
-    /// Leaves out the copied tags whose key is at or under one of the rows ([`Self::arriving_at`],
-    /// #3401). Changes that do not describe a copy are kept.
-    pub fn drop_copies(&self, changes: Vec<TagKeyChange>) -> Vec<TagKeyChange> {
-        self.drop_side(changes, LandingSide::Copied)
-    }
-
-    fn drop_side(&self, changes: Vec<TagKeyChange>, side: LandingSide) -> Vec<TagKeyChange> {
-        if self.rows.is_empty() {
-            return changes;
-        }
         changes
             .into_iter()
             .filter(|c| side.key(c).is_none_or(|key| !self.covers(key)))
@@ -1977,6 +1946,7 @@ mod tests {
             deleted_src_fs,
             deleted_paths: deleted,
             unarrived: Vec::new(),
+            descended_exact: Default::default(),
         }
     }
 
@@ -2580,7 +2550,7 @@ mod tests {
             moved(r"C:\S\a\skip.txt", r"C:\D\a\skip.txt"),
         ];
         let tops = vec![PathBuf::from(r"C:\D\a\x.txt"), PathBuf::from(r"C:\D\a\sub")];
-        let got = partition_moves_under(&changes, &tops, true);
+        let got = partition_moves_under(&changes, &tops, &[], true);
         assert_eq!(
             got,
             vec![
@@ -2619,6 +2589,7 @@ mod tests {
                     lower_dir.clone()
                 ],
                 &tops,
+                &[],
                 true
             ),
             vec![vec![lower], vec![upper], vec![lower_dir], vec![upper_dir]]
@@ -2634,10 +2605,24 @@ mod tests {
             partition_moves_under(
                 std::slice::from_ref(&change),
                 &[PathBuf::from(r"C:\D\a\x.txt")],
+                &[vec![false, false, false, false, true]],
                 true
             ),
             vec![vec![change]]
         );
+        // In a folder that tells names apart by case, another spelling of the name is another file.
+        let twin = moved(r"C:\S\a\X.txt", r"C:\D\a\X.txt");
+        let top = [PathBuf::from(r"C:\D\a\x.txt")];
+        let sort = |exact| {
+            partition_moves_under(
+                std::slice::from_ref(&twin),
+                &top,
+                &[vec![false, false, false, false, exact]],
+                true,
+            )
+        };
+        assert_eq!(sort(true), vec![Vec::new()]);
+        assert_eq!(sort(false), vec![vec![twin.clone()]]);
     }
 
     /// #3401: the folder goes back to Google Drive with an untagged `a.txt` and a tagged `A.txt`.
@@ -2682,11 +2667,11 @@ mod tests {
         ];
         let tops = vec![PathBuf::from(r"C:\S\a\x.txt")];
         assert_eq!(
-            partition_moves_under(&changes, &tops, false),
+            partition_moves_under(&changes, &tops, &[], false),
             vec![vec![moved(r"C:\S\a\x.txt", r"C:\D\a\x.txt")]]
         );
         assert_eq!(
-            partition_moves_under(&changes, &tops, true),
+            partition_moves_under(&changes, &tops, &[], true),
             vec![Vec::<TagKeyChange>::new()]
         );
     }

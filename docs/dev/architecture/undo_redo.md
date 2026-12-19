@@ -743,9 +743,9 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   - **Two items whose names differ only in case keep their own tags** (#3401). A tag key is matched with an item as spelled first, and with case
     folded only when nothing matches as spelled (`tag_follow::partition_under`, `landing_tops`, `descendant_flat_landings`). That alone is not enough
     when the other item is untagged or was not carried, so a landing under another name is looked up only among the item's own changes
-    (`MoveLanding::change_range`, from `tag_spans`), and the changes of the children that did not arrive are left out before an expanded folder's
-    changes are sorted by child. A copied tag holds only the arriving side, so for a copy the rows are moved there first
-    (`UnarrivedRows::arriving_at`).
+    (`MoveLanding::change_range`, from `tag_spans`), and when an expanded folder's changes are sorted by child, case is folded only where the folder
+    does not tell names apart by case. The job asks that for each child it carried out of an opened folder
+    (`TransferUndoInfo::descended_exact`), because a child that was not carried leaves no row after a cancellation.
   - A redo in unattended mode descends into the colliding folder and carries the children. The left side of the results is under the sending side and the sending side itself does not
     appear, so the record is expanded to the children that were carried (expansion is only for local-to-local). The notes of the access rights of the expanded children are copied from the
     `acl_snapshots` of the results (if they were not copied, the permissions of the children would not come back on the next move back).
