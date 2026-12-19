@@ -146,7 +146,7 @@ row, and there is no scroll bar and no key is consumed. When the rows do not fit
 vertical scroll bar and the tag section is pinned to the bottom edge (§7). Where the rows can no
 longer leave room for the tag section, the rows scroll over the whole pane (§7).
 
-The wheel scrolls by the number of lines set in Windows (at most one page) per notch; `Ctrl`+wheel
+The wheel scrolls by the number of lines set in Windows (at most one page) per notch, through the shared `wheel::notch_distance` (#3417); `Ctrl`+wheel
 does nothing on the Details tab. The position is kept when the **same target** (pane, tab, folder
 and path, `InfoTargetId`) is read again, because the metadata, link and stream rows arriving or
 the rows changing for a moment must not throw the user back to the top; it returns to the top for

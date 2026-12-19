@@ -1404,12 +1404,6 @@ mod tests {
         at(3, "dragging the thumb");
         send(hwnd, WM_VSCROLL, SB_TOP.0 as usize);
         at(0, "scroll bar to the top");
-        // The rest is about the wheel, which a Windows setting can turn off.
-        if crate::presentation::components::preview_host::wheel_lines() == 0 {
-            drop(host);
-            let _ = unsafe { DestroyWindow(parent) };
-            return;
-        }
         for _ in 0..30 {
             send(hwnd, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16);
         }

@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use super::layout::{self, Hit};
 use super::window::{self, RenderItem};
 use super::{LazySubmenuSource, MenuPopupStyle, PopupItem, PopupItemKind};
-use crate::presentation::wheel::wheel_pixels;
+use crate::presentation::wheel::{FIXED_NOTCH_LINES, notch_distance, wheel_lines, wheel_pixels};
 
 /// The grace period (milliseconds) before a submenu opens on hover. As with the standard menu,
 /// the delay keeps it from opening merely because the pointer passed over the item.
@@ -214,7 +214,8 @@ impl Session<'_> {
                 }
                 WM_MOUSEWHEEL => {
                     let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    self.on_wheel(msg.pt, delta);
+                    let ctrl = msg.wParam.0 & 0x0008 != 0;
+                    self.on_wheel(msg.pt, delta, ctrl);
                     true
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -381,7 +382,7 @@ impl Session<'_> {
         }
     }
 
-    unsafe fn on_wheel(&mut self, pt: POINT, delta: i16) {
+    unsafe fn on_wheel(&mut self, pt: POINT, delta: i16, ctrl: bool) {
         let Some(level) = self.level_at(pt).or_else(|| Some(self.top())) else {
             return;
         };
@@ -391,8 +392,18 @@ impl Session<'_> {
         if !state.layout.scrollable {
             return;
         }
-        // One notch scrolls three rows.
-        let notch = state.metrics.item_height * 3;
+        // A notch scrolls the lines set in Windows (an item is a line), up to a page.
+        let page = state.layout.viewport_height(state.metrics);
+        // Ctrl+wheel is outside the setting (#3417): it keeps the fixed distance.
+        let notch = if ctrl {
+            FIXED_NOTCH_LINES * state.metrics.item_height
+        } else {
+            notch_distance(wheel_lines(), state.metrics.item_height, page)
+        };
+        // The wheel is turned off in Windows: nothing scrolls, not even the rest.
+        if notch == 0 {
+            return;
+        }
         let (pixels, rest) = wheel_pixels(delta as i32, notch, state.wheel_rest.get());
         state.wheel_rest.set(rest);
         self.scroll_by(level, -pixels);
@@ -1091,8 +1102,81 @@ mod tests {
         crate::presentation::wheel::test_support::assert_parts_add_up(
             notch,
             || state.scroll.get(),
-            |delta| unsafe { session.on_wheel(POINT { x: -1, y: -1 }, delta as i16) },
+            |delta| unsafe { session.on_wheel(POINT { x: -1, y: -1 }, delta as i16, false) },
         );
+        unsafe { window::destroy(hwnd) };
+    }
+
+    /// A notch follows the Windows setting (a line is an item) up to the height of the menu
+    /// (#3417).
+    #[test]
+    fn the_wheel_follows_the_setting() {
+        use crate::presentation::wheel::{WHEEL_PAGESCROLL, test_support};
+
+        let root: Vec<_> = (0..40)
+            .map(|id| item("item", PopupItemKind::Command { id }))
+            .collect();
+        let theme = crate::presentation::theme::Theme::new(&None);
+        let style = MenuPopupStyle::from_theme(&theme);
+        // SAFETY: the window stays on this thread, hidden, and is destroyed below.
+        let (hwnd, ..) =
+            unsafe { window::create(HWND::default(), render_items(&root), style, 200) }
+                .expect("the popup window");
+        let mut session = Session {
+            root: &root,
+            lazy: None,
+            materialized: HashMap::new(),
+            style,
+            owner: HWND::default(),
+            levels: vec![Level {
+                hwnd,
+                path: Vec::new(),
+            }],
+            result: 0,
+            finished: false,
+            scrolling: None,
+        };
+        let state = unsafe { window::state_of(hwnd) }.expect("popup state");
+        let line = state.metrics.item_height;
+        let page = state.layout.viewport_height(state.metrics);
+        // Three lines and ten lines are on both sides of the page, and the menu has room to move.
+        assert!(
+            3 * line < page && page < 10 * line,
+            "page {page}, line {line}"
+        );
+        assert!(state.layout.max_scroll > 2 * page);
+        let at = POINT { x: -1, y: -1 };
+        for lines in [0, 1, 3, 10, WHEEL_PAGESCROLL] {
+            test_support::set_wheel_lines(lines);
+            let expected = match lines {
+                WHEEL_PAGESCROLL => page,
+                _ => (lines as i32 * line).min(page),
+            };
+            for sign in [-1, 1] {
+                state.scroll.set(page);
+                state.wheel_rest.set(0);
+                unsafe { session.on_wheel(at, (sign * 120) as i16, false) };
+                assert_eq!(
+                    state.scroll.get(),
+                    page - sign * expected,
+                    "{lines} lines, direction {sign}"
+                );
+            }
+        }
+        // Ctrl+wheel keeps 3 items whatever the setting (#3417).
+        for lines in [0, 1, 10, WHEEL_PAGESCROLL] {
+            test_support::set_wheel_lines(lines);
+            for sign in [-1, 1] {
+                state.scroll.set(page);
+                state.wheel_rest.set(0);
+                unsafe { session.on_wheel(at, (sign * 120) as i16, true) };
+                assert_eq!(
+                    state.scroll.get(),
+                    page - sign * 3 * line,
+                    "Ctrl, {lines} lines, direction {sign}"
+                );
+            }
+        }
         unsafe { window::destroy(hwnd) };
     }
 
