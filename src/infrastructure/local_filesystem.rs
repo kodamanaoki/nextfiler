@@ -40,6 +40,7 @@ pub mod shell_action;
 // not run in CI; #1765).
 #[cfg(test)]
 mod shell_action_delete_probe;
+mod sparse;
 pub mod total_bytes;
 pub mod transfer;
 mod unbuffered_read;
@@ -97,6 +98,10 @@ mod same_name_tests;
 #[cfg(test)]
 #[path = "local_filesystem/other_kind_tests.rs"]
 mod other_kind_tests;
+
+#[cfg(test)]
+#[path = "local_filesystem/sparse_tests.rs"]
+mod sparse_tests;
 
 pub struct LocalFileSystem {
     /// The decision point for the code page that decodes ZIP entry names without the UTF-8 flag
