@@ -2369,6 +2369,10 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
 ///
 /// Cost: the shell's progress window shows the temporary name (`name.nfdup-…`).
 ///
+/// Where the mark of the web is a separate file next to the item (a WSL share), the rename leaves it
+/// under the temporary name, so it is moved to the real name afterwards ([`carry_left_mark`],
+/// #3389).
+///
 /// [`ProgressSink::check_cancel`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 pub fn duplicate_item(
     src: &Path,
@@ -2488,7 +2492,10 @@ pub fn duplicate_item(
         match failure {
             Some(e) => (settle_partial(&temp_path, &dest), Err(e)),
             None => match finish_duplicate_rename(&temp_path, &dest, owner_hwnd) {
-                Ok(()) => (Some(dest), Ok(())),
+                Ok(()) => {
+                    carry_left_mark(&temp_path, &dest);
+                    (Some(dest), Ok(()))
+                }
                 // The completed duplicate remains under the temporary name. It is still returned as
                 // a result (it can be reverted with Undo).
                 Err(e) => (Some(temp_path), Err(e)),
@@ -2680,8 +2687,31 @@ fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
         return None;
     }
     match rename_no_replace(temp_path, dest) {
-        Ok(()) => Some(dest.to_path_buf()),
+        Ok(()) => {
+            carry_left_mark(temp_path, dest);
+            Some(dest.to_path_buf())
+        }
         Err(_) => Some(temp_path.to_path_buf()),
+    }
+}
+
+/// After a duplicate was renamed from its temporary name to `dest`, moves the Mark of the Web the
+/// rename left under the temporary name (#3389).
+///
+/// On a WSL share the shell's copy writes the mark as a separate file named after the temporary
+/// name, and the rename does not take it along, so `name.nfdup-…:Zone.Identifier` was left next to
+/// the duplicate ([`zone_identifier::carry_detached`]). On NTFS the mark moved with the item and
+/// nothing is done.
+///
+/// A failure is only logged: the duplicate itself is complete, and what remains is the state before
+/// the fix (the mark under the temporary name).
+///
+/// [`zone_identifier::carry_detached`]: crate::infrastructure::zone_identifier::carry_detached
+fn carry_left_mark(temp: &Path, dest: &Path) {
+    if let Err(e) = crate::infrastructure::zone_identifier::carry_detached(temp, dest) {
+        log::warn!(
+            "could not move the mark left under the duplicate's temporary name {temp:?}: {e}"
+        );
     }
 }
 
@@ -4380,5 +4410,52 @@ mod tests {
         for (i, dest) in out.iter().enumerate() {
             assert_eq!(dest.dest, PathBuf::from(format!("C:\\d\\f{i}.txt")));
         }
+    }
+}
+
+/// Live checks on a WSL share (#3389). Not run in CI: the runner has no WSL.
+#[cfg(test)]
+mod wsl_tests {
+    use super::*;
+    use crate::infrastructure::com_scope::ComScope;
+    use crate::infrastructure::zone_identifier;
+
+    /// #3389: a duplicate on a WSL share leaves nothing named after its temporary name, and the
+    /// mark the shell's copy wrote is under the real name (as with File Explorer's copy).
+    ///
+    /// `NEXTFILER_TEST_WSL_DIR` names a scratch folder on the share
+    /// (`\\wsl.localhost\<distro>\home\<user>\scratch`); the test works in a new subfolder and
+    /// removes it. Fails without [`carry_left_mark`]: `copy.txt.nfdup-…:Zone.Identifier` stays
+    /// next to the duplicate and `copy.txt` has no mark.
+    #[test]
+    #[ignore = "needs a scratch folder on a WSL share in NEXTFILER_TEST_WSL_DIR"]
+    fn duplicate_item_on_a_wsl_share_leaves_no_temp_named_mark() {
+        let root = PathBuf::from(
+            std::env::var_os("NEXTFILER_TEST_WSL_DIR").expect("NEXTFILER_TEST_WSL_DIR"),
+        );
+        let _com = ComScope::new();
+        let dir = root.join(format!("nf3389-{:x}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create the work folder");
+        let src = dir.join("original.txt");
+        std::fs::write(&src, b"payload").expect("write the source");
+
+        let (made, res) = duplicate_item(&src, "copy.txt", None, None);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mark = zone_identifier::read(&dir.join("copy.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        res.expect("it can duplicate");
+        assert_eq!(made, Some(dir.join("copy.txt")));
+        assert!(
+            names.iter().all(|n| !n.contains(".nfdup-")),
+            "nothing named after the temporary name is left: {names:?}"
+        );
+        assert!(
+            mark.is_some(),
+            "the shell's mark is under the real name: {names:?}"
+        );
     }
 }
