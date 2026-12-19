@@ -170,6 +170,19 @@ pub(crate) fn restore_holes(
     after: Option<&SparseSnapshot>,
     dest: &Path,
 ) -> io::Result<Result<(), Untouched>> {
+    restore_holes_waiting(before, after, dest, &mut || {
+        std::thread::sleep(std::time::Duration::from_millis(100))
+    })
+}
+
+/// [`restore_holes`] with the wait between the attempts to open `dest` given by the caller, so a
+/// test can act at the moment the open has met a sharing violation instead of guessing the timing.
+pub(crate) fn restore_holes_waiting(
+    before: &SparseSnapshot,
+    after: Option<&SparseSnapshot>,
+    dest: &Path,
+    wait: &mut dyn FnMut(),
+) -> io::Result<Result<(), Untouched>> {
     let mut holes = holes(&before.allocated, before.len);
     if let Some(after) = after {
         if (after.len, after.modified) != (before.len, before.modified) {
@@ -180,7 +193,7 @@ pub(crate) fn restore_holes(
 
     let wide = crate::infrastructure::win32_path::existing_item_wide(dest);
     // No write sharing: nobody may write into a gap between the check below and the zeroing.
-    let (handle, waited) = open_dest(&wide)?;
+    let (handle, waited) = open_dest(&wide, wait)?;
     // Keep the times the copy engine gave the destination: without this, zeroing makes the
     // modification time "now" (measured). `0xFFFF_FFFF` in both halves tells the file system not
     // to update that time for any operation through this handle.
@@ -323,7 +336,7 @@ fn open(
 /// sharing violation; anything else, or a violation that lasts, leaves the file as copied. The
 /// other opener may have been a writer, so a destination that had to be waited for is read back
 /// before it is punched (see [`restore_holes`]).
-fn open_dest(wide: &[u16]) -> io::Result<(Owned<HANDLE>, bool)> {
+fn open_dest(wide: &[u16], wait: &mut dyn FnMut()) -> io::Result<(Owned<HANDLE>, bool)> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ATTEMPTS: u32 = 10;
     let mut attempt = 1;
@@ -331,7 +344,7 @@ fn open_dest(wide: &[u16]) -> io::Result<(Owned<HANDLE>, bool)> {
         match open(wide, GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ) {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < ATTEMPTS => {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                wait();
             }
             result => return result.map(|handle| (handle, attempt > 1)),
         }
