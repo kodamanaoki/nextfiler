@@ -1470,7 +1470,7 @@ fn run_delete_into(
                     &queued_paths,
                     &delete_verdicts.borrow(),
                     crate::infrastructure::local_filesystem::query::exists,
-                    crate::infrastructure::local_filesystem::transfer::match_key,
+                    crate::infrastructure::local_filesystem::transfer::PairKey::of,
                 );
                 let retry = elevation_retry_to_run(elevation, &elevation_targets);
                 if !retry.is_empty() {
@@ -1719,36 +1719,60 @@ fn elevated_retry_flags(mode: DeleteMode, ask_before_permanent: bool) -> FILEOPE
 /// actually remain). Other reasons such as sharing violations are not included (they are left to
 /// the route of naming holders in #1348). The order is the `queued_paths` order.
 ///
-/// **The check is done with `key` (`match_key` in production).** `queued_paths` is in the form of
-/// the input (case and 8.3 short names can differ from the entity), and the outcome side is the
+/// **The check is done with `key` (`PairKey::of` in production).** `queued_paths` is in the form
+/// of the input (case and 8.3 short names can differ from the entity), and the outcome side is the
 /// long form the shell returns with `SIGDN_FILESYSPATH`, so a raw `starts_with` would miss and the
 /// second pass would silently not run (self-review M1). Whether something is beneath is decided
-/// by a prefix match of the key at a **component boundary** (`\`) — so that `a` does not become
-/// beneath `ab`.
+/// by a prefix match of the folded key at a **component boundary** (`\`) — so that `a` does not
+/// become beneath `ab`.
+///
+/// **Each denied outcome goes to one item, the one spelled closest to it** (#3400), with the same
+/// rules as the owner of a transfer row ([`owner_among`](super::transfer::owner_among)). The
+/// folded key alone cannot tell apart `a.txt` and `A.txt` in a case-sensitive folder: when
+/// `a.txt` was denied and `A.txt` was in use, both would enter the second pass, and the shell
+/// would show its "File In Use" prompt for `A.txt`. When the items were also submitted nested
+/// (`Box` and `Box\inner`), one item is taken per level, since each of them remains.
 fn elevation_retry_targets(
     queued_paths: &[PathBuf],
     verdicts: &[(PathBuf, PostItemVerdict, u32)],
     present: impl Fn(&Path) -> bool,
-    key: impl Fn(&Path) -> Vec<u16>,
+    key: impl Fn(&Path) -> super::transfer::PairKey,
 ) -> Vec<PathBuf> {
-    let denied: Vec<Vec<u16>> = verdicts
-        .iter()
-        .filter(|(_, verdict, code)| {
-            *verdict == PostItemVerdict::Failed
-                && *code == win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC
-        })
-        .map(|(path, _, _)| key(path))
-        .collect();
-    let under = |item: &[u16], top: &[u16]| {
-        item.starts_with(top) && (item.len() == top.len() || item[top.len()] == u16::from(b'\\'))
+    use super::transfer::owner_among;
+
+    let mut denied = verdicts.iter().filter(|(_, verdict, code)| {
+        *verdict == PostItemVerdict::Failed
+            && *code == win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC
+    });
+    // Keying is a system call (`GetLongPathNameW`; #2042), so nothing is keyed without a denial.
+    let Some(first) = denied.next() else {
+        return Vec::new();
     };
+    let tops: Vec<&Path> = queued_paths.iter().map(PathBuf::as_path).collect();
+    let keys: Vec<_> = tops.iter().map(|top| key(top)).collect();
+    let mut owned = vec![false; tops.len()];
+    for (path, _, _) in std::iter::once(first).chain(denied) {
+        let path_key = key(path);
+        // An item above the owner that was also submitted (a nested selection) is left with the
+        // denied child too, so one owner is taken per level, each by the same rules.
+        let mut shallower: Vec<usize> = (0..tops.len()).collect();
+        loop {
+            let level_tops: Vec<&Path> = shallower.iter().map(|&i| tops[i]).collect();
+            let level_keys: Vec<_> = shallower.iter().map(|&i| keys[i].clone()).collect();
+            let Some((at, _)) = owner_among(&level_tops, &level_keys, path, &path_key) else {
+                break;
+            };
+            let at = shallower[at];
+            owned[at] = true;
+            let depth = keys[at].folded_len();
+            shallower.retain(|&i| keys[i].folded_len() < depth);
+        }
+    }
     queued_paths
         .iter()
-        .filter(|top| {
-            let top_key = key(top);
-            denied.iter().any(|d| under(d, &top_key)) && present(top)
-        })
-        .cloned()
+        .zip(owned)
+        .filter(|(top, owned)| *owned && present(top))
+        .map(|(top, _)| top.clone())
         .collect()
 }
 
@@ -2680,12 +2704,7 @@ mod tests {
             (ok.clone(), PostItemVerdict::Transferred, 0),
         ];
         let queued = vec![a, b.clone(), c, gone.clone(), ok];
-        let targets = elevation_retry_targets(
-            &queued,
-            &verdicts,
-            |p| p != gone,
-            crate::infrastructure::local_filesystem::transfer::match_key,
-        );
+        let targets = elevation_retry_targets(&queued, &verdicts, |p| p != gone, spelled_key);
         assert_eq!(
             targets,
             vec![b],
@@ -2698,7 +2717,6 @@ mod tests {
     /// raw `starts_with`, the former makes the second pass silently not run.
     #[test]
     fn elevation_retry_targets_match_by_key_on_component_boundary() {
-        use crate::infrastructure::local_filesystem::transfer::match_key;
         let denied = win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC;
         let upper = PathBuf::from("C:\\NF1450\\Locked");
         let a = PathBuf::from("C:\\nf1450\\a");
@@ -2715,12 +2733,101 @@ mod tests {
             ),
         ];
         let queued = vec![upper.clone(), a];
-        let targets = elevation_retry_targets(&queued, &verdicts, |_| true, match_key);
+        let targets = elevation_retry_targets(&queued, &verdicts, |_| true, spelled_key);
         assert_eq!(
             targets,
             vec![upper],
             "a case difference is picked up, and `a` is not made beneath `ab`"
         );
+    }
+
+    /// The key of a path as it is spelled, without asking the file system (the test paths do not
+    /// exist, and `PairKey::of` would fall back to the same spelling).
+    fn spelled_key(path: &Path) -> crate::infrastructure::local_filesystem::transfer::PairKey {
+        use std::os::windows::ffi::OsStrExt;
+        crate::infrastructure::local_filesystem::transfer::PairKey::from_long_form(
+            path.as_os_str().encode_wide().collect(),
+        )
+    }
+
+    /// `a.txt` denied and `A.txt` in use in a case-sensitive folder: only `a.txt` enters the
+    /// second pass (#3400). With the folded key alone, both did, and the shell asked about the
+    /// file in use.
+    #[test]
+    fn elevation_retry_targets_take_only_the_denied_one_of_two_case_names() {
+        use crate::infrastructure::local_filesystem::win32_error_codes::COPYENGINE_E_SHARING_VIOLATION_SRC;
+        let lower = PathBuf::from("C:\\d\\a.txt");
+        let upper = PathBuf::from("C:\\d\\A.txt");
+        for (denied, in_use) in [(&lower, &upper), (&upper, &lower)] {
+            let verdicts = vec![
+                (
+                    in_use.clone(),
+                    PostItemVerdict::Failed,
+                    COPYENGINE_E_SHARING_VIOLATION_SRC,
+                ),
+                (
+                    denied.clone(),
+                    PostItemVerdict::Failed,
+                    win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC,
+                ),
+            ];
+            let queued = vec![lower.clone(), upper.clone()];
+            let targets = elevation_retry_targets(&queued, &verdicts, |_| true, spelled_key);
+            assert_eq!(
+                targets,
+                vec![denied.clone()],
+                "only the denied one: {denied:?}"
+            );
+        }
+    }
+
+    /// A denial inside one of two folders whose names differ only in case goes to that folder
+    /// (#3400).
+    #[test]
+    fn elevation_retry_targets_take_the_folder_spelled_like_the_denied_child() {
+        let lower = PathBuf::from("C:\\d\\sub");
+        let upper = PathBuf::from("C:\\d\\Sub");
+        let verdicts = vec![(
+            PathBuf::from("C:\\d\\Sub\\x.txt"),
+            PostItemVerdict::Failed,
+            win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC,
+        )];
+        let queued = vec![lower, upper.clone()];
+        let targets = elevation_retry_targets(&queued, &verdicts, |_| true, spelled_key);
+        assert_eq!(targets, vec![upper]);
+    }
+
+    /// The folder above the two items was submitted in another case than the shell reports, so
+    /// neither is spelled exactly like the outcome; the name still tells which one it is (#3400).
+    #[test]
+    fn elevation_retry_targets_find_the_owner_typed_in_another_case() {
+        let lower = PathBuf::from("C:\\D\\a.txt");
+        let upper = PathBuf::from("C:\\D\\A.txt");
+        let verdicts = vec![(
+            PathBuf::from("C:\\d\\A.txt"),
+            PostItemVerdict::Failed,
+            win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC,
+        )];
+        let queued = vec![lower, upper.clone()];
+        let targets = elevation_retry_targets(&queued, &verdicts, |_| true, spelled_key);
+        assert_eq!(targets, vec![upper]);
+    }
+
+    /// A nested selection (`Box` and `Box\inner`) leaves both with the denied child, so both are
+    /// retried, as before #3400; the twin spelled `box` is not.
+    #[test]
+    fn elevation_retry_targets_keep_every_level_of_a_nested_selection() {
+        let outer = PathBuf::from("C:\\d\\Box");
+        let twin = PathBuf::from("C:\\d\\box");
+        let inner = PathBuf::from("C:\\d\\Box\\inner");
+        let verdicts = vec![(
+            PathBuf::from("C:\\d\\Box\\inner\\x.txt"),
+            PostItemVerdict::Failed,
+            win32_error_codes::COPYENGINE_E_ACCESS_DENIED_SRC,
+        )];
+        let queued = vec![outer.clone(), twin, inner.clone()];
+        let targets = elevation_retry_targets(&queued, &verdicts, |_| true, spelled_key);
+        assert_eq!(targets, vec![outer, inner]);
     }
 
     #[test]
