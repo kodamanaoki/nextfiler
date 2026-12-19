@@ -58,8 +58,8 @@ use windows::core::w;
 
 use crate::application::batch_rename::{
     CaseMode, ComposeError, ComposeSpec, ComposedRule, ConflictKind, DEFAULT_NAME_TEMPLATE,
-    EntryStatus, ExtensionScope, NumberTarget, PadSpec, PadWidth, RenamePlan, RenameRule,
-    ReplaceSpec, SearchMode, build_plan,
+    EntryStatus, ExtensionScope, FolderRules, NumberTarget, PadSpec, PadWidth, RenamePlan,
+    RenameRule, ReplaceSpec, SearchMode, build_plan,
 };
 use crate::application::rename_tokens::{
     CounterDefaults, ItemFacts, PathNames, RenameTemplate, Scanned, TemplateError, TokenLookup,
@@ -1157,6 +1157,10 @@ struct ParentSnapshot {
     case: NameEquivalence,
     /// The set of existing paths (normalized by `case`). `None` when the enumeration failed.
     existing: Option<HashSet<String>>,
+    /// The identity key of this folder (#3394), compared by [`build_plan`] instead of the folded
+    /// path. Two spellings that differ only in case get different keys only when their file
+    /// identities prove they are different folders.
+    folder_key: String,
 }
 
 /// The state of the parent folders of the targets, used to judge conflicts with existing files.
@@ -1184,9 +1188,30 @@ impl ExistingSnapshot {
             Some(ParentSnapshot {
                 case,
                 existing: Some(set),
+                ..
             }) => set.contains(&case.key(path)),
             _ => fs.exists(path),
         }
+    }
+}
+
+/// [`FolderRules`] over a snapshot. A parent that is not in the snapshot falls to the rule of the
+/// whole file system and to its folded path.
+struct SnapshotRules<'a> {
+    snapshot: &'a ExistingSnapshot,
+    fs: &'a dyn FileSystem,
+}
+
+impl FolderRules for SnapshotRules<'_> {
+    fn rule_at(&self, path: &Path) -> NameEquivalence {
+        self.snapshot.rule_at(self.fs, path)
+    }
+
+    fn folder_key(&self, parent: &Path) -> String {
+        self.snapshot.0.get(parent).map_or_else(
+            || self.fs.name_equivalence().key(parent),
+            |p| p.folder_key.clone(),
+        )
     }
 }
 
@@ -1196,6 +1221,15 @@ impl ExistingSnapshot {
 /// The parents are the deduplicated set of the `parent()` of `items`. A parent whose enumeration
 /// failed has no set, and the caller falls to sequential `fs.exists` queries for that parent only
 /// ([`ExistingSnapshot::exists`]).
+///
+/// Parents whose paths differ only in case are told apart by [`FileSystem::file_identity`]
+/// (#3394). In a case-sensitive folder `DIR` and `dir` can be different folders whose listings are
+/// identical, so the listing cannot tell them apart; the identity is the only way. When every
+/// spelling of such a group has an identity, equal identities share one folder key and different
+/// ones get different keys. When any identity is `None` the whole group stays folded: `None` does
+/// not mean "different", and folding is the safe side (a real duplicate is never missed).
+/// `file_identity` is called only for a group of two or more spellings, so the usual case costs no
+/// extra I/O.
 ///
 /// It used to enumerate only when "all items are under the same folder", and otherwise fell back
 /// to `fs.exists` for every item. The premise was "the targets of this UI are the selected files
@@ -1231,7 +1265,7 @@ fn collect_existing(fs: &Arc<dyn FileSystem>, items: &[(PathBuf, String)]) -> Ex
         .iter()
         .filter_map(|(p, _)| p.parent().map(Path::to_path_buf))
         .collect();
-    let map = parents
+    let mut map: HashMap<PathBuf, ParentSnapshot> = parents
         .into_iter()
         .map(|parent| {
             let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok();
@@ -1239,9 +1273,49 @@ fn collect_existing(fs: &Arc<dyn FileSystem>, items: &[(PathBuf, String)]) -> Ex
             let case = fs.name_equivalence_in(&parent, &names);
             let existing =
                 entries.map(|items| items.iter().map(|item| case.key(&item.path)).collect());
-            (parent, ParentSnapshot { case, existing })
+            let folder_key = case.key(&parent);
+            (
+                parent,
+                ParentSnapshot {
+                    case,
+                    existing,
+                    folder_key,
+                },
+            )
         })
         .collect();
+
+    // Group the spellings that differ only in case, and split them by file identity.
+    let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for parent in map.keys() {
+        groups
+            .entry(NameEquivalence::IgnoreCase.key(parent))
+            .or_default()
+            .push(parent.clone());
+    }
+    for (group_key, mut spellings) in groups {
+        if spellings.len() < 2 {
+            continue;
+        }
+        spellings.sort();
+        let identities: Option<Vec<_>> = spellings.iter().map(|p| fs.file_identity(p)).collect();
+        let Some(identities) = identities else {
+            continue;
+        };
+        let mut distinct = Vec::new();
+        for (parent, identity) in spellings.iter().zip(identities) {
+            let n = distinct
+                .iter()
+                .position(|d| *d == identity)
+                .unwrap_or_else(|| {
+                    distinct.push(identity);
+                    distinct.len() - 1
+                });
+            if let Some(snapshot) = map.get_mut(parent) {
+                snapshot.folder_key = format!("{group_key}#{n}");
+            }
+        }
+    }
     ExistingSnapshot(map)
 }
 
@@ -2416,7 +2490,10 @@ impl DialogState {
             &self.items,
             &rule,
             self.scope,
-            &|p| self.existing.rule_at(fs, p),
+            &SnapshotRules {
+                snapshot: &self.existing,
+                fs,
+            },
             |p| self.existing.exists(fs, p),
             &|i| lookup_at(names, scan, needs_times, i),
         );
@@ -3029,7 +3106,10 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            &|p| snapshot.rule_at(fs.as_ref(), p),
+            &SnapshotRules {
+                snapshot: &snapshot,
+                fs: fs.as_ref(),
+            },
             |p| snapshot.exists(fs.as_ref(), p),
             &|_| TokenLookup::EMPTY,
         )
@@ -3128,6 +3208,126 @@ mod tests {
             EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
         );
         assert_eq!(plan.entries[1].status, EntryStatus::Ok);
+    }
+
+    /// The plan of `rule` (`FullName`), judged with the snapshot of `fs` as the dialog does.
+    fn rule_plan(
+        fs: &Arc<dyn FileSystem>,
+        items: &[(PathBuf, String)],
+        rule: &dyn RenameRule,
+    ) -> RenamePlan {
+        let snapshot = collect_existing(fs, items);
+        build_plan(
+            items,
+            rule,
+            ExtensionScope::FullName,
+            &SnapshotRules {
+                snapshot: &snapshot,
+                fs: fs.as_ref(),
+            },
+            |p| snapshot.exists(fs.as_ref(), p),
+            &|_| TokenLookup::EMPTY,
+        )
+    }
+
+    fn identity(file_id: u128) -> crate::domain::file_system::FileIdentity {
+        crate::domain::file_system::FileIdentity {
+            volume_serial: 1,
+            file_id,
+        }
+    }
+
+    /// Two folders whose names differ only in case are different folders when their file
+    /// identities differ (#3394).
+    ///
+    /// Fails when: the parent is folded, so the same new name in `DIR` and `dir` is reported as
+    /// `DuplicateInBatch`.
+    #[test]
+    fn snapshot_separates_case_folders_by_identity() {
+        let mock = MockFileSystem::new(vec![]);
+        for (dir, id) in [("C:\\x\\DIR", 1), ("C:\\x\\dir", 2)] {
+            mock.set_directory_listing(PathBuf::from(dir), listing(dir, &["a.txt"]));
+            mock.set_file_identity(PathBuf::from(dir), identity(id));
+        }
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+        let plan = rule_plan(
+            &fs,
+            &[
+                (PathBuf::from("C:\\x\\DIR\\a.txt"), "a.txt".to_string()),
+                (PathBuf::from("C:\\x\\dir\\a.txt"), "a.txt".to_string()),
+            ],
+            &crate::application::batch_rename::FixedStringReplace::new("a", "b"),
+        );
+
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+        assert_eq!(plan.entries[1].status, EntryStatus::Ok);
+    }
+
+    /// Two spellings of one folder (same identity) are one folder, so the same new name is a real
+    /// duplicate (#3394).
+    ///
+    /// Fails when: the group is split without comparing the identities.
+    #[test]
+    fn snapshot_joins_two_spellings_with_one_identity() {
+        let mock = MockFileSystem::new(vec![]);
+        for dir in ["C:\\x\\DIR", "C:\\x\\dir"] {
+            mock.set_directory_listing(PathBuf::from(dir), listing(dir, &["a.txt", "c.txt"]));
+            mock.set_file_identity(PathBuf::from(dir), identity(7));
+        }
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+        let rule = crate::application::batch_rename::build_replace_rule(&ReplaceSpec {
+            mode: SearchMode::Regex,
+            search: "^.*$".to_string(),
+            replace: "z.txt".to_string(),
+            ..ReplaceSpec::default()
+        })
+        .unwrap();
+        let plan = rule_plan(
+            &fs,
+            &[
+                (PathBuf::from("C:\\x\\DIR\\a.txt"), "a.txt".to_string()),
+                (PathBuf::from("C:\\x\\dir\\c.txt"), "c.txt".to_string()),
+            ],
+            rule.as_ref(),
+        );
+
+        for e in &plan.entries {
+            assert_eq!(
+                e.status,
+                EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+            );
+        }
+    }
+
+    /// A missing identity does not mean "different": the group stays folded (#3394).
+    ///
+    /// Fails when: a spelling without an identity is treated as a separate folder.
+    #[test]
+    fn snapshot_stays_folded_without_identity() {
+        let mock = MockFileSystem::new(vec![]);
+        for dir in ["C:\\x\\DIR", "C:\\x\\dir"] {
+            mock.set_directory_listing(PathBuf::from(dir), listing(dir, &["a.txt"]));
+        }
+        mock.set_file_identity(PathBuf::from("C:\\x\\DIR"), identity(1));
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+
+        let plan = rule_plan(
+            &fs,
+            &[
+                (PathBuf::from("C:\\x\\DIR\\a.txt"), "a.txt".to_string()),
+                (PathBuf::from("C:\\x\\dir\\a.txt"), "a.txt".to_string()),
+            ],
+            &crate::application::batch_rename::FixedStringReplace::new("a", "b"),
+        );
+
+        for e in &plan.entries {
+            assert_eq!(
+                e.status,
+                EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+            );
+        }
     }
 
     /// The status display covers all variants and does not produce a column that is an empty
@@ -4169,7 +4369,7 @@ mod tests {
             &items,
             &rule,
             scope,
-            &|_| NameEquivalence::IgnoreCase,
+            &NameEquivalence::IgnoreCase,
             |_| false,
             &|_| TokenLookup::EMPTY,
         )

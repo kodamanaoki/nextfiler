@@ -990,16 +990,40 @@ fn is_invalid_name(name: &str) -> bool {
         || name.ends_with('.')
 }
 
+/// The name rules and folder identities [`build_plan`] needs (#3394).
+pub trait FolderRules {
+    /// The name rule of the folder that holds `path`.
+    fn rule_at(&self, path: &Path) -> NameEquivalence;
+
+    /// The identity key of the folder `parent` itself: two keys are equal if and only if the two
+    /// folders are treated as the same folder.
+    fn folder_key(&self, parent: &Path) -> String;
+}
+
+/// A uniform rule: every folder follows it, and folders are identified by their folded path.
+impl FolderRules for NameEquivalence {
+    fn rule_at(&self, _path: &Path) -> NameEquivalence {
+        *self
+    }
+
+    fn folder_key(&self, parent: &Path) -> String {
+        self.key(parent)
+    }
+}
+
 /// A pure function that computes a [`RenamePlan`] from the selected items and the rule.
 ///
 /// `items` is a sequence of `(old path, old name)`. `exists` is a closure returning "whether that
 /// path already exists on the FS", used to detect collisions with existing files (tests use an
 /// arbitrary set; presentation uses a snapshot of a directory enumeration or `fs.exists`).
 ///
-/// `rule_at` returns the name rule of **the folder that holds the given path** (#3386; a batch can
-/// span folders, and a case-sensitive attribute belongs to a single folder). Duplicates in the
+/// `folders` gives the name rule of **the folder that holds the given path** (#3386; a batch can
+/// span folders, and a case-sensitive attribute belongs to a single folder). The parent folders
+/// are compared by [`FolderRules::folder_key`] and only the last name is folded by the rule of
+/// its folder (#3394), so `DIR\a.txt` and `dir\a.txt` in a case-sensitive folder are not mixed
+/// up, and one folder reached by two spellings is still one folder. Duplicates in the
 /// batch, collisions with existing items, and the decision of "is it a rename to itself" are all
-/// made with the key of [`NameEquivalence::key`], so in a folder that distinguishes case,
+/// made with that key (the folder key plus [`NameEquivalence::name_key`]), so in a folder that distinguishes case,
 /// `readme.txt` -> `README.TXT` is treated as a different path and becomes a target of the check
 /// for collisions with existing items (#970). A caller that builds `exists` as a set lookup must
 /// normalize that set with **the same rule** as well. If they diverge, an existing file differing
@@ -1027,14 +1051,21 @@ pub fn build_plan<'m, E>(
     items: &[(PathBuf, String)],
     rule: &dyn RenameRule,
     scope: ExtensionScope,
-    rule_at: &dyn Fn(&Path) -> NameEquivalence,
+    folders: &dyn FolderRules,
     exists: E,
     lookup: &dyn Fn(usize) -> TokenLookup<'m>,
 ) -> RenamePlan
 where
     E: Fn(&Path) -> bool,
 {
-    let key_of = |path: &Path| rule_at(path).key(path);
+    let key_of = |path: &Path| match (path.parent(), path.file_name()) {
+        (Some(parent), Some(file_name)) => format!(
+            "{}/{}",
+            folders.folder_key(parent),
+            folders.rule_at(path).name_key(&file_name.to_string_lossy())
+        ),
+        _ => folders.rule_at(path).key(path),
+    };
 
     // 1st pass: computes the new name, new path and
     // provisional status (Invalid / Unchanged / Ok / Pending / MissingValue).
@@ -1387,7 +1418,7 @@ mod tests {
             items,
             rule,
             scope,
-            &|_| NameEquivalence::IgnoreCase,
+            &NameEquivalence::IgnoreCase,
             exists,
             &|_| TokenLookup::EMPTY,
         )
@@ -2222,7 +2253,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            &|_| NameEquivalence::Exact,
+            &NameEquivalence::Exact,
             |p| p == existing,
             &|_| TokenLookup::EMPTY,
         );
@@ -2236,6 +2267,85 @@ mod tests {
             "is excluded from the targets of execution"
         );
         assert!(plan.has_conflicts(), "the preview shows a conflict");
+    }
+
+    /// A test-local [`FolderRules`]: a fixed rule and a custom folder key.
+    struct TestFolders {
+        rule: NameEquivalence,
+        key: fn(&Path) -> String,
+    }
+
+    impl FolderRules for TestFolders {
+        fn rule_at(&self, _path: &Path) -> NameEquivalence {
+            self.rule
+        }
+
+        fn folder_key(&self, parent: &Path) -> String {
+            (self.key)(parent)
+        }
+    }
+
+    /// #3394: the same name in two folders whose names differ only in case (distinct folders
+    /// inside a case-sensitive parent) is not a duplicate.
+    ///
+    /// Fails when: the parent is folded into the key, so `DIR\a.txt` -> `b.txt` and
+    /// `dir\a.txt` -> `b.txt` are reported as `DuplicateInBatch`.
+    #[test]
+    fn plan_keeps_same_names_in_distinct_case_folders() {
+        let folders = TestFolders {
+            rule: NameEquivalence::IgnoreCaseAsWindows,
+            key: |p| p.to_string_lossy().replace('\\', "/"),
+        };
+        let plan = build_plan(
+            &items(&[
+                ("C:\\x\\DIR\\a.txt", "a.txt"),
+                ("C:\\x\\dir\\a.txt", "a.txt"),
+            ]),
+            &FixedStringReplace::new("a", "b"),
+            ExtensionScope::Stem,
+            &folders,
+            |_| false,
+            &|_| TokenLookup::EMPTY,
+        );
+        assert_eq!(plan.entries[0].status, EntryStatus::Ok);
+        assert_eq!(plan.entries[1].status, EntryStatus::Ok);
+    }
+
+    /// #3394: one folder reached by two spellings still collides on a case-sensitive rule.
+    ///
+    /// Fails when: the parent spelling is used as the key, so the two `z.txt` targets (same
+    /// folder, different spelling) are not reported as `DuplicateInBatch`.
+    #[test]
+    fn plan_flags_duplicate_across_two_spellings_of_one_folder() {
+        let folders = TestFolders {
+            rule: NameEquivalence::Exact,
+            key: |p| p.to_string_lossy().replace('\\', "/").to_lowercase(),
+        };
+        let plan = build_plan(
+            &items(&[
+                ("C:\\x\\DIR\\a.txt", "a.txt"),
+                ("C:\\x\\Dir\\c.txt", "c.txt"),
+            ]),
+            build_replace_rule(&ReplaceSpec {
+                mode: SearchMode::Regex,
+                search: "^.*$".to_string(),
+                replace: "z".to_string(),
+                ..ReplaceSpec::default()
+            })
+            .unwrap()
+            .as_ref(),
+            ExtensionScope::Stem,
+            &folders,
+            |_| false,
+            &|_| TokenLookup::EMPTY,
+        );
+        for e in &plan.entries {
+            assert_eq!(e.new_name, "z.txt");
+            assert_eq!(
+                e.status,
+                EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
+            );
+        }
     }
 
     /// #970: Existing collisions can be looked up even on a remote FS (`/`-separated).
@@ -2261,7 +2371,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            &|_| case,
+            &case,
             |p| existing.contains(&case.key(p)),
             &|_| TokenLookup::EMPTY,
         );
@@ -2287,7 +2397,7 @@ mod tests {
             &items(&[("/d/a.txt", "a.txt")]),
             &FixedStringReplace::new("a", "b"),
             ExtensionScope::Stem,
-            &|_| case,
+            &case,
             |p| existing.contains(&case.key(p)),
             &|_| TokenLookup::EMPTY,
         );
@@ -2309,7 +2419,7 @@ mod tests {
                 mode: CaseMode::Upper,
             },
             ExtensionScope::FullName,
-            &|_| NameEquivalence::Exact,
+            &NameEquivalence::Exact,
             // The old path itself exists, but the new name (differing in case) does not.
             |p| p == Path::new("C:\\d\\a.txt"),
             &|_| TokenLookup::EMPTY,
@@ -2521,7 +2631,7 @@ mod tests {
             &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
-            &|_| NameEquivalence::Exact,
+            &NameEquivalence::Exact,
             |_| false,
             &|_| TokenLookup::EMPTY,
         );
@@ -3134,7 +3244,7 @@ mod tests {
             items,
             rule,
             ExtensionScope::Stem,
-            &|_| NameEquivalence::IgnoreCase,
+            &NameEquivalence::IgnoreCase,
             |_| false,
             &|i| TokenLookup::scanned(Scanned::Ready(facts[i].as_ref())),
         )
@@ -3180,7 +3290,7 @@ mod tests {
                 &items(&[("C:\\d\\memo.txt", "memo.txt")]),
                 rule.as_ref(),
                 ExtensionScope::Stem,
-                &|_| NameEquivalence::IgnoreCase,
+                &NameEquivalence::IgnoreCase,
                 |_| false,
                 &|_| PENDING,
             );
@@ -3197,7 +3307,7 @@ mod tests {
             &items(&[("C:\\d\\p_1.txt", "p_1.txt"), ("C:\\d\\p_2.txt", "p_2.txt")]),
             rule.as_ref(),
             ExtensionScope::Stem,
-            &|_| NameEquivalence::IgnoreCase,
+            &NameEquivalence::IgnoreCase,
             |_| false,
             &|i| {
                 if i == 0 { ready(&f) } else { PENDING }
@@ -3403,7 +3513,7 @@ mod tests {
                 &items(&[("C:\\Trip\\IMG_1.jpg", "IMG_1.jpg")]),
                 rule.as_ref(),
                 ExtensionScope::Stem,
-                &|_| NameEquivalence::IgnoreCase,
+                &NameEquivalence::IgnoreCase,
                 |_| false,
                 &|_| in_trip(Scanned::Pending),
             );
@@ -3536,7 +3646,7 @@ mod tests {
             &items,
             &rule,
             ExtensionScope::FullName,
-            &|_| NameEquivalence::IgnoreCase,
+            &NameEquivalence::IgnoreCase,
             |_| false,
             &|_| ready(&f),
         );
@@ -3706,7 +3816,7 @@ mod tests {
             &items,
             &rule,
             ExtensionScope::Stem,
-            &|_| NameEquivalence::IgnoreCase,
+            &NameEquivalence::IgnoreCase,
             |_| false,
             &|_| PENDING,
         );
