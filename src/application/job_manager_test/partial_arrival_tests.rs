@@ -133,20 +133,33 @@ fn run(
     cancel_in: Option<&str>,
     store: &TagManager,
 ) -> (TransferUndoInfo, usize) {
-    run_with(is_move, items, to, dest_fs, keys, (cancel_in, None), store)
+    run_with(
+        is_move,
+        items,
+        to,
+        dest_fs,
+        keys,
+        (cancel_in, None, None),
+        store,
+    )
 }
 
-/// [`run`] with an answer for every collision.
+/// What [`run_with`] does besides the job: the file to cancel in, the answer for every collision, and
+/// a hook that sees the progress.
+type Extras<'a> = (
+    Option<&'a str>,
+    Option<crate::domain::job_ui::UnattendedPolicy>,
+    Option<&'a (dyn Fn(&ProgressInfo) + Sync)>,
+);
+
+/// [`run`] with [`Extras`].
 fn run_with(
     is_move: bool,
     items: Vec<TransferSource>,
     to: &End,
     dest_fs: Arc<dyn FileSystem>,
     keys: TagSourceKeys,
-    (cancel_in, unattended): (
-        Option<&str>,
-        Option<crate::domain::job_ui::UnattendedPolicy>,
-    ),
+    (cancel_in, unattended, hook): Extras,
     store: &TagManager,
 ) -> (TransferUndoInfo, usize) {
     let plan =
@@ -179,6 +192,9 @@ fn run_with(
     };
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let progress = |p: ProgressInfo| {
+        if let Some(hook) = hook {
+            hook(&p);
+        }
         if p.processed_bytes > 0 && cancel_in == Some(p.current_item_name.as_str()) {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -679,56 +695,121 @@ fn two_folders_that_could_not_be_created_at_one_place_get_no_tag() {
 }
 
 /// With "Keep the newer one", `a.txt` arrives and the newer `A.txt` of a server that tells names apart
-/// by case is to replace it on a destination that does not, but its source cannot be opened. The
-/// destination still holds `a.txt`, so it keeps its tag. Fails when: the landing of the earlier file is
-/// dropped before the replacement touches the destination.
+/// by case is to replace it on a destination that does not. Its source cannot be opened, or the
+/// destination file cannot, because another program holds it. The destination still holds `a.txt`, so
+/// it keeps its tag. Fails when: the landing of the earlier file is dropped before the replacement
+/// truncates it.
 #[test]
 fn a_replacement_that_fails_before_writing_keeps_the_earlier_landing() {
     use crate::domain::file_system::NameEquivalence;
     use crate::domain::job_ui::UnattendedPolicy;
+    use std::os::windows::fs::OpenOptionsExt;
+    for is_locked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            End::sftp("/home/s"),
+            End::local(dir.path().to_str().unwrap()),
+        );
+        let root = from.path.join("F");
+        // The queue takes `a.txt` first.
+        let src = source(&root, &["A.txt", "a.txt"]);
+        src.set_name_equivalence(NameEquivalence::Exact);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let new = old + std::time::Duration::from_secs(60);
+        let mut times = src.item_modified.lock().unwrap();
+        times.insert(root.join("a.txt"), old);
+        times.insert(root.join("A.txt"), new);
+        drop(times);
+        if !is_locked {
+            src.set_open_read_unsupported(root.join("A.txt"));
+        }
+        let landed = dir.path().join("F").join("a.txt");
+        // Opened without sharing once `a.txt` is written.
+        let holder = std::sync::Mutex::new(None);
+        let hold = |p: &ProgressInfo| {
+            let mut holder = holder.lock().unwrap();
+            if is_locked && p.processed_items == 1 && holder.is_none() {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&landed);
+                *holder = Some(file.expect("the written file"));
+            }
+        };
+        let want = vec![from.key(&["F", "a.txt"])];
+        let (store, _) = store_with(&want);
+        let src_fs: Arc<dyn FileSystem> = src;
+        let items = vec![TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            path: root.clone(),
+            name: "F".to_string(),
+            fs: src_fs.clone(),
+            rel_dir: Vec::new(),
+        }];
+        let mut keys = TagSourceKeys::default();
+        keys.insert(&src_fs, root, from.key(&["F"]));
+        let disk = Arc::new(LocalFileSystem::new());
+        let extras = (None, Some(UnattendedPolicy::KeepNewer), Some(&hold as _));
+        let (info, _) = run_with(false, items, &to, disk, keys, extras, &store);
+        let label = format!("locked={is_locked}");
+        assert_eq!(info.partly_arrived.len(), 1, "{label} {info:?}");
+        assert_eq!(holder.lock().unwrap().is_some(), is_locked, "{label}");
+        drop(holder);
+        assert_eq!(
+            std::fs::read_to_string(&landed).unwrap(),
+            "a.txt",
+            "{label}"
+        );
+        let mut want = want;
+        want.push(to.key(&["F", "a.txt"]));
+        assert_tagged(&store, want, &label);
+    }
+}
+
+/// Google Drive can hold two folders named `Sub` side by side. Both are carried into one new folder, the
+/// second merges into the first, which was created, and the copy stops at a later file. The second
+/// folder's tag goes to `Sub`, as when nothing failed. Fails when: the second one is taken for a folder
+/// that could not be created, because its place is the one it was given.
+#[test]
+fn a_folder_that_shares_the_name_of_a_created_one_keeps_its_tag() {
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (
         End::sftp("/home/s"),
         End::local(dir.path().to_str().unwrap()),
     );
     let root = from.path.join("F");
-    // The queue takes `a.txt` first.
-    let src = source(&root, &["A.txt", "a.txt"]);
-    src.set_name_equivalence(NameEquivalence::Exact);
-    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
-    let new = old + std::time::Duration::from_secs(60);
-    src.item_modified
-        .lock()
-        .unwrap()
-        .insert(root.join("a.txt"), old);
-    src.item_modified
-        .lock()
-        .unwrap()
-        .insert(root.join("A.txt"), new);
-    src.set_open_read_unsupported(root.join("A.txt"));
-    let want = vec![from.key(&["F", "a.txt"])];
-    let (store, _) = store_with(&want);
-    let src_fs: Arc<dyn FileSystem> = src;
-    let items = vec![TransferSource {
-        dest_name: None,
-        descend: None,
-        subtree: None,
-        path: root.clone(),
-        name: "F".to_string(),
-        fs: src_fs.clone(),
-        rel_dir: Vec::new(),
-    }];
-    let mut keys = TagSourceKeys::default();
-    keys.insert(&src_fs, root, from.key(&["F"]));
-    let disk = Arc::new(LocalFileSystem::new());
-    let policy = (None, Some(UnattendedPolicy::KeepNewer));
-    let (info, _) = run_with(false, items, &to, disk, keys, policy, &store);
-    assert!(info.partly_arrived.len() == 1, "{info:?}");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("F").join("a.txt")).unwrap(),
-        "a.txt"
-    );
-    let mut want = want;
-    want.push(to.key(&["F", "a.txt"]));
-    assert_tagged(&store, want, "");
+    let src = source(&root, &["broken.txt"]);
+    src.set_read_breaks(root.join("broken.txt"));
+    let row = |id: &str, kind| FileItem::new("Sub".to_string(), root.join(id), kind, 1, None, 0);
+    let mut rows = vec![FileItem::new(
+        "broken.txt".to_string(),
+        root.join("broken.txt"),
+        FileType::File,
+        1,
+        None,
+        0,
+    )];
+    for id in ["id2", "id1"] {
+        src.mark_as_dir(root.join(id));
+        src.set_item_name(root.join(id), "Sub");
+        src.set_directory_listing(root.join(id), vec![]);
+        rows.push(row(id, FileType::Directory));
+    }
+    src.set_directory_listing(root.clone(), rows);
+    for tagged in ["id1", "id2"] {
+        let want = vec![from.key(&["F", tagged])];
+        let (store, red) = store_with(&want);
+        transfer(
+            false,
+            &from,
+            &to,
+            src.clone(),
+            Arc::new(LocalFileSystem::new()),
+            &store,
+        );
+        assert_eq!(store.assigned_ids(&to.key(&["F", "Sub"])), red, "{tagged}");
+        std::fs::remove_dir_all(dir.path().join("F")).unwrap();
+    }
 }

@@ -4194,6 +4194,13 @@ fn copy_one_item(
                     target_path.clone()
                 }
             };
+            // Whether an earlier folder of the transfer has this place (two names that differ only
+            // in case, or two folders of Google Drive with one name).
+            let meets_own = conflict.tracks_own_items()
+                && matches!(
+                    same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, placed_name),
+                    Some((_, OwnItem::Dir(_)))
+                );
             let created_dir = same_name::enter_child(
                 conflict,
                 ctx.dest_fs,
@@ -4206,11 +4213,10 @@ fn copy_one_item(
             }
             if is_created || merges {
                 stop.confirm_dir(&created_dir);
-            } else if created_dir == target_path || stop.unconfirmed_dirs.contains_key(&created_dir)
-            {
-                // Where another folder of the transfer was placed (`enter_child`), that one decides
-                // whether the folder is there: if it could not be created either, neither is there
-                // (PR#3455 review).
+            } else if !meets_own || stop.unconfirmed_dirs.contains_key(&created_dir) {
+                // Where an earlier folder of the transfer was placed, that one decides whether the
+                // folder is there: if it could not be created either, neither is there (PR#3455
+                // review).
                 stop.unconfirmed_dirs
                     .entry(created_dir.clone())
                     .or_default()
@@ -4380,7 +4386,8 @@ fn copy_one_item(
             // the source of another one may have been deleted already by a move.
             let mut replaces_own = false;
             // The row of the earlier one that this one replaces. It is still at the destination until
-            // this one is written, so its landing is kept until then (PR#3455 review).
+            // the write is opened, which truncates it, so its landing is kept until then (PR#3455
+            // review).
             let mut replaced = None;
             let own = (!is_source_itself && conflict.protects_own_items())
                 .then(|| same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, dest_name))
@@ -4673,13 +4680,6 @@ fn copy_one_item(
             // resolution (including alternative-name numbering) was finished above, and what is
             // passed to `create_file` is the resolved name and `current_dest_dir` — neither changes
             // across `open_read`.
-            if let Some(older) = replaced.take() {
-                if let Some(cell) = ctx.verify_pairs {
-                    cell.borrow_mut().retain(|pair| pair.src != older.src);
-                }
-                stop.descendants.retain(|landing| landing.src != older.src);
-                ctx.note_same_name(older);
-            }
             let write_target = match planned_target {
                 PlannedWriteTarget::Resolved(path) => path,
                 PlannedWriteTarget::ToCreate(name) => {
@@ -4705,6 +4705,13 @@ fn copy_one_item(
             let mut writer =
                 ctx.w_dest_fs
                     .open_write(&write_target, write_size_hint, None, None)?;
+            if let Some(older) = replaced.take() {
+                if let Some(cell) = ctx.verify_pairs {
+                    cell.borrow_mut().retain(|pair| pair.src != older.src);
+                }
+                stop.descendants.retain(|landing| landing.src != older.src);
+                ctx.note_same_name(older);
+            }
             // Once opened, an entity can remain at the destination even if it fails from here on —
             // path-based ones get an empty entity at the moment of opening (truncated if it is an
             // overwrite), and upload-session ones are also finalized once the write handle is dropped
