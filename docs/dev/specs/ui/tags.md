@@ -841,6 +841,13 @@ being written does not (#3449). The exception is the same: a cancelled redo of a
 such a folder either, merged or not. Details are in
 [the record of Undo / Redo](../../architecture/undo_redo.md).
 
+**A file renamed by "Keep both" inside a new folder keeps its tag** (#3451). Two items of one transfer
+can meet even in a folder created anew: `A.txt` and `a.txt` from SFTP or a ZIP meet on Windows, and one is
+kept as `a~1.txt` (a folder too). The job notes those pairs of source and landing
+(`TransferUndoInfo::renamed_below`), and the tag goes to the renamed file, not to the other one of the
+pair. The Undo of such a move brings the file back under its new name, so the tag follows it there, and
+the Redo carries it back the same way.
+
 ### Handling per operation
 
 | Operation | Follow | Reason |
