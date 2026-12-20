@@ -658,3 +658,36 @@ fn the_items_that_arrived_below_case_twins_are_kept_apart() {
         assert_eq!(outcome.merged_arrivals.len(), 2, "{twins_first}");
     }
 }
+
+/// #3429 (PR#3445 review): only `Box` merges, and `box` is created beside it. The file of `box` is not
+/// named for `Box`, whose own `f.txt` was gone from the source. Fails when: only the items that merged
+/// are candidates for the owner.
+#[test]
+fn the_items_that_arrived_below_a_created_case_twin_are_not_named() {
+    for created_first in [false, true] {
+        let f = Fixture::new();
+        if !f.case_sensitive("s") || !f.case_sensitive("d") {
+            return;
+        }
+        f.put(r"s\Box\sibling.txt", "Box", 3);
+        f.put(r"s\box\f.txt", "box", 3);
+        f.put(r"d\Box\f.txt", "kept", 30);
+        let mut srcs = [f.at(r"s\Box"), f.at(r"s\box")];
+        if created_first {
+            srcs.reverse();
+        }
+        let outcome = f.run(Mode::Copy, Overwrite, &srcs);
+        assert_eq!(
+            f.tree("d"),
+            [r"Box\f.txt=kept", r"Box\sibling.txt=Box", r"box\f.txt=box"]
+        );
+        assert_eq!(
+            outcome.merged_arrivals,
+            [(
+                f.at(r"s\Box"),
+                vec![(f.at(r"s\Box\sibling.txt"), f.at(r"d\Box\sibling.txt"))]
+            )],
+            "{created_first}"
+        );
+    }
+}
