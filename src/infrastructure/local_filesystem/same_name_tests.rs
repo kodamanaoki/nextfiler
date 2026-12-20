@@ -624,3 +624,37 @@ fn the_items_that_arrived_below_a_merged_folder_are_named() {
         );
     }
 }
+
+/// #3429 (PR#3445 review): `Box` and `box` merge into two folders of those names. Each names only its
+/// own children, with the names on the disk. Fails when: the item is looked up with case folded only.
+#[test]
+fn the_items_that_arrived_below_case_twins_are_kept_apart() {
+    use crate::domain::file_system::FileSystem;
+    for twins_first in [false, true] {
+        let f = Fixture::new();
+        if !f.case_sensitive("s") || !f.case_sensitive("d") {
+            return;
+        }
+        for dir in ["Box", "box"] {
+            f.put(&format!(r"s\{dir}\f.txt"), dir, 3);
+            f.put(&format!(r"d\{dir}\f.txt"), "kept", 30);
+        }
+        let mut srcs = [f.at(r"s\Box"), f.at(r"s\box")];
+        if twins_first {
+            srcs.reverse();
+        }
+        let outcome = f.run(Mode::Copy, Overwrite, &srcs);
+        assert_eq!(f.tree("d"), [r"Box\f.txt=Box", r"box\f.txt=box"]);
+        let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
+        for (src, pairs) in outcome.merged_arrivals.iter() {
+            let dir = src.file_name().unwrap();
+            let child = (src.join("f.txt"), f.at("d").join(dir).join("f.txt"));
+            assert_eq!(pairs, &vec![child], "{twins_first}");
+            assert_eq!(
+                fs.get_item(&f.at("d").join(dir)).unwrap().name,
+                *dir.to_str().unwrap()
+            );
+        }
+        assert_eq!(outcome.merged_arrivals.len(), 2, "{twins_first}");
+    }
+}

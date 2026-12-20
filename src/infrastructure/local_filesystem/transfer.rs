@@ -2277,39 +2277,50 @@ fn build_outcomes_keyed(
 ///
 /// The shell reports long paths, so only the item itself is resolved (`PairKey::of`), not each of the
 /// captured ones. An item that was submitted together with a folder above it is captured for both, so
-/// the destination decides which one a pair belongs to.
+/// the destination decides which one a pair belongs to. `Box` and `box` can be two items with the same
+/// folded keys on both sides, so among those the one spelled like the captured source is taken.
 fn arrivals_below_merged(
     dests: &[TransferDest],
     captured: &[(PathBuf, PathBuf)],
 ) -> Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> {
     const SEPARATOR: u16 = b'\\' as u16;
-    let folded = |path: &Path| {
+    let spelled = |path: &Path| {
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        fold_case(win32_path::strip_verbatim_prefix(&wide))
+        win32_path::strip_verbatim_prefix(&wide)
     };
-    let mut merged: HashMap<Vec<u16>, Vec<(usize, Vec<u16>)>> = HashMap::new();
-    for (i, d) in dests.iter().enumerate().filter(|(_, d)| d.overwrote) {
-        merged
-            .entry(PairKey::of(&d.src).folded)
-            .or_default()
-            .push((i, folded(&d.dest)));
+    struct Merged {
+        at: usize,
+        src: PairKey,
+        folded_dest: Vec<u16>,
+    }
+    let mut merged: HashMap<Vec<u16>, Vec<Merged>> = HashMap::new();
+    for (at, d) in dests.iter().enumerate().filter(|(_, d)| d.overwrote) {
+        let src = PairKey::of(&d.src);
+        merged.entry(src.folded.clone()).or_default().push(Merged {
+            at,
+            src,
+            folded_dest: fold_case(spelled(&d.dest)),
+        });
     }
     let mut found: Vec<Vec<(PathBuf, PathBuf)>> = vec![Vec::new(); dests.len()];
     if !merged.is_empty() {
         for (src, dest) in captured {
-            let (src_key, dest_key) = (folded(src), folded(dest));
+            let src_key = PairKey::from_long_form(spelled(src));
+            let dest_key = fold_case(spelled(dest));
             let owner = src_key
+                .folded
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| **c == SEPARATOR)
-                .filter_map(|(at, _)| merged.get(&src_key[..at]))
+                .filter_map(|(at, _)| merged.get(&src_key.folded[..at]))
                 .flatten()
-                .find(|(_, top)| {
+                .filter(|item| {
                     dest_key
-                        .strip_prefix(top.as_slice())
+                        .strip_prefix(item.folded_dest.as_slice())
                         .is_some_and(|rest| rest.first() == Some(&SEPARATOR))
-                });
-            let Some(&(i, _)) = owner else {
+                })
+                .max_by_key(|item| item.src.spelled_from_the_end(&src_key));
+            let Some(&Merged { at: i, .. }) = owner else {
                 continue;
             };
             // The destination is as deep below its item as the source is.
