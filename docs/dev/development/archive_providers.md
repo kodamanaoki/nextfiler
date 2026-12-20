@@ -1208,11 +1208,11 @@ If you treat the MS-DOS format as UTC, the display side (`item_model`) reconvert
 the time zone offset (#1154). The DST fold convention is also consolidated in `dos_time`, so do not write the same conversion afresh in a new provider.
 
 Never build the `SystemTime` with `UNIX_EPOCH + Duration` or a `From` conversion (chrono's, or sevenz-rust2's for
-`NtTime`) unless the format itself bounds the year **at both ends**. On Windows a `SystemTime` runs from 1601 to the year
-30828, those panic outside, and one such entry used to fail the whole listing (#3415). A four-digit year keeps a date
-below the upper end only: the long form of a Rock Ridge date can be before 1601 (#3448). The Windows `tar.exe` reaches it from an ordinary file
-dated 2242 or later: it writes the right date into a pax record and a base-256 value into the ustar field that decodes
-to a far later date.
+`NtTime`) unless the format itself bounds the year **at both ends**. On Windows a `SystemTime` runs from 1601 to the
+year 30828, those panic outside, and one such entry used to fail the whole listing (#3415). The Windows `tar.exe`
+reaches the upper end from an ordinary file dated 2242 or later: it writes the right date into a pax record and a
+base-256 value into the ustar field that decodes to a far later date. A four-digit year keeps a date below the upper
+end only: the long form of a Rock Ridge date can be before 1601 (#3448).
 
 Given that tests run only in the time zone of the machine running them, write regression tests to verify not "what time it is in UTC" but
 **"the wall clock of the input == the wall clock after converting back to `DateTime<Local>`"**.

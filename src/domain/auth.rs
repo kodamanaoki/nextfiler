@@ -677,8 +677,8 @@ mod system_time_serde {
     }
 
     /// An expiry that a `SystemTime` cannot hold (past the year 30828 on Windows) is read as no
-    /// expiry, which counts as expired: the next use refreshes the token. The plain addition
-    /// panics there (#3448).
+    /// expiry, which counts as expired: the next use refreshes the token, and one without a
+    /// refresh token needs a new sign-in. The plain addition panics there (#3448).
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SystemTime>, D::Error>
     where
         D: Deserializer<'de>,
