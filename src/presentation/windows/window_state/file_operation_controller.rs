@@ -533,7 +533,13 @@ impl FileOperationController {
         // Redo, for copy / move it records a Copy / Move record from `transfer_undo` (the
         // destination actually created) if reversible, or an Opaque if irreversible, and keeps the
         // strict reverse order of all operations.
-        UndoController::handle_completion(state, job_id, op_type, result.is_ok(), transfer_undo);
+        UndoController::handle_completion(
+            state,
+            job_id,
+            op_type,
+            super::undo_controller::JobEnd::of(&result),
+            transfer_undo,
+        );
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         // To the ledger of the completion action (#1460). Once all windows settle, a re-check is

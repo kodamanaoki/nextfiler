@@ -20634,6 +20634,132 @@ mod tests {
         assert_eq!(state.ui.undo.redo_stack.len(), 2);
     }
 
+    /// The Redo of a copy that merges into a folder made again at the destination gives the carried
+    /// file the tag of its source, and not the skipped one, whose place holds an unrelated file
+    /// (#3429). When the Redo is canceled, it is not known which files arrived, and neither gets one.
+    ///
+    /// This goes through from the forward copy, so that the changes and the per-item breakdown are the
+    /// ones that tag following really makes.
+    #[test]
+    fn a_copy_redo_that_merges_tags_what_arrived() {
+        use crate::application::job_manager::{
+            DescendantLanding, SourceFs, TransferUndoInfo, UnarrivedItem, file_op,
+        };
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::error::AppError;
+        use crate::domain::tag::{TagColor, TagStore};
+        use crate::presentation::itemviews::tag_badges::TagState;
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state_with_fs,
+        };
+        use crate::presentation::windows::window_state::undo_controller::JobEnd;
+        use crate::tests::mocks::MockFileSystem;
+
+        let key = |p: &str| VirtualPath::from_string(p).to_canonical_url();
+        let (src, dst) = (r"C:\src\F", r"C:\dst\F");
+        for canceled in [false, true] {
+            let mut state = create_test_state_with_fs(std::sync::Arc::new(
+                MockFileSystem::new(vec![src, dst]).shell_actionable(),
+            ));
+            let store = std::sync::Arc::new(TagManager::new());
+            let tag = store.create("作業中", TagColor::Red).id;
+            for name in ["a.txt", "skip.txt"] {
+                store.assign(&key(&format!(r"{src}\{name}")), &tag);
+            }
+            state.ui.tags = TagState::new(store.clone());
+            let _rx = attach_listing_job_manager(&mut state);
+            let fs = state.services.file_system.clone();
+            let window = HWND(std::ptr::null_mut());
+            let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+                fs.clone(),
+                crate::application::tag_follow::source_keys(
+                    Some(&VirtualPath::from_string(r"C:\src")),
+                    [(Path::new(src), "F")],
+                ),
+            );
+            let job = FileOperationController::submit_transfer(
+                &mut state,
+                false,
+                TransferSource::all_from(vec![PathBuf::from(src)], vec!["F".to_string()], &fs),
+                VirtualPath::from_string(r"C:\dst"),
+                fs.clone(),
+                window,
+                Some(PathBuf::from(r"C:\src")),
+                tag_keys,
+                PasteFollowUp::default(),
+            )
+            .expect("a job id should be assigned");
+            let copied = || TransferUndoInfo {
+                items: vec![(PathBuf::from(src), PathBuf::from(dst))],
+                item_src_fs: vec![SourceFs(fs.clone())],
+                ..transfer_outcome("", "")
+            };
+            let has_tag = |name: &str| !store.tags_for(&key(&format!(r"{dst}\{name}"))).is_empty();
+            UndoController::handle_completion(
+                &mut state,
+                job,
+                file_op::COPY_ITEMS,
+                true,
+                Some(copied()),
+            );
+            assert!(has_tag("a.txt") && has_tag("skip.txt"));
+
+            let only_pending_job = |state: &WindowState| {
+                assert_eq!(state.ui.undo.pending.len(), 1);
+                *state.ui.undo.pending.keys().next().unwrap()
+            };
+            UndoController::perform_undo(&mut state, window);
+            let undo = only_pending_job(&state);
+            UndoController::handle_completion(
+                &mut state,
+                undo,
+                file_op::DELETE_ITEMS,
+                true,
+                Some(TransferUndoInfo {
+                    items: Vec::new(),
+                    deleted_paths: vec![PathBuf::from(dst)],
+                    ..transfer_outcome("", "")
+                }),
+            );
+            assert!(!has_tag("a.txt") && !has_tag("skip.txt"));
+
+            UndoController::perform_redo(&mut state, window);
+            let redo = only_pending_job(&state);
+            let end = if canceled {
+                JobEnd::of::<()>(&Err(AppError::OperationCancelled))
+            } else {
+                JobEnd::Success
+            };
+            UndoController::handle_completion(
+                &mut state,
+                redo,
+                file_op::COPY_ITEMS,
+                end,
+                Some(TransferUndoInfo {
+                    clean: false,
+                    overwrote: true,
+                    overwritten: vec![PathBuf::from(src)],
+                    descendant_items: std::collections::HashMap::from([(
+                        PathBuf::from(src),
+                        vec![DescendantLanding {
+                            src: PathBuf::from(format!(r"{src}\a.txt")),
+                            dest: PathBuf::from(format!(r"{dst}\a.txt")),
+                            rel_dir: vec!["F".to_string()],
+                        }],
+                    )]),
+                    unarrived: vec![UnarrivedItem {
+                        fs: SourceFs(fs.clone()),
+                        path: PathBuf::from(format!(r"{src}\skip.txt")),
+                        exact_components: Vec::new(),
+                    }],
+                    ..copied()
+                }),
+            );
+            assert_eq!(has_tag("a.txt"), !canceled, "canceled={canceled}");
+            assert!(!has_tag("skip.txt"), "canceled={canceled}");
+        }
+    }
+
     /// The following of a transfer is settled by the **results**. Even an item that was posted
     /// is not touched if it does not appear in the results.
     #[test]

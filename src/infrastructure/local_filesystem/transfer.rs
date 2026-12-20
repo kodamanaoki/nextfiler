@@ -14,7 +14,7 @@ use crate::infrastructure::process_launch::to_wide;
 use crate::infrastructure::restart_manager;
 use crate::infrastructure::win32_path;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1474,6 +1474,11 @@ fn transfer_items(
                 .collect()
         });
 
+    // Kept for `arrivals_below_merged`, because `intended` is consumed here.
+    let sent: Vec<SentItem> = match mode {
+        TransferMode::Copy => intended.iter().map(SentItem::of).collect(),
+        TransferMode::Move => Vec::new(),
+    };
     let mut assumed: Vec<PathBuf> = Vec::new();
     let (dests, result) = match failure {
         Some(e) => (
@@ -1494,6 +1499,12 @@ fn transfer_items(
             (dests, Ok(()))
         }
     };
+    let merged_arrivals = match mode {
+        TransferMode::Copy => arrivals_below_merged(sent, &dests, &captured),
+        // An untouched subfolder moves in one event, so the items below it are not captured.
+        TransferMode::Move => Vec::new(),
+    };
+
     // An item inferred as "carried" because of a missed capture has no written pair, so it cannot
     // be verified. It is not silently skipped but made a "not verified" row (#1387). **Add this
     // after `failure` is decided** — the failure judgment looks only at `Failed`, but the order
@@ -1516,6 +1527,7 @@ fn transfer_items(
             merged_folders: settled.merged,
             changed_folders: settled.created_any || removed_any,
             exact_opened,
+            merged_arrivals,
         },
         result,
     )
@@ -2263,6 +2275,98 @@ fn build_outcomes_keyed(
         })
         .collect();
     (dests, assumed)
+}
+
+/// One item handed to the shell, for [`arrivals_below_merged`].
+struct SentItem {
+    src: PathBuf,
+    src_key: PairKey,
+    /// Where it was to land (folded). One that landed under another name merged with nothing.
+    dest_key: Vec<u16>,
+    /// Its place in the results, when it landed on something that was there before.
+    merged: Option<usize>,
+}
+
+impl SentItem {
+    fn of(item: &IntendedItem) -> Self {
+        Self {
+            src: item.src.clone(),
+            src_key: item.src_key.clone(),
+            dest_key: item.dest_key.clone(),
+            merged: None,
+        }
+    }
+}
+
+/// The captured pairs below each of `dests` that landed on something that was there before
+/// ([`NativeCopyOutcome::merged_arrivals`], #3429), with the source spelled under the item's `src`.
+///
+/// The shell reports long paths, so only the items themselves are resolved (`src_key`), not each of
+/// the captured ones. An item that was submitted together with a folder above it is captured for both,
+/// so the destination decides which one a pair belongs to. `Box` and `box` can be two items with the
+/// same folded keys on both sides, so among those the one spelled like the captured source is taken.
+/// That is decided among **all** the items `sent`, also one that was created or is not in the results:
+/// otherwise its children would be given to the one that merged.
+fn arrivals_below_merged(
+    sent: Vec<SentItem>,
+    dests: &[TransferDest],
+    captured: &[(PathBuf, PathBuf)],
+) -> Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> {
+    const SEPARATOR: u16 = b'\\' as u16;
+    if !dests.iter().any(|d| d.overwrote) {
+        return Vec::new();
+    }
+    let spelled = |path: &Path| {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        win32_path::strip_verbatim_prefix(&wide)
+    };
+    let landed: HashMap<&Path, usize> = dests
+        .iter()
+        .enumerate()
+        .map(|(at, d)| (d.src.as_path(), at))
+        .collect();
+    let mut by_src: HashMap<Vec<u16>, Vec<SentItem>> = HashMap::new();
+    for mut item in sent {
+        if let Some(&at) = landed.get(item.src.as_path()) {
+            item.merged = dests[at].overwrote.then_some(at);
+        }
+        by_src
+            .entry(item.src_key.folded.clone())
+            .or_default()
+            .push(item);
+    }
+    let mut found: Vec<Vec<(PathBuf, PathBuf)>> = vec![Vec::new(); dests.len()];
+    for (src, dest) in captured {
+        let src_key = PairKey::from_long_form(spelled(src));
+        let dest_key = fold_case(spelled(dest));
+        let owner = src_key
+            .folded
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == SEPARATOR)
+            .filter_map(|(at, _)| by_src.get(&src_key.folded[..at]))
+            .flatten()
+            .filter(|item| {
+                dest_key
+                    .strip_prefix(item.dest_key.as_slice())
+                    .is_some_and(|rest| rest.first() == Some(&SEPARATOR))
+            })
+            .max_by_key(|item| item.src_key.spelled_from_the_end(&src_key));
+        let Some(at) = owner.and_then(|item| item.merged) else {
+            continue;
+        };
+        // The destination is as deep below its item as the source is.
+        let depth = dest.components().count() - dests[at].dest.components().count();
+        let names: Vec<_> = src.components().rev().take(depth).collect();
+        let below: PathBuf = names.into_iter().rev().collect();
+        found[at].push((dests[at].src.join(below), dest.clone()));
+    }
+    dests
+        .iter()
+        .zip(found)
+        .filter(|(_, pairs)| !pairs.is_empty())
+        .map(|(d, pairs)| (d.src.clone(), pairs))
+        .collect()
 }
 
 /// The keys of the items, among the folded outcomes, whose **last event is not "carried"**
