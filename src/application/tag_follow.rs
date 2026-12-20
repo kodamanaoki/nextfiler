@@ -462,6 +462,60 @@ pub fn relanded_copy_descendants(
     out
 }
 
+/// The same as [`relanded_copy_descendants`] for an item whose pairs name only the children that
+/// landed under another name (`TransferUndoInfo::renamed_below`, #3451): a child that is on one side
+/// only landed under its own name on the other, below that run's top. So a child that only one of
+/// the two runs renamed (the other file of the pair was gone, or came back) also gets its landing.
+///
+/// `tops` are `(source, previous top, current top)` of such items.
+pub fn relanded_renamed_copy_descendants(
+    previous: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+    current: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+    tops: &[(&Path, &Path, &Path)],
+) -> Vec<MoveLanding> {
+    let none = Vec::new();
+    let mut out = Vec::new();
+    for (src, before_top, now_top) in tops {
+        let (before, now) = (
+            previous.get(*src).unwrap_or(&none),
+            current.get(*src).unwrap_or(&none),
+        );
+        // Where a child landed in one run: its pair, else its own names below the top.
+        let landing =
+            |pairs: &[crate::application::job_manager::DescendantLanding],
+             top: &Path,
+             child: &crate::application::job_manager::DescendantLanding| {
+                pairs
+                    .iter()
+                    .find(|c| c.src == child.src)
+                    .map(|c| c.dest.clone())
+                    .unwrap_or_else(|| {
+                        names_of(&child.src, child.rel_dir.len())
+                            .iter()
+                            .fold(top.to_path_buf(), |at, name| at.join(name))
+                    })
+            };
+        let mut seen = HashSet::new();
+        for child in before.iter().chain(now) {
+            if !seen.insert(&child.src) {
+                continue;
+            }
+            let (old, new) = (
+                landing(before, before_top, child),
+                landing(now, now_top, child),
+            );
+            if old != new {
+                out.push(MoveLanding {
+                    planned: old,
+                    actual: new,
+                    change_range: None,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Fixes the tags copied by a redo of a copy to the actual landing, **only for items whose landing
 /// differed from the plan** (#2514). The copy version of [`retarget_move_landings`], with the same
 /// identification of the apex and the same condition for fixing.

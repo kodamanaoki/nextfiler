@@ -2331,7 +2331,22 @@ fn retargeted_history_tag_changes(
         // child's source to make a landing per child.
         landings.extend(tag_follow::relanded_copy_descendants(
             descendant_landings,
-            &info.landings_below(),
+            &info.descendant_items,
+        ));
+        // The renamed children of a path-based end (#3451), whose lists name only those: a child
+        // that only one of the two runs renamed is on one side only.
+        let tops: Vec<(&Path, &Path, &Path)> = items
+            .iter()
+            .filter(|(src, _)| !info.descendant_items.contains_key(src))
+            .map(|(src, dest)| {
+                let now = actual.get(src.as_path()).copied().unwrap_or(dest);
+                (src.as_path(), dest.as_path(), now.as_path())
+            })
+            .collect();
+        landings.extend(tag_follow::relanded_renamed_copy_descendants(
+            descendant_landings,
+            &info.renamed_below,
+            &tops,
         ));
         return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
     }
@@ -15691,6 +15706,85 @@ mod tests {
             descendant_landings_of(&HistoryEntry::from(untouched)),
             descendant_landings_of(&entry)
         );
+    }
+
+    /// #3451: a copy kept `A.txt` as `A~1.txt` beside `a.txt`. After the Undo, `a.txt` is gone from
+    /// the source, so the Redo writes `A.txt` under its own name; or the other way round, a first copy
+    /// with no rename and a Redo that renames `a.txt` to `a~1.txt`. Only one run has a pair, and the tag
+    /// goes to where the file is, both in what is applied and in the record pushed to the Undo, whose
+    /// pairs are those of this run. Fails when: a child is matched only when both runs have a pair.
+    #[test]
+    fn copy_redo_follows_a_child_that_only_one_run_renamed() {
+        let p = |s: &str| PathBuf::from(s);
+        let copied = |at: &str| TagKeyChange::Copied {
+            to: path_key(Path::new(at)),
+            tags: Vec::new(),
+        };
+        let pair = |from: &str, to: &str| crate::application::job_manager::DescendantLanding {
+            whole: false,
+            src: p(from),
+            dest: p(to),
+            rel_dir: vec!["F".to_string()],
+        };
+        let entry = |pairs: Vec<_>, at: &str| HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Copy {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: p("C:\\dst"),
+                items: vec![(p("C:\\src\\F"), p("C:\\dst\\F"))],
+                placements: ItemPlacements::default(),
+                descendant_landings: if pairs.is_empty() {
+                    HashMap::new()
+                } else {
+                    HashMap::from([(p("C:\\src\\F"), pairs)])
+                },
+                src_names: Default::default(),
+            },
+            tag_changes: vec![copied(at)],
+            tag_spans: Some(vec![1]),
+        };
+        let redone = |pairs: Vec<_>| {
+            let mut info = renamed_info(0, true);
+            info.items = vec![(p("C:\\src\\F"), p("C:\\dst\\F"))];
+            info.item_src_fs = vec![crate::application::job_manager::SourceFs(local_fs())];
+            if !pairs.is_empty() {
+                info.renamed_below = HashMap::from([(p("C:\\src\\F"), pairs)]);
+            }
+            info
+        };
+        let cases = [
+            (
+                entry(
+                    vec![pair("C:\\src\\F\\A.txt", "C:\\dst\\F\\A~1.txt")],
+                    "C:\\dst\\F\\A~1.txt",
+                ),
+                redone(Vec::new()),
+                "C:\\dst\\F\\A.txt",
+            ),
+            (
+                entry(Vec::new(), "C:\\dst\\F\\a.txt"),
+                redone(vec![pair("C:\\src\\F\\a.txt", "C:\\dst\\F\\a~1.txt")]),
+                "C:\\dst\\F\\a~1.txt",
+            ),
+        ];
+        for (entry, info, want) in cases {
+            assert_eq!(
+                history_tag_changes(&entry, false, Some(&info)),
+                vec![copied(want)],
+                "{want}"
+            );
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Redo(entry),
+                true,
+                Some(info.clone()),
+            );
+            let undo = s.undo_stack.last().expect("pushed to the Undo");
+            assert_eq!(undo.tag_changes, vec![copied(want)], "{want}");
+            assert_eq!(descendant_landings_of(undo), info.renamed_below, "{want}");
+        }
     }
 
     /// #2781: In a partial split, the landings under an item follow their own item's side (in both
