@@ -133,7 +133,7 @@ fn a_failed_commit_demotes_copied_items_to_failed() {
     }
     assert_eq!(outcomes.len(), 3);
     for o in &outcomes {
-        assert_eq!(o.kind, ItemOutcomeKind::Failed { wrote: false });
+        assert_eq!(o.kind, ItemOutcomeKind::NOTHING_ARRIVED);
         assert!(o.descendants.is_empty());
     }
     let failed: Vec<&str> = unfinished
