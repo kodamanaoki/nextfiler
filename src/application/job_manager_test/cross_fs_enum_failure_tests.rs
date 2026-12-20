@@ -173,7 +173,7 @@ fn copy_reports_a_subfolder_that_cannot_be_listed() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed { wrote: true },
+                kind: ItemOutcomeKind::Failed { wrote: true, .. },
                 ..
             }]
         ),
@@ -280,7 +280,7 @@ fn root_folder_that_cannot_be_listed_fails() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed { wrote: true },
+                kind: ItemOutcomeKind::Failed { wrote: true, .. },
                 ..
             }]
         ),
@@ -1289,7 +1289,7 @@ fn failed_item_reports_what_it_wrote() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed { wrote: true },
+                kind: ItemOutcomeKind::Failed { wrote: true, .. },
                 ..
             }]
         ),
@@ -1305,7 +1305,7 @@ fn failed_item_reports_what_it_wrote() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed { wrote: false },
+                kind: ItemOutcomeKind::Failed { wrote: false, .. },
                 ..
             }]
         ),
@@ -1425,7 +1425,7 @@ fn failed_merge_that_restamps_an_existing_folder_counts_as_written() {
         matches!(
             outcomes.as_slice(),
             [ItemOutcome {
-                kind: ItemOutcomeKind::Failed { wrote: true },
+                kind: ItemOutcomeKind::Failed { wrote: true, .. },
                 ..
             }]
         ),

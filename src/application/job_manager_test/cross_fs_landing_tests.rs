@@ -196,7 +196,7 @@ fn unknown_presence_of_the_destination_folder_stops_the_transfer() {
     );
 
     assert!(result.is_err());
-    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::NOTHING_ARRIVED);
     assert_eq!(unfinished.len(), 1, "{unfinished:?}");
     assert!(
         !dest
@@ -230,7 +230,7 @@ fn unknown_presence_of_the_destination_file_stops_the_transfer() {
     );
 
     assert!(result.is_err());
-    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::NOTHING_ARRIVED);
     assert_eq!(dest.get_write_data(Path::new("C:\\dest\\a.txt")), None);
 }
 
@@ -365,7 +365,7 @@ fn id_based_destination_keeps_a_file_of_the_folders_name_alone() {
         OverwriteChoice::Overwrite,
     );
 
-    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::NOTHING_ARRIVED);
 }
 
 /// The same when a folder of the name stands beside the file and the lookup answers with the folder
@@ -388,7 +388,7 @@ fn id_based_destination_finds_the_file_behind_a_folder_of_the_name() {
         OverwriteChoice::Overwrite,
     );
 
-    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::NOTHING_ARRIVED);
 }
 
 /// [Overwrite]ing an existing file at the top level gives `Landed`.

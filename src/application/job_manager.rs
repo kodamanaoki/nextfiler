@@ -774,7 +774,8 @@ pub struct TransferUndoInfo {
     /// existing folder can be spelled in another case than both the record and the source, and a tag
     /// is looked up by the spelling that the list shows. The reader is tag following.
     pub arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
-    /// The top-level folders that arrived only in part, because something below was skipped (#3444).
+    /// The top-level folders that arrived only in part, because something below was skipped (#3444),
+    /// or failed or was canceled (#3449).
     /// They are not in [`items`](Self::items): they cannot be undone, and a move keeps their source.
     /// Only the streaming route fills it. The reader is tag following, which copies the tags of what
     /// arrived.
@@ -3588,7 +3589,34 @@ pub enum ItemOutcomeKind {
     /// cross-file-system undo, and a move would collide on return because the source remains — but
     /// it is an actual change, so it is copied into `TransferUndoInfo::changed_any` as material for
     /// discarding the Redo series.
-    Failed { wrote: bool },
+    ///
+    /// `arrived` is what had arrived of a folder when it stopped (#3449).
+    Failed {
+        wrote: bool,
+        arrived: Option<Box<StoppedArrival>>,
+    },
+}
+
+impl ItemOutcomeKind {
+    /// Failed, with nothing left at the destination.
+    pub const NOTHING_ARRIVED: Self = Self::Failed {
+        wrote: false,
+        arrived: None,
+    };
+}
+
+/// What had arrived of a top-level folder when its transfer failed or was canceled (#3449). Its
+/// descendants are in [`ItemOutcome::descendants`]. The reader is tag following.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedArrival {
+    pub dest: PathBuf,
+    /// As in [`ItemOutcomeKind::CopiedPartial`].
+    pub merged: bool,
+    /// As in [`ItemOutcomeKind::CopiedPartial`].
+    pub paired: bool,
+    /// The sources of the items that did not arrive and have no row in the list: those that a
+    /// cancellation left behind, and the folders that could not be created.
+    pub missing: Vec<PathBuf>,
 }
 
 /// The immutable context used across items in the streaming copy of `cross_fs_copy_items`.
@@ -3865,9 +3893,72 @@ struct CopyStop {
     /// created). The caller holds it so that, even when leaving with `Err`, the times can be
     /// written back to the folders created up to that point (#2633).
     dir_times: Vec<(PathBuf, std::time::SystemTime)>,
+    /// The destination of the top-level item, once it is created or written.
+    root_dest: Option<PathBuf>,
+    /// Whether the top-level item landed on an existing item at the destination (#2532). A merge
+    /// into an existing folder, and [overwrite] of an existing file. Merges underneath are not
+    /// looked at — if the top level is a newly created folder, what is underneath is new too, and
+    /// if the top level merged, that item as a whole is excluded from the undo targets.
+    landed: bool,
+    /// The landing of the items underneath (#2531). The root itself is not included (the `dest` of
+    /// `ItemOutcomeKind` carries it).
+    descendants: Vec<DescendantLanding>,
+    /// `destination -> sources` of the folders whose creation failed, as long as nothing arrived in
+    /// them (#3449). The failure is ignored on path-based file systems, because it can mean that the
+    /// folder exists, but when the connection is gone there is no such folder. Two folders of the
+    /// transfer whose names differ only in case can share a destination.
+    unconfirmed_dirs: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl CopyStop {
+    /// Something arrived in `dir`, so the folder and those above it are there.
+    fn confirm_dir(&mut self, dir: &std::path::Path) {
+        if self.unconfirmed_dirs.is_empty() {
+            return;
+        }
+        for dir in dir.ancestors() {
+            self.unconfirmed_dirs.remove(dir);
+        }
+    }
+
+    /// Takes out what had arrived of the top-level folder after leaving with `Err` (#3449): `None` if
+    /// it did not get as far as its contents. Call it before [`failed`](Self::failed) and the queue
+    /// are taken. `is_cancelled`: the items left behind get no rows then, so they are named here.
+    fn take_arrived(
+        &mut self,
+        record_descendants: bool,
+        is_cancelled: bool,
+    ) -> Option<(StoppedArrival, Vec<DescendantLanding>)> {
+        let descendants = std::mem::take(&mut self.descendants);
+        let dest = self.root_dest.take()?;
+        let failed = self.failed.as_ref()?;
+        if self.unconfirmed_dirs.contains_key(&dest) {
+            return None;
+        }
+        let mut missing: Vec<PathBuf> = std::mem::take(&mut self.unconfirmed_dirs)
+            .into_values()
+            .flatten()
+            .collect();
+        // A folder that could not be enumerated is noted already, but it did not arrive as a whole.
+        let absent: std::collections::HashSet<&PathBuf> =
+            missing.iter().chain([&failed.src]).collect();
+        let descendants = descendants
+            .into_iter()
+            .filter(|landing| !absent.contains(&landing.src))
+            .collect();
+        if is_cancelled {
+            missing.push(failed.src.clone());
+            missing.extend(self.queue.iter().map(|(src, ..)| src.clone()));
+        }
+        let arrival = StoppedArrival {
+            dest,
+            merged: self.landed,
+            paired: record_descendants || self.landed,
+            missing,
+        };
+        Some((arrival, descendants))
+    }
+
     /// Takes out the items underneath that remain after leaving with `Err`, in **the order they
     /// would have been tried next** (from the end, since it is LIFO). The root is taken out first,
     /// so it does not remain.
@@ -3902,7 +3993,8 @@ impl CopyStop {
 /// still become `Copied`, and a Move would delete the source (#2625). In that case it leaves the
 /// **failed leaf** (an item underneath) in `stop.failed`, and the items underneath not yet tried in
 /// `stop.queue` (#2632). If the failure is the top-level item itself, `stop.failed` is `None`. The
-/// caller reads them only when `Err` comes (not on cancellation). Whether what was created /
+/// caller reads them only when `Err` comes; on a cancellation it reads them only to tell what had
+/// arrived (`CopyStop::take_arrived`, #3449). Whether what was created /
 /// written at the destination remains is left in `stop.wrote`, and the modification times of the
 /// folders created up to that point in `stop.dir_times` (#2633; for these, on an interruption only
 /// `wrote` is read). Naming a leaf rests on the premise that "every `Err` inside the loop is a
@@ -3925,12 +4017,6 @@ fn copy_one_item(
     conflict: &mut ConflictResolver,
     stop: &mut CopyStop,
 ) -> Result<(ItemOutcomeKind, Vec<DescendantLanding>), AppError> {
-    // The landing of items underneath (#2531). The root itself is not included (the `dest` of
-    // `ItemOutcomeKind` carries it).
-    let mut descendants: Vec<DescendantLanding> = Vec::new();
-    // The destination of the top-level item, which becomes the return value. Set by directory
-    // creation or file writing.
-    let mut root_dest: Option<PathBuf> = None;
     // True if there is an item underneath that could not be transferred (skipped for a conflict /
     // a reparse point that was not descended into). The top level is not treated as a complete
     // copy = a Move does not delete the source.
@@ -3942,17 +4028,9 @@ fn copy_one_item(
     // because the invariant to protect (a Move does not delete the source) is the same and the
     // MoveJob side already deletes only `Copied` — so no new mechanism is needed.
     let mut converted = false;
-    // Whether the top-level item landed on an existing item at the destination (#2532). A merge
-    // into an existing folder, and [overwrite] of an existing file. Merges underneath are not
-    // looked at — if the top level is a newly created folder, what is underneath is new too, and
-    // if the top level merged, that item as a whole is excluded from the undo targets.
-    let mut landed = false;
     // The scan queue (the meaning of the elements is in `CopyStop::queue`). The caller holds it, so
     // the remainder after leaving with `Err` can be read as untried (#2632).
-    stop.failed = None;
-    stop.queue.clear();
-    stop.wrote = false;
-    stop.dir_times.clear();
+    *stop = CopyStop::default();
     stop.queue.push((
         top_src.to_path_buf(),
         dest_dir.to_path_buf(),
@@ -4007,7 +4085,7 @@ fn copy_one_item(
             *processed_items += 1;
             ctx.note_failed(&src_path, &item.name, top_src, &rel_dir, &e);
             if is_root {
-                return Ok((ItemOutcomeKind::Failed { wrote: false }, Vec::new()));
+                return Ok((ItemOutcomeKind::NOTHING_ARRIVED, Vec::new()));
             }
             skipped_descendant = true;
             continue;
@@ -4071,17 +4149,18 @@ fn copy_one_item(
                         crate::domain::file_system::FailureDetail::other_kind(),
                     );
                     if is_root {
-                        return Ok((ItemOutcomeKind::Failed { wrote: false }, Vec::new()));
+                        return Ok((ItemOutcomeKind::NOTHING_ARRIVED, Vec::new()));
                     }
                     skipped_descendant = true;
                     continue;
                 }
                 merges = spot.is_some() && !ctx.w_dest_fs.requires_create_before_write();
-                landed |= is_root && merges;
+                stop.landed |= is_root && merges;
             }
             // Create the directory, and use the "real path / real id" of the creation target as the
             // children's parent. On ID-based file systems (GD) the synthetic path becomes an invalid
             // id, so propagating the return value is mandatory.
+            let mut is_created = true;
             let created_dir = match ctx
                 .w_dest_fs
                 .create_dir(&current_dest_dir, placed_name, None)
@@ -4110,8 +4189,18 @@ fn copy_one_item(
                 // narrowing would turn a merge into an existing remote folder into a failure. The
                 // swallow can no longer lead outside the destination — `placed_name` was checked
                 // above, so `target_path` is a direct child of `current_dest_dir`.
-                Err(_) => target_path.clone(),
+                Err(_) => {
+                    is_created = false;
+                    target_path.clone()
+                }
             };
+            // Whether an earlier folder of the transfer has this place (two names that differ only
+            // in case, or two folders of Google Drive with one name).
+            let meets_own = conflict.tracks_own_items()
+                && matches!(
+                    same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, placed_name),
+                    Some((_, OwnItem::Dir(_)))
+                );
             let created_dir = same_name::enter_child(
                 conflict,
                 ctx.dest_fs,
@@ -4122,14 +4211,25 @@ fn copy_one_item(
             if merges {
                 merged_dirs.insert(created_dir.clone());
             }
+            if is_created || merges {
+                stop.confirm_dir(&created_dir);
+            } else if !meets_own || stop.unconfirmed_dirs.contains_key(&created_dir) {
+                // Where an earlier folder of the transfer was placed, that one decides whether the
+                // folder is there: if it could not be created either, neither is there (PR#3455
+                // review).
+                stop.unconfirmed_dirs
+                    .entry(created_dir.clone())
+                    .or_default()
+                    .push(src_path.clone());
+            }
 
             if is_root {
-                root_dest = Some(created_dir.clone());
+                stop.root_dest = Some(created_dir.clone());
             } else if ctx.record_descendants
-                || landed
+                || stop.landed
                 || is_renamed(&src_path, &created_dir, &rel_dir)
             {
-                descendants.push(DescendantLanding {
+                stop.descendants.push(DescendantLanding {
                     whole: false,
                     src: src_path.clone(),
                     dest: created_dir.clone(),
@@ -4285,6 +4385,10 @@ fn copy_one_item(
             // is listed. Only "Keep the newer one" replaces it, and only within one top-level item —
             // the source of another one may have been deleted already by a move.
             let mut replaces_own = false;
+            // The row of the earlier one that this one replaces. It is still at the destination until
+            // the write is opened, which truncates it, so its landing is kept until then (PR#3455
+            // review).
+            let mut replaced = None;
             let own = (!is_source_itself && conflict.protects_own_items())
                 .then(|| same_name::own_match(conflict, ctx.dest_fs, &current_dest_dir, dest_name))
                 .flatten()
@@ -4307,11 +4411,7 @@ fn copy_one_item(
                 match older {
                     Some(older) => {
                         replaces_own = true;
-                        if let Some(cell) = ctx.verify_pairs {
-                            cell.borrow_mut().retain(|pair| pair.src != older.src);
-                        }
-                        descendants.retain(|landing| landing.src != older.src);
-                        ctx.note_same_name(older);
+                        replaced = Some(older);
                     }
                     None => {
                         *processed_items += 1;
@@ -4406,7 +4506,7 @@ fn copy_one_item(
                         crate::domain::file_system::FailureDetail::other_kind(),
                     );
                     if is_root {
-                        return Ok((ItemOutcomeKind::Failed { wrote: false }, Vec::new()));
+                        return Ok((ItemOutcomeKind::NOTHING_ARRIVED, Vec::new()));
                     }
                     skipped_descendant = true;
                     continue;
@@ -4417,7 +4517,7 @@ fn copy_one_item(
                     // the job-wide `ConflictResolver::overwrote`, the Undo / Redo split cannot tell
                     // which item to drop from the record.
                     ConflictResolution::Overwrite => {
-                        landed |= is_root;
+                        stop.landed |= is_root;
                         overwrote_existing = true;
                         PlannedWriteTarget::Resolved(existing_handle)
                     }
@@ -4605,6 +4705,13 @@ fn copy_one_item(
             let mut writer =
                 ctx.w_dest_fs
                     .open_write(&write_target, write_size_hint, None, None)?;
+            if let Some(older) = replaced.take() {
+                if let Some(cell) = ctx.verify_pairs {
+                    cell.borrow_mut().retain(|pair| pair.src != older.src);
+                }
+                stop.descendants.retain(|landing| landing.src != older.src);
+                ctx.note_same_name(older);
+            }
             // Once opened, an entity can remain at the destination even if it fails from here on —
             // path-based ones get an empty entity at the moment of opening (truncated if it is an
             // overwrite), and upload-session ones are also finalized once the write handle is dropped
@@ -4645,6 +4752,7 @@ fn copy_one_item(
             // can build the destination key from it. It is resolved **before the next write** (the
             // file system notes only the immediately preceding write per thread).
             let landed_at = landed_dest(ctx.w_dest_fs, &write_target);
+            stop.confirm_dir(&current_dest_dir);
             // Mark the landed file with the source's zone (#3213). Without it, a program or macro
             // document carried out of an archive / remote / cloud FS would open without SmartScreen
             // or Office's block, as the Open fetch's copy (#2896) already does.
@@ -4741,12 +4849,12 @@ fn copy_one_item(
             }
 
             if is_root {
-                root_dest = Some(landed_at);
+                stop.root_dest = Some(landed_at);
             } else if ctx.record_descendants
-                || landed
+                || stop.landed
                 || is_renamed(&src_path, &landed_at, &rel_dir)
             {
-                descendants.push(DescendantLanding {
+                stop.descendants.push(DescendantLanding {
                     whole: false,
                     src: src_path.clone(),
                     dest: landed_at,
@@ -4768,7 +4876,7 @@ fn copy_one_item(
     // If the loop ran to completion, the copy succeeded. root_dest is normally always set (unless
     // the input is empty, it is set by the first element). Fall back to a synthetic path on the
     // safe side.
-    let dest = root_dest.unwrap_or_else(|| {
+    let dest = stop.root_dest.take().unwrap_or_else(|| {
         let name = top_src
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -4784,6 +4892,8 @@ fn copy_one_item(
     // protects "a Move does not delete the source", while a landing only means "do not put it in the
     // Undo record as an undoable item" — a converted item leaves its source, so the Move record
     // becomes one that cannot be undone anyway through `move_source_retained`.
+    let landed = stop.landed;
+    let mut descendants = std::mem::take(&mut stop.descendants);
     let paired = ctx.record_descendants || landed;
     if !paired && !skipped_descendant {
         // Only the renamed ones are in it, and a list in the results of a whole item means all.
@@ -4933,10 +5043,11 @@ pub(crate) fn cross_fs_copy_items(
         );
         match outcome.kind {
             ItemOutcomeKind::Failed { .. } => {
-                outcome.kind = ItemOutcomeKind::Failed { wrote: false };
+                outcome.kind = ItemOutcomeKind::NOTHING_ARRIVED;
+                outcome.descendants.clear();
             }
             _ if was_written => {
-                outcome.kind = ItemOutcomeKind::Failed { wrote: false };
+                outcome.kind = ItemOutcomeKind::NOTHING_ARRIVED;
                 outcome.descendants.clear();
                 let top_src = outcome.src.clone();
                 unfinished.push(crate::domain::file_system::UnfinishedItem {
@@ -5048,8 +5159,16 @@ fn cross_fs_copy_items_in_batch(
                 descendants,
             }),
             Err(e) => {
+                let (arrived, descendants) = stop
+                    .take_arrived(
+                        ctx.record_descendants,
+                        matches!(e, AppError::OperationCancelled),
+                    )
+                    .map_or_else(Default::default, |(arrival, descendants)| {
+                        (Some(Box::new(arrival)), descendants)
+                    });
                 // **Failed items go into the list too** (#1904). The reason exists only in this `e` —
-                // `ItemOutcomeKind::Failed` holds only the kind, so if not picked up here, "what
+                // `ItemOutcomeKind::Failed` holds no reason, so if not picked up here, "what
                 // happened" would be folded into the single error of the completion notification and
                 // not tied to an item.
                 //
@@ -5069,8 +5188,11 @@ fn cross_fs_copy_items_in_batch(
                 if matches!(e, AppError::OperationCancelled) {
                     outcomes.push(ItemOutcome {
                         src: top_src,
-                        kind: ItemOutcomeKind::Failed { wrote: stop.wrote },
-                        descendants: Vec::new(),
+                        kind: ItemOutcomeKind::Failed {
+                            wrote: stop.wrote,
+                            arrived,
+                        },
+                        descendants,
                     });
                     return (outcomes, ctx.unfinished.into_inner(), Err(e));
                 }
@@ -5141,8 +5263,11 @@ fn cross_fs_copy_items_in_batch(
                 }));
                 outcomes.push(ItemOutcome {
                     src: top_src,
-                    kind: ItemOutcomeKind::Failed { wrote: stop.wrote },
-                    descendants: Vec::new(),
+                    kind: ItemOutcomeKind::Failed {
+                        wrote: stop.wrote,
+                        arrived,
+                    },
+                    descendants,
                 });
                 return (outcomes, ctx.unfinished.into_inner(), Err(e));
             }

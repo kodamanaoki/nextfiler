@@ -608,7 +608,8 @@ A transfer (`CopyJob` / `MoveJob`) is dispatched, per group, to one of the follo
   `copy_items` / `move_items` and `cross_fs_copy_items` routes. This keeps the "overwrite all / skip
   all" state consistent across all groups and all FSs in the job.
 - `cross_fs_copy_items` records and returns a **per-item result** (`ItemOutcome`: `Copied { dest }` /
-  `Converted { dest }` / `Landed { dest }` / `CopiedPartial { dest, merged }` / `Skipped` / `Failed { wrote }`).
+  `Converted { dest }` / `Landed { dest }` / `CopiedPartial { dest, merged }` / `Skipped` /
+  `Failed { wrote, arrived }`).
   This is the basis of history registration and Undo. `wrote` says whether what was created or
   written at the destination before the failure (including an interruption) remains (#2633). If it
   remains, it is copied to `TransferUndoInfo::changed_any` and serves as the material for discarding
@@ -621,7 +622,8 @@ A transfer (`CopyJob` / `MoveJob`) is dispatched, per group, to one of the follo
   directory under which items skipped by a conflict remain) and `Converted` (an item converted and
   written out, #1874) are excluded from deletion. A `CopiedPartial` is also kept out of the record; it
   goes to `TransferUndoInfo::partly_arrived`, from which the tags of what arrived follow (`merged` says
-  whether the folder was there before, #3444). The decision is the single
+  whether the folder was there before, #3444). What a `Failed` folder had received before it stopped goes
+  there too (`arrived`, #3449). The decision is the single
   `sources_safe_to_delete`. An item whose enumeration of the folder beneath it failed becomes `Failed`
   (fail-fast) and goes on the list, just like a failure to read or write a child file—skipping it
   silently would make it `Copied` with the uncarried children left behind, and the Move would delete

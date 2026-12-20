@@ -78,6 +78,8 @@ struct TransferUndoAccumulator {
     /// The `(source FS, boundary path)` of the items that did not arrive (#3403). Handed to
     /// [`TransferUndoInfo::unarrived`].
     unarrived: Vec<super::UnarrivedItem>,
+    /// The items that did not arrive and have no row ([`super::StoppedArrival::missing`], #3449).
+    missing: Vec<(super::SourceFs, PathBuf)>,
     /// Handed to [`TransferUndoInfo::exact_sent_dirs`] (#3401).
     exact_sent_dirs: std::collections::HashSet<PathBuf>,
     /// Handed to [`TransferUndoInfo::arrived_names`] (#3401).
@@ -217,6 +219,7 @@ impl TransferUndoAccumulator {
             removed_sources: Vec::new(),
             ensured_dirs: Default::default(),
             unarrived: Vec::new(),
+            missing: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
@@ -224,7 +227,8 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// Takes in the rows that did not arrive (#3403), with the file system each belongs to.
+    /// Takes in the rows that did not arrive (#3403), with the file system each belongs to, and the
+    /// items without a row that [`add_streaming`](Self::add_streaming) noted (#3449).
     ///
     /// The rule of every folder on each row's path (whether it tells names apart by case) is asked
     /// here, once per folder, on the worker thread (#3386): a parent that differs only by case
@@ -234,6 +238,7 @@ impl TransferUndoAccumulator {
         self.unarrived = rows
             .unarrived()
             .into_iter()
+            .chain(std::mem::take(&mut self.missing))
             .map(|(fs, path)| super::UnarrivedItem {
                 exact_components: rules.exact_components(&fs.0, &path),
                 fs,
@@ -507,10 +512,34 @@ impl TransferUndoAccumulator {
                 // destination (what cannot be pointed at cannot be deleted), and for a move the
                 // source remains, so reverting would collide. However, what was left at the
                 // destination is a real change, so only the flag is set, making the Redo series be
-                // discarded.
-                ItemOutcomeKind::Failed { wrote } => {
+                // discarded. The tags of what had arrived follow (#3449).
+                ItemOutcomeKind::Failed { wrote, arrived } => {
                     self.clean = false;
                     self.changed_any |= wrote;
+                    if let Some(arrived) = arrived {
+                        for child in &o.descendants {
+                            note_exact_above(
+                                src_fs,
+                                &child.src,
+                                &mut asked,
+                                &mut self.exact_sent_dirs,
+                            );
+                        }
+                        self.missing.extend(
+                            arrived
+                                .missing
+                                .iter()
+                                .map(|src| (super::SourceFs(src_fs.clone()), src.clone())),
+                        );
+                        self.partly_arrived.push(super::PartialArrival {
+                            fs: super::SourceFs(src_fs.clone()),
+                            src: o.src.clone(),
+                            dest: arrived.dest.clone(),
+                            merged: arrived.merged,
+                            paired: arrived.paired,
+                            descendants: o.descendants.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -10129,7 +10158,10 @@ mod transfer_undo_accumulator_tests {
             &src_fs,
             &[outcome(
                 "C:\\src\\a",
-                ItemOutcomeKind::Failed { wrote: true },
+                ItemOutcomeKind::Failed {
+                    wrote: true,
+                    arrived: None,
+                },
             )],
         );
         assert!(
@@ -10148,10 +10180,7 @@ mod transfer_undo_accumulator_tests {
         let mut acc = TransferUndoAccumulator::new();
         acc.add_streaming(
             &src_fs,
-            &[outcome(
-                "C:\\src\\a",
-                ItemOutcomeKind::Failed { wrote: false },
-            )],
+            &[outcome("C:\\src\\a", ItemOutcomeKind::NOTHING_ARRIVED)],
         );
         assert!(
             !acc.changed_any,

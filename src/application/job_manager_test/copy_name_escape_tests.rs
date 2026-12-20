@@ -244,7 +244,10 @@ fn remote_names_with_separators_or_drives_are_rejected_for_a_local_destination()
         ItemOutcomeKind::CopiedPartial { .. }
     ));
     assert!(
-        matches!(outcomes[1].kind, ItemOutcomeKind::Failed { wrote: false }),
+        matches!(
+            outcomes[1].kind,
+            ItemOutcomeKind::Failed { wrote: false, .. }
+        ),
         "a rejected top-level item is not carried: {:?}",
         outcomes[1].kind
     );

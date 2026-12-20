@@ -167,6 +167,8 @@ pub struct MockFileSystem {
     /// that cannot be told apart from "the test forgot to set it up". It is a separate slot to
     /// show in its spelling that **the failure is intended**.
     pub open_read_unsupported: Arc<Mutex<Vec<PathBuf>>>,
+    /// The paths whose reader gives the data and then fails, like a dropped connection (#3449).
+    pub broken_reads: Arc<Mutex<Vec<PathBuf>>>,
     /// Byte data written via `open_write()` / `MockWriter::flush()`.
     pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// When true, `open_write()` returns a `PermissionDenied` error.
@@ -286,6 +288,8 @@ pub struct MockFileSystem {
     /// The `last_modified` that `get_item()` returns. Defaults to `None` (= the equivalent of an
     /// FS that has no modified time).
     pub item_last_modified: Option<std::time::SystemTime>,
+    /// The modification time of one item, over [`item_last_modified`](Self::item_last_modified).
+    pub item_modified: Arc<Mutex<HashMap<PathBuf, std::time::SystemTime>>>,
     /// The return value of `supports_attribute_change()`. Defaults to `false` (unsupported).
     pub attribute_change: bool,
     /// The return value of `supports_zone_identifier_removal()`. Defaults to `false`
@@ -604,6 +608,7 @@ impl MockFileSystem {
             read_data: Arc::new(Mutex::new(HashMap::new())),
             bounded_too_large: Arc::new(Mutex::new(Vec::new())),
             open_read_unsupported: Arc::new(Mutex::new(Vec::new())),
+            broken_reads: Arc::new(Mutex::new(Vec::new())),
             write_data: Arc::new(Mutex::new(HashMap::new())),
             open_write_fail: Arc::new(Mutex::new(false)),
             begin_batch_fail: Arc::new(Mutex::new(false)),
@@ -636,6 +641,7 @@ impl MockFileSystem {
             display_names: HashMap::new(),
             timestamp_support: TimestampSupport::None,
             item_last_modified: None,
+            item_modified: Arc::new(Mutex::new(HashMap::new())),
             attribute_change: false,
             zone_identifier_removal: false,
             item_attributes: 0,
@@ -1088,6 +1094,11 @@ impl MockFileSystem {
         self.open_read_unsupported.lock().unwrap().push(path);
     }
 
+    /// Makes the reader of `path` fail after its data (#3449).
+    pub fn set_read_breaks(&self, path: PathBuf) {
+        self.broken_reads.lock().unwrap().push(path);
+    }
+
     /// Set a custom listing returned by `list_directory()` for `path`.
     /// Bypasses the `exists()` check, allowing pipe-format SharePoint paths.
     pub fn set_directory_listing(&self, path: PathBuf, items: Vec<FileItem>) {
@@ -1324,7 +1335,12 @@ impl FileSystem for MockFileSystem {
                 FileType::File
             },
             size,
-            self.item_last_modified,
+            self.item_modified
+                .lock()
+                .unwrap()
+                .get(path)
+                .copied()
+                .or(self.item_last_modified),
             self.item_attributes,
         );
         if created.is_some() {
@@ -1361,6 +1377,18 @@ impl FileSystem for MockFileSystem {
                 ))
             })?;
 
+        if self.broken_reads.lock().unwrap().iter().any(|p| p == path) {
+            struct Dropped;
+            impl std::io::Read for Dropped {
+                fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    Err(std::io::ErrorKind::ConnectionReset.into())
+                }
+            }
+            return Ok(Box::new(std::io::Read::chain(
+                std::io::Cursor::new(data),
+                Dropped,
+            )));
+        }
         Ok(Box::new(std::io::Cursor::new(data)))
     }
 
