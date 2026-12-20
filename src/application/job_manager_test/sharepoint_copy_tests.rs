@@ -140,6 +140,15 @@ fn test_cross_fs_copy_directory_recursion() {
     let base_url = server.url();
 
     let (_m_site, _m_drives) = register_drive_mocks(&mut server);
+    // Nothing has the name of the folder at the destination (#3423).
+    let _absent = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"/drives/drive1/root:/dest.*/subdir".to_string()),
+        )
+        .with_status(404)
+        .with_body(r#"{"error":{"code":"itemNotFound","message":"not found"}}"#)
+        .create();
     // create_dir sends POST to the parent dir's /children endpoint
     let mkdir_mock = server
         .mock("POST", "/drives/drive1/root:/dest:/children")

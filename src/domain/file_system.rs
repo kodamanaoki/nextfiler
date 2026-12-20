@@ -1917,6 +1917,15 @@ impl FailureDetail {
         }
     }
 
+    /// An item of the other kind (a file or a folder) has the name at the destination, so both are
+    /// left as they are (#3409 / #3423).
+    pub fn other_kind() -> Self {
+        Self::Localized {
+            key: "transfer-report-detail-other-kind",
+            args: Vec::new(),
+        }
+    }
+
     /// A failure that has no explanation (one that could not name its cause).
     pub fn none() -> Self {
         Self::Raw(String::new())

@@ -1403,9 +1403,15 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         if self.provider.is_same_item(src, &existing.path) {
             return Ok(TransferPlan::Skip);
         }
-        let info = self
-            .conflict_info_for(http, conflict, src, name, &existing)
-            .await;
+        // Fetched **only when asking** (#801): after an "All …" choice is settled, the round trip for
+        // the comparison material would be wasted for every item. It leans toward the empty side so
+        // that it can ask with only the name even if the fetch fails.
+        let source = if conflict.needs_conflict_info() {
+            self.provider.get_metadata(http, src).await.ok()
+        } else {
+            None
+        };
+        let info = Self::conflict_info_for(conflict, source.as_ref(), name, &existing);
         match conflict.resolve(&info) {
             ConflictResolution::Overwrite => {
                 // None of the three simple REST services has a specification equivalent to Graph's
@@ -1414,13 +1420,21 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 // and creates a duplicate). An overwrite is realized in 3 steps: "transfer under a
                 // temporary name → delete the existing item → rename to the target name".
                 //
-                // Only folder-onto-folder is stopped before sending. What could be deleted here is
-                // the **existing folder along with its contents**, and the result would differ
-                // from the "merge and ask for each file inside" of Explorer and the cross-file-
-                // system copy (`cross_fs_copy_items`) (aligned with #1102 / #1124, where the same
-                // decision was made on the Graph side).
-                if existing.is_dir() {
-                    return Err(AppError::OverwriteUnsupported(name.to_string()));
+                // **Only a file replaces a file** (#3423). With a folder on either side, step 2 would
+                // delete an item the answer was not about: a file for a folder that merely has its
+                // name, or an existing folder along with its contents (Explorer and the
+                // cross-file-system copy merge there). Both stay, the item is listed with the
+                // reason, and the transfer goes on (the owner's decision, the same as #3409).
+                //
+                // A source whose kind cannot be read stops the transfer instead of being taken for
+                // a file.
+                let source_is_dir = match &source {
+                    Some(item) => item.is_dir(),
+                    None => self.provider.get_metadata(http, src).await?.is_dir(),
+                };
+                if source_is_dir || existing.is_dir() {
+                    conflict.refuse_overwrite(src, name, source_is_dir, existing.is_dir());
+                    return Ok(TransferPlan::Skip);
                 }
                 Ok(TransferPlan::Replace {
                     temp: self.replacement_name(http, dest, name).await?,
@@ -1437,18 +1451,13 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
 
     /// Builds the comparison material handed to the conflict dialog (#801).
     ///
-    /// The destination side has already been obtained by conflict detection, so all that is added
-    /// is one round trip for the copy source. Even that runs **only when asking** — after an
-    /// "All …" choice is settled,
-    /// [`ConflictResolver::needs_conflict_info`](crate::domain::job_ui::ConflictResolver::needs_conflict_info)
-    /// becomes `false` and returns a `ConflictInfo` with only the name, skipping the round trip
-    /// (without skipping it, a large selection would pay for nothing once per item). It leans
-    /// toward the empty side so that it can ask with only the name even if the fetch fails.
-    async fn conflict_info_for(
-        &self,
-        http: &CloudHttp<'_>,
+    /// The destination side has already been obtained by conflict detection, and `source` is what the
+    /// caller fetched for the copy source (`None` when it could not). When nothing is asked
+    /// ([`ConflictResolver::needs_conflict_info`](crate::domain::job_ui::ConflictResolver::needs_conflict_info)),
+    /// only the name is needed.
+    fn conflict_info_for(
         conflict: &crate::domain::job_ui::ConflictResolver<'_>,
-        src: &Path,
+        source: Option<&FileItem>,
         name: &str,
         existing: &FileItem,
     ) -> crate::domain::job_ui::ConflictInfo {
@@ -1458,13 +1467,7 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
         ConflictInfo::new(
             name,
-            self.provider
-                .get_metadata(http, src)
-                .await
-                .ok()
-                .as_ref()
-                .map(ConflictSide::of)
-                .unwrap_or_default(),
+            source.map(ConflictSide::of).unwrap_or_default(),
             ConflictSide::of(existing),
         )
         // `find_existing` looks up by folding with the provider's `name_equivalence`, so the
@@ -1720,7 +1723,7 @@ enum TransferPlan {
     /// [`commit_replace`](RestCloudFileSystem::commit_replace) and rename to the target name.
     /// **At this point the existing item has not been touched yet** (#1153).
     Replace { temp: String, existing: PathBuf },
-    /// Skip this item (`Skip`).
+    /// Leave this item (`Skip`, or an overwrite refused because a folder is involved, #3423).
     Skip,
 }
 

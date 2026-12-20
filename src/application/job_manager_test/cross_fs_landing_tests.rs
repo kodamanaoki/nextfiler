@@ -117,6 +117,7 @@ fn source_with_file(path: &str, body: &[u8]) -> MockFileSystem {
 #[test]
 fn streaming_copy_into_existing_folder_reports_landed() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\a"]));
+    dest.mark_as_dir(PathBuf::from("C:\\dest\\a"));
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest));
 
     let outcomes = copy_outcomes(
@@ -163,42 +164,94 @@ fn streaming_copy_into_fresh_folder_reports_copied() {
     );
 }
 
-/// Also `Landed` when it is **unknown** whether a folder of the same name exists at the destination
-/// (`try_exists` is `Err`).
-///
-/// Folding "cannot be verified" into "absent" could put the user's folder into the undoable record.
-/// Leaning toward `Landed` only drops it from the record and never leans in the direction of
-/// carrying the user's items. Fails when: `Err` is treated as "absent" (changing
-/// `!matches!(.., Ok(false))` to an `.unwrap_or(false)` style).
+/// When it is **unknown** what has the name of the folder at the destination (`try_exists` is `Err`),
+/// the transfer stops and nothing is created (the owner's decision in #3423; before, it was treated as
+/// a merge). Fails when: `Err` is taken for "absent" or for "a folder is there".
 #[test]
-fn unknown_presence_of_the_destination_folder_counts_as_landed() {
+fn unknown_presence_of_the_destination_folder_stops_the_transfer() {
     let dest = Arc::new(MockFileSystem::new(vec![]).presence_unknown(vec!["C:\\dest\\a"]));
     // Check the premise: the `Err` arrives even through the wrapper (if forwarding is forgotten, the
     // test goes green on a plain "absent").
-    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest));
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest.clone()));
     assert!(
         dest_fs.try_exists(Path::new("C:\\dest\\a")).is_err(),
         "the wrapper does not forward try_exists"
     );
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
 
-    let outcomes = copy_outcomes(
+    let (outcomes, unfinished, result) = cross_fs_copy_items(
         vec![PathBuf::from("C:\\src\\a")],
-        source_with_empty_folder("C:\\src\\a"),
-        DEST_ROOT,
+        None,
+        None,
+        Arc::new(source_with_empty_folder("C:\\src\\a")),
+        PathBuf::from(DEST_ROOT),
         dest_fs,
-        OverwriteChoice::Overwrite,
+        &|_| {},
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
     );
 
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(
-        outcomes[0].kind,
-        ItemOutcomeKind::Landed {
-            dest: PathBuf::from("C:\\dest\\a")
-        }
+    assert!(result.is_err());
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+    assert_eq!(unfinished.len(), 1, "{unfinished:?}");
+    assert!(
+        !dest
+            .get_calls()
+            .iter()
+            .any(|c| matches!(c, CallLog::CreateDir(..)))
     );
 }
 
-/// No existence check is sent to an ID-based destination (equivalent to Google Drive), and the
+/// Only the top-level folder is looked up when the tree is created anew: nothing can be in the folders
+/// the transfer has just made. Fails when: every folder underneath costs a round trip (#3423).
+#[test]
+fn a_fresh_tree_is_looked_up_only_at_the_top() {
+    let src = source_with_empty_folder("C:\\src\\a\\b\\c");
+    for (dir, child) in [("C:\\src\\a", "b"), ("C:\\src\\a\\b", "c")] {
+        src.mark_as_dir(PathBuf::from(dir));
+        src.set_directory_listing(
+            PathBuf::from(dir),
+            vec![FileItem::new(
+                child.to_string(),
+                Path::new(dir).join(child),
+                crate::domain::FileType::Directory,
+                0,
+                None,
+                0,
+            )],
+        );
+    }
+    let dest = Arc::new(MockFileSystem::new(vec![]));
+
+    copy_outcomes(
+        vec![PathBuf::from("C:\\src\\a")],
+        src,
+        DEST_ROOT,
+        Arc::new(DestFs(dest.clone())),
+        OverwriteChoice::Overwrite,
+    );
+
+    let calls = dest.get_calls();
+    let looked_up: Vec<PathBuf> = calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::Exists(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(looked_up, [PathBuf::from("C:\\dest\\a")], "{calls:?}");
+    let created = calls
+        .iter()
+        .filter(|c| matches!(c, CallLog::CreateDir(..)))
+        .count();
+    assert_eq!(created, 3);
+}
+
+/// The synthetic path is not looked up on an ID-based destination (equivalent to Google Drive), and the
 /// result is `Copied`.
 ///
 /// A synthetic path (`{root}/a`) is not a valid id, and Google Drive creates a new item of the same
@@ -209,6 +262,7 @@ fn unknown_presence_of_the_destination_folder_counts_as_landed() {
 fn id_based_destination_is_not_probed_and_reports_copied() {
     const ROOT: &str = "ROOT";
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    dest_inner.mark_as_dir(PathBuf::from("ID::old"));
     let dest_fs: Arc<dyn FileSystem> =
         Arc::new(GdMockFs::new(dest_inner.clone()).with_existing("a", "ID::old"));
 
@@ -243,6 +297,25 @@ fn id_based_destination_is_not_probed_and_reports_copied() {
         !probed.contains(&synthetic),
         "must not send an existence check to the synthetic path {synthetic:?} of an ID-based FS; got: {probed:?}"
     );
+}
+
+/// A folder is not carried next to an existing **file** of the name on an ID-based destination either
+/// (the owner's decision in #3423). Fails when: the item found by name is not looked at there.
+#[test]
+fn id_based_destination_keeps_a_file_of_the_folders_name_alone() {
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let dest_fs: Arc<dyn FileSystem> =
+        Arc::new(GdMockFs::new(dest_inner.clone()).with_existing("a", "ID::old"));
+
+    let outcomes = copy_outcomes(
+        vec![PathBuf::from("C:\\src\\a")],
+        source_with_empty_folder("C:\\src\\a"),
+        "ROOT",
+        dest_fs,
+        OverwriteChoice::Overwrite,
+    );
+
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
 }
 
 /// [Overwrite]ing an existing file at the top level gives `Landed`.

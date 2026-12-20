@@ -701,14 +701,6 @@ fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// The reason in the list for an item of the other kind with the same name (#3409).
-fn other_kind_detail() -> FailureDetail {
-    FailureDetail::Localized {
-        key: "transfer-report-detail-other-kind",
-        args: Vec::new(),
-    }
-}
-
 /// The reason in the list for a file too large for the destination's file system (#3375).
 fn too_large_detail() -> FailureDetail {
     FailureDetail::Localized {
@@ -1394,7 +1386,7 @@ fn transfer_items(
                 &placements,
                 src,
                 UnfinishedKind::Failed {
-                    detail: other_kind_detail(),
+                    detail: FailureDetail::other_kind(),
                 },
             )
         }))
@@ -2049,7 +2041,7 @@ fn unfinished_from_verdicts(
                         || *hr == COPYENGINE_E_FILE_IS_FLD_DEST =>
                 {
                     UnfinishedKind::Failed {
-                        detail: other_kind_detail(),
+                        detail: FailureDetail::other_kind(),
                     }
                 }
                 // The copy engine does not say which file system (#3375).
@@ -3311,7 +3303,7 @@ mod tests {
             assert_eq!(
                 row.kind,
                 UnfinishedKind::Failed {
-                    detail: other_kind_detail()
+                    detail: FailureDetail::other_kind()
                 },
                 "{row:?}"
             );

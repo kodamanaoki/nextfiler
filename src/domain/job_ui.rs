@@ -6,7 +6,7 @@
 //! (`Win32JobUiDelegate` in presentation). It corresponds to `AskUserActionInterface` /
 //! `JobUiDelegate` of KIO.
 
-use crate::domain::file_system::{NameEquivalence, UnfinishedItem};
+use crate::domain::file_system::{FailureDetail, NameEquivalence, UnfinishedItem};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -313,18 +313,22 @@ pub struct ConflictResolver<'a> {
     /// when [`tracks_own_items`](Self::tracks_own_items)), with the source the FS attached
     /// ([`ConflictInfo::for_source`]). They feed the "Skipped" rows of server-side transfers (#3420).
     skipped: Vec<(String, Option<PathBuf>)>,
+    /// The overwrites the FS refused since the last [`take_left_names`](Self::take_left_names)
+    /// (#3423).
+    refused: Vec<RefusedOverwrite>,
     delegate: &'a dyn JobUiDelegate,
     multiple: bool,
     overwrite_all: bool,
     skip_all: bool,
     /// "Keep both from now on too" (#801).
     keep_both_all: bool,
-    /// Whether an overwrite (`Overwrite`) has been resolved even once. Used by the Undo foundation
+    /// How many conflicts were resolved as an overwrite (`Overwrite`). Used by the Undo foundation
     /// (#560) for the reversibility judgment (a copy/move in which an overwrite happened loses the
     /// existing item through the reverse operation, so it is not made an Undo target).
-    /// **Not set for `KeepBoth`** — the existing item is kept, so the reverse operation loses
-    /// nothing.
-    overwrote: bool,
+    /// **Not counted for `KeepBoth`** — the existing item is kept, so the reverse operation loses
+    /// nothing. An overwrite that was then not carried out is taken back
+    /// ([`withdraw_overwrite`](Self::withdraw_overwrite)), so this is a count and not a flag.
+    overwrites: usize,
     /// Whether the permission to overwrite was presented to the user and approved **before this
     /// operation started** (#940).
     preapproved: bool,
@@ -354,12 +358,13 @@ impl<'a> ConflictResolver<'a> {
             kept_own: false,
             left_names: Vec::new(),
             skipped: Vec::new(),
+            refused: Vec::new(),
             delegate,
             multiple,
             overwrite_all: false,
             skip_all: false,
             keep_both_all: false,
-            overwrote: false,
+            overwrites: 0,
             preapproved: false,
             unattended: None,
             timestamp_tolerance: Default::default(),
@@ -421,13 +426,14 @@ impl<'a> ConflictResolver<'a> {
             kept_own: false,
             left_names: Vec::new(),
             skipped: Vec::new(),
+            refused: Vec::new(),
             delegate,
             multiple: true,
             // Also block the route that asks the delegate (cloud FSs go through this one).
             overwrite_all: true,
             skip_all: false,
             keep_both_all: false,
-            overwrote: false,
+            overwrites: 0,
             preapproved: true,
             // A pre-approval does not ask the delegate, so there is no dialog to stamp into
             // (#1485). The judgment of differences has been done by the scan (`SyncScanJob`), and
@@ -509,12 +515,55 @@ impl<'a> ConflictResolver<'a> {
     /// was placed under another name instead.
     pub fn take_left_names(&mut self) -> Vec<(String, bool)> {
         self.skipped.clear();
+        self.refused.clear();
         std::mem::take(&mut self.left_names)
+    }
+
+    /// Takes back the last [`Overwrite`](ConflictResolution::Overwrite) answer, which is not carried
+    /// out: the existing item stays (#3423).
+    pub fn withdraw_overwrite(&mut self) {
+        self.overwrites = self.overwrites.saturating_sub(1);
+    }
+
+    /// Notes that a server-side FS does not carry out the overwrite it was just told to do, because a
+    /// folder is involved and the existing item would be lost (#3423). Both items stay as they are,
+    /// the transfer goes on, and the job lists `src` with the reason.
+    ///
+    /// `src` is the item as it was submitted to the FS call, `name` the one given to
+    /// [`resolve`](Self::resolve).
+    pub fn refuse_overwrite(
+        &mut self,
+        src: &Path,
+        name: &str,
+        source_is_dir: bool,
+        dest_is_dir: bool,
+    ) {
+        self.withdraw_overwrite();
+        let detail = if source_is_dir == dest_is_dir {
+            FailureDetail::of(&crate::domain::error::AppError::OverwriteUnsupported(
+                name.to_string(),
+            ))
+        } else {
+            FailureDetail::other_kind()
+        };
+        log::info!("not overwritten, because a folder is involved: {src:?} -> {name:?}");
+        self.refused.push(RefusedOverwrite {
+            src: src.to_path_buf(),
+            detail,
+        });
+        if self.tracks_own_items() {
+            self.left_names.push((name.to_string(), false));
+        }
+    }
+
+    /// The overwrites refused since the last [`take_left_names`](Self::take_left_names) (#3423).
+    pub fn refused(&self) -> &[RefusedOverwrite] {
+        &self.refused
     }
 
     /// Whether an overwrite has been resolved even once through this resolver (#560).
     pub fn overwrote(&self) -> bool {
-        self.overwrote
+        self.overwrites > 0
     }
 
     /// Whether the next [`resolve`](Self::resolve) needs the contents of the [`ConflictInfo`].
@@ -548,7 +597,7 @@ impl<'a> ConflictResolver<'a> {
     pub fn resolve(&mut self, conflict: &ConflictInfo) -> ConflictResolution {
         let resolution = self.resolve_inner(conflict);
         match resolution {
-            ConflictResolution::Overwrite => self.overwrote = true,
+            ConflictResolution::Overwrite => self.overwrites += 1,
             ConflictResolution::Skip | ConflictResolution::KeepBoth => {
                 if resolution == ConflictResolution::Skip {
                     self.skipped
@@ -616,6 +665,16 @@ impl<'a> ConflictResolver<'a> {
             OverwriteChoice::Cancel => ConflictResolution::Cancel,
         }
     }
+}
+
+/// An overwrite that a server-side FS did not carry out
+/// ([`ConflictResolver::refuse_overwrite`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedOverwrite {
+    /// The item as it was submitted to the FS call.
+    pub src: PathBuf,
+    /// The reason for the list.
+    pub detail: FailureDetail,
 }
 
 /// What one transfer has placed at the destination (#3404).
@@ -819,6 +878,27 @@ mod tests {
         assert!(!r.overwrote());
         r.resolve(&info("a"));
         assert!(r.overwrote());
+    }
+
+    /// A refused overwrite (#3423) is not an overwrite, but it does not hide one that happened, and the
+    /// name counts as left for the items after it.
+    #[test]
+    fn a_refused_overwrite_replaced_nothing() {
+        let d = delegate(OverwriteChoice::OverwriteAll);
+        let mut r = ConflictResolver::new(&d, true);
+        r.resolve(&info("a"));
+        r.refuse_overwrite(Path::new("/s/a"), "a", true, false);
+        assert!(!r.overwrote());
+        assert_eq!(r.refused().len(), 1);
+        r.resolve(&info("b"));
+        r.resolve(&info("c"));
+        r.refuse_overwrite(Path::new("/s/c"), "c", true, true);
+        assert!(r.overwrote(), "b was overwritten");
+        assert_eq!(
+            r.take_left_names(),
+            [("a".to_string(), false), ("c".to_string(), false)]
+        );
+        assert!(r.refused().is_empty(), "cleared for the next group");
     }
 
     #[test]

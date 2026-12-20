@@ -7228,8 +7228,8 @@ impl SyncApplyJob {
         // mark would be decided by different rules.
         let mut unexpected =
             ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
-        // Items left out because their name cannot be placed at the destination (#3234). The
-        // other groups are still carried; the sync then ends as a partial failure naming them.
+        // Items left out because their name cannot be placed at the destination (#3234), or because
+        // an item of the other kind is there (#3423). The other groups are still carried; the sync then ends as a partial failure naming them.
         let mut rejected = Vec::new();
         for (dest_dir, overwrite, direction, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {
@@ -7265,6 +7265,15 @@ impl SyncApplyJob {
                         )
                     })
                     .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                // An overwrite the FS refused because a folder is involved (#3423): the call still
+                // succeeds, so without this the sync would report the item as synced.
+                for refused in conflict.refused() {
+                    if let Some(i) = srcs.iter().position(|src| *src == refused.src) {
+                        rejected.push((items[i].relative.clone(), refused.detail.clone()));
+                    }
+                }
+                // The resolver is shared by the groups.
+                conflict.take_left_names();
             } else {
                 let count = srcs.len();
                 // Folder sync has its own preview and confirmation flow, so the transfer list

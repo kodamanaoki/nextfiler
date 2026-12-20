@@ -677,6 +677,68 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
     // The cleanup is left to the Drop of `WorkDirGuard`.
 }
 
+/// "Overwrite" with a folder on either side keeps what is at the destination (#3423), for COPY and
+/// MOVE. Without the check, wsgidav deleted the existing item in all six cases.
+#[test]
+#[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
+fn live_overwrite_with_a_folder_keeps_the_existing_item() {
+    use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
+
+    let Some((_d, fs, base)) = connect() else {
+        eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
+        return;
+    };
+    let writable = fs.as_writable().expect("webdav is writable");
+    let work = format!(
+        "{}/nextfiler-kind-{}",
+        base.trim_end_matches('/'),
+        std::process::id()
+    );
+    let _guard = WorkDirGuard::create(&fs, PathBuf::from(&work));
+    // A folder `at` holding `in.txt`, or a file `at`, with `body`. Returns the file.
+    let place = |at: String, is_dir: bool, body: &[u8]| {
+        let file = if is_dir {
+            mkdir(writable, Path::new(&at)).expect("MKCOL");
+            PathBuf::from(format!("{at}/in.txt"))
+        } else {
+            PathBuf::from(at)
+        };
+        let mut w = writable
+            .open_write(&file, Some(body.len() as u64), None, None)
+            .expect("open_write");
+        w.write_all(body).expect("write");
+        w.flush().expect("flush");
+        file
+    };
+
+    for (n, (is_move, source_is_dir, dest_is_dir)) in [false, true]
+        .into_iter()
+        .flat_map(|m| [(m, true, false), (m, false, true), (m, true, true)])
+        .enumerate()
+    {
+        let case = format!("move={is_move} {source_is_dir} {dest_is_dir}");
+        let root = format!("{work}/{n}");
+        for dir in [root.clone(), format!("{root}/src"), format!("{root}/dst")] {
+            mkdir(writable, Path::new(&dir)).expect("MKCOL");
+        }
+        let source = place(format!("{root}/src/x"), source_is_dir, b"SOURCE");
+        let existing = place(format!("{root}/dst/x"), dest_is_dir, b"ORIGINAL");
+        let ui = StubUi(OverwriteChoice::Overwrite);
+        let mut conflict = ConflictResolver::new(&ui, false);
+        let srcs = [PathBuf::from(format!("{root}/src/x"))];
+        let dest = PathBuf::from(format!("{root}/dst"));
+        if is_move {
+            writable.move_items(&srcs, None, None, &dest, None, &mut conflict, None, None)
+        } else {
+            writable.copy_items(&srcs, None, None, &dest, None, &mut conflict, None, None)
+        }
+        .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(read_all(fs.as_ref(), &existing), b"ORIGINAL", "{case}");
+        assert_eq!(read_all(fs.as_ref(), &source), b"SOURCE", "{case}");
+        assert_eq!(conflict.refused().len(), 1, "{case}");
+    }
+}
+
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_large_file_streaming_and_progress() {

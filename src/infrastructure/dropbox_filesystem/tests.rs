@@ -1388,55 +1388,93 @@ fn move_items_keep_both_sends_the_resolved_name() {
     mv.assert();
 }
 
-/// An overwrite of a folder by a folder is stopped before sending (it would delete the existing
-/// folder along with its contents, so the result differs from the "merge" of Explorer / cross-FS
-/// copy; the same judgment as #1102 / #1124).
+/// An overwrite with a folder on either side sends nothing that changes the server, notes the reason
+/// for the list, and goes on with the next item (#3423). It would delete a file for a folder that has
+/// its name, or an existing folder along with its contents.
+///
+/// Fails when: a pair reaches the temporary name + delete (or `copy_v2` / `move_v2` at all), or the
+/// refusal ends the transfer.
 #[test]
-fn copy_items_overwrite_folder_is_rejected_before_sending() {
-    let mut server = Server::new();
-    let _dest_probe = server
-        .mock("POST", "/files/get_metadata")
-        .match_body(Matcher::Json(serde_json::json!({ "path": "/Dest/sub" })))
-        .with_status(200)
-        .with_body(r#"{".tag":"folder","name":"sub","path_display":"/Dest/sub"}"#)
-        .create();
-    let _src_probe = server
-        .mock("POST", "/files/get_metadata")
-        .match_body(Matcher::Json(serde_json::json!({ "path": "/Src/sub" })))
-        .with_status(200)
-        .with_body(r#"{".tag":"folder","name":"sub","path_display":"/Src/sub"}"#)
-        .create();
-    let delete = server
-        .mock("POST", "/files/delete_v2")
-        .with_status(200)
-        .expect(0)
-        .create();
-    let copy = server
-        .mock("POST", "/files/copy_v2")
-        .with_status(200)
-        .expect(0)
-        .create();
-
-    let fs = create_test_fs(&server.url());
-    let ui = crate::tests::mocks::FixedChoiceDelegate(OverwriteChoice::Overwrite);
-    let mut conflict = ConflictResolver::new(&ui, false);
-    let res = fs.copy_items(
-        &[home_url("Src/sub")],
-        None,
-        None,
-        &home_url("Dest"),
-        None,
-        &mut conflict,
-        None,
-        None,
-    );
-
-    match res {
-        Err(AppError::OverwriteUnsupported(name)) => assert_eq!(name, "sub"),
-        other => panic!("expected OverwriteUnsupported, got {:?}", other),
+fn an_overwrite_with_a_folder_is_refused_and_the_rest_is_carried() {
+    fn item(server: &mut Server, api_path: &str, tag: &str) -> mockito::Mock {
+        server
+            .mock("POST", "/files/get_metadata")
+            .match_body(Matcher::Json(serde_json::json!({ "path": api_path })))
+            .with_status(200)
+            .with_body(format!(
+                r#"{{".tag":"{tag}","name":"x","path_display":"{api_path}"}}"#
+            ))
+            .create()
     }
-    delete.assert();
-    copy.assert();
+    let other_kind = crate::domain::file_system::FailureDetail::other_kind();
+    let unsupported = crate::domain::file_system::FailureDetail::of(
+        &AppError::OverwriteUnsupported("x".to_string()),
+    );
+    for is_move in [false, true] {
+        for (source, existing, reason) in [
+            ("folder", "file", &other_kind),
+            ("file", "folder", &other_kind),
+            ("folder", "folder", &unsupported),
+        ] {
+            let mut server = Server::new();
+            let _src = item(&mut server, "/Src/x", source);
+            let _existing = item(&mut server, "/Dest/x", existing);
+            let _free = no_conflict_probe(&mut server, "/Dest/ok.txt");
+            let delete = server.mock("POST", "/files/delete_v2").expect(0).create();
+            let verb = if is_move {
+                "/files/move_v2"
+            } else {
+                "/files/copy_v2"
+            };
+            let touched = server
+                .mock("POST", verb)
+                .match_body(Matcher::PartialJson(
+                    serde_json::json!({ "from_path": "/Src/x" }),
+                ))
+                .expect(0)
+                .create();
+            let carried = server
+                .mock("POST", verb)
+                .match_body(Matcher::PartialJson(serde_json::json!({
+                    "from_path": "/Src/ok.txt",
+                    "to_path": "/Dest/ok.txt",
+                })))
+                .with_status(200)
+                .with_body(r#"{"metadata":{".tag":"file","name":"ok.txt"}}"#)
+                .expect(1)
+                .create();
+
+            let fs = create_test_fs(&server.url());
+            let noop = NoopJobUiDelegate;
+            let mut conflict = ConflictResolver::with_unattended(
+                &noop,
+                true,
+                crate::domain::job_ui::UnattendedPolicy::Overwrite,
+            );
+            let srcs = [home_url("Src/x"), home_url("Src/ok.txt")];
+            let dest = home_url("Dest");
+            if is_move {
+                fs.move_items(&srcs, None, None, &dest, None, &mut conflict, None, None)
+            } else {
+                fs.copy_items(&srcs, None, None, &dest, None, &mut conflict, None, None)
+            }
+            .expect("a refusal does not end the transfer");
+
+            let case = format!("{source} onto {existing}, move={is_move}");
+            carried.assert();
+            touched.assert();
+            delete.assert();
+            let [refused] = conflict.refused() else {
+                panic!("{case}: {:?}", conflict.refused());
+            };
+            assert_eq!(
+                (&refused.src, &refused.detail),
+                (&srcs[0], reason),
+                "{case}"
+            );
+            assert!(!conflict.overwrote(), "{case}: nothing was overwritten");
+        }
+    }
 }
 
 /// The path construction for conflict detection joins **after encoding the segments**, following
@@ -1487,19 +1525,13 @@ fn copy_items_encodes_the_name_when_probing_for_conflicts() {
 }
 
 /// After "Overwrite" has been confirmed with "Apply to all remaining files"
-/// (`needs_conflict_info()` is false), fetching the copy source for the comparison material is
-/// skipped. If it were not skipped, a bulk copy of many selected items would waste one round trip
-/// per item as is.
+/// (`needs_conflict_info()` is false), the copy source is fetched exactly once: not for the comparison
+/// material, but for its kind, because only a file may replace the existing one (#3423).
 #[test]
-fn copy_items_skips_comparison_metadata_when_not_asking() {
+fn copy_items_reads_the_source_kind_once_when_not_asking() {
     let mut server = Server::new();
     let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
-    let src_probe = server
-        .mock("POST", "/files/get_metadata")
-        .match_body(Matcher::Json(serde_json::json!({ "path": "/Src/a.txt" })))
-        .with_status(200)
-        .expect(0)
-        .create();
+    let src_probe = conflict_probe(&mut server, "/Src/a.txt", 9).expect(1);
     let _listing = dest_listing(&mut server, &["a.txt"]);
     let _placed = conflict_probe(&mut server, "/Dest/a.txt.nextfiler-replacing", 9);
     let _delete = server
