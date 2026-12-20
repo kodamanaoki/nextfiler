@@ -133,6 +133,22 @@ fn run(
     cancel_in: Option<&str>,
     store: &TagManager,
 ) -> (TransferUndoInfo, usize) {
+    run_with(is_move, items, to, dest_fs, keys, (cancel_in, None), store)
+}
+
+/// [`run`] with an answer for every collision.
+fn run_with(
+    is_move: bool,
+    items: Vec<TransferSource>,
+    to: &End,
+    dest_fs: Arc<dyn FileSystem>,
+    keys: TagSourceKeys,
+    (cancel_in, unattended): (
+        Option<&str>,
+        Option<crate::domain::job_ui::UnattendedPolicy>,
+    ),
+    store: &TagManager,
+) -> (TransferUndoInfo, usize) {
     let plan =
         TagFollowPlan::from_transfer_sources(is_move, &items, to.at.clone(), dest_fs.clone(), keys);
     let dest = to.path.clone();
@@ -141,7 +157,7 @@ fn run(
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
-            unattended: None,
+            unattended,
             timestamp_tolerance: Default::default(),
             items,
             dest,
@@ -153,7 +169,7 @@ fn run(
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
-            unattended: None,
+            unattended,
             timestamp_tolerance: Default::default(),
             items,
             dest,
@@ -615,4 +631,104 @@ fn a_folder_that_meets_another_of_the_transfer_keeps_its_tag_when_the_copy_stops
         &store,
     );
     assert_eq!(store.assigned_ids(&to.key(&["F", "Sub"])), red);
+}
+
+/// `F` from a server that tells names apart by case, with the empty folders `Sub` and `sub`, into a
+/// destination that does not, where neither can be created. The copy stops at a later file. Neither
+/// folder is there, so neither tag goes to it. Fails when: only the first of two folders that share a
+/// destination is taken for one that could not be created.
+#[test]
+fn two_folders_that_could_not_be_created_at_one_place_get_no_tag() {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::NameEquivalence;
+    let (from, to) = (End::local("C:\\src"), End::sftp("/home/d"));
+    let root = from.path.join("F");
+    let src = source(&root, &["broken.txt"]);
+    src.set_name_equivalence(NameEquivalence::Exact);
+    src.set_read_breaks(root.join("broken.txt"));
+    let row = |name: &str, kind| FileItem::new(name.to_string(), root.join(name), kind, 1, None, 0);
+    for name in ["Sub", "sub"] {
+        src.mark_as_dir(root.join(name));
+        src.set_directory_listing(root.join(name), vec![]);
+    }
+    src.set_directory_listing(
+        root.clone(),
+        vec![
+            row("broken.txt", FileType::File),
+            row("sub", FileType::Directory),
+            row("Sub", FileType::Directory),
+        ],
+    );
+    let dest = || {
+        let dest = MockFileSystem::new(vec![]);
+        dest.set_name_equivalence(NameEquivalence::IgnoreCase);
+        for name in ["F/Sub", "F/sub"] {
+            let failure: fn() -> AppError =
+                || AppError::Io(std::io::ErrorKind::PermissionDenied.into());
+            let at = PathBuf::from(format!("/home/d/{name}"));
+            dest.create_dir_errors.lock().unwrap().insert(at, failure);
+        }
+        Arc::new(dest)
+    };
+    for tagged in ["Sub", "sub"] {
+        let want = vec![from.key(&["F", tagged])];
+        let (store, _) = store_with(&want);
+        transfer(false, &from, &to, src.clone(), dest(), &store);
+        assert_tagged(&store, want, tagged);
+    }
+}
+
+/// With "Keep the newer one", `a.txt` arrives and the newer `A.txt` of a server that tells names apart
+/// by case is to replace it on a destination that does not, but its source cannot be opened. The
+/// destination still holds `a.txt`, so it keeps its tag. Fails when: the landing of the earlier file is
+/// dropped before the replacement touches the destination.
+#[test]
+fn a_replacement_that_fails_before_writing_keeps_the_earlier_landing() {
+    use crate::domain::file_system::NameEquivalence;
+    use crate::domain::job_ui::UnattendedPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (
+        End::sftp("/home/s"),
+        End::local(dir.path().to_str().unwrap()),
+    );
+    let root = from.path.join("F");
+    // The queue takes `a.txt` first.
+    let src = source(&root, &["A.txt", "a.txt"]);
+    src.set_name_equivalence(NameEquivalence::Exact);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let new = old + std::time::Duration::from_secs(60);
+    src.item_modified
+        .lock()
+        .unwrap()
+        .insert(root.join("a.txt"), old);
+    src.item_modified
+        .lock()
+        .unwrap()
+        .insert(root.join("A.txt"), new);
+    src.set_open_read_unsupported(root.join("A.txt"));
+    let want = vec![from.key(&["F", "a.txt"])];
+    let (store, _) = store_with(&want);
+    let src_fs: Arc<dyn FileSystem> = src;
+    let items = vec![TransferSource {
+        dest_name: None,
+        descend: None,
+        subtree: None,
+        path: root.clone(),
+        name: "F".to_string(),
+        fs: src_fs.clone(),
+        rel_dir: Vec::new(),
+    }];
+    let mut keys = TagSourceKeys::default();
+    keys.insert(&src_fs, root, from.key(&["F"]));
+    let disk = Arc::new(LocalFileSystem::new());
+    let policy = (None, Some(UnattendedPolicy::KeepNewer));
+    let (info, _) = run_with(false, items, &to, disk, keys, policy, &store);
+    assert!(info.partly_arrived.len() == 1, "{info:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("F").join("a.txt")).unwrap(),
+        "a.txt"
+    );
+    let mut want = want;
+    want.push(to.key(&["F", "a.txt"]));
+    assert_tagged(&store, want, "");
 }

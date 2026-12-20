@@ -288,6 +288,8 @@ pub struct MockFileSystem {
     /// The `last_modified` that `get_item()` returns. Defaults to `None` (= the equivalent of an
     /// FS that has no modified time).
     pub item_last_modified: Option<std::time::SystemTime>,
+    /// The modification time of one item, over [`item_last_modified`](Self::item_last_modified).
+    pub item_modified: Arc<Mutex<HashMap<PathBuf, std::time::SystemTime>>>,
     /// The return value of `supports_attribute_change()`. Defaults to `false` (unsupported).
     pub attribute_change: bool,
     /// The return value of `supports_zone_identifier_removal()`. Defaults to `false`
@@ -639,6 +641,7 @@ impl MockFileSystem {
             display_names: HashMap::new(),
             timestamp_support: TimestampSupport::None,
             item_last_modified: None,
+            item_modified: Arc::new(Mutex::new(HashMap::new())),
             attribute_change: false,
             zone_identifier_removal: false,
             item_attributes: 0,
@@ -1332,7 +1335,12 @@ impl FileSystem for MockFileSystem {
                 FileType::File
             },
             size,
-            self.item_last_modified,
+            self.item_modified
+                .lock()
+                .unwrap()
+                .get(path)
+                .copied()
+                .or(self.item_last_modified),
             self.item_attributes,
         );
         if created.is_some() {
