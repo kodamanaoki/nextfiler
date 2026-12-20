@@ -731,6 +731,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   - A tag is applied only for a pair `(source, landing)` in the results (`tag_follow::arrived_copies`), because the place in the record can hold an unrelated file. The
     rows that did not arrive (`TransferUndoInfo::unarrived`) are not enough: a file that was gone from the source leaves none, nor does one kept as `a (2).txt`. The
     pairs are in `TransferUndoInfo::descendant_items`, from the events of the shell (`NativeCopyOutcome::merged_arrivals`) or from the streaming copy.
+    At a local destination the job reads the names from the disk (`real_landing`): the shell reports the spelling of the source where the user chose to overwrite.
   - A streaming copy that skipped an item below the folder is not in the results at all, so nothing is applied for it (#3444).
   - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
     that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.

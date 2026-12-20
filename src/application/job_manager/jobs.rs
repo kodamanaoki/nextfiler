@@ -158,6 +158,27 @@ fn real_names_below(
     names
 }
 
+/// `landed`, with the names of `top` and of everything below it as they are on the disk (#3429).
+///
+/// An existing item keeps its own spelling, but the shell reports that of the source where the user
+/// chose to overwrite (measured), and a tag is looked up by the spelling that the list shows. Only the
+/// local file system is asked: on a server it would be one round trip for each file.
+fn real_landing(
+    fs: &dyn FileSystem,
+    top: &Path,
+    landed: PathBuf,
+    known: &mut std::collections::HashMap<PathBuf, String>,
+) -> PathBuf {
+    match top.parent() {
+        Some(root) if fs.as_shell_actionable().is_some() && landed.starts_with(root) => root.join(
+            real_names_below(fs, root, &landed, known)
+                .iter()
+                .collect::<PathBuf>(),
+        ),
+        _ => landed,
+    }
+}
+
 /// Adds the folders above `path` that tell names apart by case to `exact`, each asked once (`asked`).
 fn note_exact_above(
     fs: &Arc<dyn FileSystem>,
@@ -341,12 +362,15 @@ impl TransferUndoAccumulator {
             }
         }
         for d in dests {
+            let mut landed = d.dest;
             if d.overwrote {
                 self.clean = false;
                 self.overwrote = true;
                 self.overwritten.push(d.src.clone());
+                let top = landed.clone();
+                landed = real_landing(dest_fs.as_ref(), &top, landed, &mut names);
             }
-            self.items.push((d.src, d.dest));
+            self.items.push((d.src, landed));
             self.item_src_fs.push(super::SourceFs(src_fs.clone()));
         }
     }
@@ -357,16 +381,22 @@ impl TransferUndoAccumulator {
     fn add_merged_arrivals(
         &mut self,
         src_fs: &Arc<dyn FileSystem>,
+        dest_fs: &Arc<dyn FileSystem>,
         merged: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)>,
     ) {
         let mut asked = std::collections::HashSet::new();
+        let mut names = std::collections::HashMap::new();
         for (top, pairs) in merged {
             let depth = top.components().count();
             let mut landings = Vec::with_capacity(pairs.len());
             for (src, dest) in pairs {
                 note_exact_above(src_fs, &src, &mut asked, &mut self.exact_sent_dirs);
-                // The names at the destination from that of the top-level item down to the parent.
                 let below = src.components().count() - depth;
+                let dest = match dest.ancestors().nth(below).map(Path::to_path_buf) {
+                    Some(at) => real_landing(dest_fs.as_ref(), &at, dest, &mut names),
+                    None => dest,
+                };
+                // The names at the destination from that of the top-level item down to the parent.
                 let mut rel_dir: Vec<String> = dest
                     .components()
                     .rev()
@@ -439,6 +469,30 @@ impl TransferUndoAccumulator {
                     self.clean = false;
                     self.changed_any |= wrote;
                 }
+            }
+        }
+    }
+
+    /// Gives the items `outcomes` that landed on an existing one, and what is below them, their names on
+    /// the disk ([`real_landing`], #3429). After [`add_streaming`](Self::add_streaming).
+    fn name_streamed_landings(&mut self, dest_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
+        let mut names = std::collections::HashMap::new();
+        for o in outcomes {
+            let ItemOutcomeKind::Landed { dest: top } = &o.kind else {
+                continue;
+            };
+            let mut name = |landed: &mut PathBuf| {
+                *landed = real_landing(dest_fs.as_ref(), top, std::mem::take(landed), &mut names);
+            };
+            for (_, landed) in self
+                .items
+                .iter_mut()
+                .filter(|(src, landed)| *src == o.src && landed == top)
+            {
+                name(landed);
+            }
+            for child in self.descendant_items.get_mut(&o.src).into_iter().flatten() {
+                name(&mut child.dest);
             }
         }
     }
@@ -4018,7 +4072,7 @@ impl FileJob for CopyJob {
                     undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, (&self.dest_fs, &self.dest), &paths, dests);
                     undo.exact_sent_dirs.extend(exact_opened);
-                    undo.add_merged_arrivals(&src_fs, merged_arrivals);
+                    undo.add_merged_arrivals(&src_fs, &self.dest_fs, merged_arrivals);
                     // The transfer's error is propagated with priority. "It is not at the
                     // destination" is the matter to fix first, and a permission mismatch can be
                     // said only about the items that could be carried.
@@ -4062,6 +4116,7 @@ impl FileJob for CopyJob {
                         self.verify.then_some(&verify_cell),
                     );
                     undo.add_streaming(&src_fs_for_undo, &outcomes);
+                    undo.name_streamed_landings(&self.dest_fs, &outcomes);
                     unfinished.extend(&src_fs_for_undo, not_transferred);
                     // Even for a failed group, the pairs written up to that point are pushed before
                     // `res?`.
@@ -9701,6 +9756,55 @@ mod transfer_undo_accumulator_tests {
         assert!(names("").is_empty());
     }
 
+    /// #3429: what landed on an existing item is noted with the name on the disk, for the item itself
+    /// and for the folders and files below it. Fails when: the spelling that the shell reported is kept.
+    #[test]
+    fn landings_on_existing_items_get_the_names_on_the_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |rel: &str| tmp.path().join(rel);
+        std::fs::create_dir_all(at("d\\BOX\\SUB")).unwrap();
+        std::fs::write(at("d\\BOX\\SUB\\A.TXT"), "x").unwrap();
+        let fs: Arc<dyn FileSystem> =
+            Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_native(
+            &fs,
+            (&fs, &at("d")),
+            &[at("s\\box")],
+            vec![TransferDest {
+                overwrote: true,
+                ..dest(
+                    at("s\\box").to_str().unwrap(),
+                    at("d\\box").to_str().unwrap(),
+                )
+            }],
+        );
+        let pair = (at("s\\box\\sub\\a.txt"), at("d\\box\\sub\\a.txt"));
+        acc.add_merged_arrivals(&fs, &fs, vec![(at("s\\box"), vec![pair])]);
+        assert_eq!(acc.items, [(at("s\\box"), at("d\\BOX"))]);
+        let child = &acc.descendant_items[&at("s\\box")][0];
+        assert_eq!(child.dest, at("d\\BOX\\SUB\\A.TXT"));
+        assert_eq!(child.rel_dir, ["BOX", "SUB"]);
+
+        let outcomes = [ItemOutcome {
+            src: PathBuf::from("/home/box"),
+            kind: ItemOutcomeKind::Landed { dest: at("d\\box") },
+            descendants: vec![super::super::DescendantLanding {
+                src: PathBuf::from("/home/box/a.txt"),
+                dest: at("d\\box\\sub\\a.txt"),
+                rel_dir: vec!["box".to_string(), "sub".to_string()],
+            }],
+        }];
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(&fs, &outcomes);
+        acc.name_streamed_landings(&fs, &outcomes);
+        assert_eq!(acc.items[0].1, at("d\\BOX"));
+        assert_eq!(
+            acc.descendant_items[&outcomes[0].src][0].dest,
+            at("d\\BOX\\SUB\\A.TXT")
+        );
+    }
+
     /// #3401: the folders that held the descendants are noted when they tell names apart by case,
     /// at any depth, and the others are not. Fails when: only the folder directly above a child is
     /// asked, or every folder is noted.
@@ -9753,6 +9857,7 @@ mod transfer_undo_accumulator_tests {
         let top = PathBuf::from("C:\\src\\d");
         let mut acc = TransferUndoAccumulator::new();
         acc.add_merged_arrivals(
+            &src_fs,
             &src_fs,
             vec![(
                 top.clone(),
