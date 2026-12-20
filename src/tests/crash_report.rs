@@ -52,7 +52,7 @@
 //! binary only (`#[cfg(test)]`); the app and the integration-test binaries do not carry it.
 
 use std::fmt::{self, Write as _};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -69,7 +69,7 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_IMAGE, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
+    MapViewOfFile, PAGE_READWRITE, VirtualQuery,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DETACHED_PROCESS, ExitProcess, GetCurrentProcess,
@@ -769,19 +769,14 @@ struct DumpExchange {
 /// returned while another thread held either, even with every argument in a stack buffer (#3413,
 /// measured). An idle helper costs about 14 MB and ends with this process.
 struct DumpHelper {
-    process: HANDLE,
-    request: HANDLE,
-    done: HANDLE,
-    section: HANDLE,
-    exchange: *const DumpExchange,
+    process: OwnedHandle,
+    request: OwnedHandle,
+    done: OwnedHandle,
+    /// A view of the shared section, mapped for the rest of the process's life.
+    exchange: &'static DumpExchange,
     /// The path of the dump, formatted in advance so that printing it allocates nothing.
     path: String,
 }
-
-// SAFETY: the handles are process-wide and the exchange is only accessed through atomics.
-unsafe impl Send for DumpHelper {}
-// SAFETY: as above.
-unsafe impl Sync for DumpHelper {}
 
 impl DumpHelper {
     fn start(dir: &Path, exit_limit_ms: u32) -> Result<Self, String> {
@@ -797,37 +792,31 @@ impl DumpHelper {
         let pid = std::process::id();
         let path = dir.join(format!("{stem}-{pid}-{started}.dmp"));
 
-        // Every handle goes into `helper` as soon as it exists, so an early return closes it.
-        let mut helper = Self {
-            process: HANDLE::default(),
-            request: HANDLE::default(),
-            done: HANDLE::default(),
-            section: HANDLE::default(),
-            exchange: std::ptr::null(),
-            path: path.display().to_string(),
-        };
-        // SAFETY: unnamed objects; no argument is borrowed.
-        unsafe {
-            helper.request = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
-            helper.done = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
-            helper.section = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                None,
-                PAGE_READWRITE,
-                0,
-                std::mem::size_of::<DumpExchange>() as u32,
-                None,
+        // SAFETY: unnamed objects with no borrowed argument; each handle is new and owned here.
+        let (request, done, section) = unsafe {
+            (
+                own(CreateEventW(None, true, false, None))?,
+                own(CreateEventW(None, true, false, None))?,
+                own(CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_READWRITE,
+                    0,
+                    std::mem::size_of::<DumpExchange>() as u32,
+                    None,
+                ))?,
             )
-            .map_err(|e| e.to_string())?;
-        }
-        helper.exchange = map_exchange(helper.section)?;
+        };
+        let exchange = map_exchange(raw(&section))?;
 
         let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let mut command = std::ffi::OsString::from("\"");
         command.push(&exe);
         command.push(format!(
             "\" {DUMP_HELPER_ARG} \"{pid};{};{};{};{exit_limit_ms};",
-            helper.request.0 as usize, helper.done.0 as usize, helper.section.0 as usize,
+            raw(&request).0 as usize,
+            raw(&done).0 as usize,
+            raw(&section).0 as usize,
         ));
         command.push(&path);
         command.push("\"");
@@ -858,35 +847,46 @@ impl DumpHelper {
             )
         }
         .map_err(|e| format!("cannot start the dump helper: {e}"))?;
-        // SAFETY: the thread handle was just returned and is not used.
-        let _ = unsafe { CloseHandle(started.hThread) };
-        helper.process = started.hProcess;
-        Ok(helper)
-    }
-
-    fn exchange(&self) -> &DumpExchange {
-        // SAFETY: mapped by `start` and unmapped only by `drop`; zeroed memory is valid.
-        unsafe { &*self.exchange }
+        // SAFETY: the two handles were just returned and are owned here; the thread's is not used.
+        let process = unsafe {
+            let _ = CloseHandle(started.hThread);
+            OwnedHandle::from_raw_handle(started.hProcess.0)
+        };
+        // The view keeps the section alive; the helper duplicates the handle, so it must stay open
+        // until the helper has done that. It is left open for the process's life.
+        std::mem::forget(section);
+        Ok(Self {
+            process,
+            request,
+            done,
+            exchange,
+            path: path.display().to_string(),
+        })
     }
 
     /// Asks the helper for the dump of the exception in `info`, which must point into this
     /// process and stay valid until the dump is done. Atomic stores and one system call.
     fn request(&self, tid: u32, code: u32, info: *const EXCEPTION_POINTERS) {
-        let exchange = self.exchange();
+        let exchange = self.exchange;
         exchange.info.store(info as u64, Ordering::SeqCst);
         exchange.tid.store(tid, Ordering::SeqCst);
         exchange.code.store(code, Ordering::SeqCst);
         // SAFETY: the event is open as long as `self`.
-        let _ = unsafe { SetEvent(self.request) };
+        let _ = unsafe { SetEvent(raw(&self.request)) };
     }
 
     /// Waits for the answer, up to `DUMP_DEADLINE_MS`, and writes `: <path>` or
     /// ` failed: <reason>`. No heap and no lock.
     fn write_outcome(&self, out: &mut impl fmt::Write) -> fmt::Result {
         // SAFETY: both handles are open as long as `self`.
-        let waited =
-            unsafe { WaitForMultipleObjects(&[self.done, self.process], false, DUMP_DEADLINE_MS) };
-        let exchange = self.exchange();
+        let waited = unsafe {
+            WaitForMultipleObjects(
+                &[raw(&self.done), raw(&self.process)],
+                false,
+                DUMP_DEADLINE_MS,
+            )
+        };
+        let exchange = self.exchange;
         match exchange.state.load(Ordering::SeqCst) {
             DUMP_WRITTEN => return write!(out, ": {}", self.path),
             DUMP_FAILED => {
@@ -904,7 +904,7 @@ impl DumpHelper {
         if waited.0 == WAIT_OBJECT_0.0 + 1 {
             let mut code = 0;
             // SAFETY: the handle is open and the out-pointer valid.
-            let _ = unsafe { GetExitCodeProcess(self.process, &mut code) };
+            let _ = unsafe { GetExitCodeProcess(raw(&self.process), &mut code) };
             return write!(
                 out,
                 " failed: the dump helper ended without an answer (exit code {code:#x})"
@@ -920,26 +920,24 @@ impl DumpHelper {
 impl Drop for DumpHelper {
     /// Ends the helper too. The process's own helper is in a static and never dropped.
     fn drop(&mut self) {
-        // SAFETY: every handle and the view belong to `self` and are not used after this.
-        unsafe {
-            if !self.process.is_invalid() {
-                let _ = TerminateProcess(self.process, 1);
-            }
-            if !self.exchange.is_null() {
-                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: self.exchange as *mut _,
-                });
-            }
-            for handle in [self.process, self.request, self.done, self.section] {
-                if !handle.is_invalid() {
-                    let _ = CloseHandle(handle);
-                }
-            }
-        }
+        // SAFETY: the handle is the helper this value started.
+        let _ = unsafe { TerminateProcess(raw(&self.process), 1) };
     }
 }
 
-fn map_exchange(section: HANDLE) -> Result<*const DumpExchange, String> {
+/// Takes ownership of a handle a system call just returned.
+fn own(handle: windows::core::Result<HANDLE>) -> Result<OwnedHandle, String> {
+    let handle = handle.map_err(|e| e.to_string())?;
+    // SAFETY: the caller passes a new handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+fn raw(handle: &OwnedHandle) -> HANDLE {
+    HANDLE(handle.as_raw_handle())
+}
+
+/// Maps the shared section for the rest of the process's life.
+fn map_exchange(section: HANDLE) -> Result<&'static DumpExchange, String> {
     // SAFETY: `section` is an open section of at least this size.
     let view = unsafe {
         MapViewOfFile(
@@ -953,7 +951,9 @@ fn map_exchange(section: HANDLE) -> Result<*const DumpExchange, String> {
     if view.Value.is_null() {
         return Err(windows::core::Error::from_thread().to_string());
     }
-    Ok(view.Value as *const DumpExchange)
+    // SAFETY: the view is never unmapped, is page-aligned and large enough, and holds only
+    // atomics, for which any bytes are valid.
+    Ok(unsafe { &*(view.Value as *const DumpExchange) })
 }
 
 /// The helper side: waits for a crash of the process that started it, writes the dump, and sees
@@ -1009,8 +1009,7 @@ fn run_dump_helper(request: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
     let [request, done, section] = own;
-    // SAFETY: mapped for the rest of this process's life; zeroed memory is valid.
-    let exchange = unsafe { &*map_exchange(section)? };
+    let exchange = map_exchange(section)?;
 
     exchange.ready.store(1, Ordering::SeqCst);
     // SAFETY: both handles are open.
@@ -1309,7 +1308,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let helper = DumpHelper::start(dir.path(), NO_EXIT_LIMIT).unwrap();
         // SAFETY: the handle is the helper this test started.
-        unsafe { TerminateProcess(helper.process, 7) }.unwrap();
+        unsafe { TerminateProcess(raw(&helper.process), 7) }.unwrap();
 
         let mut outcome = String::new();
         helper.write_outcome(&mut outcome).unwrap();
@@ -1589,12 +1588,12 @@ mod tests {
                 let helper = HELPER.get().unwrap().as_ref().unwrap();
                 // Killed earlier, this process would be gone when the helper opens it, and the
                 // helper would end for that reason instead of by its watch.
-                while helper.exchange().ready.load(Ordering::SeqCst) == 0 {
+                while helper.exchange.ready.load(Ordering::SeqCst) == 0 {
                     // SAFETY: no preconditions.
                     unsafe { Sleep(5) };
                 }
                 // SAFETY: the handle is open.
-                let pid = unsafe { GetProcessId(helper.process) };
+                let pid = unsafe { GetProcessId(raw(&helper.process)) };
                 write_stderr(format!("\nhelper pid {pid}\n").as_bytes());
                 // Ended by the parent; bounded in case the parent is gone.
                 // SAFETY: no preconditions.
