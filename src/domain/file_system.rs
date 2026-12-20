@@ -2059,14 +2059,36 @@ pub struct NativeCopyOutcome {
     /// (#3401). Asked before the transfer, because a move removes the emptied ones. Only the local
     /// shell route fills it.
     pub exact_opened: Vec<PathBuf>,
-    /// What a copy brought into the folders that were there before (`dests` with
-    /// [`overwrote`](TransferDest::overwrote)): the `src` of such a folder, and the
-    /// `(source, real destination)` of each item below it that arrived (#3429).
+    /// What arrived below each item that landed on one that was there before (`dests` with
+    /// [`overwrote`](TransferDest::overwrote); #3429, for a move #3446). One entry for each of them,
+    /// also when nothing arrived below it.
     ///
     /// `unfinished` cannot stand in for it: a file that was already gone from the source leaves no
-    /// row, nor does one that landed under another name. Only the copy of the local shell route
-    /// fills it.
-    pub merged_arrivals: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)>,
+    /// row, nor does one that landed under another name. Only the local shell route fills it.
+    pub merged_arrivals: Vec<MergedArrivals>,
+}
+
+/// What arrived below one item that landed on an existing one
+/// ([`NativeCopyOutcome::merged_arrivals`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedArrivals {
+    /// The `src` of the item in [`NativeCopyOutcome::dests`].
+    pub src: PathBuf,
+    /// Whether the item was carried in one piece after all, so that everything below it arrived under
+    /// its own name.
+    pub whole: bool,
+    pub below: Vec<ArrivedBelow>,
+}
+
+/// One item that arrived below another one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ArrivedBelow {
+    pub src: PathBuf,
+    /// The real destination.
+    pub dest: PathBuf,
+    /// Whether it was carried in one piece: what is below it arrived with it and is not listed. A
+    /// move does this with a folder that the destination does not have (#3446).
+    pub whole: bool,
 }
 
 impl NativeCopyOutcome {

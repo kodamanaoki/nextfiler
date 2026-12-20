@@ -1,6 +1,7 @@
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::{
-    FailureDetail, NativeCopyOutcome, TransferDest, UnfinishedItem, UnfinishedKind,
+    ArrivedBelow, FailureDetail, MergedArrivals, NativeCopyOutcome, TransferDest, UnfinishedItem,
+    UnfinishedKind,
 };
 use crate::domain::job_ui::{ConflictResolver, UnattendedPolicy};
 use crate::infrastructure::local_filesystem::display_names;
@@ -1024,7 +1025,7 @@ fn transfer_items(
     };
     unresolved.extend(undeliverable);
     // Asked now, while the folders are there: a move removes the emptied ones (#3401).
-    let exact_opened: Vec<PathBuf> = opened_sources
+    let mut exact_opened: Vec<PathBuf> = opened_sources
         .iter()
         .chain(&settled.opened)
         .filter(|dir| {
@@ -1042,6 +1043,9 @@ fn transfer_items(
     // `fold_verdicts` does the folding.
     let verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
         Rc::new(RefCell::new(Vec::new()));
+
+    // The folders that the shell merges in a move, asked during the move for the same reason (#3446).
+    let exact_merged: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
 
     // Failures decided **after** execution (a `PerformOperations` failure, a cancel, an abort). An
     // early return here would discard the results of what was already transferred, so the exit is
@@ -1094,14 +1098,17 @@ fn transfer_items(
                 let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
                 std::mem::transmute(p)
             });
-            let sink: IFileOperationProgressSink = ProgressSink::with_capture(
+            let mut sink = ProgressSink::with_capture(
                 cancel_ptr,
                 cb_ptr,
                 transfer_capture,
                 Some(total_bytes_scan.handle()),
             )
-            .keeping_sparse()
-            .into();
+            .keeping_sparse();
+            if mode == TransferMode::Move {
+                sink = sink.noting_exact_folders(exact_merged.clone());
+            }
+            let sink: IFileOperationProgressSink = sink.into();
             let cookie = file_op.Advise(&sink).unwrap_or(0);
 
             // Validation of the destination directory. **This check also stops a transfer mix-up**
@@ -1475,10 +1482,7 @@ fn transfer_items(
         });
 
     // Kept for `arrivals_below_merged`, because `intended` is consumed here.
-    let sent: Vec<SentItem> = match mode {
-        TransferMode::Copy => intended.iter().map(SentItem::of).collect(),
-        TransferMode::Move => Vec::new(),
-    };
+    let sent: Vec<SentItem> = intended.iter().map(SentItem::of).collect();
     let mut assumed: Vec<PathBuf> = Vec::new();
     let (dests, result) = match failure {
         Some(e) => (
@@ -1499,11 +1503,15 @@ fn transfer_items(
             (dests, Ok(()))
         }
     };
-    let merged_arrivals = match mode {
-        TransferMode::Copy => arrivals_below_merged(sent, &dests, &captured),
-        // An untouched subfolder moves in one event, so the items below it are not captured.
-        TransferMode::Move => Vec::new(),
-    };
+    let whole: HashSet<&Path> = folded
+        .iter()
+        .filter(|(_, verdict, hr)| {
+            *verdict == PostItemVerdict::Transferred && win32_error_codes::carried_in_one_piece(*hr)
+        })
+        .map(|(src, _, _)| src.as_path())
+        .collect();
+    let merged_arrivals = arrivals_below_merged(sent, &dests, &captured, &whole);
+    exact_opened.append(&mut exact_merged.borrow_mut());
 
     // An item inferred as "carried" because of a missed capture has no written pair, so it cannot
     // be verified. It is not silently skipped but made a "not verified" row (#1387). **Add this
@@ -2307,11 +2315,15 @@ impl SentItem {
 /// same folded keys on both sides, so among those the one spelled like the captured source is taken.
 /// That is decided among **all** the items `sent`, also one that was created or is not in the results:
 /// otherwise its children would be given to the one that merged.
+///
+/// `whole` are the captured sources that were carried in one piece
+/// ([`win32_error_codes::carried_in_one_piece`], #3446).
 fn arrivals_below_merged(
     sent: Vec<SentItem>,
     dests: &[TransferDest],
     captured: &[(PathBuf, PathBuf)],
-) -> Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> {
+    whole: &HashSet<&Path>,
+) -> Vec<MergedArrivals> {
     const SEPARATOR: u16 = b'\\' as u16;
     if !dests.iter().any(|d| d.overwrote) {
         return Vec::new();
@@ -2335,10 +2347,21 @@ fn arrivals_below_merged(
             .or_default()
             .push(item);
     }
-    let mut found: Vec<Vec<(PathBuf, PathBuf)>> = vec![Vec::new(); dests.len()];
+    let mut found: Vec<Vec<ArrivedBelow>> = vec![Vec::new(); dests.len()];
+    let mut whole_items = vec![false; dests.len()];
     for (src, dest) in captured {
         let src_key = PairKey::from_long_form(spelled(src));
         let dest_key = fold_case(spelled(dest));
+        let is_whole = whole.contains(src.as_path());
+        let itself = by_src
+            .get(&src_key.folded)
+            .into_iter()
+            .flatten()
+            .filter(|item| item.dest_key == dest_key)
+            .max_by_key(|item| item.src_key.spelled_from_the_end(&src_key));
+        if let Some(at) = itself.and_then(|item| item.merged) {
+            whole_items[at] = is_whole;
+        }
         let owner = src_key
             .folded
             .iter()
@@ -2359,13 +2382,22 @@ fn arrivals_below_merged(
         let depth = dest.components().count() - dests[at].dest.components().count();
         let names: Vec<_> = src.components().rev().take(depth).collect();
         let below: PathBuf = names.into_iter().rev().collect();
-        found[at].push((dests[at].src.join(below), dest.clone()));
+        found[at].push(ArrivedBelow {
+            src: dests[at].src.join(below),
+            dest: dest.clone(),
+            whole: is_whole,
+        });
     }
     dests
         .iter()
         .zip(found)
-        .filter(|(_, pairs)| !pairs.is_empty())
-        .map(|(d, pairs)| (d.src.clone(), pairs))
+        .zip(whole_items)
+        .filter(|((d, _), _)| d.overwrote)
+        .map(|((d, below), whole)| MergedArrivals {
+            src: d.src.clone(),
+            whole,
+            below,
+        })
         .collect()
 }
 

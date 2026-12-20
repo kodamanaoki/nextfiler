@@ -656,12 +656,11 @@ pub struct TransferUndoInfo {
     /// Only the cross-file-system route of a transfer (`add_streaming`) fills it, for `Copied` /
     /// `Converted` items (`Skipped` / `Failed` are not put in — the destination's tree does not
     /// correspond to the source; that of a `CopiedPartial` is in
-    /// [`partly_arrived`](Self::partly_arrived)). `Converted` is put in so that a copy carries over
+    /// [`partly_arrived`](Self::partly_arrived), and that of an item that landed on an existing one in
+    /// [`merged_arrivals`](Self::merged_arrivals)). `Converted` is put in so that a copy carries over
     /// the tags underneath. Whether a move left the source is expressed per item by
     /// [`retained_sources`](Self::retained_sources). It has content only when the source or the
-    /// destination is an ID-based file system, or when the item landed on an existing one
-    /// ([`overwritten`](Self::overwritten), #3429). Then the route within the local file system
-    /// (`add_merged_arrivals`) fills it too, for a copy.
+    /// destination is an ID-based file system.
     ///
     /// The key is only the boundary path for the same reason as
     /// [`descended_placements`](Self::descended_placements) — a flat-ID source is unique by ID, and
@@ -780,6 +779,24 @@ pub struct TransferUndoInfo {
     /// Only the streaming route fills it. The reader is tag following, which copies the tags of what
     /// arrived.
     pub partly_arrived: Vec<PartialArrival>,
+    /// What arrived below the items that landed on an existing one
+    /// ([`overwritten`](Self::overwritten); #3446). The reader is tag following, which moves or copies
+    /// only the tags of what is in it. An item that is not here has nothing below it (a server-side
+    /// move of MEGA, which replaces only files).
+    pub merged_arrivals: Vec<MergedArrival>,
+}
+
+/// What arrived below one item that landed on an existing one ([`TransferUndoInfo::merged_arrivals`],
+/// #3446).
+#[derive(Debug, Clone)]
+pub struct MergedArrival {
+    /// The source file system of the item. The same path can be sent from two connections at once.
+    pub fs: SourceFs,
+    pub src: PathBuf,
+    /// Whether everything below it arrived under its own name without being noted
+    /// ([`crate::domain::file_system::MergedArrivals::whole`]).
+    pub whole: bool,
+    pub descendants: Vec<DescendantLanding>,
 }
 
 /// A top-level folder that arrived only in part ([`TransferUndoInfo::partly_arrived`], #3444).
@@ -820,6 +837,18 @@ pub struct UnarrivedItem {
 }
 
 impl TransferUndoInfo {
+    /// What arrived below the item `src` of `fs` that landed on an existing one
+    /// ([`merged_arrivals`](Self::merged_arrivals)).
+    pub fn merged_arrival(
+        &self,
+        fs: &dyn FileSystem,
+        src: &std::path::Path,
+    ) -> Option<&MergedArrival> {
+        self.merged_arrivals.iter().find(|m| {
+            m.src == src && crate::domain::file_system::is_same_filesystem(m.fs.0.as_ref(), fs)
+        })
+    }
+
     /// Whether the boundary path `src` of the source file system `fs` is a top-level item whose
     /// source remained in a move ([`retained_sources`](Self::retained_sources)).
     ///
@@ -3474,6 +3503,9 @@ pub struct DescendantLanding {
     pub src: PathBuf,
     pub dest: PathBuf,
     pub rel_dir: Vec<String>,
+    /// Whether it was carried in one piece, so that what is below it arrived under its own names
+    /// without being noted ([`crate::domain::file_system::ArrivedBelow::whole`], #3446).
+    pub whole: bool,
 }
 
 /// The kind of the processing result of one item.
@@ -4082,6 +4114,7 @@ fn copy_one_item(
                 || is_renamed(&src_path, &created_dir, &rel_dir)
             {
                 descendants.push(DescendantLanding {
+                    whole: false,
                     src: src_path.clone(),
                     dest: created_dir.clone(),
                     rel_dir: rel_dir.clone(),
@@ -4698,6 +4731,7 @@ fn copy_one_item(
                 || is_renamed(&src_path, &landed_at, &rel_dir)
             {
                 descendants.push(DescendantLanding {
+                    whole: false,
                     src: src_path.clone(),
                     dest: landed_at,
                     rel_dir: rel_dir.clone(),

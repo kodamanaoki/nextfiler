@@ -56,6 +56,8 @@ mod image_rotate_tests;
 mod job_panic_tests;
 #[path = "job_manager_test/keep_folders_tests.rs"]
 mod keep_folders_tests;
+#[path = "job_manager_test/merge_tag_tests.rs"]
+mod merge_tag_tests;
 #[path = "job_manager_test/metadata_scan_tests.rs"]
 mod metadata_scan_tests;
 #[path = "job_manager_test/mock_cross_fs_tests.rs"]

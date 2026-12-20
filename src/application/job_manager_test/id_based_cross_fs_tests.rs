@@ -863,6 +863,7 @@ fn copy_descendants_tree(
 
 fn landing(src: &str, dest: &str, rel: &[&str]) -> super::super::DescendantLanding {
     super::super::DescendantLanding {
+        whole: false,
         src: PathBuf::from(src),
         dest: PathBuf::from(dest),
         rel_dir: rel.iter().map(|s| s.to_string()).collect(),

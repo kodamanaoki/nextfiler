@@ -478,21 +478,23 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
-/// One copied item whose descendants are known from pairs, for [`arrived_copies`].
-pub struct MergedCopy<'a> {
+/// One carried item whose descendants are known from pairs, for [`arrived_copies`] and
+/// [`landed_moves`].
+pub struct CarriedItem<'a> {
     /// The source of the item.
     pub sent: &'a Path,
     /// The landing that the changes describe.
     pub planned: &'a Path,
     /// The landing in the results.
     pub actual: &'a Path,
-    /// What arrived below the item (`TransferUndoInfo::descendant_items`).
+    /// What arrived below the item (`MergedArrival::descendants`).
     pub arrived: &'a [crate::application::job_manager::DescendantLanding],
     /// Where the changes have the children of `arrived`, by source. Only a place that the names of the
     /// source do not tell needs it (a name given by a conflict, an ID or a handle on either side).
     pub previous: &'a [crate::application::job_manager::DescendantLanding],
-    /// `arrived` has only what landed under another name (`PartialArrival::paired` is false): a change
-    /// that no pair stands for arrived under its own name.
+    /// `arrived` has only what landed under another name (`PartialArrival::paired` is false), or
+    /// nothing, because the item was carried in one piece (`MergedArrival::whole`): a change that no
+    /// pair stands for arrived under its own name.
     pub only_renamed: bool,
 }
 
@@ -502,7 +504,8 @@ pub struct MergedCopy<'a> {
 /// The folder was there before, so a file in it can be the user's own under the name that a change
 /// describes: the copied one was skipped, was gone from the source, or landed as `a (2).txt`. The
 /// rows that did not arrive name only the first of these, so a change is applied only when a pair
-/// `(source, landing)` of the results stands for it.
+/// `(source, landing)` of the results stands for it. The pair of a folder that was carried in one
+/// piece (`DescendantLanding::whole`) also stands for what is below it.
 ///
 /// A folder that arrived only in part comes here too, also one that was not there before if its pairs
 /// were noted (`PartialArrival::paired`, #3444). If only the renamed ones were, the caller leaves out
@@ -512,10 +515,20 @@ pub struct MergedCopy<'a> {
 /// pair of an item whose name differs in case.
 pub fn arrived_copies(
     changes: &[TagKeyChange],
-    item: &MergedCopy<'_>,
+    item: &CarriedItem<'_>,
     exact_dirs: &HashSet<PathBuf>,
 ) -> Vec<TagKeyChange> {
-    let side = LandingSide::Copied;
+    arrived_changes(changes, item, LandingSide::Copied, exact_dirs)
+}
+
+/// The body of [`arrived_copies`], also for a move (#3446). A change without a key on the landing
+/// `side` (the tags of a folder that the move removed) is kept as it is.
+fn arrived_changes(
+    changes: &[TagKeyChange],
+    item: &CarriedItem<'_>,
+    side: LandingSide,
+    exact_dirs: &HashSet<PathBuf>,
+) -> Vec<TagKeyChange> {
     let planned_url = boundary_url(item.planned);
     // The part of the key that is the item, for each change.
     let split = |key: &str| {
@@ -533,6 +546,7 @@ pub fn arrived_copies(
     let mut below = Vec::new();
     for change in changes {
         let Some(key) = side.key(change) else {
+            tops.push(change.clone());
             continue;
         };
         match split(key) {
@@ -546,7 +560,7 @@ pub fn arrived_copies(
         actual: item.actual.to_path_buf(),
         change_range: None,
     };
-    let mut out = retarget_copy_landings(&tops, &[landing]);
+    let mut out = rebase_landing_side(&tops, &landing_tops(&tops, &[landing], side), side);
     if below.is_empty() {
         return out;
     }
@@ -580,7 +594,11 @@ pub fn arrived_copies(
             continue;
         };
         let names = last_names(key, key[at..].matches('/').count());
-        let child = by_names.get(&names).or_else(|| {
+        // The pair of the item named `names`, whose key is `key`.
+        let pair_of = |names: &[String], key: &str| {
+            if let Some(child) = by_names.get(names) {
+                return Some(*child);
+            }
             by_folded
                 .get(&location_match_key(key))?
                 .iter()
@@ -596,12 +614,20 @@ pub fn arrived_copies(
                         .zip(exact)
                         .all(|((a, b), exact)| !exact || a == b)
                 })
-                .and_then(|spelled| by_names.get(spelled))
-        });
-        let landed = match child {
-            Some(child) => names_of(&child.dest, names.len()),
-            None if item.only_renamed => names.clone(),
-            None => continue,
+                .and_then(|spelled| by_names.get(spelled).copied())
+        };
+        // The nearest item with a pair, from the change's own place up to below the item.
+        let nearest = key_and_ancestors(key)
+            .zip((1..=names.len()).rev())
+            .find_map(|(key, depth)| Some((pair_of(&names[..depth], key)?, depth)));
+        let landed = match nearest {
+            Some((child, depth)) if depth == names.len() || child.whole => {
+                let mut landed = names_of(&child.dest, depth);
+                landed.extend_from_slice(&names[depth..]);
+                landed
+            }
+            _ if item.only_renamed => names.clone(),
+            _ => continue,
         };
         let top = names_of(item.actual, 1);
         let same_top = last_names(&key[..at], 1) == top;
@@ -643,7 +669,6 @@ pub fn partly_arrived_copies(
     unarrived: &[crate::application::job_manager::UnarrivedItem],
     exact_dirs: &HashSet<PathBuf>,
 ) -> Vec<TagKeyChange> {
-    use crate::application::job_manager::DescendantLanding;
     let side = if landing_is_to {
         LandingSide::MovedTo
     } else {
@@ -658,42 +683,135 @@ pub fn partly_arrived_copies(
         // A source folder that a move removed. This one removed nothing.
         TagKeyChange::Forgotten { .. } => None,
     };
-    let landing = MoveLanding {
-        planned: planned.to_path_buf(),
-        actual: partial.dest.clone(),
-        change_range: None,
+    let landing = (planned, partial.dest.as_path());
+    let arrived = partial.descendants.as_slice();
+    if let Some(changes) = landed_by_identity(changes, landing, arrived, landing_is_to, exact_dirs)
+    {
+        return changes.iter().filter_map(as_copy).collect();
+    }
+    let noted = noted_places(changes, arrived, previous, landing_is_to);
+    let mut copies: Vec<TagKeyChange> = changes.iter().filter_map(as_copy).collect();
+    if !partial.paired {
+        let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
+        copies.retain(|c| !rows.covers_copy(c));
+    }
+    let item = CarriedItem {
+        sent: &partial.src,
+        planned,
+        actual: &partial.dest,
+        arrived,
+        previous: &noted,
+        only_renamed: !partial.paired,
+    };
+    arrived_copies(&copies, &item, exact_dirs)
+}
+
+/// The changes of one item of a record that landed on an existing one in the Undo / Redo of a move,
+/// **only for what arrived**, with the keys pointed at where it did (#3446): the move version of
+/// [`arrived_copies`].
+///
+/// `merged` is what arrived below the item, `landing` is the landing that the changes describe and the
+/// one in the results, and `landing_is_to` is false for an Undo.
+pub fn landed_moves(
+    changes: &[TagKeyChange],
+    sent: &Path,
+    (planned, actual): (&Path, &Path),
+    merged: Option<&crate::application::job_manager::MergedArrival>,
+    landing_is_to: bool,
+    exact_dirs: &HashSet<PathBuf>,
+) -> Vec<TagKeyChange> {
+    let arrived = merged.map_or(&[][..], |m| &m.descendants);
+    if let Some(changes) = landed_by_identity(
+        changes,
+        (planned, actual),
+        arrived,
+        landing_is_to,
+        exact_dirs,
+    ) {
+        return changes;
+    }
+    let item = CarriedItem {
+        sent,
+        planned,
+        actual,
+        arrived,
+        previous: &noted_places(changes, arrived, &[], landing_is_to),
+        only_renamed: merged.is_some_and(|m| m.whole),
+    };
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
+    arrived_changes(changes, &item, side, exact_dirs)
+}
+
+/// The changes of an item that went back to a place whose keys are IDs or handles, with the new keys of
+/// what `arrived`: what did not has none. `None` for any other place. `landing` is the planned and the
+/// actual one of the item.
+fn landed_by_identity(
+    changes: &[TagKeyChange],
+    (planned, actual): (&Path, &Path),
+    arrived: &[crate::application::job_manager::DescendantLanding],
+    landing_is_to: bool,
+    exact_dirs: &HashSet<PathBuf>,
+) -> Option<Vec<TagKeyChange>> {
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
     };
     let by_identity = |c: &TagKeyChange| {
         side.key(c).is_some_and(|key| {
             is_flat_id_key(key) || names_by_identity(&VirtualPath::from_string(key))
         })
     };
-    if changes.iter().any(by_identity) {
-        // A move back to a place whose keys are IDs or handles: what arrived has new ones, and what
-        // did not has none.
-        let mut landings =
-            descendant_flat_landings(changes, &partial.descendants, landing_is_to, exact_dirs);
-        landings.push(landing);
-        let arrived: HashSet<String> = landings
-            .iter()
-            .map(|l| VirtualPath::from_string(&l.planned.to_string_lossy()).fs_boundary_path())
-            .map(|planned| planned.to_string_lossy().into_owned())
-            .collect();
-        return changes
-            .iter()
-            .zip(retarget_move_landings(changes, &landings, landing_is_to))
-            .filter(|(old, _)| {
-                side.key(old).is_some_and(|key| {
-                    let at = VirtualPath::from_string(key).fs_boundary_path();
-                    arrived.contains(at.to_string_lossy().as_ref())
-                })
-            })
-            .filter_map(|(_, new)| as_copy(&new))
-            .collect();
+    if !changes.iter().any(by_identity) {
+        return None;
     }
-    // A change of a move holds its sending side too, which tells the place of a child whose own path
-    // has no names (an ID or a handle). A copy into IDs or handles comes here as well: its changes
-    // hold only the arriving side, and `previous` tells the places.
+    let mut landings = descendant_flat_landings(changes, arrived, landing_is_to, exact_dirs);
+    landings.push(MoveLanding {
+        planned: planned.to_path_buf(),
+        actual: actual.to_path_buf(),
+        change_range: None,
+    });
+    let arrived: HashSet<String> = landings
+        .iter()
+        .map(|l| VirtualPath::from_string(&l.planned.to_string_lossy()).fs_boundary_path())
+        .map(|planned| planned.to_string_lossy().into_owned())
+        .collect();
+    let changes = changes
+        .iter()
+        .zip(retarget_move_landings(changes, &landings, landing_is_to))
+        .filter(|(old, _)| {
+            side.key(old).is_none_or(|key| {
+                let at = VirtualPath::from_string(key).fs_boundary_path();
+                arrived.contains(at.to_string_lossy().as_ref())
+            })
+        })
+        .map(|(_, new)| new)
+        .collect();
+    Some(changes)
+}
+
+/// `previous`, with the places that the changes of a move tell for the children `arrived`
+/// ([`CarriedItem::previous`]).
+///
+/// A change of a move holds its sending side too, which tells the place of a child whose own path has
+/// no names (an ID or a handle) or had another one before. A copy into IDs or handles comes here as
+/// well: its changes hold only the arriving side, and `previous` tells the places.
+fn noted_places(
+    changes: &[TagKeyChange],
+    arrived: &[crate::application::job_manager::DescendantLanding],
+    previous: &[crate::application::job_manager::DescendantLanding],
+    landing_is_to: bool,
+) -> Vec<crate::application::job_manager::DescendantLanding> {
+    use crate::application::job_manager::DescendantLanding;
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
     let mut places: HashMap<PathBuf, &String> = HashMap::new();
     for change in changes {
         if let (TagKeyChange::Moved { from, to, .. }, Some(at)) = (change, side.key(change)) {
@@ -703,7 +821,7 @@ pub fn partly_arrived_copies(
         }
     }
     let mut noted = previous.to_vec();
-    for child in &partial.descendants {
+    for child in arrived {
         let at = places
             .get(&child.src)
             .or_else(|| places.get(Path::new(&boundary_url(&child.src))));
@@ -714,20 +832,7 @@ pub fn partly_arrived_copies(
             });
         }
     }
-    let mut copies: Vec<TagKeyChange> = changes.iter().filter_map(as_copy).collect();
-    if !partial.paired {
-        let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
-        copies.retain(|c| !rows.covers_copy(c));
-    }
-    let item = MergedCopy {
-        sent: &partial.src,
-        planned,
-        actual: &partial.dest,
-        arrived: &partial.descendants,
-        previous: &noted,
-        only_renamed: !partial.paired,
-    };
-    arrived_copies(&copies, &item, exact_dirs)
+    noted
 }
 
 /// The last `count` segments of a canonical URL, decoded.
@@ -1714,8 +1819,9 @@ struct ArrivedItem<'a> {
     fs: &'a dyn FileSystem,
     /// What arrived below the item, if the job noted it.
     descendants: Option<&'a [crate::application::job_manager::DescendantLanding]>,
-    /// Whether what is below the item counts as arrived only if it is in `descendants` (#3444). Not
-    /// so for an item in `TransferUndoInfo::items`: there the job may have noted nothing.
+    /// Whether what is below the item counts as arrived only if it is in `descendants` (#3444): the
+    /// item landed on an existing one, where the place of a file that did not arrive can hold an
+    /// unrelated one.
     only_descendants: bool,
     /// Whether `descendants` has only what landed under another name (`PartialArrival::paired` is
     /// false); the rest arrived under its own.
@@ -1892,7 +1998,7 @@ fn arrived_item_changes<'a>(
             // The folder was there before, so the place of a file that did not arrive can hold an
             // unrelated one; or a file met another one of the transfer and has a new name (#3444).
             let top = VirtualPath::from_string(&to).fs_boundary_path();
-            let item = MergedCopy {
+            let item = CarriedItem {
                 sent: src,
                 planned: &top,
                 actual: &top,
@@ -1900,7 +2006,12 @@ fn arrived_item_changes<'a>(
                 previous: &[],
                 only_renamed: !entry.only_descendants,
             };
-            changes = arrived_copies(&changes, &item, &info.exact_sent_dirs);
+            let side = if item_is_move {
+                LandingSide::MovedTo
+            } else {
+                LandingSide::Copied
+            };
+            changes = arrived_changes(&changes, &item, side, &info.exact_sent_dirs);
         }
         Some(changes)
     };
@@ -1934,13 +2045,19 @@ fn with_removed_sources(
         .items
         .iter()
         .zip(&info.item_src_fs)
-        .map(|((src, dest), fs)| ArrivedItem {
-            src,
-            dest,
-            fs: fs.0.as_ref(),
-            descendants: info.descendant_items.get(src).map(Vec::as_slice),
-            only_descendants: false,
-            has_renamed: false,
+        .map(|((src, dest), fs)| {
+            let merged = info.merged_arrival(fs.0.as_ref(), src);
+            ArrivedItem {
+                src,
+                dest,
+                fs: fs.0.as_ref(),
+                descendants: merged
+                    .map(|m| &m.descendants)
+                    .or_else(|| info.descendant_items.get(src))
+                    .map(Vec::as_slice),
+                only_descendants: merged.is_some_and(|m| !m.whole),
+                has_renamed: false,
+            }
         })
         .collect();
     let mut removed = removed_source_forgets(store, info, sources).anchored;
@@ -2439,6 +2556,7 @@ mod tests {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         }
     }
 
@@ -3556,6 +3674,7 @@ mod tests {
         let changes = ["", "/100% a#.txt", "/s/b.txt", "/gone.txt", "/B.txt"].map(copied_to);
         let dl = |src: &str, dest: &str, rel: &[&str]| {
             crate::application::job_manager::DescendantLanding {
+                whole: false,
                 src: PathBuf::from(src),
                 dest: PathBuf::from(dest),
                 rel_dir: rel.iter().map(|s| s.to_string()).collect(),
@@ -3570,7 +3689,7 @@ mod tests {
         assert_eq!(
             arrived_copies(
                 &changes,
-                &MergedCopy {
+                &CarriedItem {
                     sent: Path::new(r"C:\s\F"),
                     planned: landing,
                     actual: landing,
@@ -4813,6 +4932,7 @@ mod tests {
         rel: &[&str],
     ) -> crate::application::job_manager::DescendantLanding {
         crate::application::job_manager::DescendantLanding {
+            whole: false,
             src: PathBuf::from(src),
             dest: PathBuf::from(dest),
             rel_dir: rel.iter().map(|s| s.to_string()).collect(),
@@ -5242,6 +5362,19 @@ mod tests {
         }
     }
 
+    /// `src` landed on an existing item, and all below it arrived except for the rows (#3446).
+    fn all_below(
+        fs: &Arc<dyn FileSystem>,
+        src: &str,
+    ) -> crate::application::job_manager::MergedArrival {
+        crate::application::job_manager::MergedArrival {
+            fs: SourceFs(fs.clone()),
+            src: PathBuf::from(src),
+            whole: true,
+            descendants: Vec::new(),
+        }
+    }
+
     /// The results of moving or copying `C:\S\F` into `D:\out`, where an `F` already was, with
     /// the rows `unarrived` that did not arrive (#3403). The shell reports the merged `F` as one
     /// carried item.
@@ -5254,6 +5387,7 @@ mod tests {
         let mut info = transfer_info(fs, r"C:\S\F", r"D:\out\F");
         info.overwrote = true;
         info.overwritten = vec![PathBuf::from(r"C:\S\F")];
+        info.merged_arrivals = vec![all_below(fs, r"C:\S\F")];
         info.unarrived = unarrived
             .iter()
             .map(|p| unarrived_item(fs, p, false))
@@ -5315,6 +5449,7 @@ mod tests {
         let mut info = transfer_info(&fs, "/home/F", r"D:\out\F");
         info.overwrote = true;
         info.overwritten = vec![PathBuf::from("/home/F")];
+        info.merged_arrivals = vec![all_below(&fs, "/home/F")];
         info.unarrived = vec![unarrived_item(&fs, "/home/F/A.txt", true)];
 
         let changes = plan.resolve(&store, true, Some(&info));

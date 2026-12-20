@@ -1134,3 +1134,99 @@ fn probe_error_ui_appears_without_noerrorui() {
         "the other items have been transferred by the time the error UI is closed"
     );
 }
+
+/// What a **move** that merges into an existing folder reports (#3446): a folder that the destination
+/// does not have arrives in one event (`COPYENGINE_S_DONT_PROCESS_CHILDREN`), a merged one does not,
+/// and to another volume every item has an event. A diagnostic without assertions; the jobs are tested in
+/// `merge_tag_tests`.
+#[test]
+#[ignore]
+fn probe_move_merge_events() {
+    let _com = ComScope::new();
+    for (volume, keep_newer, lock) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let put = |rel: &str, text: &str, age: u64| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(age * 86400),
+                )
+                .unwrap();
+        };
+        for rel in [
+            r"s\F\a.txt",
+            r"s\F\new.txt",
+            r"s\F\sub\deep\m.txt",
+            r"s\F\sub\locked.txt",
+            r"s\F\box\n.txt",
+            r"s\F\box\in\x.txt",
+            r"s\F\mt\a.txt",
+            r"s\G\g\g.txt",
+        ] {
+            put(rel, "sent", 5);
+        }
+        std::fs::create_dir_all(root.join(r"s\F\void")).unwrap();
+        put(r"d\F\a.txt", "kept", 1);
+        put(r"d\F\mt\a.txt", "kept", 1);
+        put(r"d\F\BOX\other.txt", "kept", 1);
+        let mut dest = root.join("d");
+        if volume {
+            let t = dest.to_str().unwrap().to_string();
+            let (drive, rest) = t.split_once(":\\").unwrap();
+            dest = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+        }
+        let held = lock.then(|| {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(root.join(r"s\F\sub\locked.txt"))
+                .unwrap()
+        });
+        let mut flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
+        if keep_newer {
+            flags |= FOFX_KEEPNEWERFILE;
+        }
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let result = unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
+            op.SetOperationFlags(flags).unwrap();
+            let sink: IFileOperationProgressSink = RecordingSink {
+                events: events.clone(),
+            }
+            .into();
+            let cookie = op.Advise(&sink).unwrap();
+            let dst = shell_item(&dest);
+            for src in [r"s\F", r"s\G"] {
+                op.MoveItem(&shell_item(&root.join(src)), &dst, None, None)
+                    .unwrap();
+            }
+            let r = op.PerformOperations();
+            let _ = op.Unadvise(cookie);
+            r
+        };
+        drop(held);
+        println!("\n=== volume={volume} keep_newer={keep_newer} lock={lock} {result:?}");
+        let strip = |t: &str| {
+            t.rsplit_once(root.file_name().unwrap().to_str().unwrap())
+                .map_or(t.to_string(), |(_, r)| r.to_string())
+        };
+        for e in events.lock().unwrap().iter() {
+            println!("  {:08X} {} -> {}", e.hr, strip(&e.src), strip(&e.newly));
+        }
+        println!("  left: F={} ", root.join(r"s\F").exists());
+    }
+}

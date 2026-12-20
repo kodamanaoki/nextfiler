@@ -19783,6 +19783,7 @@ mod tests {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         }
     }
 
@@ -20255,6 +20256,7 @@ mod tests {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         }
     }
 
@@ -20645,7 +20647,7 @@ mod tests {
     #[test]
     fn a_copy_redo_that_merges_tags_what_arrived() {
         use crate::application::job_manager::{
-            DescendantLanding, SourceFs, TransferUndoInfo, UnarrivedItem, file_op,
+            DescendantLanding, MergedArrival, SourceFs, TransferUndoInfo, UnarrivedItem, file_op,
         };
         use crate::application::tag_manager::TagManager;
         use crate::domain::error::AppError;
@@ -20741,14 +20743,17 @@ mod tests {
                     clean: false,
                     overwrote: true,
                     overwritten: vec![PathBuf::from(src)],
-                    descendant_items: std::collections::HashMap::from([(
-                        PathBuf::from(src),
-                        vec![DescendantLanding {
+                    merged_arrivals: vec![MergedArrival {
+                        fs: SourceFs(fs.clone()),
+                        src: PathBuf::from(src),
+                        whole: false,
+                        descendants: vec![DescendantLanding {
+                            whole: false,
                             src: PathBuf::from(format!(r"{src}\a.txt")),
                             dest: PathBuf::from(format!(r"{dst}\a.txt")),
                             rel_dir: vec!["F".to_string()],
                         }],
-                    )]),
+                    }],
                     unarrived: vec![UnarrivedItem {
                         fs: SourceFs(fs.clone()),
                         path: PathBuf::from(format!(r"{src}\skip.txt")),

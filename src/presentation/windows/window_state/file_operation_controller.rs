@@ -2953,6 +2953,7 @@ mod tests {
                     exact_sent_dirs: Default::default(),
                     arrived_names: Default::default(),
                     partly_arrived: Vec::new(),
+                    merged_arrivals: Vec::new(),
                 }),
                 transfer_report: None,
             },
@@ -3196,6 +3197,7 @@ mod tests {
                             exact_sent_dirs: Default::default(),
                             arrived_names: Default::default(),
                             partly_arrived: Vec::new(),
+                            merged_arrivals: Vec::new(),
                         }
                     }),
                     transfer_report: None,
@@ -7970,6 +7972,7 @@ mod tests {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         };
         let id = JobId::from_raw(1);
         let setup = |after: &str, dir: &str| {
