@@ -489,8 +489,9 @@ pub struct CarriedItem<'a> {
     pub actual: &'a Path,
     /// What arrived below the item (`MergedArrival::descendants`).
     pub arrived: &'a [crate::application::job_manager::DescendantLanding],
-    /// Where the changes have the children of `arrived`, by source. Only a place that the names of the
-    /// source do not tell needs it (a name given by a conflict, an ID or a handle on either side).
+    /// Where the changes of a copy have the children of `arrived`, by source. Only a place that the
+    /// names of the source do not tell needs it (a name given by a conflict, an ID or a handle on either
+    /// side). A change of a move holds its sending side, which is looked up instead.
     pub previous: &'a [crate::application::job_manager::DescendantLanding],
     /// `arrived` has only what landed under another name (`PartialArrival::paired` is false), or
     /// nothing, because the item was carried in one piece (`MergedArrival::whole`): a change that no
@@ -523,6 +524,10 @@ pub fn arrived_copies(
 
 /// The body of [`arrived_copies`], also for a move (#3446). A change without a key on the landing
 /// `side` (the tags of a folder that the move removed) is kept as it is.
+///
+/// The pair of a change of a move is found by its **sending side** ([`SentPairs`]): the names on the
+/// landing side can be other ones, and whether two that differ in case are the same item is up to the
+/// folder that sent them, not to the landing.
 fn arrived_changes(
     changes: &[TagKeyChange],
     item: &CarriedItem<'_>,
@@ -572,6 +577,7 @@ fn arrived_changes(
         .iter()
         .map(|c| (c.src.as_path(), &c.dest))
         .collect();
+    let by_sent = SentPairs::new(item.arrived, exact_dirs);
     let mut by_names: HashMap<Vec<String>, &crate::application::job_manager::DescendantLanding> =
         HashMap::new();
     let mut by_folded: HashMap<String, Vec<Vec<String>>> = HashMap::new();
@@ -616,14 +622,23 @@ fn arrived_changes(
                 })
                 .and_then(|spelled| by_names.get(spelled).copied())
         };
-        // The nearest item with a pair, from the change's own place up to below the item.
-        let nearest = key_and_ancestors(key)
-            .zip((1..=names.len()).rev())
-            .find_map(|(key, depth)| Some((pair_of(&names[..depth], key)?, depth)));
+        // The nearest item with a pair, from the change's own place up to below the item, and how many
+        // names the change is below it.
+        let nearest = match side.sent_key(change) {
+            Some(sent) => key_and_ancestors(sent)
+                .take(names.len())
+                .enumerate()
+                .find_map(|(up, at)| Some((by_sent.get(at)?, up))),
+            None => key_and_ancestors(key)
+                .zip((1..=names.len()).rev())
+                .find_map(|(key, depth)| {
+                    Some((pair_of(&names[..depth], key)?, names.len() - depth))
+                }),
+        };
         let landed = match nearest {
-            Some((child, depth)) if depth == names.len() || child.whole => {
-                let mut landed = names_of(&child.dest, depth);
-                landed.extend_from_slice(&names[depth..]);
+            Some((child, up)) if up == 0 || child.whole => {
+                let mut landed = names_of(&child.dest, child.rel_dir.len());
+                landed.extend_from_slice(&names[names.len() - up..]);
                 landed
             }
             _ if item.only_renamed => names.clone(),
@@ -652,6 +667,49 @@ fn arrived_changes(
         }
     }
     out
+}
+
+/// The pairs of what arrived, looked up by the key of the sending side.
+struct SentPairs<'a> {
+    by_path: HashMap<&'a Path, &'a crate::application::job_manager::DescendantLanding>,
+    by_folded: HashMap<String, Vec<&'a crate::application::job_manager::DescendantLanding>>,
+    exact_dirs: &'a HashSet<PathBuf>,
+}
+
+impl<'a> SentPairs<'a> {
+    fn new(
+        arrived: &'a [crate::application::job_manager::DescendantLanding],
+        exact_dirs: &'a HashSet<PathBuf>,
+    ) -> Self {
+        let mut by_folded = HashMap::<_, Vec<_>>::new();
+        for child in arrived {
+            by_folded
+                .entry(location_match_key(&boundary_url(&child.src)))
+                .or_default()
+                .push(child);
+        }
+        Self {
+            by_path: arrived.iter().map(|c| (c.src.as_path(), c)).collect(),
+            by_folded,
+            exact_dirs,
+        }
+    }
+
+    /// The pair of the item whose key is `key`: as spelled, or else with case folded, except in a folder
+    /// that tells names apart by case.
+    fn get(&self, key: &str) -> Option<&'a crate::application::job_manager::DescendantLanding> {
+        let at = VirtualPath::from_string(key).fs_boundary_path();
+        if let Some(child) = self.by_path.get(at.as_path()) {
+            return Some(child);
+        }
+        // The path of an ID has two forms, and one is that of the key.
+        [boundary_url(&at).as_str(), key]
+            .iter()
+            .filter_map(|url| self.by_folded.get(&location_match_key(url)))
+            .flatten()
+            .find(|c| spelled_like(&at, &c.src, &exact_components(&c.src, self.exact_dirs)))
+            .copied()
+    }
 }
 
 /// The changes of one item of a record that arrived only in part in the Undo / Redo of a move or the
@@ -689,21 +747,27 @@ pub fn partly_arrived_copies(
     {
         return changes.iter().filter_map(as_copy).collect();
     }
-    let noted = noted_places(changes, arrived, previous, landing_is_to);
-    let mut copies: Vec<TagKeyChange> = changes.iter().filter_map(as_copy).collect();
-    if !partial.paired {
-        let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
-        copies.retain(|c| !rows.covers_copy(c));
-    }
+    let rows = match partial.paired {
+        true => UnarrivedRows::default(),
+        false => UnarrivedRows::landed_under(unarrived, &partial.src, planned),
+    };
+    // A change of a move is looked up by its sending side, so it becomes a copy only afterwards.
+    let (moved, copied): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .filter(|c| as_copy(c).is_some_and(|c| !rows.covers_copy(&c)))
+        .cloned()
+        .partition(|c| matches!(c, TagKeyChange::Moved { .. }));
     let item = CarriedItem {
         sent: &partial.src,
         planned,
         actual: &partial.dest,
         arrived,
-        previous: &noted,
+        previous,
         only_renamed: !partial.paired,
     };
-    arrived_copies(&copies, &item, exact_dirs)
+    let mut out = arrived_changes(&moved, &item, side, exact_dirs);
+    out.extend(arrived_copies(&copied, &item, exact_dirs));
+    out.iter().filter_map(as_copy).collect()
 }
 
 /// The changes of one item of a record that landed on an existing one in the Undo / Redo of a move,
@@ -735,7 +799,7 @@ pub fn landed_moves(
         planned,
         actual,
         arrived,
-        previous: &noted_places(changes, arrived, &[], landing_is_to),
+        previous: &[],
         only_renamed: merged.is_some_and(|m| m.whole),
     };
     let side = if landing_is_to {
@@ -792,47 +856,6 @@ fn landed_by_identity(
         .map(|(_, new)| new)
         .collect();
     Some(changes)
-}
-
-/// `previous`, with the places that the changes of a move tell for the children `arrived`
-/// ([`CarriedItem::previous`]).
-///
-/// A change of a move holds its sending side too, which tells the place of a child whose own path has
-/// no names (an ID or a handle) or had another one before. A copy into IDs or handles comes here as
-/// well: its changes hold only the arriving side, and `previous` tells the places.
-fn noted_places(
-    changes: &[TagKeyChange],
-    arrived: &[crate::application::job_manager::DescendantLanding],
-    previous: &[crate::application::job_manager::DescendantLanding],
-    landing_is_to: bool,
-) -> Vec<crate::application::job_manager::DescendantLanding> {
-    use crate::application::job_manager::DescendantLanding;
-    let side = if landing_is_to {
-        LandingSide::MovedTo
-    } else {
-        LandingSide::MovedFrom
-    };
-    let mut places: HashMap<PathBuf, &String> = HashMap::new();
-    for change in changes {
-        if let (TagKeyChange::Moved { from, to, .. }, Some(at)) = (change, side.key(change)) {
-            let sent = VirtualPath::from_string(if landing_is_to { from } else { to });
-            places.insert(sent.fs_boundary_path(), at);
-            places.insert(PathBuf::from(sent.to_canonical_url()), at);
-        }
-    }
-    let mut noted = previous.to_vec();
-    for child in arrived {
-        let at = places
-            .get(&child.src)
-            .or_else(|| places.get(Path::new(&boundary_url(&child.src))));
-        if let Some(at) = at {
-            noted.push(DescendantLanding {
-                dest: PathBuf::from(at),
-                ..child.clone()
-            });
-        }
-    }
-    noted
 }
 
 /// The last `count` segments of a canonical URL, decoded.
@@ -1150,6 +1173,15 @@ impl LandingSide {
             (Self::MovedFrom, TagKeyChange::Moved { from, .. }) => Some(from),
             (Self::Copied, TagKeyChange::Copied { to, .. }) => Some(to),
             (Self::Copied, TagKeyChange::Forgotten { key, .. }) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The key of the other side of `change`, the sending one. A copy has none.
+    fn sent_key(self, change: &TagKeyChange) -> Option<&String> {
+        match (self, change) {
+            (Self::MovedTo, TagKeyChange::Moved { from, .. }) => Some(from),
+            (Self::MovedFrom, TagKeyChange::Moved { to, .. }) => Some(to),
             _ => None,
         }
     }

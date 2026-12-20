@@ -17320,6 +17320,51 @@ mod tests {
         );
     }
 
+    /// #3446: the Undo of a move out of a server, whose folder was made again there. The local sending
+    /// folder ignores case, so `a.txt` is the recorded `A.txt` under a new name, also in a folder that has
+    /// no tag of its own. In a folder that tells names apart by case it is another file, and so is an
+    /// untagged `A.txt` beside a change of `a.txt` that landed as `a~1.txt` and is gone. Fails when: the
+    /// case rule of the arriving side decides, or a change takes the pair of another file.
+    #[test]
+    fn landed_move_undo_into_a_server_follows_the_case_rule_of_the_sending_folder() {
+        let url = |rel: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "sftp://host/home/F{rel}"
+            ))
+            .to_canonical_url()
+        };
+        let sent = PathBuf::from("C:\\D\\F");
+        let moved = |server: &str, local: &str| TagKeyChange::Moved {
+            from: url(server),
+            to: path_key(&sent.join(local)),
+            tags: Vec::new(),
+        };
+        let applied = |changes: &[TagKeyChange], pairs: &[(&str, &str)], exact: bool| {
+            let pairs: Vec<_> = pairs
+                .iter()
+                .map(|(from, to)| (sent.join(from), Path::new("/home/F").join(to), false))
+                .collect();
+            let exact_dirs = exact.then(|| sent.clone()).into_iter().collect();
+            tag_follow::landed_moves(
+                changes,
+                &sent,
+                (Path::new("/home/F"), Path::new("/home/F")),
+                Some(&merged_below(&sent, false, &pairs)),
+                false,
+                &exact_dirs,
+            )
+        };
+        let changes = [moved("/A.txt", "A.txt"), moved("/Sub/c.txt", "Sub\\c.txt")];
+        let pairs = [("a.txt", "a.txt"), ("SUB\\c.txt", "SUB/c.txt")];
+        assert_eq!(
+            applied(&changes, &pairs, false),
+            [moved("/a.txt", "A.txt"), moved("/SUB/c.txt", "Sub\\c.txt")]
+        );
+        assert!(applied(&changes, &pairs, true).is_empty());
+        let twin = [moved("/a.txt", "a~1.txt")];
+        assert!(applied(&twin, &[("A.txt", "A.txt")], false).is_empty());
+    }
+
     /// #3446: the Undo of a move out of MEGA merges into a folder made again there. What arrived has new
     /// handles, and what did not keeps its key. Fails when: the recorded handles are used, or the change of
     /// a file that did not arrive is applied.
