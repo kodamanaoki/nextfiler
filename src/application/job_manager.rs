@@ -4972,6 +4972,26 @@ fn landed_dest(
     })
 }
 
+/// Whether a cross-file-system transfer notes the landing of every item underneath
+/// (`ItemOutcome::descendants` in full, and so `TransferUndoInfo::descendant_items`), rather than
+/// only the children that landed under another name (`TransferUndoInfo::renamed_below`, #3451).
+///
+/// A destination whose boundary-path segment is the identity (MEGA, #2763) is also noted. A
+/// child's key cannot be built by appending a name to the top's key (the child also gets a new
+/// handle). It is also noted when the source is such a file system (#2764) — the segment of
+/// the source children's keys is a handle, and cannot be swapped for the destination's name
+/// segment by prefix. This is the single source of that decision.
+pub(crate) fn records_descendants(
+    src_fs: &dyn FileSystem,
+    w_dest_fs: &dyn crate::domain::file_system::WritableFileSystem,
+) -> bool {
+    w_dest_fs.requires_create_before_write()
+        || w_dest_fs.reports_landed_identity()
+        || src_fs
+            .as_writable()
+            .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity())
+}
+
 /// Streaming copy between different file systems (or when native transfer is not supported).
 ///
 /// It records the result (`ItemOutcome`) for each top-level item into a `Vec` and returns it. Even
@@ -5001,26 +5021,6 @@ fn landed_dest(
 /// [`begin_write_batch`]: crate::domain::file_system::WritableFileSystem::begin_write_batch
 /// [`commit_write_batch`]: crate::domain::file_system::WritableFileSystem::commit_write_batch
 #[allow(clippy::too_many_arguments)]
-/// Whether a cross-file-system transfer notes the landing of every item underneath
-/// (`ItemOutcome::descendants` in full, and so `TransferUndoInfo::descendant_items`), rather than
-/// only the children that landed under another name (`TransferUndoInfo::renamed_below`, #3451).
-///
-/// A destination whose boundary-path segment is the identity (MEGA, #2763) is also noted. A
-/// child's key cannot be built by appending a name to the top's key (the child also gets a new
-/// handle). It is also noted when the source is such a file system (#2764) — the segment of
-/// the source children's keys is a handle, and cannot be swapped for the destination's name
-/// segment by prefix. This is the single source of that decision.
-pub(crate) fn records_descendants(
-    src_fs: &dyn FileSystem,
-    w_dest_fs: &dyn crate::domain::file_system::WritableFileSystem,
-) -> bool {
-    w_dest_fs.requires_create_before_write()
-        || w_dest_fs.reports_landed_identity()
-        || src_fs
-            .as_writable()
-            .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity())
-}
-
 pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
     src_names: Option<&[String]>,
