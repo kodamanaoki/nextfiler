@@ -14,12 +14,13 @@
 //!   of unloaded modules (a shell extension that COM unloaded while the shell still held one of
 //!   its objects is one of the suspects of #3087), and a line with its path. A second copy of
 //!   the test binary writes it from outside, since a process that dumps itself can hang (#3136).
-//!   The faulting thread's context in it is the one at the fault, but the other threads keep
-//!   running until that copy has started (hundreds of milliseconds to seconds), so their stacks
-//!   are from a little later: a worker may have moved on or exited by then. If every test
-//!   finishes in that time, libtest's `main` returns 0 and the process starts to exit before the
-//!   dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with the exception code,
-//!   so the run still fails; only the dump line is missing.
+//!   That copy is started by `install`, before any test, and waits for a request: starting it
+//!   after the fault needs the process heap, and can need the loader lock, and hangs when another
+//!   thread holds the one it needs (#3413). The faulting thread's context in the dump is the one at the fault, but
+//!   the other threads keep running while it is written, so their stacks are from a little later.
+//!   If every test finishes in that time, libtest's `main` returns 0 and the process starts to
+//!   exit before the dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with
+//!   the exception code, so the run still fails; only the dump line is missing.
 //!
 //! A vectored handler also reports every access violation **first-chance**, before any frame
 //! can handle it, as a `*** first-chance exception` line and the same `*** in` line (#3176). A
@@ -29,14 +30,22 @@
 //! loader's unload trace, which is what code COM unloaded under a running call looks like. The
 //! trace is read without the loader's lock, so the name is a candidate, not a fact.
 //!
+//! Heap corruption that Windows detects itself (`0xC0000374`) never reaches the filter: the
+//! vectored handler is the only one that sees it, so it makes the full report there (#3413).
+//!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
-//! loader lock), so the steps go from the safest to the riskiest. The first line is formatted in
-//! a stack buffer with no other API call. The second names the module and the thread with system
-//! calls into stack buffers, taking no lock and allocating nothing (the first-chance handler runs
-//! it on a thread that may recover, so it must not wait for the loader lock). The minidump comes
-//! last. A step that hangs or faults costs only the lines after it. The dump's deadline covers
-//! only the wait for the helper: starting it takes `std`'s process-creation lock and allocates,
-//! so a fault on a thread that held either can still hang there.
+//! loader lock), so nothing after the fault allocates, takes a lock or starts a process. The
+//! first line is formatted in a stack buffer with no other API call. Then the dump is requested
+//! (a few stores into shared memory and one `SetEvent`). The second line names the module and the
+//! thread with system calls into stack buffers (the first-chance handler runs it on a thread
+//! that may recover, so it must not wait for the loader lock). The wait for the dump comes last
+//! and has a deadline. The helper watches the process from outside as well, and ends it with the
+//! exception code if it has not ended by itself in time.
+//!
+//! Only the first thread to fault makes the full report. Another thread that faults meanwhile
+//! prints its own two lines and then waits, so that it does not end the process under the dump.
+//! If the reporting thread itself faults again, the vectored handler skips the rest of the report
+//! and goes straight to the dump line and the exit.
 //!
 //! The filter returns `EXCEPTION_CONTINUE_SEARCH`, so the process still dies with the original
 //! exception code and Windows Error Reporting still runs. It is compiled into the `--lib` test
@@ -45,20 +54,31 @@
 use std::fmt::{self, Write as _};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
     MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, ReadProcessMemory,
     SetUnhandledExceptionFilter,
 };
-use windows::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
-use windows::Win32::System::Threading::{
-    ExitProcess, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, TerminateProcess, WaitForSingleObject,
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_IMAGE, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateProcessW, DETACHED_PROCESS, ExitProcess, GetCurrentProcess,
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
+    PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_READ, STARTF_USESTDHANDLES, STARTUPINFOW, SetEvent, Sleep,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows::core::{PCWSTR, PWSTR};
 
 /// `EXCEPTION_CONTINUE_SEARCH`: let the default handling (WER, process exit) proceed.
 const CONTINUE_SEARCH: i32 = 0;
@@ -69,19 +89,18 @@ const CONTINUE_SEARCH: i32 = 0;
 static INSTALL_CRASH_FILTER: extern "C" fn() = install;
 
 extern "C" fn install() {
-    // A copy of this binary started by `write_minidump_out_of_process` writes the dump and exits
-    // here, before libtest's `main`, so it runs no test.
-    if let Some(request) = std::env::var_os(DUMP_HELPER_ENV) {
-        let code = match run_dump_helper(&request.to_string_lossy()) {
-            Ok(()) => 0,
-            Err(e) => {
-                write_stderr(format!("dump helper: {e}\n").as_bytes());
-                1
-            }
-        };
+    // A copy of this binary started by `DumpHelper::start` waits for a crash and exits here,
+    // before libtest's `main`, so it runs no test.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == DUMP_HELPER_ARG) {
+        let request = args.next().unwrap_or_default();
+        let code = u32::from(run_dump_helper(&request.to_string_lossy()).is_err());
         // SAFETY: no preconditions; nothing else runs in the helper.
         unsafe { ExitProcess(code) };
     }
+    let _ = HELPER.set(
+        current_dump_dir().and_then(|dir| DumpHelper::start(&dir, exit_limit_from_environment())),
+    );
     // SAFETY: registering a process-wide filter has no preconditions. This crate installs no
     // other filter; a DLL loaded later (a shell extension) could still replace it, which
     // `crash_filter_is_installed_before_any_test_runs` reports with the replacing module.
@@ -128,8 +147,12 @@ extern "C" fn exit_with_the_crash_code() {
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
-/// `STATUS_ACCESS_VIOLATION`, the only code the first-chance handler reports.
+/// `STATUS_ACCESS_VIOLATION`, the code the first-chance handler reports with its own two lines.
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+/// `STATUS_HEAP_CORRUPTION`: the heap found itself corrupt. The process ends without the
+/// unhandled-exception filter running, so the vectored handler reports it (#3413).
+const HEAP_CORRUPTION: u32 = 0xC000_0374;
 
 /// How many first-chance access violations are reported per process; later ones are dropped,
 /// so a loop of handled faults cannot flood the output.
@@ -149,6 +172,10 @@ static FIRST_CHANCE_SEEN: AtomicU32 = AtomicU32::new(0);
 /// same two lines as the filter's first steps, with no lock and no allocation (see
 /// [`write_location`]), and nothing heavier; the dump is left to the
 /// filter.
+///
+/// Two cases end in a full report here: [`HEAP_CORRUPTION`], which the filter never sees, and a
+/// second fault on the thread that is making a report, which would otherwise end the process with
+/// the dump line missing (#3413).
 unsafe extern "system" fn on_first_chance(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes a valid `EXCEPTION_POINTERS` for the faulting thread.
     let (code, address) = unsafe {
@@ -160,13 +187,21 @@ unsafe extern "system" fn on_first_chance(info: *mut EXCEPTION_POINTERS) -> i32 
             None => (0, 0),
         }
     };
+    // SAFETY: no preconditions.
+    let tid = unsafe { GetCurrentThreadId() };
+    // `0xC...` is the error severity; a debug string or a C++ exception is not a second fault.
+    if code >> 28 == 0xC && REPORTING_THREAD.load(Ordering::SeqCst) == tid {
+        end_after_a_second_fault();
+    }
+    if code == HEAP_CORRUPTION {
+        report_crash(info, code, address, tid);
+        return CONTINUE_SEARCH;
+    }
     if code != ACCESS_VIOLATION
         || FIRST_CHANCE_SEEN.fetch_add(1, Ordering::SeqCst) >= FIRST_CHANCE_REPORTS
     {
         return CONTINUE_SEARCH;
     }
-    // SAFETY: no preconditions.
-    let tid = unsafe { GetCurrentThreadId() };
     let mut line = StackLine::new();
     let _ = write_first_chance_line(&mut line, code, address, tid);
     write_stderr(line.as_bytes());
@@ -190,31 +225,102 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
             None => (0, 0),
         }
     };
-    mark_crashed(code);
     // SAFETY: no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
+    report_crash(info, code, address, tid);
+    CONTINUE_SEARCH
+}
+
+/// The thread that made, or is making, the crash report; 0 while there has been no crash.
+static REPORT_OWNER: AtomicU32 = AtomicU32::new(0);
+
+/// The thread inside [`report_crash`]'s report, 0 outside it. Unlike [`REPORT_OWNER`] it is
+/// cleared at the end: Windows Error Reporting then runs on the same thread and may raise and
+/// handle exceptions of its own.
+static REPORTING_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Set when the reporting thread has faulted again, so that a third fault ends the process.
+static SECOND_FAULT: AtomicBool = AtomicBool::new(false);
+
+/// Makes [`report_crash`] fault between its two lines; set only by a child run of the tests.
+static FAULT_IN_REPORT: AtomicBool = AtomicBool::new(false);
+
+/// Reports a crash on the current thread. Nothing here allocates, takes a lock or starts a
+/// process: another thread may hold the heap's lock or the loader lock for good (#3413).
+fn report_crash(info: *const EXCEPTION_POINTERS, code: u32, address: usize, tid: u32) {
+    mark_crashed(code);
+    let first = REPORT_OWNER.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst);
+    if first == Err(tid) {
+        // This thread has already made its report, and the process is ending.
+        return;
+    }
+    if first.is_ok() {
+        REPORTING_THREAD.store(tid, Ordering::SeqCst);
+    }
 
     // 1. The code, the raw address and the tid: no heap, no lock, no other API call.
     let mut line = StackLine::new();
     let _ = write_fault_line(&mut line, code, address, tid);
     write_stderr(line.as_bytes());
 
-    // 2. The module and the thread name, read by system calls into stack buffers (no lock, no
-    //    heap). A corrupt structure can still fault here; line 1 already got out.
+    // 2. Ask for the dump before anything that could fault again.
+    if first.is_ok()
+        && let Some(Ok(helper)) = HELPER.get()
+    {
+        helper.request(tid, code, info);
+    }
+    if FAULT_IN_REPORT.load(Ordering::SeqCst) {
+        // SAFETY: not sound on purpose: the child run that sets the flag wants the fault.
+        unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u32>(16)) };
+    }
+
+    // 3. The module and the thread name, read by system calls into stack buffers (no lock, no
+    //    heap).
     let mut line = StackLine::new();
     let _ = write_detail_line(&mut line, address, CurrentThreadName);
     write_stderr(line.as_bytes());
 
-    // 3. The minidump, which allocates and starts a process. It is written by another process
-    //    (see `write_minidump_out_of_process`): written from here, it could wait forever on a
-    //    lock held by a thread it suspended, and the dying process would hang instead (#3136).
+    if first.is_err() {
+        // Another thread is reporting, and the process ends when it is done. Returning now would
+        // end it under the dump.
+        // SAFETY: no preconditions.
+        unsafe { Sleep(EXIT_LIMIT_MS) };
+        return;
+    }
+
+    // 4. Wait for the dump, up to a deadline.
+    write_dump_line();
+    REPORTING_THREAD.store(0, Ordering::SeqCst);
+}
+
+/// Waits for the dump that was requested and prints the line that says how it ended.
+fn write_dump_line() {
     let mut line = StackLine::new();
-    let _ = match current_dump_dir().and_then(|dir| write_minidump_out_of_process(&dir, info)) {
-        Ok(path) => writeln!(line, "*** minidump: {}", path.display()),
-        Err(e) => writeln!(line, "*** minidump failed: {e}"),
+    let _ = line.write_str("*** minidump");
+    let _ = match HELPER.get() {
+        Some(Ok(helper)) => helper.write_outcome(&mut line),
+        Some(Err(e)) => write!(line, " failed: {e}"),
+        None => line.write_str(" failed: the dump helper was never started"),
     };
+    let _ = line.write_str("\n");
     write_stderr(line.as_bytes());
-    CONTINUE_SEARCH
+}
+
+/// The reporting thread faulted again: gives up on the rest of the report, prints the dump line
+/// and ends the process with the code of the first fault.
+fn end_after_a_second_fault() -> ! {
+    if !SECOND_FAULT.swap(true, Ordering::SeqCst) {
+        write_stderr(b"*** the crash report itself faulted; skipping to the dump\n");
+        write_dump_line();
+    }
+    // SAFETY: terminating the current process has no preconditions. It does not return for the
+    // current process; the loop is for the type.
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), CRASH_CODE.load(Ordering::SeqCst));
+        loop {
+            Sleep(1_000);
+        }
+    }
 }
 
 /// Writes straight to the process's stderr handle: `eprintln!` is captured by libtest per test,
@@ -587,8 +693,17 @@ pub(crate) fn describe_address(address: usize) -> String {
     out
 }
 
+/// Replaces the dump directory in a child run of the tests.
+const DUMP_DIR_ENV: &str = "NEXTFILER_TEST_CRASH_DUMP_DIR";
+
+/// Replaces [`EXIT_LIMIT_MS`] in a child run of the tests.
+const EXIT_LIMIT_ENV: &str = "NEXTFILER_TEST_CRASH_EXIT_LIMIT_MS";
+
 /// `crash-dumps\` next to the test binary.
 fn current_dump_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os(DUMP_DIR_ENV) {
+        return Ok(dir.into());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(exe
         .parent()
@@ -596,89 +711,255 @@ fn current_dump_dir() -> Result<PathBuf, String> {
         .join("crash-dumps"))
 }
 
-/// Set on the helper copy of the test binary: `<pid>;<tid>;<EXCEPTION_POINTERS address>;<path>`.
-const DUMP_HELPER_ENV: &str = "NEXTFILER_CRASH_DUMP_HELPER";
+fn exit_limit_from_environment() -> u32 {
+    std::env::var(EXIT_LIMIT_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(EXIT_LIMIT_MS)
+}
 
-/// How long the dumping thread waits for the helper before giving up on the dump.
-const DUMP_HELPER_DEADLINE_MS: u32 = 60_000;
+/// The first argument of the helper copy of the test binary; the second is the request
+/// (`<pid>;<request event>;<done event>;<section>;<exit limit>;<path>`, the handles being values
+/// in the process `<pid>`).
+const DUMP_HELPER_ARG: &str = "--nextfiler-crash-dump-helper";
 
-/// How long to wait for the helper to end after killing it at the deadline.
-const HELPER_KILL_WAIT_MS: u32 = 5_000;
+/// How long the faulting thread waits for the helper before giving up on the dump.
+const DUMP_DEADLINE_MS: u32 = 60_000;
 
-/// Writes `<dir>\<exe stem>-<pid>-<tid>.dmp` for the exception in `info`, which must point into
-/// this process and stay valid until this returns.
+/// How long after a crash the helper lets the process live before it ends it. It leaves time
+/// for the dump (`DUMP_DEADLINE_MS`) and for Windows Error Reporting after it (4 s measured).
+const EXIT_LIMIT_MS: u32 = 90_000;
+
+/// The exit limit that means "never end the process" (`INFINITE`).
+const NO_EXIT_LIMIT: u32 = u32::MAX;
+
+/// The helper of this process, or why it could not be started. Set once by `install`; `get`
+/// is an atomic load, so the crash report can use it.
+static HELPER: OnceLock<Result<DumpHelper, String>> = OnceLock::new();
+
+/// The values of [`DumpExchange::state`]; 0 while there is no answer yet.
+const DUMP_WRITTEN: u32 = 1;
+const DUMP_FAILED: u32 = 2;
+
+/// The memory the process and its helper share. The process fills the first three fields before
+/// it sets the request event, and the helper `state` and the message before it sets the done
+/// event. `ready` is 1 once the helper watches the process. Atomics, because two processes access them; zeroed memory is a valid value.
+#[repr(C)]
+struct DumpExchange {
+    info: AtomicU64,
+    tid: AtomicU32,
+    code: AtomicU32,
+    ready: AtomicU32,
+    state: AtomicU32,
+    message_len: AtomicU32,
+    message: [AtomicU8; 512],
+}
+
+/// Writes `<dir>\<exe stem>-<pid>-<start time>.dmp` when asked.
 ///
 /// The dump is written by a second copy of this binary (`install` hands it to
 /// `run_dump_helper`), never by this process. Writing a minidump of one's own process suspends
 /// every other thread, and when one of them holds the process heap's lock or the loader lock,
 /// the writer waits for it forever: with 16 threads allocating, the 12th of 300 dumps never
 /// returned; with 16 threads calling `GetModuleHandleW` and `current_exe`, the first one did
-/// not (#3136). Either way the dump file stayed at 0 bytes. A writer in another process takes
-/// none of this process's locks. It is still given a deadline, after which it is killed and the
-/// dump reported as failed, so a stuck writer costs a minute, not the run.
-fn write_minidump_out_of_process(
-    dir: &Path,
-    info: *const EXCEPTION_POINTERS,
-) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    // SAFETY: no preconditions.
-    let (pid, tid) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let stem = exe
-        .file_stem()
-        .map_or_else(|| "test".into(), |s| s.to_string_lossy().into_owned());
-    let path = dir.join(format!("{stem}-{pid}-{tid}.dmp"));
-    run_helper(
-        &exe,
-        &format!("{pid};{tid};{};{}", info as usize, path.display()),
-    )?;
-    Ok(path)
+/// not (#3136). A writer in another process takes none of this process's locks.
+///
+/// The helper is started **before** any fault. `CreateProcessW` uses the process heap itself, and
+/// the first call in a process also needs the loader lock, so started after the fault it never
+/// returned while another thread held either, even with every argument in a stack buffer (#3413,
+/// measured). An idle helper costs about 14 MB and ends with this process.
+struct DumpHelper {
+    process: HANDLE,
+    request: HANDLE,
+    done: HANDLE,
+    section: HANDLE,
+    exchange: *const DumpExchange,
+    /// The path of the dump, formatted in advance so that printing it allocates nothing.
+    path: String,
 }
 
-/// Starts the helper with `request` and waits for it, up to `DUMP_HELPER_DEADLINE_MS`.
-fn run_helper(exe: &Path, request: &str) -> Result<(), String> {
-    use std::io::Read as _;
-    use std::process::{Command, Stdio};
+// SAFETY: the handles are process-wide and the exchange is only accessed through atomics.
+unsafe impl Send for DumpHelper {}
+// SAFETY: as above.
+unsafe impl Sync for DumpHelper {}
 
-    let mut child = Command::new(exe)
-        .env(DUMP_HELPER_ENV, request)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start the dump helper: {e}"))?;
-    // SAFETY: the handle belongs to `child`, which outlives the wait.
-    let waited =
-        unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), DUMP_HELPER_DEADLINE_MS) };
-    if waited != WAIT_OBJECT_0 {
-        let _ = child.kill();
-        // `TerminateProcess` is asynchronous: a helper with I/O stuck on the dump file does not
-        // end until that I/O does, so this wait is bounded too and the child is left behind
-        // (`Child` does not wait on drop) rather than waited for without end.
-        // SAFETY: as above.
-        let _ = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), HELPER_KILL_WAIT_MS) };
-        return Err(format!(
-            "the dump helper did not finish within {DUMP_HELPER_DEADLINE_MS} ms"
+impl DumpHelper {
+    fn start(dir: &Path, exit_limit_ms: u32) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let stem = exe
+            .file_stem()
+            .map_or_else(|| "test".into(), |s| s.to_string_lossy().into_owned());
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let pid = std::process::id();
+        let path = dir.join(format!("{stem}-{pid}-{started}.dmp"));
+
+        // Every handle goes into `helper` as soon as it exists, so an early return closes it.
+        let mut helper = Self {
+            process: HANDLE::default(),
+            request: HANDLE::default(),
+            done: HANDLE::default(),
+            section: HANDLE::default(),
+            exchange: std::ptr::null(),
+            path: path.display().to_string(),
+        };
+        // SAFETY: unnamed objects; no argument is borrowed.
+        unsafe {
+            helper.request = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
+            helper.done = CreateEventW(None, true, false, None).map_err(|e| e.to_string())?;
+            helper.section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                std::mem::size_of::<DumpExchange>() as u32,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        helper.exchange = map_exchange(helper.section)?;
+
+        let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let mut command = std::ffi::OsString::from("\"");
+        command.push(&exe);
+        command.push(format!(
+            "\" {DUMP_HELPER_ARG} \"{pid};{};{};{};{exit_limit_ms};",
+            helper.request.0 as usize, helper.done.0 as usize, helper.section.0 as usize,
         ));
+        command.push(&path);
+        command.push("\"");
+        let mut command: Vec<u16> = command.encode_wide().chain([0]).collect();
+        // The helper gets no handle of this process, its stdout and stderr included: whoever
+        // reads them through a pipe would wait for the helper too. It gets no console either,
+        // so a Ctrl+C ends this process first and the helper then follows.
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            ..Default::default()
+        };
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: both strings are NUL-terminated and outlive the call, the command line is
+        // writable, and the two structures are valid.
+        unsafe {
+            CreateProcessW(
+                PCWSTR(application.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                DETACHED_PROCESS,
+                None,
+                None,
+                &startup,
+                &mut started,
+            )
+        }
+        .map_err(|e| format!("cannot start the dump helper: {e}"))?;
+        // SAFETY: the thread handle was just returned and is not used.
+        let _ = unsafe { CloseHandle(started.hThread) };
+        helper.process = started.hProcess;
+        Ok(helper)
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        return Ok(());
+
+    fn exchange(&self) -> &DumpExchange {
+        // SAFETY: mapped by `start` and unmapped only by `drop`; zeroed memory is valid.
+        unsafe { &*self.exchange }
     }
-    let mut message = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut message);
+
+    /// Asks the helper for the dump of the exception in `info`, which must point into this
+    /// process and stay valid until the dump is done. Atomic stores and one system call.
+    fn request(&self, tid: u32, code: u32, info: *const EXCEPTION_POINTERS) {
+        let exchange = self.exchange();
+        exchange.info.store(info as u64, Ordering::SeqCst);
+        exchange.tid.store(tid, Ordering::SeqCst);
+        exchange.code.store(code, Ordering::SeqCst);
+        // SAFETY: the event is open as long as `self`.
+        let _ = unsafe { SetEvent(self.request) };
     }
-    Err(format!(
-        "the dump helper failed ({status}): {}",
-        message.trim()
-    ))
+
+    /// Waits for the answer, up to `DUMP_DEADLINE_MS`, and writes `: <path>` or
+    /// ` failed: <reason>`. No heap and no lock.
+    fn write_outcome(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        // SAFETY: both handles are open as long as `self`.
+        let waited =
+            unsafe { WaitForMultipleObjects(&[self.done, self.process], false, DUMP_DEADLINE_MS) };
+        let exchange = self.exchange();
+        match exchange.state.load(Ordering::SeqCst) {
+            DUMP_WRITTEN => return write!(out, ": {}", self.path),
+            DUMP_FAILED => {
+                out.write_str(" failed: ")?;
+                let mut message = [0u8; 512];
+                let len = (exchange.message_len.load(Ordering::SeqCst) as usize).min(512);
+                for (to, from) in message.iter_mut().zip(&exchange.message) {
+                    *to = from.load(Ordering::SeqCst);
+                }
+                // The helper cuts the message at a character boundary.
+                return out.write_str(std::str::from_utf8(&message[..len]).unwrap_or("?"));
+            }
+            _ => {}
+        }
+        if waited.0 == WAIT_OBJECT_0.0 + 1 {
+            let mut code = 0;
+            // SAFETY: the handle is open and the out-pointer valid.
+            let _ = unsafe { GetExitCodeProcess(self.process, &mut code) };
+            return write!(
+                out,
+                " failed: the dump helper ended without an answer (exit code {code:#x})"
+            );
+        }
+        write!(
+            out,
+            " failed: the dump helper did not finish within {DUMP_DEADLINE_MS} ms"
+        )
+    }
 }
 
-/// The helper side: parses the request `write_minidump_out_of_process` passed and writes the
-/// dump of the requesting process.
+impl Drop for DumpHelper {
+    /// Ends the helper too. The process's own helper is in a static and never dropped.
+    fn drop(&mut self) {
+        // SAFETY: every handle and the view belong to `self` and are not used after this.
+        unsafe {
+            if !self.process.is_invalid() {
+                let _ = TerminateProcess(self.process, 1);
+            }
+            if !self.exchange.is_null() {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.exchange as *mut _,
+                });
+            }
+            for handle in [self.process, self.request, self.done, self.section] {
+                if !handle.is_invalid() {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+}
+
+fn map_exchange(section: HANDLE) -> Result<*const DumpExchange, String> {
+    // SAFETY: `section` is an open section of at least this size.
+    let view = unsafe {
+        MapViewOfFile(
+            section,
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            0,
+            0,
+            std::mem::size_of::<DumpExchange>(),
+        )
+    };
+    if view.Value.is_null() {
+        return Err(windows::core::Error::from_thread().to_string());
+    }
+    Ok(view.Value as *const DumpExchange)
+}
+
+/// The helper side: waits for a crash of the process that started it, writes the dump, and sees
+/// to it that the process ends. Returns when that process ends without a crash.
 fn run_dump_helper(request: &str) -> Result<(), String> {
-    let mut parts = request.splitn(4, ';');
+    let mut parts = request.splitn(6, ';');
     let mut next = |what: &str| {
         parts
             .next()
@@ -688,16 +969,99 @@ fn run_dump_helper(request: &str) -> Result<(), String> {
         s.parse().map_err(|e| format!("{s:?}: {e}"))
     }
     let pid: u32 = parse(next("pid")?)?;
-    let tid: u32 = parse(next("tid")?)?;
-    let info: usize = parse(next("exception address")?)?;
+    let theirs: [usize; 3] = [
+        parse(next("request event")?)?,
+        parse(next("done event")?)?,
+        parse(next("section")?)?,
+    ];
+    let exit_limit: u32 = parse(next("exit limit")?)?;
     let path = PathBuf::from(next("path")?);
-    dump_process(pid, tid, info, &path)
+
+    // SAFETY: no preconditions; the handle stays open until this process ends. If the parent is
+    // gone and its pid reused, the duplications below fail and nothing is touched.
+    let parent = unsafe {
+        OpenProcess(
+            PROCESS_DUP_HANDLE
+                | PROCESS_SYNCHRONIZE
+                | PROCESS_TERMINATE
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| format!("cannot open process {pid}: {e}"))?;
+    let mut own = [HANDLE::default(); 3];
+    for (own, theirs) in own.iter_mut().zip(theirs) {
+        // SAFETY: `parent` is open with `PROCESS_DUP_HANDLE`; a value that is no handle there
+        // makes the call fail.
+        unsafe {
+            DuplicateHandle(
+                parent,
+                HANDLE(theirs as *mut _),
+                GetCurrentProcess(),
+                own,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+    }
+    let [request, done, section] = own;
+    // SAFETY: mapped for the rest of this process's life; zeroed memory is valid.
+    let exchange = unsafe { &*map_exchange(section)? };
+
+    exchange.ready.store(1, Ordering::SeqCst);
+    // SAFETY: both handles are open.
+    if unsafe { WaitForMultipleObjects(&[request, parent], false, u32::MAX) } != WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    let code = exchange.code.load(Ordering::SeqCst);
+    let parent_value = parent.0 as usize;
+    // On a thread of its own, so that a dump that never finishes does not stop it.
+    let watch = std::thread::spawn(move || {
+        let parent = HANDLE(parent_value as *mut _);
+        // SAFETY: `parent` stays open until this process ends. Ending this process without
+        // `ExitProcess` avoids waiting for a lock of a dump in progress.
+        unsafe {
+            if WaitForSingleObject(parent, exit_limit) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(parent, code);
+            }
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    });
+
+    let written = std::fs::create_dir_all(path.parent().unwrap_or(&path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .and_then(|()| {
+            let info = exchange.info.load(Ordering::SeqCst) as usize;
+            dump_process(pid, exchange.tid.load(Ordering::SeqCst), info, &path)
+        });
+    let state = match written {
+        Ok(()) => DUMP_WRITTEN,
+        Err(message) => {
+            let message = &message[..message.floor_char_boundary(exchange.message.len())];
+            for (to, from) in exchange.message.iter().zip(message.bytes()) {
+                to.store(from, Ordering::SeqCst);
+            }
+            exchange
+                .message_len
+                .store(message.len() as u32, Ordering::SeqCst);
+            DUMP_FAILED
+        }
+    };
+    exchange.state.store(state, Ordering::SeqCst);
+    // SAFETY: the event is open.
+    let _ = unsafe { SetEvent(done) };
+    let _ = watch.join();
+    Ok(())
 }
 
 /// Writes the minidump of process `pid`, where the exception happened on thread `tid` and
 /// `info` is the address of its `EXCEPTION_POINTERS` in that process. The only caller of
 /// `MiniDumpWriteDump` in the crate (`minidump_is_written_by_one_function_only`), and it refuses
-/// its own process: see `write_minidump_out_of_process` for why.
+/// its own process: see [`DumpHelper`] for why.
 fn dump_process(pid: u32, tid: u32, info: usize, path: &Path) -> Result<(), String> {
     // SAFETY: no preconditions.
     if pid == unsafe { GetCurrentProcessId() } {
@@ -832,8 +1196,8 @@ mod tests {
 
     /// The dump the filter writes is a real minidump with the exception and thread-info
     /// streams; a wrong `MINIDUMP_EXCEPTION_INFORMATION`, dump type or helper request fails here
-    /// instead of at the next real crash. It takes the filter's path, so the dump is written by
-    /// the helper process while the other tests keep running here (#3136).
+    /// instead of at the next real crash. It takes the report's path, so the dump is written by
+    /// a helper process while the other tests keep running here (#3136).
     #[test]
     fn minidump_records_the_exception_and_thread_info() {
         #[repr(C, align(16))]
@@ -853,9 +1217,17 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
 
-        let path = write_minidump_out_of_process(dir.path(), &pointers).unwrap();
+        // No exit limit: this helper must never end the test run.
+        let helper = DumpHelper::start(dir.path(), NO_EXIT_LIMIT).unwrap();
+        // SAFETY: no preconditions.
+        helper.request(unsafe { GetCurrentThreadId() }, 0xE000_3087, &pointers);
+        let mut outcome = String::new();
+        helper.write_outcome(&mut outcome).unwrap();
+        let path = outcome
+            .strip_prefix(": ")
+            .unwrap_or_else(|| panic!("no dump: {outcome}"));
 
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         assert_eq!(&bytes[..4], b"MDMP", "not a minidump");
         let (count, directory) = (u32_at(8) as usize, u32_at(12) as usize);
@@ -907,29 +1279,329 @@ mod tests {
         assert!(!path.exists(), "the dump file was created");
     }
 
-    /// A helper that fails reports why, without the caller waiting out the deadline. PID 3
-    /// never exists (process ids are multiples of 4), so `OpenProcess` fails in the helper.
+    /// A helper that cannot write the dump says why, without the caller waiting out the deadline:
+    /// the dump directory is a file here.
     #[test]
     fn a_failing_helper_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = std::env::current_exe().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
         let started = std::time::Instant::now();
 
-        let error = run_helper(
-            &exe,
-            &format!("3;0;0;{}", dir.path().join("x.dmp").display()),
-        )
-        .unwrap_err();
+        let helper = DumpHelper::start(&file, NO_EXIT_LIMIT).unwrap();
+        helper.request(1, 1, std::ptr::null());
+        let mut outcome = String::new();
+        helper.write_outcome(&mut outcome).unwrap();
 
         assert!(
-            error.contains("cannot open process 3"),
-            "unexpected error {error:?}"
+            outcome.starts_with(" failed: ") && outcome.contains("a-file"),
+            "unexpected outcome {outcome:?}"
         );
         assert!(
-            started.elapsed()
-                < std::time::Duration::from_millis(u64::from(DUMP_HELPER_DEADLINE_MS)),
+            started.elapsed() < std::time::Duration::from_millis(u64::from(DUMP_DEADLINE_MS)),
             "the failure was reported only at the deadline"
         );
+    }
+
+    /// A helper that is gone when the crash comes is reported at once too.
+    #[test]
+    fn a_dead_helper_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = DumpHelper::start(dir.path(), NO_EXIT_LIMIT).unwrap();
+        // SAFETY: the handle is the helper this test started.
+        unsafe { TerminateProcess(helper.process, 7) }.unwrap();
+
+        let mut outcome = String::new();
+        helper.write_outcome(&mut outcome).unwrap();
+
+        assert!(
+            outcome.contains("ended without an answer (exit code 0x7)"),
+            "unexpected outcome {outcome:?}"
+        );
+    }
+
+    /// Which crash `child_run_that_crashes` makes.
+    const CRASH_ENV: &str = "NEXTFILER_TEST_CRASH";
+
+    struct CrashedChild {
+        code: u32,
+        stderr: String,
+        dumps: usize,
+    }
+
+    /// Starts `child_run_that_crashes` in a process of its own, with the dump going to `dir`.
+    fn spawn_crashing_child(scenario: &str, dir: &Path, limit_ms: u32) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::crash_report::tests::child_run_that_crashes",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CRASH_ENV, scenario)
+            .env(DUMP_DIR_ENV, dir)
+            .env(EXIT_LIMIT_ENV, limit_ms.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn crash_in_a_child(scenario: &str, limit_ms: u32) -> CrashedChild {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_crashing_child(scenario, dir.path(), limit_ms);
+        // Read stderr on a thread of its own, so that the wait below keeps its deadline.
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        // Below `DUMP_DEADLINE_MS` and `EXIT_LIMIT_MS`, so that a child that needed either fails.
+        // SAFETY: the handle belongs to `child`, which outlives the wait.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 50_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            panic!(
+                "{scenario}: the child did not end within 50 s: {}",
+                reader.join().unwrap()
+            );
+        }
+        let code = child.wait().unwrap().code().unwrap() as u32;
+        let dumps = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                let bytes = std::fs::read(e.as_ref().unwrap().path()).unwrap();
+                bytes.starts_with(b"MDMP")
+            })
+            .count();
+        CrashedChild {
+            code,
+            stderr: reader.join().unwrap(),
+            dumps,
+        }
+    }
+
+    /// The crash is reported once, with one dump, and ends the child with the exception code.
+    #[track_caller]
+    fn assert_reported(child: &CrashedChild, code: u32) {
+        let stderr = &child.stderr;
+        assert_eq!(child.code, code, "wrong exit code: {stderr}");
+        assert!(
+            stderr.contains(&format!("*** unhandled exception {code:#010X} at 0x")),
+            "no crash line: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches("*** minidump: ").count(),
+            1,
+            "not one dump line: {stderr}"
+        );
+        assert_eq!(child.dumps, 1, "not one dump: {stderr}");
+    }
+
+    /// **A fault while another thread holds the heap's lock still leaves a dump** (#3413: 4 of
+    /// 54 crashes ended, or hung, with no dump line).
+    ///
+    /// Fails when: anything between the fault and the dump line waits for the process heap's lock,
+    /// as starting a process there does. A small allocation can pass: the heap serves it from a
+    /// list that needs no lock (measured with 64 bytes).
+    #[test]
+    fn a_crash_under_a_held_heap_lock_is_dumped() {
+        let child = crash_in_a_child("heap-lock", EXIT_LIMIT_MS);
+        assert_reported(&child, ACCESS_VIOLATION);
+    }
+
+    /// The same with the loader lock.
+    ///
+    /// Fails when: anything between the fault and the dump line waits for the loader lock, as
+    /// loading a DLL does.
+    #[test]
+    fn a_crash_under_a_held_loader_lock_is_dumped() {
+        let child = crash_in_a_child("loader-lock", EXIT_LIMIT_MS);
+        assert_reported(&child, ACCESS_VIOLATION);
+    }
+
+    /// Corruption that the heap detects itself does not reach the unhandled-exception filter, and
+    /// used to end the run without one line.
+    ///
+    /// Fails when: the vectored handler does not report `HEAP_CORRUPTION`.
+    #[test]
+    fn detected_heap_corruption_is_dumped() {
+        let child = crash_in_a_child("heap-corruption", EXIT_LIMIT_MS);
+        assert_reported(&child, HEAP_CORRUPTION);
+    }
+
+    /// Fails when: the second thread asks for a dump of its own, or ends the process while the
+    /// first one is waiting for the dump.
+    #[test]
+    fn two_crashes_at_once_make_one_dump() {
+        let child = crash_in_a_child("two-threads", EXIT_LIMIT_MS);
+        assert_reported(&child, ACCESS_VIOLATION);
+    }
+
+    /// Fails when: a fault inside the report ends the process before the dump line.
+    #[test]
+    fn a_fault_inside_the_report_keeps_the_dump() {
+        let child = crash_in_a_child("fault-in-report", EXIT_LIMIT_MS);
+        assert_reported(&child, ACCESS_VIOLATION);
+        assert!(
+            child.stderr.contains("*** the crash report itself faulted"),
+            "the report did not fault: {}",
+            child.stderr
+        );
+    }
+
+    /// A process that does not end by itself after the report is ended from outside.
+    ///
+    /// Fails when: the helper does not enforce the exit limit (the child then sleeps for good).
+    #[test]
+    fn a_crashed_process_that_does_not_end_is_ended_by_the_helper() {
+        let child = crash_in_a_child("never-ends", 10_000);
+        assert_reported(&child, ACCESS_VIOLATION);
+    }
+
+    /// Fails when: the helper does not watch the process that started it. It would then stay
+    /// behind after every run and keep the test binary locked.
+    #[test]
+    fn the_helper_ends_with_its_process() {
+        use std::io::BufRead as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_crashing_child("wait", dir.path(), EXIT_LIMIT_MS);
+        let pid: Option<u32> = std::io::BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|l| l.strip_prefix("helper pid ")?.parse().ok());
+        // The child is still alive, and so is its helper: the pid cannot have been reused.
+        // SAFETY: no preconditions; closed below.
+        let helper = pid.map(|pid| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) });
+        let _ = child.kill();
+        let _ = child.wait();
+        let helper = helper.expect("the child named no helper").unwrap();
+        // SAFETY: the handle was opened above and is closed once.
+        let waited = unsafe {
+            let waited = WaitForSingleObject(helper, 30_000);
+            let _ = CloseHandle(helper);
+            waited
+        };
+        assert_eq!(waited, WAIT_OBJECT_0, "the helper outlived its process");
+    }
+
+    windows_core::link!("ntdll.dll" "system" fn LdrLockLoaderLock(
+        flags: u32,
+        disposition: *mut u32,
+        cookie: *mut usize
+    ) -> i32);
+
+    /// Run only by the tests above, in a process of its own; does nothing in a plain `--ignored`
+    /// run.
+    #[test]
+    #[ignore = "run in a child process by the crash tests of this module"]
+    fn child_run_that_crashes() {
+        use windows::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        use windows::Win32::System::Memory::{
+            GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapLock,
+        };
+        use windows::Win32::System::Threading::GetProcessId;
+
+        fn fault() {
+            // SAFETY: not sound on purpose: the fault is what the child run is for.
+            unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u32>(16)) };
+        }
+        /// Runs `take` on another thread, which then holds what it took for good. The caller must
+        /// not allocate afterwards.
+        fn hold_on_another_thread(take: fn()) {
+            static TAKEN: AtomicBool = AtomicBool::new(false);
+            std::thread::spawn(move || {
+                take();
+                TAKEN.store(true, Ordering::SeqCst);
+                // SAFETY: no preconditions.
+                unsafe { Sleep(u32::MAX) };
+            });
+            while !TAKEN.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+        unsafe extern "system" fn report_and_stay(info: *const EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system's pointer is passed on.
+            unsafe {
+                on_unhandled_exception(info);
+                Sleep(u32::MAX);
+            }
+            CONTINUE_SEARCH
+        }
+
+        let Ok(scenario) = std::env::var(CRASH_ENV) else {
+            return;
+        };
+        // Keeps Windows Error Reporting out of it: no event-log entry on every test run.
+        // SAFETY: no preconditions.
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        match scenario.as_str() {
+            "heap-lock" => {
+                // SAFETY: the process heap always exists; the lock is kept on purpose.
+                hold_on_another_thread(|| unsafe { HeapLock(GetProcessHeap().unwrap()).unwrap() });
+                fault();
+            }
+            "loader-lock" => {
+                hold_on_another_thread(|| {
+                    let mut cookie = 0;
+                    // SAFETY: the out-pointer is valid; the lock is kept on purpose.
+                    let status = unsafe { LdrLockLoaderLock(0, std::ptr::null_mut(), &mut cookie) };
+                    assert!(status >= 0);
+                });
+                fault();
+            }
+            // SAFETY: freeing a block twice is the corruption this child run is for; the heap is
+            // its own.
+            "heap-corruption" => unsafe {
+                let heap = HeapCreate(HEAP_FLAGS(0), 0, 0).unwrap();
+                let block = HeapAlloc(heap, HEAP_FLAGS(0), 64);
+                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
+                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
+            },
+            "two-threads" => {
+                let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let threads = [(); 2].map(|()| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        fault();
+                    })
+                });
+                for thread in threads {
+                    let _ = thread.join();
+                }
+            }
+            "fault-in-report" => {
+                FAULT_IN_REPORT.store(true, Ordering::SeqCst);
+                fault();
+            }
+            "never-ends" => {
+                // SAFETY: replaces this child's own filter.
+                unsafe { SetUnhandledExceptionFilter(Some(report_and_stay)) };
+                fault();
+            }
+            "wait" => {
+                let helper = HELPER.get().unwrap().as_ref().unwrap();
+                // Killed earlier, this process would be gone when the helper opens it, and the
+                // helper would end for that reason instead of by its watch.
+                while helper.exchange().ready.load(Ordering::SeqCst) == 0 {
+                    // SAFETY: no preconditions.
+                    unsafe { Sleep(5) };
+                }
+                // SAFETY: the handle is open.
+                let pid = unsafe { GetProcessId(helper.process) };
+                write_stderr(format!("\nhelper pid {pid}\n").as_bytes());
+                // Ended by the parent; bounded in case the parent is gone.
+                // SAFETY: no preconditions.
+                unsafe { Sleep(120_000) };
+            }
+            other => panic!("unknown crash {other:?}"),
+        }
     }
 
     /// `MiniDumpWriteDump` is called in one place, `dump_process`, which refuses its own
