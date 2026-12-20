@@ -562,3 +562,57 @@ fn a_failed_commit_leaves_no_tags() {
     assert!(info.partly_arrived.is_empty() && !info.changed_any);
     assert_tagged(&store, keys, "");
 }
+
+/// From a server that tells names apart by case, `F` holds the folders `Sub` (with a file) and `sub`
+/// (empty), and the copy stops at a later file. On the disk `sub` meets `Sub`, so creating it fails, and
+/// the tag of `sub` goes where it landed, as when nothing failed. Fails when: the folder that `sub` met
+/// is taken for one that could not be created.
+#[test]
+fn a_folder_that_meets_another_of_the_transfer_keeps_its_tag_when_the_copy_stops() {
+    use crate::domain::file_system::NameEquivalence;
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (
+        End::sftp("/home/s"),
+        End::local(dir.path().to_str().unwrap()),
+    );
+    let root = from.path.join("F");
+    let src = source(&root, &["broken.txt"]);
+    src.set_name_equivalence(NameEquivalence::Exact);
+    src.set_read_breaks(root.join("broken.txt"));
+    let row = |name: &str, kind| FileItem::new(name.to_string(), root.join(name), kind, 1, None, 0);
+    for name in ["Sub", "sub"] {
+        src.mark_as_dir(root.join(name));
+    }
+    src.set_directory_listing(
+        root.clone(),
+        vec![
+            row("broken.txt", FileType::File),
+            row("sub", FileType::Directory),
+            row("Sub", FileType::Directory),
+        ],
+    );
+    let file = root.join("Sub").join("x.txt");
+    src.set_read_data(file.clone(), b"x".to_vec());
+    src.set_directory_listing(
+        root.join("Sub"),
+        vec![FileItem::new(
+            "x.txt".to_string(),
+            file,
+            FileType::File,
+            1,
+            None,
+            0,
+        )],
+    );
+    src.set_directory_listing(root.join("sub"), vec![]);
+    let (store, red) = store_with(&[from.key(&["F", "sub"])]);
+    transfer(
+        false,
+        &from,
+        &to,
+        src,
+        Arc::new(LocalFileSystem::new()),
+        &store,
+    );
+    assert_eq!(store.assigned_ids(&to.key(&["F", "Sub"])), red);
+}

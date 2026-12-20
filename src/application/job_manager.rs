@@ -3903,10 +3903,11 @@ struct CopyStop {
     /// The landing of the items underneath (#2531). The root itself is not included (the `dest` of
     /// `ItemOutcomeKind` carries it).
     descendants: Vec<DescendantLanding>,
-    /// `destination -> source` of the folders whose creation failed, as long as nothing arrived in
+    /// `destination -> sources` of the folders whose creation failed, as long as nothing arrived in
     /// them (#3449). The failure is ignored on path-based file systems, because it can mean that the
-    /// folder exists, but when the connection is gone there is no such folder.
-    unconfirmed_dirs: std::collections::HashMap<PathBuf, PathBuf>,
+    /// folder exists, but when the connection is gone there is no such folder. Two folders of the
+    /// transfer whose names differ only in case can share a destination.
+    unconfirmed_dirs: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl CopyStop {
@@ -3936,6 +3937,7 @@ impl CopyStop {
         }
         let mut missing: Vec<PathBuf> = std::mem::take(&mut self.unconfirmed_dirs)
             .into_values()
+            .flatten()
             .collect();
         // A folder that could not be enumerated is noted already, but it did not arrive as a whole.
         let absent: std::collections::HashSet<&PathBuf> =
@@ -3991,7 +3993,8 @@ impl CopyStop {
 /// still become `Copied`, and a Move would delete the source (#2625). In that case it leaves the
 /// **failed leaf** (an item underneath) in `stop.failed`, and the items underneath not yet tried in
 /// `stop.queue` (#2632). If the failure is the top-level item itself, `stop.failed` is `None`. The
-/// caller reads them only when `Err` comes (not on cancellation). Whether what was created /
+/// caller reads them only when `Err` comes; on a cancellation it reads them only to tell what had
+/// arrived (`CopyStop::take_arrived`, #3449). Whether what was created /
 /// written at the destination remains is left in `stop.wrote`, and the modification times of the
 /// folders created up to that point in `stop.dir_times` (#2633; for these, on an interruption only
 /// `wrote` is read). Naming a leaf rests on the premise that "every `Err` inside the loop is a
@@ -4203,9 +4206,13 @@ fn copy_one_item(
             }
             if is_created || merges {
                 stop.confirm_dir(&created_dir);
-            } else {
+            } else if created_dir == target_path {
+                // Not where another folder of the transfer was placed (`enter_child`): that one
+                // decides whether the folder is there.
                 stop.unconfirmed_dirs
-                    .insert(created_dir.clone(), src_path.clone());
+                    .entry(created_dir.clone())
+                    .or_default()
+                    .push(src_path.clone());
             }
 
             if is_root {
@@ -5146,7 +5153,7 @@ fn cross_fs_copy_items_in_batch(
                         (Some(Box::new(arrival)), descendants)
                     });
                 // **Failed items go into the list too** (#1904). The reason exists only in this `e` —
-                // `ItemOutcomeKind::Failed` holds only the kind, so if not picked up here, "what
+                // `ItemOutcomeKind::Failed` holds no reason, so if not picked up here, "what
                 // happened" would be folded into the single error of the completion notification and
                 // not tied to an item.
                 //

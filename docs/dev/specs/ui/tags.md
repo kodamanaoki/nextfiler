@@ -834,9 +834,11 @@ source, was skipped, or was kept under another name. So the tags follow the pair
 that the job noted (`TransferUndoInfo::merged_arrivals`), not the names. This holds for a copy and a move,
 for the Redo of both and the Undo of a move, and for a transfer that was cancelled midway, where what arrived before the
 cancellation gets its tags (the redo of a copy is the exception: after a cancellation it applies none for
-what merged, #3429). A folder that is copied or moved between two file systems and stops midway, by a
-failure or a cancellation, is treated the same way, also where it did not merge: the files that were
-written completely get the tags, the one being written does not (#3449). Details are in
+what merged, #3429). A folder that a streaming transfer (between two file systems, or where the server
+cannot copy or move by itself) carries and that stops midway, by a failure or a cancellation, is treated
+the same way, also where it did not merge: the files that were written completely get the tags, the one
+being written does not (#3449). The exception is the same: a cancelled redo of a copy applies none for
+such a folder either, merged or not. Details are in
 [the record of Undo / Redo](../../architecture/undo_redo.md).
 
 ### Handling per operation

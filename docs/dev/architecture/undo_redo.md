@@ -739,7 +739,8 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     the whole sending side. A first copy or move does the same in `TagFollowPlan::unrecorded_changes`.
   - A folder that failed or was canceled midway is in the same list (#3449; `ItemOutcomeKind::Failed { arrived }`). Every file that was written before the stop counts as
     arrived. The one that stopped it and those not tried do not: after a failure they have rows, after a cancellation `StoppedArrival::missing` names them
-    (`TransferUndoInfo::unarrived` holds both). A folder whose creation failed, in which nothing arrived either, is not at the destination, so it gets no tag.
+    (`TransferUndoInfo::unarrived` holds both). A folder whose creation failed, in which nothing arrived either, is not at the destination, so it gets no tag. A cancelled redo
+    of a copy applies no tags of `partly_arrived` at all, as for what merged (#3429).
   - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
     that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.
   - When a merge is taken apart because a file and a folder collide inside it (#3409), the children that overwrote a file or merged into a folder are handled the same
