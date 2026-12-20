@@ -3402,6 +3402,7 @@ fn landed_copy_tag_changes(entry: &HistoryEntry, info: &TransferUndoInfo) -> Vec
                 actual: at,
                 arrived: info.descendant_items.get(sent).map_or(&[], Vec::as_slice),
                 previous: descendant_landings.get(src).map_or(&[], Vec::as_slice),
+                only_renamed: false,
             },
             &info.exact_sent_dirs,
         )
@@ -3426,6 +3427,53 @@ fn landed_copy_tag_changes(entry: &HistoryEntry, info: &TransferUndoInfo) -> Vec
                 }
             }
         }
+    }
+    out
+}
+
+/// The tag changes of the folders that arrived only in part in the Redo of a copy or the Undo / Redo
+/// of a move (`TransferUndoInfo::partly_arrived`, #3444), in the form that `undo` applies.
+///
+/// Such a folder stays in its record ([`TransferStepFate::Rest`]), because the operation can be tried
+/// again, and what arrived is in none. So its tags are copied at this completion only.
+fn partly_arrived_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    info: &TransferUndoInfo,
+) -> Vec<TagKeyChange> {
+    let no_landings = HashMap::new();
+    let (items, descendant_landings) = match &entry.record {
+        OperationRecord::Copy {
+            items,
+            descendant_landings,
+            ..
+        } if !undo => (items, descendant_landings),
+        OperationRecord::Move { items, .. } => (items, &no_landings),
+        _ => return Vec::new(),
+    };
+    if info.partly_arrived.is_empty() {
+        return Vec::new();
+    }
+    let (_, slices) = item_tag_slices(entry, items.len());
+    let mut out = Vec::new();
+    for ((src, dest), slice) in items.iter().zip(slices) {
+        let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
+        let Some(partial) = info.partly_arrived.iter().find(|p| p.src == *sent) else {
+            continue;
+        };
+        out.extend(tag_follow::partly_arrived_copies(
+            slice,
+            partial,
+            planned,
+            descendant_landings.get(src).map_or(&[], Vec::as_slice),
+            !undo,
+            &info.unarrived,
+            &info.exact_sent_dirs,
+        ));
+    }
+    if undo {
+        // An Undo applies the reverse of each change.
+        out = out.iter().map(TagKeyChange::revert).collect();
     }
     out
 }
@@ -3474,7 +3522,8 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
 /// range is decided by the same [`split_history_outcome`] as `apply_completion` (if only one did,
 /// the stack and the tags would drift apart), and the part for the items merged into an existing
 /// one (not in a record) is added ([`landed_move_tag_changes`], #2527; [`landed_copy_tag_changes`]
-/// and [`landed_child_move_tag_changes`], #3429).
+/// and [`landed_child_move_tag_changes`], #3429), and that for the folders that arrived in part
+/// ([`partly_arrived_tag_changes`], #3444).
 fn history_applied_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
@@ -3508,6 +3557,7 @@ fn history_applied_tag_changes(
     // For a move, the files whose turn did not come leave no row, so they cannot be told apart.
     if end != JobEnd::Cancelled {
         changes.extend(landed_child_move_tag_changes(entry, undo, info));
+        changes.extend(partly_arrived_tag_changes(entry, undo, info));
         if !undo {
             changes.extend(landed_copy_tag_changes(entry, info));
         }
@@ -7236,6 +7286,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -8161,6 +8212,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -8192,6 +8244,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -8483,6 +8536,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8548,6 +8602,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8660,6 +8715,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8741,6 +8797,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -8799,6 +8856,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -8954,6 +9012,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
 
         // A failure in which no item disappeared is not pushed (there is no real change).
@@ -9041,6 +9100,7 @@ mod tests {
                 unarrived: Vec::new(),
                 exact_sent_dirs: Default::default(),
                 arrived_names: Default::default(),
+                partly_arrived: Vec::new(),
             }),
         );
 
@@ -9133,6 +9193,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -9337,6 +9398,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -10590,6 +10652,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -11063,6 +11126,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -12008,6 +12072,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -12237,6 +12302,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("records when results exist");
@@ -13377,6 +13443,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -17382,6 +17449,313 @@ mod tests {
         );
     }
 
+    /// The results of carrying only a part of the folder `sent` to `at` (#3444): the pairs `arrived`
+    /// below them, and the row `skipped`.
+    fn partly_arrived_info(
+        sent: &Path,
+        at: &Path,
+        merged: bool,
+        arrived: &[(&str, &str)],
+        skipped: &str,
+    ) -> TransferUndoInfo {
+        use crate::application::job_manager::{DescendantLanding, PartialArrival, SourceFs};
+        let mut info = with_unarrived(move_info(Vec::new(), Vec::new()), &[sent.join(skipped)]);
+        info.clean = false;
+        info.partly_arrived = vec![PartialArrival {
+            fs: SourceFs(local_fs()),
+            src: sent.to_path_buf(),
+            dest: at.to_path_buf(),
+            merged,
+            paired: merged,
+            descendants: arrived
+                .iter()
+                .map(|(from, to)| DescendantLanding {
+                    src: sent.join(from),
+                    dest: at.join(to),
+                    rel_dir: vec![String::new(); Path::new(to).components().count()],
+                })
+                .collect(),
+        }];
+        info
+    }
+
+    /// #3444: the Redo of a copy brought only a part of item 0. What arrived gets its tags, under the
+    /// name it arrived with, also when the job failed elsewhere; the skipped `A.txt` gets none, and
+    /// nothing is applied after a cancellation. The item and its tags stay in the Redo. Fails when: the
+    /// landing is not read, or the part is taken for done.
+    #[test]
+    fn copy_redo_tags_what_arrived_of_a_partly_copied_folder() {
+        let (entry, [dir, _, b, c, _]) = copy_dir_entry_with_children();
+        let cancelled = JobEnd::Cancelled;
+        let renamed = copied_at(&dest_of(0).join("b (2).txt"));
+        for (merged, pairs, want) in [
+            (
+                true,
+                &[("b.txt", "b (2).txt"), ("sub\\c.txt", "sub\\c.txt")][..],
+                vec![dir.clone(), renamed, c.clone()],
+            ),
+            (false, &[][..], vec![dir, b, c]),
+        ] {
+            let info = partly_arrived_info(&src_of(0), &dest_of(0), merged, pairs, "A.txt");
+            for end in [JobEnd::Success, JobEnd::Failed] {
+                let applied = history_applied_tag_changes(&entry, false, end, Some(&info));
+                assert_eq!(applied, want, "merged={merged} {end:?}");
+            }
+            assert!(history_applied_tag_changes(&entry, false, cancelled, Some(&info)).is_empty());
+            let mut s = UndoState::default();
+            let redo = JobHistoryContext::Redo(entry.clone());
+            complete_history(&mut s, redo, true, Some(info));
+            assert!(s.undo_stack.is_empty());
+            assert_eq!(s.redo_stack[0].tag_changes, entry.tag_changes);
+        }
+    }
+
+    /// #3444: the folder was created anew and only a part of it arrived, and `b.txt` met another item of
+    /// the transfer there, so it has a new name. Only such a child is noted as a pair; the others are
+    /// where their names say, also if the folder itself got another name. Fails when: the pair is not
+    /// read, or the children that have none are dropped.
+    #[test]
+    fn a_child_renamed_in_a_partly_created_folder_keeps_its_tag() {
+        let (entry, _) = copy_dir_entry_with_children();
+        for top in [dest_of(0), dest_of(0).with_file_name("other")] {
+            let mut info =
+                partly_arrived_info(&src_of(0), &top, true, &[("b.txt", "b~1.txt")], "A.txt");
+            info.partly_arrived[0].merged = false;
+            info.partly_arrived[0].paired = false;
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, true, Some(&info)),
+                [
+                    top.clone(),
+                    top.join("b~1.txt"),
+                    top.join("sub").join("c.txt")
+                ]
+                .map(|at| copied_at(&at))
+            );
+        }
+
+        let (src, dest) = (move_dir_src(), move_dir_dest());
+        let entry = HistoryEntry {
+            tag_changes: ["A.txt", "b.txt", "c.txt"]
+                .map(|n| TagKeyChange::Moved {
+                    from: path_key(&src.join(n)),
+                    to: path_key(&dest.join(n)),
+                    tags: Vec::new(),
+                })
+                .into(),
+            tag_spans: Some(vec![3]),
+            ..move_dir_entry()
+        };
+        for undo in [false, true] {
+            let (sent, at) = if undo { (&dest, &src) } else { (&src, &dest) };
+            let mut info = partly_arrived_info(sent, at, true, &[("b.txt", "b~1.txt")], "A.txt");
+            info.partly_arrived[0].merged = false;
+            info.partly_arrived[0].paired = false;
+            let mut want = ["b~1.txt", "c.txt"].map(|n| copied_at(&at.join(n)));
+            if undo {
+                want = want.map(|c| c.revert());
+            }
+            assert_eq!(
+                history_applied_tag_changes(&entry, undo, true, Some(&info)),
+                want,
+                "undo={undo}"
+            );
+        }
+    }
+
+    /// #3444: the same for a move, in both directions. It keeps the whole sending side, so the tags are
+    /// copied and stay there too. Fails when: the tags are moved, or the direction is mixed up.
+    #[test]
+    fn move_undo_and_redo_copy_the_tags_of_a_partly_moved_folder() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        let names = ["", "A.txt", "b.txt", "sub\\c.txt"];
+        let at = |top: &Path, rel: &str| {
+            if rel.is_empty() {
+                top.into()
+            } else {
+                top.join(rel)
+            }
+        };
+        for undo in [false, true] {
+            for merged in [false, true] {
+                let store = TagManager::new();
+                let red = vec![store.create("red", TagColor::Red).id];
+                let (src, dest) = (move_dir_src(), move_dir_dest());
+                let entry = HistoryEntry {
+                    tag_changes: names
+                        .iter()
+                        .map(|n| TagKeyChange::Moved {
+                            from: path_key(&at(&src, n)),
+                            to: path_key(&at(&dest, n)),
+                            tags: red.clone(),
+                        })
+                        .collect(),
+                    tag_spans: Some(vec![names.len()]),
+                    ..move_dir_entry()
+                };
+                let (sent, arrival) = if undo { (dest, src) } else { (src, dest) };
+                for n in names {
+                    store.assign_all(&path_key(&at(&sent, n)), &red);
+                }
+                let pairs: &[(&str, &str)] = if merged {
+                    &[("b.txt", "b.txt"), ("sub\\c.txt", "sub\\c.txt")]
+                } else {
+                    &[]
+                };
+                let info = partly_arrived_info(&sent, &arrival, merged, pairs, "A.txt");
+                let changes = history_applied_tag_changes(&entry, undo, true, Some(&info));
+                if undo {
+                    tag_follow::revert_all(&store, &changes);
+                } else {
+                    tag_follow::apply_all(&store, &changes);
+                }
+                for n in names {
+                    let label = format!("undo={undo} merged={merged} {n}");
+                    assert_eq!(store.assigned_ids(&path_key(&at(&sent, n))), red, "{label}");
+                    let there = store.assigned_ids(&path_key(&at(&arrival, n)));
+                    assert_eq!(there.is_empty(), n == "A.txt", "{label}");
+                }
+            }
+        }
+    }
+
+    /// #3444: the Undo of a move out of Google Drive puts back only a part. What arrived has a new ID,
+    /// and the old ID of the skipped file belongs to nothing. The Redo from there merges into an existing
+    /// local folder, and the paths of the children have no names. Fails when: the old IDs are kept, or
+    /// the sending side of a change is not used to find the place of a child.
+    #[test]
+    fn a_partly_moved_folder_of_google_drive_follows_its_ids() {
+        let id = |id: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!("gdrive://{id}"))
+                .to_canonical_url()
+        };
+        let dest = move_dir_dest();
+        let moved = |from: &str, to: PathBuf| TagKeyChange::Moved {
+            from: id(from),
+            to: path_key(&to),
+            tags: Vec::new(),
+        };
+        let mut entry = HistoryEntry {
+            tag_changes: vec![
+                moved("top", dest.clone()),
+                moved("skip", dest.join("A.txt")),
+                moved("b", dest.join("b.txt")),
+            ],
+            tag_spans: Some(vec![3]),
+            ..move_dir_entry()
+        };
+        let OperationRecord::Move { items, .. } = &mut entry.record else {
+            panic!("a Move");
+        };
+        items[0].0 = PathBuf::from("gdrive://top");
+
+        let mut info = partly_arrived_info(&dest, Path::new("newtop"), false, &[], "A.txt");
+        info.partly_arrived[0].paired = true;
+        info.partly_arrived[0].descendants = vec![dl(dest.join("b.txt").to_str().unwrap(), "newb")];
+        let want: Vec<TagKeyChange> = ["newtop", "newb"]
+            .map(|key| TagKeyChange::Forgotten {
+                key: id(key),
+                tags: Vec::new(),
+            })
+            .into();
+        assert_eq!(
+            history_applied_tag_changes(&entry, true, true, Some(&info)),
+            want
+        );
+
+        let top = Path::new("gdrive://top");
+        let mut info = partly_arrived_info(top, &dest, true, &[], "skip");
+        info.partly_arrived[0].descendants =
+            vec![dl("gdrive://b", dest.join("b.txt").to_str().unwrap())];
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![copied_at(&dest), copied_at(&dest.join("b.txt"))]
+        );
+    }
+
+    /// #3444: a folder that arrives in MEGA only in part, by the Redo of a copy and by the Undo of a
+    /// move out of it. Each node has a new handle, so the skipped file has no key there, not even when
+    /// nothing below the folder arrived. Fails when: the old handles are kept, or an empty list of pairs
+    /// is taken for a transfer that notes none.
+    #[test]
+    fn a_folder_partly_arrived_in_mega_gets_the_new_handles() {
+        let key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        let arrived_in_mega = |sent: &Path, pairs: &[(&str, &str)]| {
+            let at = Path::new("/DIRA0001/NEWTOP01");
+            let mut info = partly_arrived_info(sent, at, false, &[], "skip.txt");
+            info.partly_arrived[0].paired = true;
+            info.partly_arrived[0].descendants = pairs
+                .iter()
+                .map(|(from, to)| dl(sent.join(from).to_str().unwrap(), to))
+                .collect();
+            info
+        };
+        let pairs = [("a.txt", "/DIRA0001/NEWTOP01/NEWFIL01")];
+        let want = ["NEWTOP01", "NEWTOP01/NEWFIL01"];
+
+        let mut copy = mega_copy_entry();
+        let sub = Path::new("C:\\src\\Sub");
+        copy.tag_changes.push(TagKeyChange::Copied {
+            to: key("OLDTOP01/OLDSKIP1"),
+            tags: Vec::new(),
+        });
+        copy.tag_spans = Some(vec![3]);
+        let OperationRecord::Copy {
+            descendant_landings,
+            ..
+        } = &mut copy.record
+        else {
+            panic!("a Copy");
+        };
+        descendant_landings
+            .get_mut(sub)
+            .unwrap()
+            .push(dl("C:\\src\\Sub\\skip.txt", "/DIRA0001/OLDTOP01/OLDSKIP1"));
+
+        let dest = move_dir_dest();
+        let moved = |from: &str, to: PathBuf| TagKeyChange::Moved {
+            from: key(from),
+            to: path_key(&to),
+            tags: Vec::new(),
+        };
+        let mut mv = HistoryEntry {
+            tag_changes: vec![
+                moved("OLDTOP01", dest.clone()),
+                moved("OLDTOP01/OLDFIL01", dest.join("a.txt")),
+                moved("OLDTOP01/OLDSKIP1", dest.join("skip.txt")),
+            ],
+            tag_spans: Some(vec![3]),
+            ..move_dir_entry()
+        };
+        let OperationRecord::Move { items, .. } = &mut mv.record else {
+            panic!("a Move");
+        };
+        items[0].0 = PathBuf::from("/DIRA0001/OLDTOP01");
+
+        for count in [0, 1] {
+            let info = arrived_in_mega(sub, &pairs[..count]);
+            let copies: Vec<TagKeyChange> = want[..=count]
+                .iter()
+                .map(|tail| TagKeyChange::Copied {
+                    to: key(tail),
+                    tags: Vec::new(),
+                })
+                .collect();
+            let applied = history_applied_tag_changes(&copy, false, true, Some(&info));
+            assert_eq!(applied, copies, "copy, {count} children");
+
+            let info = arrived_in_mega(&dest, &pairs[..count]);
+            let copies: Vec<TagKeyChange> = copies.iter().map(TagKeyChange::revert).collect();
+            let applied = history_applied_tag_changes(&mv, true, true, Some(&info));
+            assert_eq!(applied, copies, "move, {count} children");
+        }
+    }
+
     /// #3429: after a cancellation no row names the files whose turn did not come, so nothing is
     /// applied under a merged folder; what is in the record is. Fails when: a cancellation is handled
     /// like a failure, or the result of the job is not told apart.
@@ -17952,6 +18326,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -18375,6 +18750,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -18446,6 +18822,7 @@ mod tests {
                 unarrived: Vec::new(),
                 exact_sent_dirs: Default::default(),
                 arrived_names: Default::default(),
+                partly_arrived: Vec::new(),
             }),
         );
         match &rec {

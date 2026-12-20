@@ -83,6 +83,8 @@ struct TransferUndoAccumulator {
     exact_sent_dirs: std::collections::HashSet<PathBuf>,
     /// Handed to [`TransferUndoInfo::arrived_names`] (#3401).
     arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
+    /// Handed to [`TransferUndoInfo::partly_arrived`] (#3444).
+    partly_arrived: Vec<super::PartialArrival>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -216,6 +218,7 @@ impl TransferUndoAccumulator {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -456,7 +459,27 @@ impl TransferUndoAccumulator {
                         }
                     }
                 }
-                ItemOutcomeKind::CopiedPartial { .. } | ItemOutcomeKind::Skipped => {
+                // Not in `items`, so that it stays out of every record that can be undone, but the tags
+                // of what arrived follow (#3444).
+                ItemOutcomeKind::CopiedPartial {
+                    dest,
+                    merged,
+                    paired,
+                } => {
+                    self.clean = false;
+                    for child in &o.descendants {
+                        note_exact_above(src_fs, &child.src, &mut asked, &mut self.exact_sent_dirs);
+                    }
+                    self.partly_arrived.push(super::PartialArrival {
+                        fs: super::SourceFs(src_fs.clone()),
+                        src: o.src.clone(),
+                        dest: dest.clone(),
+                        merged: *merged,
+                        paired: *paired,
+                        descendants: o.descendants.clone(),
+                    });
+                }
+                ItemOutcomeKind::Skipped => {
                     self.clean = false;
                 }
                 // An item that failed after being carried partway (#2633) is not put in a record that
@@ -497,6 +520,22 @@ impl TransferUndoAccumulator {
         }
     }
 
+    /// The same for the folders that arrived in part into an existing one
+    /// ([`TransferUndoInfo::partly_arrived`], #3444). Called once, at the end of the job.
+    fn name_partial_landings(&mut self, dest_fs: &dyn FileSystem) {
+        let mut names = std::collections::HashMap::new();
+        for partial in self.partly_arrived.iter_mut().filter(|p| p.merged) {
+            let top = partial.dest.clone();
+            let mut name = |landed: &mut PathBuf| {
+                *landed = real_landing(dest_fs, &top, std::mem::take(landed), &mut names);
+            };
+            name(&mut partial.dest);
+            for child in &mut partial.descendants {
+                name(&mut child.dest);
+            }
+        }
+    }
+
     /// Reflects whether an overwrite occurred and writes the result out to `ctx`.
     fn finish(mut self, conflict: &ConflictResolver, ctx: &JobContext) {
         // Overwrites on the streaming route (cloud and the like) are recorded by the
@@ -529,6 +568,7 @@ impl TransferUndoAccumulator {
             unarrived: self.unarrived,
             exact_sent_dirs: self.exact_sent_dirs,
             arrived_names: self.arrived_names,
+            partly_arrived: self.partly_arrived,
         });
     }
 }
@@ -1456,6 +1496,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         unarrived: Vec::new(),
         exact_sent_dirs: Default::default(),
         arrived_names: Default::default(),
+        partly_arrived: Vec::new(),
     });
 }
 
@@ -1491,6 +1532,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         unarrived: Vec::new(),
         exact_sent_dirs: Default::default(),
         arrived_names: Default::default(),
+        partly_arrived: Vec::new(),
     });
 }
 
@@ -1521,6 +1563,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         unarrived: Vec::new(),
         exact_sent_dirs: Default::default(),
         arrived_names: Default::default(),
+        partly_arrived: Vec::new(),
     });
 }
 
@@ -2710,6 +2753,7 @@ impl FileJob for CreateLinksJob {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         });
 
         match error {
@@ -2781,6 +2825,7 @@ impl FileJob for RenameJob {
                 unarrived: Vec::new(),
                 exact_sent_dirs: Default::default(),
                 arrived_names: Default::default(),
+                partly_arrived: Vec::new(),
             });
         }
         match outcome.error {
@@ -2885,6 +2930,7 @@ impl FileJob for BatchRenameJob {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -3382,6 +3428,7 @@ impl FileJob for DeleteJob {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         });
         result
     }
@@ -3523,6 +3570,7 @@ impl FileJob for UndoLinksJob {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         });
 
         delete_result?;
@@ -3717,6 +3765,7 @@ impl FileJob for RestoreAllItemsJob {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         });
         result
     }
@@ -4154,6 +4203,7 @@ impl FileJob for CopyJob {
         }
 
         undo.note_unarrived(&unfinished);
+        undo.name_partial_landings(self.dest_fs.as_ref());
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
         // carried. Even if the transfer failed midway, the files that could be written are
@@ -4990,6 +5040,7 @@ impl FileJob for MoveJob {
         undo.note_ensured_dirs(dir_cache);
 
         undo.note_unarrived(&unfinished);
+        undo.name_partial_landings(self.dest_fs.as_ref());
         undo.finish(&conflict, ctx);
         // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
         // drops the record if there was even one overwrite, but the list must be shown precisely
@@ -5220,6 +5271,7 @@ impl FileJob for DuplicateJob {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -9803,6 +9855,20 @@ mod transfer_undo_accumulator_tests {
             acc.descendant_items[&outcomes[0].src][0].dest,
             at("d\\BOX\\SUB\\A.TXT")
         );
+
+        // #3444: the same for a folder that arrived only in part.
+        let mut outcomes = outcomes;
+        outcomes[0].kind = ItemOutcomeKind::CopiedPartial {
+            dest: at("d\\box"),
+            merged: true,
+            paired: true,
+        };
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(&fs, &outcomes);
+        acc.name_partial_landings(fs.as_ref());
+        let partial = &acc.partly_arrived[0];
+        assert_eq!(partial.dest, at("d\\BOX"));
+        assert_eq!(partial.descendants[0].dest, at("d\\BOX\\SUB\\A.TXT"));
     }
 
     /// #3401: the folders that held the descendants are noted when they tell names apart by case,
@@ -9831,6 +9897,25 @@ mod transfer_undo_accumulator_tests {
                 src: PathBuf::from("C:\\src\\d"),
                 kind: ItemOutcomeKind::Copied {
                     dest: PathBuf::from("new_top"),
+                },
+                descendants: vec![child("C:\\src\\d\\sub\\x.txt")],
+            }],
+        );
+        assert_eq!(
+            acc.exact_sent_dirs,
+            std::collections::HashSet::from([PathBuf::from("C:\\src\\d")])
+        );
+
+        // #3444: the same for a folder that arrived only in part.
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(
+            &src_fs,
+            &[ItemOutcome {
+                src: PathBuf::from("C:\\src\\d"),
+                kind: ItemOutcomeKind::CopiedPartial {
+                    dest: PathBuf::from("new_top"),
+                    merged: true,
+                    paired: true,
                 },
                 descendants: vec![child("C:\\src\\d\\sub\\x.txt")],
             }],

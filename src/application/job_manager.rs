@@ -654,8 +654,9 @@ pub struct TransferUndoInfo {
     /// [`items`](Self::items)).
     ///
     /// Only the cross-file-system route of a transfer (`add_streaming`) fills it, for `Copied` /
-    /// `Converted` items (`CopiedPartial` / `Skipped` / `Failed` are not put in — the destination's
-    /// tree does not correspond to the source). `Converted` is put in so that a copy carries over
+    /// `Converted` items (`Skipped` / `Failed` are not put in — the destination's tree does not
+    /// correspond to the source; that of a `CopiedPartial` is in
+    /// [`partly_arrived`](Self::partly_arrived)). `Converted` is put in so that a copy carries over
     /// the tags underneath. Whether a move left the source is expressed per item by
     /// [`retained_sources`](Self::retained_sources). It has content only when the source or the
     /// destination is an ID-based file system, or when the item landed on an existing one
@@ -774,6 +775,30 @@ pub struct TransferUndoInfo {
     /// existing folder can be spelled in another case than both the record and the source, and a tag
     /// is looked up by the spelling that the list shows. The reader is tag following.
     pub arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
+    /// The top-level folders that arrived only in part, because something below was skipped (#3444).
+    /// They are not in [`items`](Self::items): they cannot be undone, and a move keeps their source.
+    /// Only the streaming route fills it. The reader is tag following, which copies the tags of what
+    /// arrived.
+    pub partly_arrived: Vec<PartialArrival>,
+}
+
+/// A top-level folder that arrived only in part ([`TransferUndoInfo::partly_arrived`], #3444).
+#[derive(Debug, Clone)]
+pub struct PartialArrival {
+    /// The source file system of the folder.
+    pub fs: SourceFs,
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    /// Whether the folder was at the destination before ([`ItemOutcomeKind::CopiedPartial`]).
+    pub merged: bool,
+    /// Whether everything that arrived below it is in [`descendants`](Self::descendants). It is not
+    /// between path-based file systems if the folder did not merge: then there is nothing at the
+    /// destination but what was carried, under the names of the source except for the pairs that are in
+    /// the list (two names that differ only in case can meet there), and
+    /// [`TransferUndoInfo::unarrived`] tells the rest.
+    pub paired: bool,
+    /// What arrived below it: all of it if [`paired`](Self::paired), else only what has another name.
+    pub descendants: Vec<DescendantLanding>,
 }
 
 /// One item of a transfer that did not arrive ([`TransferUndoInfo::unarrived`], #3403).
@@ -3461,7 +3486,15 @@ pub enum ItemOutcomeKind {
     /// A partial copy where the directory was created / duplicated but items skipped because of
     /// conflicts remain underneath. To prevent the loss of uncopied items, a Move must not delete
     /// the source.
-    CopiedPartial { dest: PathBuf },
+    ///
+    /// `merged` is whether the folder was at the destination before (#2532). Then it can hold files
+    /// of the user's own, so tag following trusts only what is in `descendants` (#3444). `paired` is
+    /// whether all of the descendants were noted, or only the renamed ones.
+    CopiedPartial {
+        dest: PathBuf,
+        merged: bool,
+        paired: bool,
+    },
     /// **Converted and written out** (#1874). Nothing is left untransferred, but what is at the
     /// destination is not the same as the source (turning a Google document into `.docx` loses
     /// comments, revision history and the co-editing state).
@@ -4044,7 +4077,10 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(created_dir.clone());
-            } else if ctx.record_descendants || landed {
+            } else if ctx.record_descendants
+                || landed
+                || is_renamed(&src_path, &created_dir, &rel_dir)
+            {
                 descendants.push(DescendantLanding {
                     src: src_path.clone(),
                     dest: created_dir.clone(),
@@ -4657,7 +4693,10 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(landed_at);
-            } else if ctx.record_descendants || landed {
+            } else if ctx.record_descendants
+                || landed
+                || is_renamed(&src_path, &landed_at, &rel_dir)
+            {
                 descendants.push(DescendantLanding {
                     src: src_path.clone(),
                     dest: landed_at,
@@ -4695,8 +4734,17 @@ fn copy_one_item(
     // protects "a Move does not delete the source", while a landing only means "do not put it in the
     // Undo record as an undoable item" — a converted item leaves its source, so the Move record
     // becomes one that cannot be undone anyway through `move_source_retained`.
+    let paired = ctx.record_descendants || landed;
+    if !paired && !skipped_descendant {
+        // Only the renamed ones are in it, and a list in the results of a whole item means all.
+        descendants.clear();
+    }
     let kind = if skipped_descendant {
-        ItemOutcomeKind::CopiedPartial { dest }
+        ItemOutcomeKind::CopiedPartial {
+            dest,
+            merged: landed,
+            paired,
+        }
     } else if converted {
         ItemOutcomeKind::Converted { dest }
     } else if landed {
@@ -4705,6 +4753,13 @@ fn copy_one_item(
         ItemOutcomeKind::Copied { dest }
     };
     Ok((kind, descendants))
+}
+
+/// Whether an item below a top-level one landed under another name than that of the source, or in a
+/// folder that did (#3444): it met another item of the same transfer.
+fn is_renamed(src: &std::path::Path, landed: &std::path::Path, rel_dir: &[String]) -> bool {
+    use crate::application::tag_follow::names_of;
+    names_of(src, rel_dir.len()) != names_of(landed, rel_dir.len())
 }
 
 /// The landing, to put in the results, of `written`, whose writing has finished (#2763).

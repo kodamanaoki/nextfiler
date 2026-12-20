@@ -72,6 +72,8 @@ mod onedrive_cross_fs_tests;
 mod operation_log_subject_tests;
 #[path = "job_manager_test/parallel_lane_tests.rs"]
 mod parallel_lane_tests;
+#[path = "job_manager_test/partial_arrival_tests.rs"]
+mod partial_arrival_tests;
 #[path = "job_manager_test/per_item_fs_tests.rs"]
 mod per_item_fs_tests;
 #[path = "job_manager_test/refactor_unit_tests.rs"]

@@ -969,6 +969,8 @@ fn add_streaming_carries_descendants_only_for_complete_transfers() {
             src: PathBuf::from("gdrive://PARTIAL"),
             kind: ItemOutcomeKind::CopiedPartial {
                 dest: PathBuf::from("C:\\d\\3"),
+                merged: false,
+                paired: true,
             },
             descendants: one("gdrive://PARTIAL"),
         },
