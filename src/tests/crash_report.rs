@@ -35,13 +35,15 @@
 //! vectored handler is the only one that sees it, so it makes the full report there (#3413).
 //!
 //! The process is in an unknown state (the heap may be corrupt, another thread may hold the
-//! loader lock), so nothing after the fault allocates, takes a lock or starts a process. The
-//! first line is formatted in a stack buffer with no other API call. Then the dump is requested
-//! (a few stores into shared memory and one `SetEvent`). The second line names the module and the
-//! thread with system calls into stack buffers (the first-chance handler runs it on a thread
-//! that may recover, so it must not wait for the loader lock). The wait for the dump comes last
-//! and has a deadline. The helper watches the process from outside as well, and ends it with the
-//! exception code if it has not ended by itself in time.
+//! loader lock), so nothing after the fault allocates, takes a lock or starts a process. The dump
+//! is requested first (a few stores into shared memory and one `SetEvent`), before any output,
+//! because a write to a full stderr pipe that nobody reads never returns. The first line is
+//! formatted in a stack buffer. The second line names the module and the thread with system
+//! calls into stack buffers (the first-chance handler runs it on a thread that may recover, so
+//! it must not wait for the loader lock). The wait for the dump comes last and has a deadline.
+//! The helper watches the process from outside as well, and ends it with the exception code if
+//! it has not ended by itself in time. The first-chance lines come before the request, since the
+//! fault may still be handled; a blocked stderr holds the run there as it holds any test output.
 //!
 //! Only the first thread to fault makes the full report. Another thread that faults meanwhile
 //! prints its own two lines and then waits, so that it does not end the process under the dump.
@@ -119,14 +121,28 @@ unsafe extern "C" {
     fn atexit(hook: extern "C" fn()) -> i32;
 }
 
-/// The exception code of the first unhandled exception, 0 while there has been none.
-static CRASH_CODE: AtomicU32 = AtomicU32::new(0);
+/// The first crash: the thread that owns the report in the upper half and the exception code in
+/// the lower one, 0 while there has been none. One value, so that every way the process can end
+/// uses the code of the exception in the dump, also when two threads fault with different codes.
+struct CrashClaim(AtomicU64);
 
-/// Records that an unhandled exception is being reported. Only an atomic store, so the filter can
-/// call it before anything else.
-fn mark_crashed(code: u32) {
-    let code = if code == 0 { 1 } else { code };
-    let _ = CRASH_CODE.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+static CRASH: CrashClaim = CrashClaim(AtomicU64::new(0));
+
+impl CrashClaim {
+    /// Makes `tid` the owner with `code`, or returns the owner there already is. One atomic
+    /// operation, so the report can start with it.
+    fn claim(&self, tid: u32, code: u32) -> Result<(), u32> {
+        let value = u64::from(tid) << 32 | u64::from(code.max(1));
+        self.0
+            .compare_exchange(0, value, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| ())
+            .map_err(|there| (there >> 32) as u32)
+    }
+
+    /// The owner's exception code (1 if it was 0), or 0 while there has been no crash.
+    fn code(&self) -> u32 {
+        self.0.load(Ordering::SeqCst) as u32
+    }
 }
 
 /// The exit hook. libtest waits only for its test threads, so when a thread a test started
@@ -134,7 +150,7 @@ fn mark_crashed(code: u32) {
 /// 0 and the run would pass with a crash in it (#3136 review). This ends the process with the
 /// exception code instead.
 extern "C" fn exit_with_the_crash_code() {
-    let code = CRASH_CODE.load(Ordering::SeqCst);
+    let code = CRASH.code();
     if code == 0 {
         return;
     }
@@ -233,10 +249,7 @@ pub(crate) unsafe extern "system" fn on_unhandled_exception(
     CONTINUE_SEARCH
 }
 
-/// The thread that made, or is making, the crash report; 0 while there has been no crash.
-static REPORT_OWNER: AtomicU32 = AtomicU32::new(0);
-
-/// The thread inside [`report_crash`]'s report, 0 outside it. Unlike [`REPORT_OWNER`] it is
+/// The thread inside [`report_crash`]'s report, 0 outside it. Unlike the owner in [`CRASH`] it is
 /// cleared at the end: Windows Error Reporting then runs on the same thread and may raise and
 /// handle exceptions of its own.
 static REPORTING_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -250,27 +263,25 @@ static FAULT_IN_REPORT: AtomicBool = AtomicBool::new(false);
 /// Reports a crash on the current thread. Nothing here allocates, takes a lock or starts a
 /// process: another thread may hold the heap's lock or the loader lock for good (#3413).
 fn report_crash(info: *const EXCEPTION_POINTERS, code: u32, address: usize, tid: u32) {
-    mark_crashed(code);
-    let first = REPORT_OWNER.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst);
+    let first = CRASH.claim(tid, code);
     if first == Err(tid) {
         // This thread has already made its report, and the process is ending.
         return;
     }
     if first.is_ok() {
         REPORTING_THREAD.store(tid, Ordering::SeqCst);
+        // 1. Ask for the dump, which also starts the helper's watch. Before any output: a write to
+        //    a full pipe that nobody reads blocks for good, and only the watch ends that.
+        if let Some(Ok(helper)) = HELPER.get() {
+            helper.request(tid, CRASH.code(), info);
+        }
     }
 
-    // 1. The code, the raw address and the tid: no heap, no lock, no other API call.
+    // 2. The code, the raw address and the tid: formatted on the stack, no heap and no lock.
     let mut line = StackLine::new();
     let _ = write_fault_line(&mut line, code, address, tid);
     write_stderr(line.as_bytes());
 
-    // 2. Ask for the dump before anything that could fault again.
-    if first.is_ok()
-        && let Some(Ok(helper)) = HELPER.get()
-    {
-        helper.request(tid, code, info);
-    }
     if FAULT_IN_REPORT.load(Ordering::SeqCst) {
         // SAFETY: not sound on purpose: the child run that sets the flag wants the fault.
         unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u32>(16)) };
@@ -318,7 +329,7 @@ fn end_after_a_second_fault() -> ! {
     // SAFETY: terminating the current process has no preconditions. It does not return for the
     // current process; the loop is for the type.
     unsafe {
-        let _ = TerminateProcess(GetCurrentProcess(), CRASH_CODE.load(Ordering::SeqCst));
+        let _ = TerminateProcess(GetCurrentProcess(), CRASH.code());
         loop {
             Sleep(1_000);
         }
@@ -1436,6 +1447,46 @@ mod tests {
         assert_reported(&child, HEAP_CORRUPTION);
     }
 
+    /// Two threads can fault with different codes. The process must end with the one whose context
+    /// is in the dump.
+    ///
+    /// Fails when: a later claim changes the code or the owner of the first one.
+    #[test]
+    fn the_first_crash_keeps_its_owner_and_code() {
+        let crash = CrashClaim(AtomicU64::new(0));
+        assert_eq!(crash.code(), 0);
+        assert_eq!(crash.claim(8, HEAP_CORRUPTION), Ok(()));
+        assert_eq!(crash.claim(12, ACCESS_VIOLATION), Err(8));
+        assert_eq!(crash.code(), HEAP_CORRUPTION);
+        // A crash with code 0 still counts as one.
+        let crash = CrashClaim(AtomicU64::new(0));
+        assert_eq!(crash.claim(8, 0), Ok(()));
+        assert_eq!(crash.code(), 1);
+    }
+
+    /// **A stderr that blocks does not stop the dump or the exit.** Whoever reads the pipe may be
+    /// waiting for the process to end first; the report's first write then never returns.
+    ///
+    /// Fails when: the report writes before it asks the helper for the dump.
+    #[test]
+    fn a_crash_with_a_blocked_stderr_is_dumped_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        // The pipe stays open and is not read before the child has ended.
+        let mut child = spawn_crashing_child("blocked-stderr", dir.path(), 15_000);
+        // SAFETY: the handle belongs to `child`, which outlives the wait.
+        let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 50_000) };
+        if waited != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end within 50 s");
+        }
+        let code = child.wait().unwrap().code().unwrap() as u32;
+        assert_eq!(code, HEAP_CORRUPTION);
+        let dump = std::fs::read_dir(dir.path()).unwrap().next();
+        let dump = dump.expect("no dump").unwrap().path();
+        assert!(std::fs::read(dump).unwrap().starts_with(b"MDMP"));
+    }
+
     /// Fails when: the second thread prints a dump line of its own, prints no line at all, or ends
     /// the process while the first one is waiting for the dump.
     #[test]
@@ -1520,6 +1571,17 @@ mod tests {
             // SAFETY: not sound on purpose: the fault is what the child run is for.
             unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u32>(16)) };
         }
+        /// `HEAP_CORRUPTION`, which the heap raises itself.
+        fn corrupt_a_heap() {
+            // SAFETY: not sound on purpose: freeing a block twice is the corruption this child run
+            // is for; the heap is its own.
+            unsafe {
+                let heap = HeapCreate(HEAP_FLAGS(0), 0, 0).unwrap();
+                let block = HeapAlloc(heap, HEAP_FLAGS(0), 64);
+                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
+                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
+            }
+        }
         /// Runs `take` on another thread, which then holds what it took for good. The caller must
         /// not allocate afterwards.
         fn hold_on_another_thread(take: fn()) {
@@ -1545,7 +1607,7 @@ mod tests {
             // SAFETY: the system's pointer is passed on.
             unsafe {
                 let result = on_unhandled_exception(info);
-                if REPORT_OWNER.load(Ordering::SeqCst) == GetCurrentThreadId() {
+                if CRASH.claim(0, 1) == Err(GetCurrentThreadId()) {
                     Sleep(2_000);
                 }
                 result
@@ -1581,14 +1643,28 @@ mod tests {
                 });
                 fault();
             }
-            // SAFETY: freeing a block twice is the corruption this child run is for; the heap is
-            // its own.
-            "heap-corruption" => unsafe {
-                let heap = HeapCreate(HEAP_FLAGS(0), 0, 0).unwrap();
-                let block = HeapAlloc(heap, HEAP_FLAGS(0), 64);
-                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
-                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
-            },
+            "heap-corruption" => corrupt_a_heap(),
+            "blocked-stderr" => {
+                // Fills the pipe from another thread until a write no longer returns.
+                static WRITTEN: AtomicU32 = AtomicU32::new(0);
+                std::thread::spawn(|| {
+                    loop {
+                        write_stderr(&[b'.'; 64]);
+                        WRITTEN.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                let mut seen = 0;
+                loop {
+                    // SAFETY: no preconditions.
+                    unsafe { Sleep(1_000) };
+                    let written = WRITTEN.load(Ordering::SeqCst);
+                    if written > 0 && written == seen {
+                        break;
+                    }
+                    seen = written;
+                }
+                corrupt_a_heap();
+            }
             "two-threads" => {
                 // SAFETY: replaces this child's own filter.
                 unsafe { SetUnhandledExceptionFilter(Some(report_two_at_once)) };
@@ -1731,7 +1807,9 @@ mod tests {
     #[ignore = "run in a child process by a_run_that_ends_during_a_crash_report_fails"]
     fn child_run_that_marks_a_crash() {
         if let Ok(code) = std::env::var(MARK_CRASH_ENV) {
-            mark_crashed(code.parse().unwrap());
+            // SAFETY: no preconditions.
+            let tid = unsafe { GetCurrentThreadId() };
+            CRASH.claim(tid, code.parse().unwrap()).unwrap();
         }
     }
 
