@@ -652,8 +652,53 @@ impl UnarrivedRows {
         }
     }
 
+    /// The rows at or under `src`, as the places they would have had under `dest` (#3429).
+    ///
+    /// The change of a copy (`Copied`) holds only the arriving side, so the rows, which are on the
+    /// sending side, are carried over by the item `(src, dest)` of the record that they are under.
+    /// Only the part below the item is common to both paths: there the exactness of the components is
+    /// kept, and above it case is folded.
+    pub fn landed_under<'a>(
+        items: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
+        src: &Path,
+        dest: &Path,
+    ) -> Self {
+        let depth = src.components().count();
+        let src_url = boundary_url(src);
+        Self {
+            rows: items
+                .into_iter()
+                .filter_map(|u| {
+                    let top: PathBuf = u.path.components().take(depth).collect();
+                    let is_under = top == src
+                        || (top.components().count() == depth
+                            && same_location(&boundary_url(&top), &src_url)
+                            && spelled_like(&top, src, &u.exact_components));
+                    if !is_under {
+                        return None;
+                    }
+                    let at: PathBuf = dest
+                        .components()
+                        .chain(u.path.components().skip(depth))
+                        .collect();
+                    let mut exact = vec![false; dest.components().count()];
+                    exact.extend(u.exact_components.iter().skip(depth));
+                    Some((at.clone(), location_match_key(&boundary_url(&at)), exact))
+                })
+                .collect(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Whether the landing of the copied tags of `change` is at or under one of the rows
+    /// ([`landed_under`](Self::landed_under)).
+    pub fn covers_copy(&self, change: &TagKeyChange) -> bool {
+        LandingSide::Copied
+            .key(change)
+            .is_some_and(|key| self.covers(key))
     }
 
     /// Whether `key` is at or under one of the rows.

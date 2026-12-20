@@ -2300,22 +2300,11 @@ fn retargeted_history_tag_changes(
             ..
         } = &entry.record
     {
-        let mut landings: Vec<tag_follow::MoveLanding> = items
-            .iter()
-            .zip(item_tag_ranges(entry, items.len()))
-            .filter_map(|((src, dest), change_range)| {
-                let at = actual.get(src.as_path())?;
-                // A difference only in letter case is the same landing (the same view as
-                // `rebuild_copy_landings`; a move does the same).
-                (!crate::infrastructure::path_identity::same_path(at, dest)).then(|| {
-                    tag_follow::MoveLanding {
-                        planned: dest.clone(),
-                        actual: (*at).clone(),
-                        change_range,
-                    }
-                })
-            })
-            .collect();
+        let mut landings = item_landings(entry, items, &actual);
+        // A difference only in letter case is the same landing (the same view as
+        // `rebuild_copy_landings`; a move does the same).
+        landings
+            .retain(|l| !crate::infrastructure::path_identity::same_path(&l.actual, &l.planned));
         // Descendants recreated in MEGA (#2781). `Copied` has no key for the departure side, so
         // the previous landing noted by the record and this time's landing are matched by the
         // child's source to make a landing per child.
@@ -2367,6 +2356,26 @@ fn retargeted_history_tag_changes(
         _ => return entry.tag_changes.clone(),
     };
     tag_follow::retarget_landings(&entry.tag_changes, &renames, !undo)
+}
+
+/// The planned and the actual landing of each of `items` `(sent, planned landing)` that is in the
+/// results (`actual`), with its own tag changes in `entry`.
+fn item_landings(
+    entry: &HistoryEntry,
+    items: &[(PathBuf, PathBuf)],
+    actual: &HashMap<&Path, &PathBuf>,
+) -> Vec<tag_follow::MoveLanding> {
+    items
+        .iter()
+        .zip(item_tag_ranges(entry, items.len()))
+        .filter_map(|((sent, planned), change_range)| {
+            Some(tag_follow::MoveLanding {
+                planned: planned.clone(),
+                actual: (*actual.get(sent.as_path())?).clone(),
+                change_range,
+            })
+        })
+        .collect()
 }
 
 /// The identity key of the created item `created` of one duplicate (the top of the tag
@@ -3276,30 +3285,252 @@ fn landed_move_tag_changes(
         .collect()
 }
 
+/// The children carried out of the opened folder `sent` that landed on an existing item, as
+/// `(child, planned landing under arrival)` (#3429).
+///
+/// When a merge is taken apart because a file and a folder collide inside it (#3409), its children
+/// are carried one by one, and one that overwrote a file or merged into a folder is in no record
+/// either. An item of the record in its own right is left out: it has its own landing.
+fn landed_children(
+    info: &TransferUndoInfo,
+    sent: &Path,
+    arrival: &Path,
+    own_items: &std::collections::HashSet<&Path>,
+) -> Vec<(PathBuf, PathBuf)> {
+    info.overwritten
+        .iter()
+        .filter(|from| !own_items.contains(from.as_path()))
+        .filter_map(|from| {
+            let rel = from.strip_prefix(sent).ok()?;
+            (!rel.as_os_str().is_empty()).then(|| (from.clone(), arrival.join(rel)))
+        })
+        .collect()
+}
+
+/// The tag changes of the children of an opened folder that landed on an existing item in the Undo /
+/// Redo of a move ([`landed_children`], #3429). The entity was moved, so without them the tags would
+/// stay on a key that no longer exists.
+fn landed_child_move_tag_changes(
+    entry: &HistoryEntry,
+    undo: bool,
+    info: &TransferUndoInfo,
+) -> Vec<TagKeyChange> {
+    let OperationRecord::Move {
+        src_fs,
+        dest_fs,
+        items,
+        ..
+    } = &entry.record
+    else {
+        return Vec::new();
+    };
+    // As in `move_step_fates`, a folder is opened only between local file systems.
+    let local = src_fs.as_shell_actionable().is_some() && dest_fs.as_shell_actionable().is_some();
+    if !local || info.move_source_retained || info.overwritten.is_empty() {
+        return Vec::new();
+    }
+    let actual = actual_index(info);
+    let (_, slices) = item_tag_slices(entry, items.len());
+    let directed: Vec<(&PathBuf, &PathBuf)> = items
+        .iter()
+        .map(|(src, dest)| if undo { (dest, src) } else { (src, dest) })
+        .collect();
+    let own_items = directed.iter().map(|(sent, _)| sent.as_path()).collect();
+    let mut out = Vec::new();
+    for ((sent, arrival), slice) in directed.into_iter().zip(slices) {
+        if actual.contains_key(sent.as_path()) {
+            continue;
+        }
+        for (child, planned) in landed_children(info, sent, arrival, &own_items) {
+            let Some(at) = actual.get(child.as_path()) else {
+                continue;
+            };
+            let changes = tag_follow::partition_moves_under(
+                slice,
+                std::slice::from_ref(&planned),
+                &[descended_exact(info, sent, &child, &planned)],
+                &[arrived_names(info, &child)],
+                !undo,
+            )
+            .concat();
+            // A tag is looked up by the exact key, so the name of the existing item is used even
+            // when only its case differs.
+            let landing = tag_follow::MoveLanding {
+                planned,
+                actual: (*at).clone(),
+                change_range: None,
+            };
+            out.extend(tag_follow::retarget_move_landings(
+                &changes,
+                &[landing],
+                !undo,
+            ));
+        }
+    }
+    out
+}
+
+/// The tag changes of what landed on an existing item in the Redo of a copy (#3429): the items of the
+/// record ([`TransferStepFate::Landed`]) and the children of an opened folder ([`landed_children`]).
+///
+/// The same as [`landed_move_tag_changes`]: they are put in no record ([`split_copy_redo`]), but the
+/// contents were carried, so the tags are copied at this completion only. The files under them that
+/// did not arrive are left out, and the keys are pointed at the names of the existing items — also
+/// when only the case differs, because a tag is looked up by the exact key. When the spans are
+/// inconsistent, it cannot be decided which changes belong to them, so nothing is applied.
+fn landed_copy_tag_changes(entry: &HistoryEntry, info: &TransferUndoInfo) -> Vec<TagKeyChange> {
+    let OperationRecord::Copy {
+        src_fs,
+        dest_fs,
+        dest_dir,
+        items,
+        descendant_landings,
+        ..
+    } = &entry.record
+    else {
+        return Vec::new();
+    };
+    if info.overwritten.is_empty() {
+        return Vec::new();
+    }
+    let (_, slices) = item_tag_slices(entry, items.len());
+    let own_items = items.iter().map(|(src, _)| src.as_path()).collect();
+    let mut landed = TransferStepSide::default();
+    for (((src, dest), fate), slice) in items.iter().zip(copy_step_fates(items, info)).zip(slices) {
+        match fate {
+            TransferStepFate::Done => {}
+            TransferStepFate::Landed => {
+                landed.items.push((src.clone(), dest.clone()));
+                landed.tag_changes.extend_from_slice(slice);
+                landed.tag_spans.push(slice.len());
+            }
+            TransferStepFate::Expanded(_) | TransferStepFate::Rest => {
+                for (child, planned) in landed_children(info, src, dest, &own_items) {
+                    let changes = tag_follow::partition_copies_under(
+                        slice,
+                        std::slice::from_ref(&planned),
+                        &[descended_exact(info, src, &child, &planned)],
+                        &[arrived_names(info, &child)],
+                    )
+                    .concat();
+                    landed.tag_spans.push(changes.len());
+                    landed.tag_changes.extend(changes);
+                    landed.items.push((child, planned));
+                }
+            }
+        }
+    }
+    let landed = without_unarrived_copies(
+        &HistoryEntry {
+            meta: entry.meta,
+            record: OperationRecord::Copy {
+                src_fs: src_fs.clone(),
+                dest_fs: dest_fs.clone(),
+                dest_dir: dest_dir.clone(),
+                items: landed.items.clone(),
+                placements: ItemPlacements::default(),
+                descendant_landings: Default::default(),
+                src_names: Default::default(),
+            },
+            tag_changes: landed.tag_changes,
+            tag_spans: Some(landed.tag_spans),
+        },
+        info,
+    );
+    let OperationRecord::Copy { items, .. } = &landed.record else {
+        return Vec::new();
+    };
+    let mut landings = item_landings(&landed, items, &actual_index(info));
+    landings.extend(tag_follow::relanded_copy_descendants(
+        descendant_landings,
+        &info.descendant_items,
+    ));
+    tag_follow::retarget_copy_landings(&landed.tag_changes, &landings)
+}
+
+/// `entry`, the record of a copy, without the tag changes of the files that the Redo did not bring to
+/// the destination (`TransferUndoInfo::unarrived`, #3429). The place of such a file can hold an
+/// unrelated file of the same name, or nothing.
+///
+/// Only what is applied now is narrowed. The record on the stack keeps the changes, so that the next
+/// Redo, which can bring the file, copies its tags.
+fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryEntry {
+    let OperationRecord::Copy { items, .. } = &entry.record else {
+        return entry.clone();
+    };
+    if info.unarrived.is_empty() || entry.tag_changes.is_empty() {
+        return entry.clone();
+    }
+    let rows: Vec<tag_follow::UnarrivedRows> = items
+        .iter()
+        .map(|(src, dest)| tag_follow::UnarrivedRows::landed_under(&info.unarrived, src, dest))
+        .collect();
+    let (spans_ok, slices) = item_tag_slices(entry, items.len());
+    let mut narrowed = entry.clone();
+    if !spans_ok {
+        // It is not known which item a change belongs to, so the rows of every item are looked at.
+        narrowed
+            .tag_changes
+            .retain(|c| !rows.iter().any(|r| r.covers_copy(c)));
+        narrowed.tag_spans = None;
+        return narrowed;
+    }
+    narrowed.tag_changes.clear();
+    let mut spans = Vec::with_capacity(items.len());
+    for (slice, rows) in slices.iter().zip(&rows) {
+        let before = narrowed.tag_changes.len();
+        narrowed
+            .tag_changes
+            .extend(slice.iter().filter(|c| !rows.covers_copy(c)).cloned());
+        spans.push(narrowed.tag_changes.len() - before);
+    }
+    narrowed.tag_spans = Some(spans);
+    narrowed
+}
+
 /// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
 /// range is decided by the same [`split_history_outcome`] as `apply_completion` (if only one did,
 /// the stack and the tags would drift apart), and the part for the items merged into an existing
-/// one in a move (not in a record) is added ([`landed_move_tag_changes`]. #2527).
+/// one (not in a record) is added ([`landed_move_tag_changes`], #2527; [`landed_copy_tag_changes`]
+/// and [`landed_child_move_tag_changes`], #3429).
 fn history_applied_tag_changes(
     entry: &HistoryEntry,
     undo: bool,
-    success: bool,
+    end: impl Into<JobEnd>,
     undo_info: Option<&TransferUndoInfo>,
 ) -> Vec<TagKeyChange> {
-    let mut changes = match split_history_outcome(entry, undo, success, undo_info) {
-        HistoryOutcome::Whole => history_tag_changes(entry, undo, undo_info),
-        HistoryOutcome::Partial { done, .. } | HistoryOutcome::Rewritten { done } => {
-            history_tag_changes(&done, undo, undo_info)
+    let end = end.into();
+    let done_changes = |done: &HistoryEntry| match undo_info {
+        // The change of a copy has no key of the sending side, so what did not arrive is taken out
+        // here, while it is known which item each change belongs to (#3429).
+        Some(info) if !undo && matches!(done.record, OperationRecord::Copy { .. }) => {
+            history_tag_changes(&without_unarrived_copies(done, info), undo, undo_info)
         }
-        HistoryOutcome::Reduced { done, .. } => done
-            .map(|done| history_tag_changes(&done, undo, undo_info))
-            .unwrap_or_default(),
+        _ => history_tag_changes(done, undo, undo_info),
+    };
+    let mut changes = match split_history_outcome(entry, undo, end == JobEnd::Success, undo_info) {
+        HistoryOutcome::Whole => done_changes(entry),
+        HistoryOutcome::Partial { done, .. } | HistoryOutcome::Rewritten { done } => {
+            done_changes(&done)
+        }
+        HistoryOutcome::Reduced { done, .. } => {
+            done.map(|done| done_changes(&done)).unwrap_or_default()
+        }
         HistoryOutcome::Unchanged => Vec::new(),
     };
     let Some(info) = undo_info else {
         return changes;
     };
     changes.extend(landed_move_tag_changes(entry, undo, info));
+    // A cancellation leaves no row for the files whose turn did not come, so under a folder merged
+    // into an existing one it cannot be told which files arrived. Nothing is applied rather than
+    // tagging an unrelated file of the same name (#3429).
+    if end != JobEnd::Cancelled {
+        changes.extend(landed_child_move_tag_changes(entry, undo, info));
+        if !undo {
+            changes.extend(landed_copy_tag_changes(entry, info));
+        }
+    }
     // The files that were skipped or failed stay on the sending side, and so do their tags
     // (#3403): under a merged item, the shell reports the folder as carried, and under a carried
     // one a child can still fail. The record holds a single file system per side, so the rows are
@@ -3962,6 +4193,40 @@ enum TransferStepFate {
     Landed,
 }
 
+/// What happened to each item of the record in the Redo of a copy. Shared by [`split_copy_redo`] and
+/// [`landed_copy_tag_changes`], as [`move_step_fates`] is for a move.
+fn copy_step_fates(items: &[(PathBuf, PathBuf)], info: &TransferUndoInfo) -> Vec<TransferStepFate> {
+    let actual = actual_index(info);
+    let overwritten: std::collections::HashSet<&Path> =
+        info.overwritten.iter().map(PathBuf::as_path).collect();
+    items
+        .iter()
+        .map(|(src, dest)| {
+            if actual.contains_key(src.as_path()) {
+                return if overwritten.contains(src.as_path()) {
+                    TransferStepFate::Landed
+                } else {
+                    TransferStepFate::Done
+                };
+            }
+            let children: Vec<(PathBuf, PathBuf)> = info
+                .items
+                .iter()
+                .filter(|(from, _)| !overwritten.contains(from.as_path()))
+                .filter_map(|(from, _)| {
+                    let rel = from.strip_prefix(src).ok()?;
+                    (!rel.as_os_str().is_empty()).then(|| (from.clone(), dest.join(rel)))
+                })
+                .collect();
+            if children.is_empty() {
+                TransferStepFate::Rest
+            } else {
+                TransferStepFate::Expanded(children)
+            }
+        })
+        .collect()
+}
+
 /// How to split the record of the redo (Redo) of a copy (#2513 / #2514 / #2521). The Redo side of
 /// [`split_copy`].
 ///
@@ -4013,35 +4278,7 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
     else {
         return HistoryOutcome::Unchanged;
     };
-    let actual = actual_index(info);
-    let overwritten: std::collections::HashSet<&Path> =
-        info.overwritten.iter().map(PathBuf::as_path).collect();
-    let fates: Vec<TransferStepFate> = items
-        .iter()
-        .map(|(src, dest)| {
-            if actual.contains_key(src.as_path()) {
-                return if overwritten.contains(src.as_path()) {
-                    TransferStepFate::Landed
-                } else {
-                    TransferStepFate::Done
-                };
-            }
-            let children: Vec<(PathBuf, PathBuf)> = info
-                .items
-                .iter()
-                .filter(|(from, _)| !overwritten.contains(from.as_path()))
-                .filter_map(|(from, _)| {
-                    let rel = from.strip_prefix(src).ok()?;
-                    (!rel.as_os_str().is_empty()).then(|| (from.clone(), dest.join(rel)))
-                })
-                .collect();
-            if children.is_empty() {
-                TransferStepFate::Rest
-            } else {
-                TransferStepFate::Expanded(children)
-            }
-        })
-        .collect();
+    let fates = copy_step_fates(items, info);
     let expanded = fates
         .iter()
         .any(|f| matches!(f, TransferStepFate::Expanded(_)));
@@ -5591,6 +5828,35 @@ impl UndoState {
     }
 }
 
+/// How a job ended, as far as the history and tag following need to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobEnd {
+    Success,
+    /// It failed, or some of its items did. What did not arrive is in
+    /// [`TransferUndoInfo::unarrived`].
+    Failed,
+    /// The user stopped it. [`TransferUndoInfo::unarrived`] is **not complete**: the items whose turn
+    /// did not come leave no row (#3429).
+    Cancelled,
+}
+
+impl JobEnd {
+    pub fn of<T>(result: &Result<T, crate::domain::error::AppError>) -> Self {
+        match result {
+            Ok(_) => Self::Success,
+            Err(crate::domain::error::AppError::OperationCancelled) => Self::Cancelled,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+/// For callers that know only whether it succeeded.
+impl From<bool> for JobEnd {
+    fn from(success: bool) -> Self {
+        if success { Self::Success } else { Self::Failed }
+    }
+}
+
 /// The controller that handles the submission and completion of Undo/Redo commands.
 pub struct UndoController;
 
@@ -5626,14 +5892,15 @@ impl UndoController {
         state: &mut WindowState,
         job_id: JobId,
         op_type: usize,
-        success: bool,
+        end: impl Into<JobEnd>,
         undo_info: Option<TransferUndoInfo>,
     ) {
+        let end = end.into();
+        let success = end == JobEnd::Success;
         let changed_any = undo_info.as_ref().is_some_and(|i| i.changed_any);
         // Tag following is decided **before** the history context is consumed (because the
         // direction is determined by the context).
-        let (tag_changes, tag_spans) =
-            Self::follow_tags(state, job_id, success, undo_info.as_ref());
+        let (tag_changes, tag_spans) = Self::follow_tags(state, job_id, end, undo_info.as_ref());
         let consumed = state.ui.undo.apply_completion_with_tag_spans(
             job_id,
             success,
@@ -5716,7 +5983,7 @@ impl UndoController {
     fn follow_tags(
         state: &mut WindowState,
         job_id: JobId,
-        success: bool,
+        end: JobEnd,
         undo_info: Option<&TransferUndoInfo>,
     ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
         // The plan is taken whether the job succeeded or failed (leaving it would let the table
@@ -5734,12 +6001,12 @@ impl UndoController {
         // same reason as `history_tag_changes`). When only a part moved (`Partial`: a partial
         // failure, and the success of the redo of a move / copy that left a [Skip]ped item, #2502
         // / #2514), only the items that actually moved are applied (#2358 / #2492).
-        // An item merged into an existing one by a move is not put on the record, but the tags of
-        // the contents that were carried are applied (#2527).
+        // An item merged into an existing one is not put on the record, but the tags of the
+        // contents that were carried are applied (#2527 / #3429).
         let applicable = |e: &HistoryEntry, reverse: bool| {
             (
                 reverse,
-                history_applied_tag_changes(e, reverse, success, undo_info),
+                history_applied_tag_changes(e, reverse, end, undo_info),
             )
         };
         let history = match state.ui.undo.pending.get(&job_id) {
@@ -5759,7 +6026,7 @@ impl UndoController {
             None => {
                 let (changes, spans) = plan
                     .as_ref()
-                    .map(|p| p.resolve_with_spans(&store, success, undo_info))
+                    .map(|p| p.resolve_with_spans(&store, end == JobEnd::Success, undo_info))
                     .unwrap_or_default();
                 // Changes that are applied but not put on the record (#2784; the part for folders
                 // that Undo does not recreate). Built from the store before applying, the same as
@@ -16839,6 +17106,252 @@ mod tests {
             history_applied_tag_changes(&entry, false, true, Some(&other_side)),
             vec![dir, a, b, c]
         );
+    }
+
+    fn copied_at(p: &Path) -> TagKeyChange {
+        TagKeyChange::Copied {
+            to: path_key(p),
+            tags: Vec::new(),
+        }
+    }
+
+    /// `copy3` whose item 0 is a folder with tags on itself, `A.txt`, `b.txt` and `sub\\c.txt`, and
+    /// whose item 1 has one tag (#3429).
+    fn copy_dir_entry_with_children() -> (HistoryEntry, [TagKeyChange; 5]) {
+        let dir = dest_of(0);
+        let changes = [
+            copied_at(&dir),
+            copied_at(&dir.join("A.txt")),
+            copied_at(&dir.join("b.txt")),
+            copied_at(&dir.join("sub\\c.txt")),
+            copied_at(&dest_of(1)),
+        ];
+        (copy3(changes.to_vec(), Some(vec![4, 1, 0])), changes)
+    }
+
+    /// The results of a Redo of `copy3` whose item 0 merged into an existing folder.
+    fn copy_redo_merged_info() -> TransferUndoInfo {
+        let mut info = copy_redo_progress(&[0, 1, 2]);
+        info.overwrote = true;
+        info.overwritten = vec![src_of(0)];
+        info
+    }
+
+    /// #3429: a folder that merged is in no record, but its contents were copied, so their tags are
+    /// applied at this completion — on success, and when another file failed. Fails when: nothing is
+    /// applied for it, or its changes get into the record on the Undo.
+    #[test]
+    fn copy_merged_item_tags_follow_the_copied_content() {
+        let (entry, [dir, a, b, c, other]) = copy_dir_entry_with_children();
+        for end in [JobEnd::Success, JobEnd::Failed] {
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, end, Some(&copy_redo_merged_info())),
+                vec![other.clone(), dir.clone(), a.clone(), b.clone(), c.clone()],
+                "{end:?}"
+            );
+        }
+        let mut no_spans = entry.clone();
+        no_spans.tag_spans = None;
+        assert!(
+            history_applied_tag_changes(&no_spans, false, true, Some(&copy_redo_merged_info()))
+                .is_empty()
+        );
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(entry),
+            true,
+            Some(copy_redo_merged_info()),
+        );
+        assert_eq!(s.undo_stack[0].tag_changes, vec![other]);
+    }
+
+    /// #3429: the files that the merge skipped, and everything under a skipped folder, get no tag: an
+    /// unrelated file of the same name is there. The rows are on the sending side, in the spelling of
+    /// the entity. Fails when: the rows are not carried over to the arriving side, or compared as
+    /// spelled.
+    #[test]
+    fn landed_copy_redo_leaves_out_a_skipped_child() {
+        let (entry, [dir, a, b, c, other]) = copy_dir_entry_with_children();
+        let applied = |row: PathBuf| {
+            let info = with_unarrived(copy_redo_merged_info(), &[row]);
+            history_applied_tag_changes(&entry, false, true, Some(&info))
+        };
+        assert_eq!(
+            applied(PathBuf::from("c:\\SRC\\A1.txt\\a.TXT")),
+            vec![other.clone(), dir.clone(), b.clone(), c.clone()]
+        );
+        assert_eq!(
+            applied(src_of(0).join("sub")),
+            vec![other.clone(), dir.clone(), a.clone(), b.clone()]
+        );
+        // The arriving side is not where a row is, and a row of another item does not count.
+        for row in [dest_of(0).join("A.txt"), src_of(2).join("A.txt")] {
+            assert_eq!(
+                applied(row),
+                vec![other.clone(), dir.clone(), a.clone(), b.clone(), c.clone()]
+            );
+        }
+    }
+
+    /// #3429: in a folder that tells names apart by case, skipping `A.txt` does not hold back the tag
+    /// of `a.txt`. Fails when: the exactness of a row is lost on the way to the arriving side.
+    #[test]
+    fn landed_copy_redo_keeps_case_twins_apart() {
+        let (upper, lower) = (
+            copied_at(&dest_of(0).join("A.txt")),
+            copied_at(&dest_of(0).join("a.txt")),
+        );
+        let entry = copy3(vec![upper, lower.clone()], Some(vec![2, 0, 0]));
+        let mut info = with_unarrived(copy_redo_merged_info(), &[src_of(0).join("A.txt")]);
+        let mut exact = vec![false; src_of(0).components().count()];
+        exact.push(true);
+        info.unarrived[0].exact_components = exact;
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![lower]
+        );
+    }
+
+    /// #3429: a folder that did not merge can still miss a file (in use). Its tag is not applied now,
+    /// and stays in the record for the next Redo. Fails when: only the merged items are narrowed, or
+    /// the record is narrowed too.
+    #[test]
+    fn copy_redo_leaves_out_a_child_that_failed_under_a_carried_folder() {
+        let (entry, [dir, _, b, c, other]) = copy_dir_entry_with_children();
+        let info = with_unarrived(copy_redo_progress(&[0, 1, 2]), &[src_of(0).join("A.txt")]);
+        let want = vec![dir, b, c, other];
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, false, Some(&info)),
+            want
+        );
+        let mut no_spans = entry.clone();
+        no_spans.tag_spans = None;
+        assert_eq!(
+            history_applied_tag_changes(&no_spans, false, false, Some(&info)),
+            want
+        );
+        let all = entry.tag_changes.clone();
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), false, Some(info));
+        assert_eq!(s.undo_stack[0].tag_changes, all);
+    }
+
+    /// #3429: the folder made again at the destination has another case than the record. A tag is
+    /// looked up by the exact key, so it goes to the real name. Fails when: a difference of case only
+    /// is taken for the same landing.
+    #[test]
+    fn landed_copy_redo_uses_the_real_name_of_the_existing_folder() {
+        let entry = copy3(
+            vec![copied_at(&dest_of(0).join("b.txt"))],
+            Some(vec![1, 0, 0]),
+        );
+        let real = PathBuf::from("C:\\dst\\A1.TXT");
+        let mut info = copy_redo_merged_info();
+        info.items[0].1 = real.clone();
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![copied_at(&real.join("b.txt"))]
+        );
+    }
+
+    /// #3429: the merge was taken apart (a file against a folder inside it, #3409). `new.txt` is a
+    /// new file, `x.txt` overwrote one, and `sub` merged into `SUB`, where `skip.txt` was left. The
+    /// tags of what arrived follow for a copy and for both directions of a move; only `new.txt` is in
+    /// the record. Fails when: the children in `overwritten` are passed over.
+    #[test]
+    fn redo_descended_tags_a_child_merged_into_an_existing_one() {
+        let names = ["", "new.txt", "x.txt", "sub\\c.txt", "sub\\skip.txt"];
+        let at = |top: &Path, rel: &str| {
+            if rel.is_empty() {
+                top.to_path_buf()
+            } else {
+                top.join(rel)
+            }
+        };
+        let results = |sent: &Path, arrival: &Path| {
+            let mut info = move_info(
+                vec![
+                    (sent.join("new.txt"), arrival.join("new.txt")),
+                    (sent.join("x.txt"), arrival.join("x.txt")),
+                    (sent.join("sub"), arrival.join("SUB")),
+                ],
+                vec![sent.join("x.txt"), sent.join("sub")],
+            );
+            info = with_unarrived(info, &[sent.join("sub\\skip.txt")]);
+            info
+        };
+
+        let copy = copy3(
+            names
+                .iter()
+                .map(|n| copied_at(&at(&dest_of(0), n)))
+                .collect(),
+            Some(vec![names.len(), 0, 0]),
+        );
+        let info = results(&src_of(0), &dest_of(0));
+        assert_eq!(
+            history_applied_tag_changes(&copy, false, true, Some(&info)),
+            ["new.txt", "x.txt", "SUB\\c.txt"].map(|n| copied_at(&dest_of(0).join(n)))
+        );
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(copy), true, Some(info));
+        assert_eq!(
+            s.undo_stack[0].tag_changes,
+            vec![copied_at(&dest_of(0).join("new.txt"))]
+        );
+
+        let (src, dest) = (move_dir_src(), move_dir_dest());
+        let moved = |from: PathBuf, to: PathBuf| TagKeyChange::Moved {
+            from: path_key(&from),
+            to: path_key(&to),
+            tags: Vec::new(),
+        };
+        let mv = HistoryEntry {
+            tag_changes: names
+                .iter()
+                .map(|n| moved(at(&src, n), at(&dest, n)))
+                .collect(),
+            tag_spans: Some(vec![names.len()]),
+            ..move_dir_entry()
+        };
+        assert_eq!(
+            history_applied_tag_changes(&mv, false, true, Some(&results(&src, &dest))),
+            [
+                ("new.txt", "new.txt"),
+                ("x.txt", "x.txt"),
+                ("sub\\c.txt", "SUB\\c.txt")
+            ]
+            .map(|(from, to)| moved(src.join(from), dest.join(to)))
+        );
+        assert_eq!(
+            history_applied_tag_changes(&mv, true, true, Some(&results(&dest, &src))),
+            [
+                ("new.txt", "new.txt"),
+                ("x.txt", "x.txt"),
+                ("SUB\\c.txt", "sub\\c.txt")
+            ]
+            .map(|(from, to)| moved(src.join(from), dest.join(to)))
+        );
+    }
+
+    /// #3429: after a cancellation no row names the files whose turn did not come, so nothing is
+    /// applied under a merged folder; what is in the record is. Fails when: a cancellation is handled
+    /// like a failure, or the result of the job is not told apart.
+    #[test]
+    fn canceled_copy_redo_does_not_tag_a_merged_item() {
+        use crate::domain::error::AppError;
+        let (entry, [.., other]) = copy_dir_entry_with_children();
+        let end = JobEnd::of::<()>(&Err(AppError::OperationCancelled));
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, end, Some(&copy_redo_merged_info())),
+            vec![other]
+        );
+        assert_eq!(
+            JobEnd::of::<()>(&Err(AppError::ItemsNotTransferred(Default::default()))),
+            JobEnd::Failed
+        );
+        assert_eq!(JobEnd::of(&Ok(())), JobEnd::Success);
     }
 
     /// #2527 (self-review medium): A Redo that descended adjusts the permissions per child and
