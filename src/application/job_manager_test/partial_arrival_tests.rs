@@ -386,7 +386,6 @@ fn names_that_meet_in_a_partly_created_folder_keep_their_own_tags() {
 /// pair that kept its name is noted as renamed.
 #[test]
 fn names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs() {
-    use crate::domain::file_system::NameEquivalence;
     for is_move in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (
@@ -394,27 +393,7 @@ fn names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs() {
             End::local(dir.path().to_str().unwrap()),
         );
         let root = from.path.join("F");
-        let src = source(&root, &["a.txt", "A.txt"]);
-        // `Sub` next to `sub`, each with a file of its own.
-        let row =
-            |name: &str, at: PathBuf, kind| FileItem::new(name.to_string(), at, kind, 1, None, 0);
-        let upper = root.join("Sub");
-        src.mark_as_dir(upper.clone());
-        let upper_file = upper.join("up.txt");
-        src.set_read_data(upper_file.clone(), b"up".to_vec());
-        src.set_directory_listing(
-            upper.clone(),
-            vec![row("up.txt", upper_file, FileType::File)],
-        );
-        let mut rows = vec![
-            row("sub", root.join("sub"), FileType::Directory),
-            row("Sub", upper, FileType::Directory),
-        ];
-        for name in ["a.txt", "A.txt"] {
-            rows.push(row(name, root.join(name), FileType::File));
-        }
-        src.set_directory_listing(root.clone(), rows);
-        src.set_name_equivalence(NameEquivalence::Exact);
+        let src = meeting_source(&root);
         let (store, _) = store_with(&[]);
         let disk = Arc::new(LocalFileSystem::new());
         let (info, _) = transfer(is_move, &from, &to, src, disk, &store);
@@ -450,6 +429,94 @@ fn names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs() {
         );
         assert!(renamed.len() >= 2, "{label}: {srcs:?}");
     }
+}
+
+/// `F` at `root` on a server that tells names apart by case: the files `a.txt` and `A.txt`, and the
+/// folders `sub` (with `deep.txt`) and `Sub` (with `up.txt`).
+fn meeting_source(root: &Path) -> Arc<MockFileSystem> {
+    let src = source(root, &["a.txt", "A.txt"]);
+    let row = |name: &str, at: PathBuf, kind| FileItem::new(name.to_string(), at, kind, 1, None, 0);
+    let upper = root.join("Sub");
+    src.mark_as_dir(upper.clone());
+    let upper_file = upper.join("up.txt");
+    src.set_read_data(upper_file.clone(), b"up".to_vec());
+    src.set_directory_listing(
+        upper.clone(),
+        vec![row("up.txt", upper_file, FileType::File)],
+    );
+    let mut rows = vec![
+        row("sub", root.join("sub"), FileType::Directory),
+        row("Sub", upper, FileType::Directory),
+    ];
+    for name in ["a.txt", "A.txt"] {
+        rows.push(row(name, root.join(name), FileType::File));
+    }
+    src.set_directory_listing(root.to_path_buf(), rows);
+    src.set_name_equivalence(crate::domain::file_system::NameEquivalence::Exact);
+    src
+}
+
+/// The same `F` as [`names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs`], with a tag on one
+/// of its files at a time. The tag goes to where that file arrived, also under another name or below a
+/// renamed folder, and nowhere else; a move leaves none at the source. Fails when: the renamed file is
+/// tagged under its old name (the tag lands on the other file of the pair, #3451), or the file that kept
+/// its name takes the pair of the renamed one.
+#[test]
+fn names_that_meet_in_a_created_folder_keep_their_own_tags() {
+    let mut seen = [false, false];
+    for is_move in [false, true] {
+        for tagged in [
+            &["a.txt"][..],
+            &["A.txt"],
+            &["sub", "deep.txt"],
+            &["Sub", "up.txt"],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (
+                End::sftp("/home/s"),
+                End::local(dir.path().to_str().unwrap()),
+            );
+            let root = from.path.join("F");
+            let src = meeting_source(&root);
+            let mut key = vec!["F"];
+            key.extend_from_slice(tagged);
+            let (store, red) = store_with(&[from.key(&key)]);
+            let disk = Arc::new(LocalFileSystem::new());
+            let (info, _) = transfer(is_move, &from, &to, src, disk, &store);
+
+            let label = format!("is_move={is_move} {tagged:?}");
+            let sent = tagged.iter().fold(root.clone(), |at, name| at.join(name));
+            // Where the file is: its pair, else its own names.
+            let landed: Vec<String> = match info.renamed_below[&root].iter().find(|c| c.src == sent)
+            {
+                Some(child) => {
+                    seen[1] = true;
+                    let names: Vec<String> = child
+                        .dest
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    names[names.len() - (child.rel_dir.len() + 1)..].to_vec()
+                }
+                None => {
+                    seen[0] = true;
+                    key.iter().map(|n| n.to_string()).collect()
+                }
+            };
+            let landed: Vec<&str> = landed.iter().map(String::as_str).collect();
+            assert!(
+                dir.path().join(landed.join("\\")).exists(),
+                "{label}: {landed:?}"
+            );
+            let mut want = vec![to.key(&landed)];
+            assert_eq!(store.assigned_ids(&want[0]), red, "{label}");
+            if !is_move {
+                want.push(from.key(&key));
+            }
+            assert_tagged(&store, want, &label);
+        }
+    }
+    assert_eq!(seen, [true, true], "both kinds of file must be seen");
 }
 
 /// Asserts that exactly `want` have tags.

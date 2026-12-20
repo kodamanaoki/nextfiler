@@ -810,6 +810,86 @@ pub fn landed_moves(
     arrived_changes(changes, &item, side, exact_dirs)
 }
 
+/// The changes of a move's record for its Undo / Redo, with the names below each item on the landing
+/// side made those that the transfer carries (#3451). One change for each of `changes`, in the same
+/// order.
+///
+/// A transfer carries what is below an item under the names it has on the sending side. Those can
+/// differ from the names on the landing side of a change: the forward move gave a child another name
+/// where two of its children met (`a.txt` landed as `a~1.txt` in a new folder that ignores case), and
+/// its record says `sftp/F/a.txt` ⇄ `C:\new\F\a~1.txt`. Its Undo brings `a~1.txt` back as it is, so
+/// the tag goes to `sftp/F/a~1.txt`, not to an `a.txt` that is not there. Where this transfer itself
+/// gave a child another name, its pair (`renamed`, `TransferUndoInfo::renamed_below`) tells it.
+///
+/// `items` are `(sending top, planned landing top)` of the record's items. Only a `Moved` change below
+/// one of them is touched, and only where both keys name things by their names (not an ID or a handle)
+/// and the names differ beyond case: a key can keep the user's spelling of a name. The top itself is
+/// left to [`retarget_move_landings`], which re-points the prefix.
+pub fn carried_names_below<'a>(
+    changes: &[TagKeyChange],
+    items: &[(&Path, &Path)],
+    renamed: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
+    landing_is_to: bool,
+    exact_dirs: &HashSet<PathBuf>,
+) -> Vec<TagKeyChange> {
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
+    let renamed: Vec<_> = renamed.into_iter().cloned().collect();
+    let by_sent = SentPairs::new(&renamed, exact_dirs);
+    let by_name =
+        |key: &str| !is_flat_id_key(key) && !names_by_identity(&VirtualPath::from_string(key));
+    // The ancestor of `key` (or itself) that is `top`.
+    let top_of = |key: &'_ str, top: &Path| {
+        let url = boundary_url(top);
+        key_and_ancestors(key)
+            .find(|a| {
+                VirtualPath::from_string(a).fs_boundary_path() == top || same_location(a, &url)
+            })
+            .map(str::len)
+    };
+    changes
+        .iter()
+        .map(|change| {
+            let (Some(sent), Some(land)) = (side.sent_key(change), side.key(change)) else {
+                return change.clone();
+            };
+            if !by_name(sent) || !by_name(land) {
+                return change.clone();
+            }
+            let below = items.iter().find_map(|(sent_top, planned)| {
+                let (s, l) = (top_of(sent, sent_top)?, top_of(land, planned)?);
+                let depth = sent[s..].matches('/').count();
+                (depth > 0 && land[l..].matches('/').count() == depth).then_some((l, depth))
+            });
+            let Some((at, depth)) = below else {
+                return change.clone();
+            };
+            let names = match by_sent.get(sent) {
+                Some(child) if child.rel_dir.len() == depth => names_of(&child.dest, depth),
+                _ => last_names(sent, depth),
+            };
+            let folded = |names: &[String]| -> Vec<String> {
+                names.iter().map(|n| n.to_lowercase()).collect()
+            };
+            if folded(&names) == folded(&last_names(land, depth)) {
+                return change.clone();
+            }
+            let rebuilt = names
+                .iter()
+                .try_fold(VirtualPath::from_string(&land[..at]), |at, name| {
+                    at.join(name)
+                });
+            match rebuilt {
+                Some(rebuilt) => side.rebase(change, |_| rebuilt.to_canonical_url()),
+                None => change.clone(),
+            }
+        })
+        .collect()
+}
+
 /// The changes of an item that went back to a place whose keys are IDs or handles, with the new keys of
 /// what `arrived`: what did not has none. `None` for any other place. `landing` is the planned and the
 /// actual one of the item.
@@ -2080,6 +2160,9 @@ fn with_removed_sources(
         .zip(&info.item_src_fs)
         .map(|((src, dest), fs)| {
             let merged = merged_index.of(fs.0.as_ref(), src);
+            // A folder created anew whose children met one another has only the renamed ones
+            // noted (#3451).
+            let renamed = info.renamed_below.get(src).filter(|_| merged.is_none());
             ArrivedItem {
                 src,
                 dest,
@@ -2087,9 +2170,10 @@ fn with_removed_sources(
                 descendants: merged
                     .map(|m| &m.descendants)
                     .or_else(|| info.descendant_items.get(src))
+                    .or(renamed)
                     .map(Vec::as_slice),
                 only_descendants: merged.is_some_and(|m| !m.whole),
-                has_renamed: false,
+                has_renamed: renamed.is_some_and(|r| !r.is_empty()),
             }
         })
         .collect();
@@ -5577,6 +5661,44 @@ mod tests {
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
         assert_eq!(store.assigned_ids(&url(r"D:\out\F\A.txt")), vec![red]);
+    }
+
+    /// #3451: [`carried_names_below`] rewrites only a change below an item whose names differ beyond
+    /// case. A key that keeps the user's spelling (`file.txt` for `File.txt`), a key of an ID or of
+    /// handles (MEGA, below a top that matches), the
+    /// item itself, a copy and a change below no item stay as they are. Fails when: any of them is
+    /// rewritten, or the order changes.
+    #[test]
+    fn carried_names_below_leaves_case_ids_and_other_changes_alone() {
+        let moved = |from: &str, to: &str| TagKeyChange::Moved {
+            from: from.to_string(),
+            to: to.to_string(),
+            tags: Vec::new(),
+        };
+        let gd = VirtualPath::from_string("gdrive://id_a").to_canonical_url();
+        let mega =
+            VirtualPath::from_string("mega://me@example.com/DIRA0001/TOP00001").to_canonical_url();
+        let changes = vec![
+            moved(&url(r"C:\S\F\a.txt"), &url(r"D:\out\F\a~1.txt")),
+            moved(&url(r"C:\S\F\File.txt"), &url(r"D:\out\F\file.txt")),
+            moved(&gd, &url(r"D:\out\F\b~1.txt")),
+            moved(&format!("{mega}/FILE0001"), &url(r"D:\out\F\e~1.txt")),
+            moved(&url(r"C:\S\F"), &url(r"D:\out\F")),
+            moved(&url(r"C:\S\G\c.txt"), &url(r"D:\out\G\c~1.txt")),
+            TagKeyChange::Copied {
+                to: url(r"D:\out\F\d~1.txt"),
+                tags: Vec::new(),
+            },
+        ];
+        let mega_top = VirtualPath::from_string(&mega).fs_boundary_path();
+        let items = [
+            (Path::new(r"D:\out\F"), Path::new(r"C:\S\F")),
+            (Path::new(r"D:\out\F"), mega_top.as_path()),
+        ];
+        let out = carried_names_below(&changes, &items, [], false, &HashSet::new());
+        let mut want = changes.clone();
+        want[0] = moved(&url(r"C:\S\F\a~1.txt"), &url(r"D:\out\F\a~1.txt"));
+        assert_eq!(out, want);
     }
 
     /// #3444: a folder that arrived only in part from Google Drive or into MEGA. The children have keys

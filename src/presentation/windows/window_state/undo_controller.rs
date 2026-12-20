@@ -1888,14 +1888,15 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         return record;
     };
     let actual = actual_index(info);
+    let landed_below = info.landings_below();
     for (src, dest) in &mut items {
         let Some(at) = actual.get(src.as_path()) else {
             continue;
         };
         // The landings of the descendants are also replaced with this time's (#2781). They are
         // replaced even for an item with the same landing — so that the next Redo does not try to
-        // re-point from the old landings.
-        match info.descendant_items.get(src) {
+        // re-point from the old landings. The renamed ones of a path-based end too (#3451).
+        match landed_below.get(src) {
             Some(landed) => {
                 descendant_landings.insert(src.clone(), landed.clone());
             }
@@ -2237,6 +2238,26 @@ fn retargeted_history_tag_changes(
         ..
     } = &entry.record
     {
+        // The names below each item that this transfer carried, which can differ from the record
+        // where the forward move gave a child another name (#3451). The landings of the tops below
+        // then re-point the prefix as before.
+        let tops: Vec<(&Path, &Path)> = items
+            .iter()
+            .map(|(src, dest)| {
+                if undo {
+                    (dest.as_path(), src.as_path())
+                } else {
+                    (src.as_path(), dest.as_path())
+                }
+            })
+            .collect();
+        let carried = tag_follow::carried_names_below(
+            &entry.tag_changes,
+            &tops,
+            info.renamed_below.values().flatten(),
+            !undo,
+            &info.exact_sent_dirs,
+        );
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .zip(item_tag_ranges(entry, items.len()))
@@ -2268,7 +2289,7 @@ fn retargeted_history_tag_changes(
                 &info.exact_sent_dirs,
             ));
         }
-        let changes = tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+        let changes = tag_follow::retarget_move_landings(&carried, &landings, !undo);
         if !undo {
             return changes;
         }
@@ -2310,7 +2331,7 @@ fn retargeted_history_tag_changes(
         // child's source to make a landing per child.
         landings.extend(tag_follow::relanded_copy_descendants(
             descendant_landings,
-            &info.descendant_items,
+            &info.landings_below(),
         ));
         return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
     }
@@ -5205,6 +5226,8 @@ fn build_transfer_record(
         return opaque;
     }
 
+    // Taken before the fields are moved out of `info`.
+    let landed_below = info.landings_below();
     let items = info.items;
     // The source folders removed by the cleanup (#2784). Filled only by a move.
     let removed_dirs = removed_dirs_of(&info.removed_sources);
@@ -5212,8 +5235,8 @@ fn build_transfer_record(
     // setting is at its default.
     let acl_snapshots = info.acl_snapshots;
     // The landings of the descendants (#2781). The material by which the Redo of a copy re-points
-    // the tags under MEGA.
-    let descendant_landings = info.descendant_items;
+    // the tags under MEGA, and finds a child that landed under another name (#3451).
+    let descendant_landings = landed_below;
     // The placement of each item expanded by descent aggregation (#1984) (#2033). Empty for a
     // transfer that does not include descent.
     let descended_placements = info.descended_placements;
@@ -5320,6 +5343,8 @@ fn build_partial_transfer_record(
     if info.items.is_empty() || info.overwrote {
         return None;
     }
+    // Taken before the fields are moved out of `info`.
+    let landed_below = info.landings_below();
     let items = info.items;
     // The source folders removed by the cleanup (#2784). The convention is the same as
     // `build_transfer_record`.
@@ -5330,7 +5355,7 @@ fn build_partial_transfer_record(
     let acl_snapshots = info.acl_snapshots;
     // The landings of the descendants (#2781). The convention is the same as
     // `build_transfer_record`.
-    let descendant_landings = info.descendant_items;
+    let descendant_landings = landed_below;
     // The placement of each item expanded by descent aggregation (#1984) (#2033). The convention
     // is the same as `build_transfer_record`.
     let descended_placements = info.descended_placements;
@@ -11372,22 +11397,31 @@ mod tests {
                 rel_dir: vec!["a.txt".to_string()],
             }],
         )]);
-        let info = || TransferUndoInfo {
-            descendant_items: landed.clone(),
-            ..clean_info()
-        };
-        let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
-        let whole = build_transfer_record(pt(), Some(info()));
-        let partial = build_partial_transfer_record(pt(), Some(info()));
-        for (label, rec) in [("success", Some(whole)), ("failure midway", partial)] {
-            let Some(OperationRecord::Copy {
-                descendant_landings,
-                ..
-            }) = rec
-            else {
-                panic!("{label}: a Copy should be returned");
+        // #3451: the renamed children of a path-based end are kept the same way, so that a Redo that
+        // merges finds `a~1.txt` of the record by its source.
+        for renamed in [false, true] {
+            let info = || {
+                let mut info = clean_info();
+                if renamed {
+                    info.renamed_below = landed.clone();
+                } else {
+                    info.descendant_items = landed.clone();
+                }
+                info
             };
-            assert_eq!(descendant_landings, landed, "{label}");
+            let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
+            let whole = build_transfer_record(pt(), Some(info()));
+            let partial = build_partial_transfer_record(pt(), Some(info()));
+            for (label, rec) in [("success", Some(whole)), ("failure midway", partial)] {
+                let Some(OperationRecord::Copy {
+                    descendant_landings,
+                    ..
+                }) = rec
+                else {
+                    panic!("{label}: a Copy should be returned");
+                };
+                assert_eq!(descendant_landings, landed, "{label} renamed={renamed}");
+            }
         }
     }
 
@@ -15628,6 +15662,14 @@ mod tests {
             info.descendant_items,
             "the landings under the record become the current landings"
         );
+        // #3451: so do the renamed children of a path-based end.
+        let mut renamed = mega_copy_redo_info();
+        renamed.renamed_below = std::mem::take(&mut renamed.descendant_items);
+        let rebuilt = rebuild_copy_landings(entry.record.clone(), &renamed);
+        assert_eq!(
+            descendant_landings_of(&HistoryEntry::from(rebuilt)),
+            renamed.renamed_below
+        );
         // The entries of items that do not appear in the results remain as they are.
         let untouched = rebuild_copy_landings(entry.record.clone(), &renamed_info(0, true));
         assert_eq!(
@@ -15972,6 +16014,95 @@ mod tests {
                 to: path_key(&child),
                 tags: Vec::new(),
             }]
+        );
+    }
+
+    /// #3451: a move into a new folder that ignores case gave `a.txt` and the folder `sub` other
+    /// names, because `A.txt` and `Sub` were there too. The Undo brings them back under those names,
+    /// so the tags go to `a~1.txt` and below `sub~1` at the source, also when the folder itself lands
+    /// as `F (2)`, or when the Undo gives a child yet another name. The Redo after it carries them
+    /// back as they are. Fails when: the tags go to the names of the record, where no file is (or the
+    /// other file of the pair is), or the record pushed to the Redo does not follow.
+    #[test]
+    fn the_undo_and_redo_of_a_move_follow_a_file_renamed_in_a_new_folder() {
+        let p = |s: &str| PathBuf::from(s);
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Move {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: p("C:\\dst"),
+                items: vec![(p("C:\\src\\F"), p("C:\\dst\\F"))],
+                src_parent: p("C:\\src"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+                verify: false,
+                src_names: Default::default(),
+                removed_dirs: Vec::new(),
+            },
+            tag_changes: vec![
+                moved_keys("C:\\src\\F\\a.txt", "C:\\dst\\F\\a~1.txt"),
+                moved_keys("C:\\src\\F\\A.txt", "C:\\dst\\F\\A.txt"),
+                moved_keys("C:\\src\\F\\sub\\y.txt", "C:\\dst\\F\\sub~1\\y.txt"),
+                moved_keys("C:\\src\\F\\Sub\\x.txt", "C:\\dst\\F\\Sub\\x.txt"),
+            ],
+            tag_spans: Some(vec![4]),
+        };
+        let undone =
+            |at: &str, renamed: Vec<crate::application::job_manager::DescendantLanding>| {
+                let mut info = renamed_info(0, true);
+                info.items = vec![(p("C:\\dst\\F"), p(at))];
+                if !renamed.is_empty() {
+                    info.renamed_below = HashMap::from([(p("C:\\dst\\F"), renamed)]);
+                }
+                info
+            };
+        let expected = |top: &str, renamed_file: &str| {
+            vec![
+                moved_keys(&format!("{top}\\{renamed_file}"), "C:\\dst\\F\\a~1.txt"),
+                moved_keys(&format!("{top}\\A.txt"), "C:\\dst\\F\\A.txt"),
+                moved_keys(&format!("{top}\\sub~1\\y.txt"), "C:\\dst\\F\\sub~1\\y.txt"),
+                moved_keys(&format!("{top}\\Sub\\x.txt"), "C:\\dst\\F\\Sub\\x.txt"),
+            ]
+        };
+
+        let info = undone("C:\\src\\F", Vec::new());
+        let back = expected("C:\\src\\F", "a~1.txt");
+        assert_eq!(history_tag_changes(&entry, true, Some(&info)), back);
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(entry.clone()),
+            true,
+            Some(info),
+        );
+        let redo = s.redo_stack.last().expect("pushed to the Redo").clone();
+        assert_eq!(redo.tag_changes, back, "the record pushed to the Redo");
+        let mut info = renamed_info(0, true);
+        info.items = vec![(p("C:\\src\\F"), p("C:\\dst\\F"))];
+        assert_eq!(history_tag_changes(&redo, false, Some(&info)), back, "Redo");
+
+        // The folder lands as `F (2)`.
+        let info = undone("C:\\src\\F (2)", Vec::new());
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            expected("C:\\src\\F (2)", "a~1.txt")
+        );
+
+        // The Undo itself gives `a~1.txt` another name.
+        let info = undone(
+            "C:\\src\\F",
+            vec![crate::application::job_manager::DescendantLanding {
+                whole: false,
+                src: p("C:\\dst\\F\\a~1.txt"),
+                dest: p("C:\\src\\F\\a~2.txt"),
+                rel_dir: vec!["F".to_string()],
+            }],
+        );
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            expected("C:\\src\\F", "a~2.txt")
         );
     }
 

@@ -864,6 +864,18 @@ impl<'a> MergedIndex<'a> {
 }
 
 impl TransferUndoInfo {
+    /// The pairs noted below the items of [`items`](Self::items), by the source of the item: all of
+    /// them ([`descendant_items`](Self::descendant_items)) or the renamed ones
+    /// ([`renamed_below`](Self::renamed_below), #3451). An item is in at most one of the two. The
+    /// reader is the record of a copy, whose Redo finds a child by where it landed before.
+    pub fn landings_below(&self) -> std::collections::HashMap<PathBuf, Vec<DescendantLanding>> {
+        let mut all = self.descendant_items.clone();
+        for (src, renamed) in &self.renamed_below {
+            all.entry(src.clone()).or_insert_with(|| renamed.clone());
+        }
+        all
+    }
+
     pub fn merged_index(&self) -> MergedIndex<'_> {
         let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
         for merged in &self.merged_arrivals {
