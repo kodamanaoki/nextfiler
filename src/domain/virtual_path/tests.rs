@@ -5112,6 +5112,35 @@ fn test_from_string_search_ignores_unknown_and_invalid_query_keys() {
     );
 }
 
+/// A date outside the years a `SystemTime` holds is dropped from a URL as an invalid one is
+/// (#3430); kept, it panicked when the search built its matcher.
+#[test]
+fn test_from_string_search_drops_out_of_range_dates() {
+    let vp = VirtualPath::from_string(
+        "search://file:///C:/foo?q=a&modified_since=26-12-20&modified_before=%2B40000-01-01",
+    );
+    assert_eq!(
+        vp,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\foo"))),
+            query: Box::new(super::SearchQuery::new("a")),
+        }
+    );
+}
+
+/// A five-digit year keeps its `+` through the URL (#3430): read as a space, the sign would be
+/// trimmed and the condition would disappear.
+#[test]
+fn test_search_url_round_trips_a_five_digit_year() {
+    let url = "search://file:///C:/foo?q=a&modified_since=+12000-01-01";
+    let vp = VirtualPath::from_string(url);
+    let VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(query.modified_since.is_some());
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
 // ─── Content search (content, #800) ───────────────────────────────────
 
 #[test]

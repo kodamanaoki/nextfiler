@@ -41,6 +41,22 @@ fn token_client(timeout: Duration) -> reqwest::Client {
         .expect("an HTTP client with a timeout should be creatable")
 }
 
+/// The lifetime of an access token whose response gives none that can be used.
+const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// When the access token of a token response expires, from its `expires_in` (seconds).
+///
+/// A lifetime that is missing, unreadable, or leads past the last instant a `SystemTime` holds
+/// (the year 30828 on Windows; the plain addition panics there, #3430) counts as
+/// [`DEFAULT_TOKEN_LIFETIME`]: at worst the token is refreshed more often than needed.
+fn token_expiry(json: &serde_json::Value) -> SystemTime {
+    let now = SystemTime::now();
+    json.get("expires_in")
+        .and_then(|v| v.as_u64())
+        .and_then(|secs| now.checked_add(Duration::from_secs(secs)))
+        .unwrap_or(now + DEFAULT_TOKEN_LIFETIME)
+}
+
 /// The refresh token a debug build sends to `NEXTFILER_DEBUG_TOKEN_REFRESH_URL` instead of the
 /// real one (#3164 review): measuring a request with no answer needs no credentials.
 const DEBUG_REFRESH_TOKEN: &str = "nextfiler-debug-refresh-token";
@@ -818,17 +834,12 @@ impl OAuthTokenProvider {
             )));
         }
 
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3600);
-
         let access_token = json["access_token"].as_str().unwrap_or("").to_string();
         let refresh_token = json
             .get("refresh_token")
             .and_then(|v| v.as_str())
             .map(String::from);
-        let expires_at = Some(SystemTime::now() + Duration::from_secs(expires_in));
+        let expires_at = Some(token_expiry(&json));
 
         let mut token = AuthToken {
             access_token,
@@ -1142,11 +1153,6 @@ impl OAuthTokenProvider {
             )));
         }
 
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3600);
-
         let access_token = json["access_token"].as_str().unwrap_or("").to_string();
         // The refresh token grant of Dropbox does not return the refresh_token again in the
         // response. When it is absent from the response, the existing refresh token is carried over
@@ -1157,7 +1163,7 @@ impl OAuthTokenProvider {
             .and_then(|v| v.as_str())
             .map(String::from)
             .or_else(|| Some(refresh_token.to_string()));
-        let expires_at = Some(SystemTime::now() + Duration::from_secs(expires_in));
+        let expires_at = Some(token_expiry(&json));
 
         Ok(AuthToken {
             access_token,
@@ -1465,6 +1471,72 @@ mod tests {
         assert_eq!(token.refresh_token.as_deref(), Some("new-refresh"));
         // Attaching the user info is the caller's responsibility and is not done here.
         assert!(token.user_display_name.is_none());
+    }
+
+    /// A lifetime that leads past the last instant a `SystemTime` holds (the year 30828 on
+    /// Windows) is no lifetime: it gets the default, like a missing or unreadable one, where the
+    /// plain addition panicked (#3430). A long one that fits is kept as it is.
+    #[test]
+    fn an_expiry_past_the_system_time_limit_falls_back_to_the_default() {
+        // 30828-09-14, the last second a `SystemTime` holds, in seconds from 1970.
+        const LAST_SECS: u64 = 910_692_730_085;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let lifetime = |value: serde_json::Value| {
+            let before = SystemTime::now();
+            let expiry = token_expiry(&serde_json::json!({ "expires_in": value }));
+            let after = SystemTime::now();
+            // The clock moves between the two readings, so the lifetime is bracketed.
+            (
+                expiry.duration_since(after).unwrap_or_default(),
+                expiry.duration_since(before).unwrap(),
+            )
+        };
+        let is = |value: serde_json::Value, secs: u64| {
+            let (low, high) = lifetime(value.clone());
+            let expected = Duration::from_secs(secs);
+            assert!(
+                low <= expected && expected <= high,
+                "{value}: {low:?}..{high:?}"
+            );
+        };
+        is(serde_json::json!(1234), 1234);
+        // An hour inside the limit, then just past it.
+        is(
+            serde_json::json!(LAST_SECS - now - 3600),
+            LAST_SECS - now - 3600,
+        );
+        is(serde_json::json!(LAST_SECS - now + 1), 3600);
+        is(serde_json::json!(u64::MAX), 3600);
+        is(serde_json::json!("soon"), 3600);
+        is(serde_json::Value::Null, 3600);
+    }
+
+    /// The refresh itself succeeds with such a response (#3430).
+    #[tokio::test]
+    async fn test_exchange_refresh_token_survives_a_huge_expires_in() {
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"access_token":"fresh-access","expires_in":18446744073709551615}"#)
+            .create_async()
+            .await;
+
+        let token = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("{}/token", server.url()),
+            TOKEN_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token.access_token, "fresh-access");
+        assert!(!token.needs_refresh());
     }
 
     #[tokio::test]
