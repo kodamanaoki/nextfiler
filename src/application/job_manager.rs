@@ -3611,6 +3611,24 @@ impl CrossFsCtx<'_> {
         rel_dir: &[String],
         error: &AppError,
     ) {
+        self.note_failed_with(
+            src,
+            name,
+            top_src,
+            rel_dir,
+            crate::domain::file_system::FailureDetail::of(error),
+        );
+    }
+
+    /// [`note_failed`](Self::note_failed) with a reason that is not an error of its own.
+    fn note_failed_with(
+        &self,
+        src: &std::path::Path,
+        name: &str,
+        top_src: &std::path::Path,
+        rel_dir: &[String],
+        detail: crate::domain::file_system::FailureDetail,
+    ) {
         self.unfinished
             .borrow_mut()
             .push(crate::domain::file_system::UnfinishedItem {
@@ -3618,12 +3636,41 @@ impl CrossFsCtx<'_> {
                 name: name.to_string(),
                 top_src: top_src.to_path_buf(),
                 rel_dir: rel_dir.to_vec(),
-                kind: crate::domain::file_system::UnfinishedKind::Failed {
-                    detail: crate::domain::file_system::FailureDetail::of(error),
-                },
+                kind: crate::domain::file_system::UnfinishedKind::Failed { detail },
                 landed_name: None,
             });
     }
+}
+
+/// What is at the destination where [`copy_one_item`] is about to place a folder (#3423).
+///
+/// A failed lookup is an error, not "nothing there": the kind decides whether the item is carried.
+/// A file comes before a folder of the same name. Costs one round trip, and one or two more if
+/// something is there.
+fn folder_spot(
+    ctx: &CrossFsCtx,
+    dest_dir: &std::path::Path,
+    name: &str,
+    target_path: &std::path::Path,
+) -> Result<Option<crate::domain::file_system::FileItem>, AppError> {
+    let existing = if ctx.w_dest_fs.requires_create_before_write() {
+        // The synthetic path is not a valid id.
+        ctx.w_dest_fs.resolve_existing(dest_dir, name)?
+    } else {
+        ctx.dest_fs
+            .try_exists(target_path)?
+            .then(|| target_path.to_path_buf())
+    };
+    let item = existing
+        .map(|path| ctx.dest_fs.get_item(&path))
+        .transpose()?;
+    // Where a file and a folder can share a name, the lookup may have answered with the folder.
+    if item.as_ref().is_some_and(|item| item.is_dir())
+        && let Some(file) = ctx.w_dest_fs.resolve_existing_file(dest_dir, name)?
+    {
+        return ctx.dest_fs.get_item(&file).map(Some);
+    }
+    Ok(item)
 }
 
 /// Builds the comparison material passed to the conflict dialog (#801).
@@ -3831,6 +3878,10 @@ fn copy_one_item(
     ));
     // The first element of the queue is the top-level item itself. The rest are items underneath.
     let mut is_root = true;
+    // The folders at the destination that were there before. Only in them (and where the top-level
+    // item lands) can a folder underneath meet an existing item, so a tree that is created anew costs
+    // no lookups (#3423).
+    let mut merged_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     // The modification times of created folders are noted in `stop.dir_times` (#1486). They are
     // applied after leaving this loop — a folder's modification time advances when a child is
     // written, so setting it right after creating the folder would be lost. When leaving with
@@ -3909,23 +3960,41 @@ fn copy_one_item(
             // exists (local `AlreadyExists` / WebDAV 405 / SFTP/FTP EEXIST / Graph `fail`), or it
             // succeeds in the first place (the marker PUT of S3 is idempotent) — either way it
             // silently merges into the user's folder, and the return value cannot tell. When it
-            // cannot be confirmed (`Err`), it is treated as a merge (this only drops it from the
-            // undoable record and does not tip toward carrying away the user's things).
+            // cannot be confirmed, the transfer stops (#3423).
             //
-            // ID-based file systems (`requires_create_before_write`) are not looked at. They either
+            // On ID-based file systems (`requires_create_before_write`) no merge occurs: they either
             // create a new one of the same name (Google Drive) or propagate the creation failure
-            // below (409 of Box), so no merge occurs, and the synthetic path is not a valid id
-            // either.
+            // below (409 of Box).
             //
-            // "Whether it was something we created" (`stop.wrote`, #2633) tips the other way — it
-            // is read as not created only when it was **confirmed** to exist. If it could not be
-            // confirmed yet the creation succeeded, it is a new entity, and failing to count it
-            // would leave Redo out of step with reality.
-            let mut confirmed_existing = false;
-            if is_root && !ctx.w_dest_fs.requires_create_before_write() {
-                let presence = ctx.dest_fs.try_exists(&target_path);
-                confirmed_existing = matches!(presence, Ok(true));
-                landed = !matches!(presence, Ok(false));
+            // **An existing file with the name is left alone, and the folder is not carried** (#3423).
+            // This holds on every destination, also where a file and a folder of one name can stand
+            // side by side (Google Drive, S3): the owner's decision, the same as #3409. Nothing is
+            // asked here, as for every folder of this route.
+            let mut merges = false;
+            if is_root || merged_dirs.contains(&current_dest_dir) {
+                let spot = folder_spot(ctx, &current_dest_dir, placed_name, &target_path)?;
+                // A link may lead to a folder (FTP lists it without following it), so it is not known
+                // to be of the other kind: as before, the transfer goes on into it.
+                if spot.as_ref().is_some_and(|existing| {
+                    !existing.is_dir()
+                        && existing.file_type != crate::domain::file_system::FileType::Symlink
+                }) {
+                    *processed_items += 1;
+                    ctx.note_failed_with(
+                        &src_path,
+                        &item.name,
+                        top_src,
+                        &rel_dir,
+                        crate::domain::file_system::FailureDetail::other_kind(),
+                    );
+                    if is_root {
+                        return Ok((ItemOutcomeKind::Failed { wrote: false }, Vec::new()));
+                    }
+                    skipped_descendant = true;
+                    continue;
+                }
+                merges = spot.is_some() && !ctx.w_dest_fs.requires_create_before_write();
+                landed |= is_root && merges;
             }
             // Create the directory, and use the "real path / real id" of the creation target as the
             // children's parent. On ID-based file systems (GD) the synthetic path becomes an invalid
@@ -3935,8 +4004,8 @@ fn copy_one_item(
                 .create_dir(&current_dest_dir, placed_name, None)
             {
                 Ok(p) => {
-                    // A top-level folder confirmed to exist is not something we created (#2532).
-                    stop.wrote |= !confirmed_existing;
+                    // A folder that was there before is not something we created (#2532).
+                    stop.wrote |= !merges;
                     p
                 }
                 // ID-based file systems cannot proceed without the parent id, so the failure is
@@ -3967,6 +4036,9 @@ fn copy_one_item(
                 placed_name,
                 created_dir,
             );
+            if merges {
+                merged_dirs.insert(created_dir.clone());
+            }
 
             if is_root {
                 root_dest = Some(created_dir.clone());
@@ -4100,8 +4172,8 @@ fn copy_one_item(
 
             // Existing-item detection (conflict decision): ID-based file systems look for the entity
             // (real id) with resolve_existing. In the default case (None), it is treated as
-            // path-based and the existence of the synthetic path is checked with the generic
-            // exists.
+            // path-based and the existence of the synthetic path is checked. A lookup that fails stops
+            // the transfer (#3423): taken for "absent", the write would replace an item unasked.
             let existing = match ctx
                 .w_dest_fs
                 .resolve_existing(&current_dest_dir, dest_name)?
@@ -4109,7 +4181,7 @@ fn copy_one_item(
                 Some(handle) => Some(handle),
                 None if !ctx.w_dest_fs.requires_create_before_write() => ctx
                     .dest_fs
-                    .exists(&target_path)
+                    .try_exists(&target_path)?
                     .then(|| target_path.clone()),
                 None => None,
             };
@@ -4229,6 +4301,29 @@ fn copy_one_item(
                     };
                     conflict.resolve(&info)
                 };
+                // **A file does not overwrite a folder** (#3423): both stay, and the item is listed. It
+                // is decided before the source is opened. The kind is read once the answer is known,
+                // so only an overwrite pays for it; a lookup that fails stops the transfer, because
+                // it must not be taken for a file. An own item being replaced is known to be a file.
+                if matches!(resolution, ConflictResolution::Overwrite)
+                    && !replaces_own
+                    && ctx.dest_fs.get_item(&existing_handle)?.is_dir()
+                {
+                    conflict.withdraw_overwrite();
+                    *processed_items += 1;
+                    ctx.note_failed_with(
+                        &src_path,
+                        &item.name,
+                        top_src,
+                        &rel_dir,
+                        crate::domain::file_system::FailureDetail::other_kind(),
+                    );
+                    if is_root {
+                        return Ok((ItemOutcomeKind::Failed { wrote: false }, Vec::new()));
+                    }
+                    skipped_descendant = true;
+                    continue;
+                }
                 match resolution {
                     // Overwrite the existing handle (real id). No new id is created, so no duplicate
                     // arises. For the top level it is noted as a per-item landing (#2532) — with only

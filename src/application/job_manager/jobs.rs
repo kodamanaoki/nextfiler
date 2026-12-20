@@ -7228,8 +7228,9 @@ impl SyncApplyJob {
         // mark would be decided by different rules.
         let mut unexpected =
             ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
-        // Items left out because their name cannot be placed at the destination (#3234). The
-        // other groups are still carried; the sync then ends as a partial failure naming them.
+        // Items left out because their name cannot be placed at the destination (#3234), or because
+        // an overwrite was refused (#3423). The other groups are still carried; the sync then ends as
+        // a partial failure naming them.
         let mut rejected = Vec::new();
         for (dest_dir, overwrite, direction, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {
@@ -7265,6 +7266,15 @@ impl SyncApplyJob {
                         )
                     })
                     .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                // An overwrite the FS refused because a folder is involved (#3423): the call still
+                // succeeds, so without this the sync would report the item as synced.
+                for refused in conflict.refused() {
+                    if let Some(i) = srcs.iter().position(|src| *src == refused.src) {
+                        rejected.push((items[i].relative.clone(), refused.detail.clone()));
+                    }
+                }
+                // The resolver is shared by the groups.
+                conflict.take_left_names();
             } else {
                 let count = srcs.len();
                 // Folder sync has its own preview and confirmation flow, so the transfer list
@@ -7307,8 +7317,8 @@ impl SyncApplyJob {
 }
 
 /// The items a streaming transfer of one sync group left out while it went on (#3234): the
-/// `Failed` rows, which `cross_fs_copy_items` notes only for a name that cannot be placed under the
-/// destination (#3211). Each is named by its path relative to the sync roots — the form of the
+/// `Failed` rows, which `cross_fs_copy_items` notes for a name that cannot be placed under the
+/// destination (#3211) and for an item of the other kind there (#3423). Each is named by its path relative to the sync roots — the form of the
 /// preview's path column — because a rejected name such as `..` alone does not say which item it
 /// was. The other kinds are not reported: `Skipped` is the user's choice in a conflict dialog, and
 /// `NotAttempted` only accompanies an error that stops the sync anyway.

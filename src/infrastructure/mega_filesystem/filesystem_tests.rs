@@ -1690,6 +1690,23 @@ fn resolve_existing_returns_first_match_or_none() {
     );
 }
 
+/// Only a file is answered (#3423): MEGA lets a file and a folder share a name.
+#[test]
+fn resolve_existing_file_passes_over_folders() {
+    let m = mega();
+    let fs = fs_of(&m);
+    let w = writable(&fs);
+    assert_eq!(
+        w.resolve_existing_file(Path::new("/"), "docs").unwrap(),
+        None
+    );
+    assert_eq!(
+        w.resolve_existing_file(Path::new("/DIRB0002"), "b.txt")
+            .unwrap(),
+        Some(PathBuf::from("/DIRB0002/FILE0003"))
+    );
+}
+
 fn mock_chunk(m: &mut Mega, offset: u64) -> mockito::Mock {
     m.server
         .mock("POST", format!("/ul/{offset}").as_str())

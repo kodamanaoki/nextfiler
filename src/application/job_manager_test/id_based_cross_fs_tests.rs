@@ -30,6 +30,9 @@ pub(super) struct GdMockFs {
     inner: Arc<MockFileSystem>,
     /// Name -> real id of an existing item. `resolve_existing` looks this up.
     existing: Mutex<HashMap<String, PathBuf>>,
+    /// Name -> real id of a file that `resolve_existing` does not answer with, because a folder of
+    /// the same name comes first.
+    file_behind_folder: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl GdMockFs {
@@ -37,7 +40,16 @@ impl GdMockFs {
         Self {
             inner,
             existing: Mutex::new(HashMap::new()),
+            file_behind_folder: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn with_file_behind_folder(self, name: &str, id: &str) -> Self {
+        self.file_behind_folder
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), PathBuf::from(id));
+        self
     }
 
     pub(super) fn with_existing(self, name: &str, id: &str) -> Self {
@@ -102,6 +114,9 @@ impl WritableFileSystem for GdMockFs {
     }
     fn resolve_existing(&self, _dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
         Ok(self.existing.lock().unwrap().get(name).cloned())
+    }
+    fn resolve_existing_file(&self, _dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        Ok(self.file_behind_folder.lock().unwrap().get(name).cloned())
     }
     fn open_write(
         &self,

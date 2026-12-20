@@ -633,7 +633,12 @@ Because the job layer does not resolve conflicts on the native path, **the file 
 2. On `412` (`CopyMoveOutcome::DestinationExists`) the conflict resolver is asked. The comparison
    shown in the dialog costs two `PROPFIND` `Depth: 0` (source and destination); once the user has
    chosen "for all", that step is skipped.
-3. *Overwrite* sends the same request again with `Overwrite: T`; *Skip* leaves the item (it is not
+3. *Overwrite* reads the kind of both sides (two `PROPFIND` `Depth: 0`) and, when both are files,
+   sends the same request again with `Overwrite: T`. With a folder on either side nothing more is
+   sent: both items stay, the item is listed with the reason, and the transfer goes on (#3423). The
+   server deletes the destination first when it gets `Overwrite: T`, whatever it is (RFC 4918
+   §9.8.4 / §9.9.3; measured on wsgidav for `COPY` and `MOVE`). A kind that cannot be read stops the
+   transfer, also when the `207` has no `resourcetype` in a 2xx `propstat`. *Skip* leaves the item (it is not
    reported as copied); *Cancel* stops the job; *Keep both* tries candidate names from
    `resolve_duplicate_name`, each with `Overwrite: F`, at most `KEEP_BOTH_MAX_ATTEMPTS` = 100.
 
@@ -786,7 +791,7 @@ re-measured.
 | unit tests in `error`, `transfer`, `repository`, `connections` | `mockito` where HTTP is needed | yes | status → `AppError`, redirect message, writer states and cancel, profile store, registration, restart, retirement, `forget` removing the certificate record |
 | unit tests in `filesystem` | `mockito` | yes | one request per item, conflict resolution (overwrite, skip, keep both, cancel), `412` → `AlreadyExists`, `try_exists`, the Office matrix (`office_can_open`), Nextcloud trash path |
 | `webdav_connect_dialog`, `cert_tofu`, `cloud_web_url`, `virtual_path`, `connect_dialog_for` | none | yes | input validation, the trust store and verifier and whether a certificate record is shared with another profile (`cert_tofu`), URL for other applications, parsing and display, routing of an unconnected address |
-| `webdav_filesystem::live_server_test` (`live_*`, ten tests) | any WebDAV server named by `NEXTFILER_WEBDAV_*` | no (`#[ignore]`) | listing, base path, create / upload / copy / move / delete, collection copy and move with children, addressing of special names, conflict choices, large file streaming, Digest negotiation, the Office link verdict, exclusive create |
+| `webdav_filesystem::live_server_test` (`live_*`, fourteen tests) | any WebDAV server named by `NEXTFILER_WEBDAV_*` | no (`#[ignore]`) | listing, base path, create / upload / copy / move / delete, collection copy and move with children, addressing of special names, conflict choices, large file streaming, Digest negotiation, the Office link verdict, exclusive create |
 
 There is no in-process WebDAV or TLS server. `mockito` serves plain HTTP only, so the TLS paths are
 tested by injecting a captured certificate (`set_captured_cert_for_test`) and by the live tests.

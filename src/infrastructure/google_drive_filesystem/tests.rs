@@ -1062,6 +1062,65 @@ fn resolve_existing_escapes_backslashes_in_the_name() {
     }
 }
 
+/// The lookup for a file leaves folders out in the query itself (#3423). Fails when: only the first
+/// match of the name is asked for, which may be the folder.
+#[test]
+fn resolve_existing_file_asks_for_files_only() {
+    let mut server = Server::new();
+    let m = server
+        .mock("GET", "/files")
+        .match_query(Matcher::UrlEncoded(
+            "q".to_string(),
+            "'PARENT_ID' in parents and name = 'docs' and trashed = false and mimeType != \
+                 'application/vnd.google-apps.folder'"
+                .to_string(),
+        ))
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"HIT","name":"docs","mimeType":"text/plain"}]}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let found = fs
+        .resolve_existing_file(Path::new("PARENT_ID"), "docs")
+        .unwrap();
+    assert_eq!(found, Some(PathBuf::from("HIT")));
+    m.assert();
+}
+
+/// An empty page that announces another one is not the end (#3423): Drive may send one before the
+/// match. Fails when: the continuation token is not asked for or not followed.
+#[test]
+fn a_lookup_by_name_follows_an_empty_page() {
+    let mut server = Server::new();
+    let first = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*nextPageToken.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"nextPageToken":"P 2","files":[]}"#)
+        .expect(2)
+        .create();
+    let second = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*&pageToken=P%202$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"HIT","name":"docs","mimeType":"text/plain"}]}"#)
+        .expect(2)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let dir = Path::new("PARENT_ID");
+    let hit = Some(PathBuf::from("HIT"));
+    assert_eq!(fs.resolve_existing_file(dir, "docs").unwrap(), hit);
+    assert_eq!(fs.resolve_existing(dir, "docs").unwrap(), hit);
+    first.assert();
+    second.assert();
+}
+
 /// Returns `None` when no item of the same name exists.
 #[test]
 fn test_resolve_existing_not_found() {
@@ -1842,72 +1901,27 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     assert!(conflict.overwrote());
 }
 
-/// When the source's modified time cannot be read, **no date-time is put in the rename's PATCH**
-/// (#1835 / #1845).
-///
-/// The cleanup of an overwrite makes the date-time jump with a rename, but if there is no value to
-/// put in, it is **not filled with the current time** — filling it would look as if "the date-time
-/// is the same as the source" while in fact only the transfer time had been written (the same
-/// convention as the streaming route's "do nothing even if the source returns no date-time").
+/// When the source cannot be read, its kind is unknown, so the overwrite stops **before anything is
+/// sent** (the owner's decision in #3423). Taking it for a file would delete the existing file for what
+/// may be a folder.
 #[test]
-fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
+fn copy_items_overwrite_stops_when_the_source_is_unreadable() {
     let mut server = Server::new();
     let _probe = gd_conflict_probe(&mut server);
-    // Both the fetch of the comparison material and the fetch of the modified time fall into this
-    // one failure.
     let _src = server
         .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
         .with_status(500)
         .with_body(r#"{"error":{"message":"boom"}}"#)
         .create();
-    let _listing = server
-        .mock(
-            "GET",
-            Matcher::Regex(r"^/files\?q=.*pageSize=1000".to_string()),
-        )
-        .with_status(200)
-        .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
-        .create();
-    let copy = server
-        .mock("POST", "/files/10/copy")
-        .match_body(Matcher::Json(serde_json::json!({
-            "parents": ["PARENT_ID"],
-            "name": "a.txt.nextfiler-replacing",
-        })))
-        .with_status(200)
-        .with_body(r#"{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}"#)
-        .expect(1)
-        .create();
-    let _placed = server
-        .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
-        .with_status(200)
-        .with_body(
-            r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2026-08-23T10:00:00Z"}]}"#,
-        )
-        .expect(1)
-        .create();
-    let _delete = server.mock("DELETE", "/files/9").with_status(204).create();
-    let rename = server
-        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
-        .match_body(Matcher::Json(serde_json::json!({ "name": "a.txt" })))
-        .with_status(200)
-        .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
-        .expect(1)
-        .create();
-    // No PATCH carrying a date-time goes out at all. `rename` was created first, so a body of just
-    // `{"name":"a.txt"}` is absorbed by it — only a body with a date-time added comes here.
-    let timestamped = server
-        .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
-        .match_body(Matcher::Regex("modifiedTime".to_string()))
-        .expect(0)
-        .create();
+    let copy = server.mock("POST", "/files/10/copy").expect(0).create();
+    let delete = server.mock("DELETE", "/files/9").expect(0).create();
 
     let fs = create_test_fs(&server.url());
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
     let names = vec!["a.txt".to_string()];
-    fs.copy_items(
+    let result = fs.copy_items(
         &[PathBuf::from("gdrive://10")],
         Some(&names),
         None,
@@ -1916,12 +1930,11 @@ fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
         &mut conflict,
         None,
         None,
-    )
-    .expect("copy should succeed even without the source timestamp");
+    );
 
+    assert!(result.is_err());
     copy.assert();
-    rename.assert();
-    timestamped.assert();
+    delete.assert();
 }
 
 /// "Keep both" puts the alternative name decided by `resolve_duplicate_name` into the `name` of the
@@ -3008,108 +3021,74 @@ fn duplicate_item_returns_the_partial_container_when_cancelled_mid_tree() {
     list.assert();
 }
 
-/// **The temporary name of an overwrite also becomes the container's name as it is** (#1153 /
-/// #1844).
+/// A folder does not replace an existing **file** of its name (#3423). Google Drive's deletion does not
+/// go through the trash, so the file would be gone for good.
 ///
-/// The copy of a folder where a **file** of the same name exists at the destination (an overwrite
-/// between folders stops earlier with `OverwriteUnsupported`). The container is created under the
-/// temporary name, and after the transfer is done the existing one is deleted and the container is
-/// renamed to the target name — the convention that **deletion happens only after the transfer
-/// succeeds** is the same for the hierarchy reproduction.
-///
-/// **No date-time is put in the final rename.** The folder's modified time is the business of
-/// #1486, and putting it in here would create a route where "the folder's date-time changes
-/// depending on whether the same name exists at the destination".
+/// Fails when: a container is created or the folder is re-linked, or the existing file is deleted.
 #[test]
-fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
-    let mut server = Server::new();
-    // A file of the same name (id `9`) exists at the destination.
-    let _probe = server
-        .mock(
-            "GET",
-            Matcher::Regex(r"^/files\?q=.*name%20%3D%20%27docs%27.*pageSize=1$".to_string()),
-        )
-        .with_status(200)
-        .with_body(r#"{"files":[{"id":"9","name":"docs","mimeType":"text/plain","size":"2"}]}"#)
-        .expect_at_least(1)
-        .create();
-    let _src = server
-        .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
-        .with_status(200)
-        .with_body(gd_folder("10", "docs"))
-        .create();
-    // The check of whether the temporary name is free (the enumeration of the destination folder).
-    let _taken = server
-        .mock(
-            "GET",
-            Matcher::Regex(r"^/files\?q=%27PARENT_ID%27.*pageSize=1000".to_string()),
-        )
-        .with_status(200)
-        .with_body(r#"{"files":[{"id":"9","name":"docs","mimeType":"text/plain","size":"2"}]}"#)
-        .create();
-    let create = gd_create_dir(&mut server, "docs.nextfiler-replacing", "PARENT_ID", "200");
-    let _list = gd_children(&mut server, "10", "");
-    // Cleanup: look up again the actual item placed under the temporary name → delete the existing
-    // one → rename to the target name.
-    let placed = server
-        .mock(
-            "GET",
-            Matcher::Regex(
-                r"^/files\?q=.*name%20%3D%20%27docs.nextfiler-replacing%27.*pageSize=1$"
-                    .to_string(),
-            ),
-        )
-        .with_status(200)
-        .with_body(format!(
-            r#"{{"files":[{}]}}"#,
-            gd_folder("200", "docs.nextfiler-replacing")
-        ))
-        .expect(1)
-        .create();
-    let delete = server.mock("DELETE", "/files/9").expect(1).create();
-    let rename = server
-        .mock("PATCH", Matcher::Regex(r"^/files/200$".to_string()))
-        .match_body(Matcher::Json(serde_json::json!({ "name": "docs" })))
-        .with_status(200)
-        .with_body(gd_folder("200", "docs"))
-        .expect(1)
-        .create();
+fn an_overwrite_of_a_file_by_a_folder_is_refused() {
+    for is_move in [false, true] {
+        let mut server = Server::new();
+        let _probe = server
+            .mock(
+                "GET",
+                Matcher::Regex(r"^/files\?q=.*name%20%3D%20%27docs%27.*pageSize=1$".to_string()),
+            )
+            .with_status(200)
+            .with_body(r#"{"files":[{"id":"9","name":"docs","mimeType":"text/plain","size":"2"}]}"#)
+            .expect_at_least(1)
+            .create();
+        let _src = server
+            .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
+            .with_status(200)
+            .with_body(gd_folder("10", "docs"))
+            .create();
+        let create = server.mock("POST", Matcher::Any).expect(0).create();
+        let update = server.mock("PATCH", Matcher::Any).expect(0).create();
+        let delete = server.mock("DELETE", Matcher::Any).expect(0).create();
 
-    let fs = create_test_fs(&server.url());
-    let ui =
-        crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
-    let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
-    let names = vec!["docs".to_string()];
-    let seen: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
-    let record = |info: crate::domain::file_system::ProgressInfo| {
-        seen.lock()
-            .unwrap()
-            .push((info.processed_items, info.current_item_name));
-    };
-    fs.copy_items(
-        &[PathBuf::from("gdrive://10")],
-        Some(&names),
-        None,
-        Path::new("PARENT_ID"),
-        None,
-        &mut conflict,
-        Some(&record),
-        None,
-    )
-    .expect("the overwrite copy must succeed");
+        let fs = create_test_fs(&server.url());
+        let ui = crate::tests::mocks::FixedChoiceDelegate(
+            crate::domain::job_ui::OverwriteChoice::Overwrite,
+        );
+        let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
+        let names = vec!["docs".to_string()];
+        let srcs = [PathBuf::from("gdrive://10")];
+        let dest = Path::new("PARENT_ID");
+        if is_move {
+            fs.move_items(
+                &srcs,
+                Some(&names),
+                None,
+                dest,
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+        } else {
+            fs.copy_items(
+                &srcs,
+                Some(&names),
+                None,
+                dest,
+                None,
+                &mut conflict,
+                None,
+                None,
+            )
+        }
+        .expect("a refusal does not end the transfer");
 
-    create.assert();
-    placed.assert();
-    delete.assert();
-    rename.assert();
-    // **The temporary name is not shown in the progress.** If the spelling used for the transfer
-    // were displayed as it is, the progress dialog would show a `docs.nextfiler-replacing` that the
-    // user does not recognize.
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![(1, "docs".to_string())],
-        "the target name must appear in the progress"
-    );
+        create.assert();
+        update.assert();
+        delete.assert();
+        assert_eq!(conflict.refused().len(), 1, "move={is_move}");
+        assert_eq!(
+            conflict.refused()[0].detail,
+            crate::domain::file_system::FailureDetail::other_kind()
+        );
+    }
 }
 
 /// Duplicate (`duplicate_item`) also creates a new object just like copy, so it carries over the

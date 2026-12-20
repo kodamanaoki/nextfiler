@@ -3395,3 +3395,105 @@ fn box_copy_survives_a_reply_slower_than_the_idle_timeout() {
     });
     result.expect("Box copy: the slow reply should be waited for");
 }
+
+/// With a folder on either side nothing of the pair is sent, and the next item is carried (#3423).
+/// A request that has no mock fails the transfer, so a temporary name or a deletion shows up as an
+/// error.
+#[test]
+fn an_overwrite_with_a_folder_is_refused_and_the_rest_is_carried() {
+    use crate::domain::file_system::FailureDetail;
+    let other_kind = FailureDetail::other_kind();
+    let unsupported = FailureDetail::of(&AppError::OverwriteUnsupported("x".to_string()));
+    for is_move in [false, true] {
+        for (source, existing, reason) in [
+            ("folder", "file", &other_kind),
+            ("file", "folder", &other_kind),
+            ("folder", "folder", &unsupported),
+        ] {
+            let mut server = Server::new();
+            let _listing = server
+                .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
+                .with_status(200)
+                .with_body(format!(
+                    r#"{{"total_count":1,"offset":0,"limit":1000,"entries":[
+                        {{"type":"{existing}","id":"9","name":"x"}}
+                    ]}}"#
+                ))
+                .create();
+            // Box looks an id up as a folder first, then as a file.
+            let _as_folder = server
+                .mock("GET", Matcher::Regex(r"^/folders/10".to_string()))
+                .with_status(if source == "folder" { 200 } else { 404 })
+                .with_body(r#"{"type":"folder","id":"10","name":"x"}"#)
+                .create();
+            let _as_file = server
+                .mock("GET", Matcher::Regex(r"^/files/10\?".to_string()))
+                .with_status(if source == "file" { 200 } else { 404 })
+                .with_body(r#"{"type":"file","id":"10","name":"x","size":9}"#)
+                .create();
+            let _next_as_folder = server
+                .mock("GET", Matcher::Regex(r"^/folders/11".to_string()))
+                .with_status(404)
+                .with_body(r#"{"type":"error","status":404}"#)
+                .create();
+            let (verb, path) = if is_move {
+                ("PUT", "/files/11")
+            } else {
+                ("POST", "/files/11/copy")
+            };
+            let carried = server
+                .mock(verb, path)
+                .with_status(200)
+                .with_body(r#"{"type":"file","id":"100","name":"ok.txt"}"#)
+                .expect(1)
+                .create();
+
+            let fs = create_test_fs(&server.url());
+            let noop = crate::domain::job_ui::NoopJobUiDelegate;
+            let mut conflict = crate::domain::job_ui::ConflictResolver::with_unattended(
+                &noop,
+                true,
+                crate::domain::job_ui::UnattendedPolicy::Overwrite,
+            );
+            let srcs = [PathBuf::from("box://10"), PathBuf::from("box://11")];
+            let names = vec!["x".to_string(), "ok.txt".to_string()];
+            let dest = Path::new("0");
+            if is_move {
+                fs.move_items(
+                    &srcs,
+                    Some(&names),
+                    None,
+                    dest,
+                    None,
+                    &mut conflict,
+                    None,
+                    None,
+                )
+            } else {
+                fs.copy_items(
+                    &srcs,
+                    Some(&names),
+                    None,
+                    dest,
+                    None,
+                    &mut conflict,
+                    None,
+                    None,
+                )
+            }
+            .expect("a refusal does not end the transfer");
+
+            let case = format!("{source} onto {existing}, move={is_move}");
+            carried.assert();
+            let [refused] = conflict.refused() else {
+                panic!("{case}: {:?}", conflict.refused());
+            };
+            assert_eq!(
+                (&refused.src, &refused.detail),
+                (&srcs[0], reason),
+                "{case}"
+            );
+            assert!(!conflict.overwrote(), "{case}");
+        }
+    }
+}

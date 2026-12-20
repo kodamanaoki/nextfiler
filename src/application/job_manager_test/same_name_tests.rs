@@ -38,6 +38,9 @@ struct CloudLike {
     reads: Mutex<Vec<PathBuf>>,
     /// Whether it can remove an empty folder, which Google Drive and WebDAV cannot.
     removes_empty_dirs: bool,
+    /// Whether an overwrite with a folder on either side is refused item by item, as on Dropbox, Box,
+    /// Google Drive, pCloud and WebDAV (#3423). Otherwise it ends the transfer.
+    refuses_folders: bool,
 }
 
 impl CloudLike {
@@ -52,6 +55,7 @@ impl CloudLike {
             rule,
             reads: Mutex::default(),
             removes_empty_dirs: true,
+            refuses_folders: false,
         })
     }
 
@@ -73,6 +77,12 @@ impl CloudLike {
             if target.exists() {
                 match conflict.resolve(&ConflictInfo::named(&name)) {
                     ConflictResolution::Skip => continue,
+                    ConflictResolution::Overwrite
+                        if self.refuses_folders && (src.is_dir() || target.is_dir()) =>
+                    {
+                        conflict.refuse_overwrite(src, &name, src.is_dir(), target.is_dir());
+                        continue;
+                    }
                     ConflictResolution::Overwrite if target.is_dir() => {
                         return Err(AppError::Io(std::io::ErrorKind::Unsupported.into()));
                     }
@@ -1409,6 +1419,7 @@ fn a_move_that_cannot_remove_folders_does_not_merge() {
                     rule: NameEquivalence::IgnoreCase,
                     reads: Mutex::default(),
                     removes_empty_dirs: false,
+                    refuses_folders: false,
                 }) as Arc<dyn FileSystem>;
                 let dest = match route {
                     Route::Streaming => CloudLike::new(false) as Arc<dyn FileSystem>,
@@ -1462,6 +1473,7 @@ fn a_whole_folder_stays_beside_a_taken_apart_one() {
                 rule: NameEquivalence::IgnoreCase,
                 reads: Mutex::default(),
                 removes_empty_dirs: false,
+                refuses_folders: false,
             }) as Arc<dyn FileSystem>;
             let dest = match route {
                 Route::Streaming => CloudLike::new(false) as Arc<dyn FileSystem>,
@@ -1675,4 +1687,192 @@ fn a_skip_is_attributed_by_source_identity() {
 
     let listed: Vec<&Path> = rows.items().iter().map(|row| row.src.as_path()).collect();
     assert_eq!(listed, [Path::new("/x/old.txt")]);
+}
+
+// ---- An item of the other kind at the destination (#3423) ----
+
+/// Either two instances, or one that transfers by itself and refuses folders.
+fn refusing_route(route: Route) -> (Arc<dyn FileSystem>, Arc<dyn FileSystem>) {
+    match route {
+        Route::Streaming => (CloudLike::new(false), CloudLike::new(false)),
+        Route::ServerSide => {
+            let mut fs = CloudLike::new(true);
+            Arc::get_mut(&mut fs).expect("unshared").refuses_folders = true;
+            (fs.clone(), fs)
+        }
+    }
+}
+
+fn other_kind() -> UnfinishedKind {
+    UnfinishedKind::Failed {
+        detail: crate::domain::file_system::FailureDetail::other_kind(),
+    }
+}
+
+/// Both items stay, a move keeps the source, the list names the item and the reason, and the rest is
+/// carried.
+///
+/// Fails when: the existing item is replaced, the transfer stops, the row is missing (or says
+/// "skipped"), or a move removes the source of an item that was not carried — the empty folder is the
+/// one that looks carried when the failure to create it is ignored.
+#[test]
+fn an_item_of_the_other_kind_is_left_alone() {
+    for route in ROUTES {
+        for is_move in [false, true] {
+            for (policy, answers) in [
+                (Some(Overwrite), &[][..]),
+                (None, &[OverwriteChoice::OverwriteAll][..]),
+            ] {
+                let f = Fixture::new();
+                f.put("x/file", "new", 1);
+                f.put("x/dir/in.txt", "new", 1);
+                std::fs::create_dir(f.at("x/empty")).unwrap();
+                f.put("x/ok.txt", "ok", 1);
+                f.put("d/file/old.txt", "old", 9);
+                f.put("d/dir", "old dir", 9);
+                f.put("d/empty", "old empty", 9);
+                let (src, dest) = refusing_route(route);
+                let items = f.sources(&src, &["x/file", "x/dir", "x/empty", "x/ok.txt"]);
+
+                let ran = f.run(is_move, policy, answers, items, dest);
+
+                let case = format!("{route:?} move={is_move} {policy:?}");
+                let mut rows = ran.rows();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(
+                    rows,
+                    ["x\\dir", "x\\empty", "x\\file"].map(|at| (at.to_string(), other_kind())),
+                    "{case}"
+                );
+                assert_eq!(
+                    f.tree("d"),
+                    [
+                        "dir=old dir",
+                        "empty=old empty",
+                        "file\\old.txt=old",
+                        "ok.txt=ok"
+                    ],
+                    "{case}"
+                );
+                let mut left = vec!["dir\\in.txt=new", "empty\\", "file=new"];
+                if !is_move {
+                    left.push("ok.txt=ok");
+                }
+                assert_eq!(f.tree("x"), left, "{case}");
+                assert!(!ran.undo.overwrote, "{case}: nothing was overwritten");
+            }
+        }
+    }
+}
+
+/// The same inside a folder that is merged (streaming). Fails when: only the top level is looked at, or
+/// the source folder is taken for fully carried.
+#[test]
+fn an_item_of_the_other_kind_is_left_alone_inside_a_merged_folder() {
+    let f = Fixture::new();
+    f.put("x/m/sub/file", "new", 1);
+    f.put("x/m/sub/dir/in.txt", "new", 1);
+    f.put("x/m/sub/ok.txt", "ok", 1);
+    f.put("d/m/sub/file/old.txt", "old", 9);
+    f.put("d/m/sub/dir", "old dir", 9);
+
+    let ran = f.run_route(Route::Streaming, true, Overwrite, &[], &["x/m"]);
+
+    let mut rows = ran.rows();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        rows,
+        ["sub\\dir", "sub\\file"].map(|at| (at.to_string(), other_kind()))
+    );
+    assert_eq!(
+        f.tree("d"),
+        [
+            "m\\sub\\dir=old dir",
+            "m\\sub\\file\\old.txt=old",
+            "m\\sub\\ok.txt=ok"
+        ]
+    );
+    assert!(f.at("x/m/sub/dir/in.txt").exists());
+    assert!(f.at("x/m/sub/file").exists());
+}
+
+/// After a folder was refused against the user's file, a file of the same name in the same transfer
+/// still replaces that file: nothing of the transfer is there. Fails when: the refused name counts as
+/// placed, so that the second item is listed as having the name of another one.
+#[test]
+fn a_refused_item_does_not_hold_the_name() {
+    let f = Fixture::new();
+    f.put("x/n/in.txt", "in", 1);
+    f.put("y/n", "new", 1);
+    f.put("d/n", "old", 9);
+    let (src, dest) = refusing_route(Route::ServerSide);
+    let items = f.sources(&src, &["x/n", "y/n"]);
+
+    let ran = f.run(false, None, &[OverwriteChoice::OverwriteAll], items, dest);
+
+    assert_eq!(ran.rows(), [("x\\n".to_string(), other_kind())]);
+    assert_eq!(f.tree("d"), ["n=new"]);
+}
+
+/// A folder sync does not report success for an item the server-side FS refused. The other kind can
+/// only appear after the scan, which splits such a pair into a deletion and a copy.
+///
+/// Fails when: the sync looks only at the result of `copy_items`.
+#[test]
+fn a_sync_names_the_refused_items() {
+    use super::super::{SyncApplyJob, SyncScanJob};
+    use crate::application::folder_sync::{SyncMode, SyncPlan, SyncScan};
+    use crate::domain::virtual_path::VirtualPath;
+    let f = Fixture::new();
+    f.put("x/sub/n", "new", 1);
+    f.put("x/sub/ok.txt", "ok", 1);
+    std::fs::create_dir(f.at("d/sub")).unwrap();
+    let (left, right) = refusing_route(Route::ServerSide);
+    let execute = |job: &dyn FileJob, answers: &[OverwriteChoice]| {
+        let ui = Answers(Mutex::new(answers.to_vec()));
+        let cancel = AtomicBool::new(false);
+        job.execute(&JobContext {
+            job_id: super::super::JobId::from_raw(0),
+            progress: &|_: ProgressInfo| {},
+            cancellation_token: &cancel,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: Default::default(),
+            transfer_report: Default::default(),
+        })
+    };
+    let collected = Arc::new(Mutex::new(SyncScan::default()));
+    execute(
+        &SyncScanJob {
+            source_root: VirtualPath::from_physical(f.at("x")),
+            target_root: VirtualPath::from_physical(f.at("d")),
+            source_fs: left.clone(),
+            target_fs: right.clone(),
+            collected: collected.clone(),
+            timestamp_tolerance: Default::default(),
+            compare_content: false,
+        },
+        &[],
+    )
+    .expect("the scan succeeds");
+    let plan = SyncPlan::from_scan(&collected.lock().unwrap(), SyncMode::Update);
+    f.put("d/sub/n/old.txt", "old", 9);
+
+    let result = execute(
+        &SyncApplyJob {
+            plan,
+            source_fs: left,
+            target_fs: right,
+            hwnd: None,
+            timestamp_tolerance: Default::default(),
+            virtual_trash: None,
+        },
+        &[OverwriteChoice::Overwrite],
+    );
+
+    let Err(AppError::ItemsNotSynced { names, .. }) = &result else {
+        panic!("{result:?}");
+    };
+    assert!(names.contains("sub/n"), "{names}");
+    assert_eq!(f.tree("d"), ["sub\\n\\old.txt=old", "sub\\ok.txt=ok"]);
 }

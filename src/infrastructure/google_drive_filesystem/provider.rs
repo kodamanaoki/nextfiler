@@ -123,6 +123,59 @@ pub(crate) async fn check_drive_response(
     .await
 }
 
+/// The first item named `name` directly under `dir` that also meets `filter` (a Drive query that
+/// starts with ` and `, or empty).
+async fn find_named(
+    http: &CloudHttp<'_>,
+    dir: &Path,
+    name: &str,
+    filter: &str,
+) -> Result<Option<FileItem>, AppError> {
+    let parent_id = extract_file_id(dir);
+    let q = format!(
+        "'{}' in parents and name = '{}' and trashed = false{filter}",
+        escape_drive_literal(&parent_id),
+        escape_drive_literal(name),
+    );
+    let fields = format!("nextPageToken,files({})", FIELDS);
+    let url = format!(
+        "{}/files?q={}&fields={}&pageSize=1",
+        http.base_url,
+        urlencoding::encode(&q),
+        urlencoding::encode(&fields),
+    );
+    let mut page_token: Option<String> = None;
+    loop {
+        let url = match &page_token {
+            Some(token) => format!("{url}&pageToken={}", urlencoding::encode(token)),
+            None => url.clone(),
+        };
+        let resp = http
+            .client
+            .get(&url)
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
+        let resp = check_drive_response(resp, "find_existing").await?;
+        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
+                "error-detail-server-response-invalid",
+                format!("JSON parse error: {}", e),
+            ))
+        })?;
+        if let Some(file) = page.files.first() {
+            return Ok(Some(file.to_file_item()));
+        }
+        // Drive may answer with an empty page before the results end, so an empty page alone does not
+        // say that nothing has the name (#3423).
+        match page.next_page_token.filter(|token| !token.is_empty()) {
+            Some(token) => page_token = Some(token),
+            None => return Ok(None),
+        }
+    }
+}
+
 /// Toggles `trashed` with `PATCH /files/{id}` (#2712). The ID does not change by trashing, so
 /// sending to the trash and restoring point to the same ID.
 async fn set_trashed(http: &CloudHttp<'_>, path: &Path, trashed: bool) -> Result<(), AppError> {
@@ -907,34 +960,7 @@ impl CloudProvider for GoogleDriveProvider {
         dir: &'a Path,
         name: &'a str,
     ) -> Result<Option<FileItem>, AppError> {
-        let parent_id = extract_file_id(dir);
-        let q = format!(
-            "'{}' in parents and name = '{}' and trashed = false",
-            escape_drive_literal(&parent_id),
-            escape_drive_literal(name),
-        );
-        let fields = format!("files({})", FIELDS);
-        let url = format!(
-            "{}/files?q={}&fields={}&pageSize=1",
-            http.base_url,
-            urlencoding::encode(&q),
-            urlencoding::encode(&fields),
-        );
-        let resp = http
-            .client
-            .get(&url)
-            .bearer_auth(http.token)
-            .send()
-            .await
-            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string().into()))?;
-        let resp = check_drive_response(resp, "find_existing").await?;
-        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
-            AppError::GoogleDriveError(ErrorDetail::with_diagnostic(
-                "error-detail-server-response-invalid",
-                format!("JSON parse error: {}", e),
-            ))
-        })?;
-        Ok(page.files.first().map(|f| f.to_file_item()))
+        find_named(http, dir, name, "").await
     }
 
     async fn update_modified_time<'a>(
@@ -1083,6 +1109,24 @@ impl CloudProvider for GoogleDriveProvider {
             let http = fs.http(&token);
             Ok(self
                 .find_existing(&http, dir, name)
+                .await?
+                .map(|i| PathBuf::from(extract_file_id(&i.path))))
+        })?
+    }
+
+    /// Drive lets a file and a folder share a name, and [`find_existing`](Self::find_existing) asks
+    /// for one match only.
+    fn resolve_existing_file(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        dir: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            let filter = format!(" and mimeType != '{FOLDER_MIME}'");
+            Ok(find_named(&http, dir, name, &filter)
                 .await?
                 .map(|i| PathBuf::from(extract_file_id(&i.path))))
         })?

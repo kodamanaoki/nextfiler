@@ -441,8 +441,9 @@ This route does not pass through the shared layer's `cross_fs_copy_items` (= the
   four steps: **(1) transfer under a temporary name → (2) confirm with `get_metadata` that it was placed → (3) `files/delete_v2` the existing one →
   (4) rename to the target name with `move_v2`**. **Deletion happens only after the transfer succeeds** (deleting first would turn a failed transfer
   into the loss of the existing item). This deletion goes to the trash and can be restored for a certain period.
-- **Folder-over-folder overwrite**: `AppError::OverwriteUnsupported` before sending (because it would delete the existing folder
-  together with its contents).
+- **Overwrite with a folder on either side**: nothing is sent for that item, both items stay, it is listed with the reason, and the
+  transfer goes on (#3423). Deleting the existing item would lose a file that merely has the folder's name, or a folder together with
+  its contents.
 - **Keep both**: put `resolve_duplicate_name` (`foo.txt` → `foo~1.txt`) at the end of `to_path`.
   A free name is determined by listing the destination folder.
 

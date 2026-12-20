@@ -763,6 +763,7 @@ fn a_skipped_descendant_outranks_a_conversion() {
         "C:\\dest\\フォルダー",
         "C:\\dest\\フォルダー\\写真.jpg",
     ]));
+    dest.mark_as_dir(PathBuf::from("C:\\dest\\フォルダー"));
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
     let mut conflict = ConflictResolver::new(&ui, false);

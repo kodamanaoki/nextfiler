@@ -1917,6 +1917,15 @@ impl FailureDetail {
         }
     }
 
+    /// An item of the other kind (a file or a folder) has the name at the destination, so both are
+    /// left as they are (#3409 / #3423).
+    pub fn other_kind() -> Self {
+        Self::Localized {
+            key: "transfer-report-detail-other-kind",
+            args: Vec::new(),
+        }
+    }
+
     /// A failure that has no explanation (one that could not name its cause).
     pub fn none() -> Self {
         Self::Raw(String::new())
@@ -3382,6 +3391,16 @@ pub trait WritableFileSystem: Send + Sync {
     /// clouds (Google Drive) override this to list `dir` and match by name,
     /// since a synthesized path is not a valid id (`exists` would always be false).
     fn resolve_existing(&self, _dir: &Path, _name: &str) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
+
+    /// The **file** named `name` directly under `dir`, on a file system where a file and a folder can
+    /// share a name and [`resolve_existing`](Self::resolve_existing) answers with either of them
+    /// (Google Drive, MEGA). A folder is not placed beside such a file (#3423).
+    ///
+    /// Default `Ok(None)`: the lookup by name already answers with the only item, or with the file
+    /// first (S3).
+    fn resolve_existing_file(&self, _dir: &Path, _name: &str) -> Result<Option<PathBuf>, AppError> {
         Ok(None)
     }
 

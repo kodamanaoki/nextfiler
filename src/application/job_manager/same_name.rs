@@ -416,6 +416,9 @@ pub(super) fn list_kept_repeat(
 /// match by the landing name, for the FSs that name the item as the job did. `reported` are the rows
 /// the FS did report, which are not listed twice.
 /// The local FS reports its own skips.
+///
+/// The overwrites the FS refused because a folder is involved are listed here too, as failed with the
+/// reason ([`ConflictResolver::refused`], #3423).
 pub(super) fn list_skipped(
     conflict: &ConflictResolver,
     dest_fs: &dyn FileSystem,
@@ -436,6 +439,22 @@ pub(super) fn list_skipped(
             .any(|(_, src)| src.as_ref() == Some(path))
     };
     for (path, name, dest_name) in &group.items {
+        if let Some(refused) = conflict.refused().iter().find(|r| r.src == *path) {
+            rows.push(
+                &group.fs,
+                UnfinishedItem {
+                    src: path.clone(),
+                    name: name.clone(),
+                    top_src: path.clone(),
+                    rel_dir: Vec::new(),
+                    kind: UnfinishedKind::Failed {
+                        detail: refused.detail.clone(),
+                    },
+                    landed_name: None,
+                },
+            );
+            continue;
+        }
         let landing = dest_name.as_deref().unwrap_or(name);
         let skipped = by_source(path)
             || conflict.skipped().iter().any(|(left, src)| {

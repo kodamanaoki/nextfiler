@@ -80,17 +80,36 @@ impl WebDavFileSystem {
     /// Gets the metadata of a single item (`PROPFIND Depth: 0`).
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
         let server_path = to_server_path(path);
-        let entries = block_on_async(self.client.propfind(&server_path, 0))??;
-        let entry = entries
+        Ok(to_file_item(&self.stat_entry(&server_path)?, &server_path))
+    }
+
+    fn stat_entry(&self, server_path: &str) -> Result<DavEntry, AppError> {
+        block_on_async(self.client.propfind(server_path, 0))??
             .into_iter()
             .next()
-            .ok_or_else(|| AppError::PathNotFound(format!("{}{}", self.endpoint, server_path)))?;
-        Ok(to_file_item(&entry, &server_path))
+            .ok_or_else(|| AppError::PathNotFound(format!("{}{}", self.endpoint, server_path)))
+    }
+
+    /// Whether the resource is a collection, for a decision that deletes something (#3423). A
+    /// response that does not answer `<resourcetype>` is an error: [`stat`](Self::stat) shows such a
+    /// resource as a file, which is not a confirmed kind.
+    fn confirmed_is_collection(&self, server_path: &str) -> Result<bool, AppError> {
+        let entry = self.stat_entry(server_path)?;
+        if !entry.has_resource_type {
+            return Err(AppError::Io(
+                crate::domain::error::ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    format!("PROPFIND without resourcetype: {server_path}"),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            ));
+        }
+        Ok(entry.is_collection)
     }
 
     /// Sends `COPY` / `MOVE` once with `Overwrite: F`, and if the destination already exists
     /// (412), resends with overwrite following the decision of the [`ConflictResolver`]. For
-    /// `Skip` it is `Ok(false)` (skipped).
+    /// `Skip` and for a refused overwrite it is `Ok(false)` (not carried).
     ///
     /// This FS has [`supports_native_transfer`](WritableFileSystem::supports_native_transfer)
     /// `true`, so a copy/move within the same server does not go through the common layer's
@@ -111,9 +130,17 @@ impl WebDavFileSystem {
     /// would be cut is not the round trip but the safety, so the decision would be to bring
     /// PROPFIND back.
     ///
-    /// `attempt` is a closure for resending the same transfer with a different destination and
-    /// `Overwrite` (the arguments are the absolute server path of the destination and the value of
-    /// the `Overwrite` header).
+    /// **Only a file overwrites a file** (#3423). RFC 4918 §9.8.4 / §9.9.3 has the server delete the
+    /// destination first when it gets `Overwrite: T`, whatever it is. Measured with wsgidav: for COPY
+    /// and MOVE alike, a folder onto a file, a file onto a folder and a folder onto a folder all lose
+    /// the existing item, a folder with its contents. So the kinds of both sides are read right
+    /// before the resend, and with a folder on either side both are left as they are and the item is
+    /// listed ([`refuse_overwrite`](crate::domain::job_ui::ConflictResolver::refuse_overwrite)). A
+    /// kind that cannot be read is an error, so nothing is deleted on a guess.
+    ///
+    /// `src` is the item as it was submitted. `attempt` is a closure for resending the same transfer
+    /// with a different destination and `Overwrite` (the arguments are the absolute server path of the
+    /// destination and the value of the `Overwrite` header).
     ///
     /// "Keep both" (#801) uses the same 412. Instead of searching for a free name with PROPFIND, a
     /// candidate name is sent with `Overwrite: F`, and if a 412 comes back it is read as "that name
@@ -124,7 +151,7 @@ impl WebDavFileSystem {
     fn transfer_resolving_conflict(
         &self,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
-        src_path: &str,
+        src: &Path,
         dest_dir: &str,
         name: &str,
         attempt: impl Fn(&str, bool) -> Result<CopyMoveOutcome, AppError>,
@@ -137,8 +164,9 @@ impl WebDavFileSystem {
         // it can be unit-tested without a network). The PROPFIND for the comparison material runs
         // **only when we get this far** (what #960 cut was the round trips for every item; the 2
         // round trips on a conflict are at a point where the user's answer is awaited right after).
+        let src_path = to_server_path(src);
         let info = if conflict.needs_conflict_info() {
-            self.conflict_info(src_path, &target, name)
+            self.conflict_info(&src_path, &target, name)
         } else {
             // Once an "all ..." choice is settled nothing is asked, so even the PROPFIND for the
             // comparison material is omitted.
@@ -147,6 +175,12 @@ impl WebDavFileSystem {
         match decide_conflict(conflict, true, &info)? {
             ConflictAction::Skip => Ok(false),
             ConflictAction::Overwrite => {
+                let source_is_dir = self.confirmed_is_collection(&src_path)?;
+                let dest_is_dir = self.confirmed_is_collection(&target)?;
+                if source_is_dir || dest_is_dir {
+                    conflict.refuse_overwrite(src, name, source_is_dir, dest_is_dir);
+                    return Ok(false);
+                }
                 attempt(&target, true)?;
                 Ok(true)
             }
@@ -204,7 +238,7 @@ impl WebDavFileSystem {
                 crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
             let copied = self.transfer_resolving_conflict(
                 conflict,
-                &src_path,
+                src,
                 &dest_dir,
                 &name,
                 |target, overwrite| block_on_async(self.client.copy(&src_path, target, overwrite))?,
@@ -820,7 +854,7 @@ impl WritableFileSystem for WebDavFileSystem {
                 crate::domain::file_system::dest_name_at(dest_names, i, &base_name(&src_path));
             let moved = self.transfer_resolving_conflict(
                 conflict,
-                &src_path,
+                src,
                 &dest_dir,
                 &name,
                 |target, overwrite| block_on_async(self.client.mv(&src_path, target, overwrite))?,
@@ -1245,6 +1279,7 @@ mod tests {
             href: "/dav/docs/".to_string(),
             display_name: Some("docs".to_string()),
             is_collection: true,
+            has_resource_type: true,
             // Even if the server returns a length for a collection, the display is 0.
             content_length: 4096,
             last_modified: None,
@@ -1264,6 +1299,7 @@ mod tests {
             href: "/dav/report.pdf".to_string(),
             display_name: None,
             is_collection: false,
+            has_resource_type: true,
             content_length: 52428,
             last_modified: Some(mtime),
             created: None,
@@ -1285,6 +1321,7 @@ mod tests {
             href: "/dav/report.pdf".to_string(),
             display_name: None,
             is_collection: false,
+            has_resource_type: true,
             content_length: 52428,
             last_modified: Some(mtime),
             created: Some(ctime),
@@ -1306,6 +1343,7 @@ mod tests {
             href: "/dav/a.txt".to_string(),
             display_name: None,
             is_collection: false,
+            has_resource_type: true,
             content_length: 1,
             last_modified: Some(SystemTime::UNIX_EPOCH),
             created: None,
@@ -1321,6 +1359,7 @@ mod tests {
             href: "/dav/a.txt".to_string(),
             display_name: Some("まったく別の名前".to_string()),
             is_collection: false,
+            has_resource_type: true,
             content_length: 1,
             last_modified: None,
             created: None,
@@ -1334,6 +1373,7 @@ mod tests {
             href: "/".to_string(),
             display_name: None,
             is_collection: true,
+            has_resource_type: true,
             content_length: 0,
             last_modified: None,
             created: None,
@@ -1526,6 +1566,120 @@ mod tests {
             .expect(0)
             .create_async()
             .await
+    }
+
+    /// Answers the PROPFIND of `path` as a file or a folder.
+    async fn kind_mock(server: &mut mockito::Server, path: &str, is_dir: bool) -> mockito::Mock {
+        let kind = if is_dir { "<d:collection/>" } else { "" };
+        server
+            .mock("PROPFIND", path)
+            .with_status(207)
+            .with_body(format!(
+                "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{path}</d:href><d:propstat>\
+                 <d:prop><d:resourcetype>{kind}</d:resourcetype></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+            ))
+            .create_async()
+            .await
+    }
+
+    /// With a folder on either side `Overwrite: T` is never sent, the reason is noted for the list,
+    /// and the next item is carried (#3423). The server would delete the existing item first,
+    /// whatever it is. Nor is it sent when a kind cannot be read, but then the transfer stops.
+    ///
+    /// Fails when: the kinds are not looked at before the resend, one of the verbs is left out, or a
+    /// failed lookup is taken for a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overwrite_with_a_folder_is_never_sent() {
+        use crate::domain::file_system::FailureDetail;
+        use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, UnattendedPolicy};
+        let other_kind = FailureDetail::other_kind();
+        let unsupported = FailureDetail::of(&AppError::OverwriteUnsupported("x".to_string()));
+        // `None` = the kind of the existing item cannot be read: the lookup fails, or it succeeds
+        // without an answer for `resourcetype`.
+        const NO_TYPE: &str = "<d:multistatus xmlns:d=\"DAV:\"><d:response>\
+             <d:href>/dav/docs/x</d:href><d:propstat><d:prop>\
+             <d:getcontentlength>3</d:getcontentlength></d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        const TYPE_REFUSED: &str = "<d:multistatus xmlns:d=\"DAV:\"><d:response>\
+             <d:href>/dav/docs/x</d:href><d:propstat><d:prop><d:resourcetype/></d:prop>\
+             <d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response></d:multistatus>";
+        for (source_is_dir, dest_is_dir, reason, unreadable) in [
+            (true, Some(false), Some(&other_kind), (0, "")),
+            (false, Some(true), Some(&other_kind), (0, "")),
+            (true, Some(true), Some(&unsupported), (0, "")),
+            (false, None, None, (500, "")),
+            (false, None, None, (207, NO_TYPE)),
+            (false, None, None, (207, TYPE_REFUSED)),
+        ] {
+            for verb in ["COPY", "MOVE"] {
+                let mut server = mockito::Server::new_async().await;
+                let _source = kind_mock(&mut server, "/dav/x", source_is_dir).await;
+                let _existing = match dest_is_dir {
+                    Some(is_dir) => kind_mock(&mut server, "/dav/docs/x", is_dir).await,
+                    None => {
+                        server
+                            .mock("PROPFIND", "/dav/docs/x")
+                            .with_status(unreadable.0)
+                            .with_body(unreadable.1)
+                            .create_async()
+                            .await
+                    }
+                };
+                let _refused = server
+                    .mock(verb, "/dav/x")
+                    .match_header("Overwrite", "F")
+                    .with_status(412)
+                    .create_async()
+                    .await;
+                let overwritten = server
+                    .mock(verb, "/dav/x")
+                    .match_header("Overwrite", "T")
+                    .with_status(204)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let next = server
+                    .mock(verb, "/dav/ok.txt")
+                    .with_status(201)
+                    .expect(usize::from(reason.is_some()))
+                    .create_async()
+                    .await;
+
+                let fs = mock_fs(&server);
+                let (result, refused, overwrote) = tokio::task::spawn_blocking(move || {
+                    let mut conflict = ConflictResolver::with_unattended(
+                        &NoopJobUiDelegate,
+                        true,
+                        UnattendedPolicy::Overwrite,
+                    );
+                    let srcs = [PathBuf::from("/dav/x"), PathBuf::from("/dav/ok.txt")];
+                    let dest = Path::new("/dav/docs");
+                    let result = if verb == "COPY" {
+                        fs.copy_items(&srcs, None, None, dest, None, &mut conflict, None, None)
+                    } else {
+                        fs.move_items(&srcs, None, None, dest, None, &mut conflict, None, None)
+                    };
+                    (result, conflict.refused().to_vec(), conflict.overwrote())
+                })
+                .await
+                .expect("blocking task should not panic");
+
+                let case = format!("{verb} {source_is_dir} {dest_is_dir:?} {unreadable:?}");
+                overwritten.assert_async().await;
+                next.assert_async().await;
+                assert_eq!(result.is_ok(), reason.is_some(), "{case}: {result:?}");
+                assert_eq!(
+                    refused.iter().map(|r| &r.detail).collect::<Vec<_>>(),
+                    reason.into_iter().collect::<Vec<_>>(),
+                    "{case}"
+                );
+                if reason.is_some() {
+                    assert_eq!(refused[0].src, Path::new("/dav/x"), "{case}");
+                    assert!(!overwrote, "{case}");
+                }
+            }
+        }
     }
 
     /// `try_exists` maps a 404 of PROPFIND to "certainly does not exist" (#2139).
@@ -1772,6 +1926,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_copy_items_retries_with_overwrite_after_412() {
         let mut server = mockito::Server::new_async().await;
+        let _source = kind_mock(&mut server, "/dav/a.txt", false).await;
+        let _existing = kind_mock(&mut server, "/dav/docs/a.txt", false).await;
         let refused = server
             .mock("COPY", "/dav/a.txt")
             .match_header("Overwrite", "F")
