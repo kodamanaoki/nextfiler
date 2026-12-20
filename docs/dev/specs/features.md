@@ -223,9 +223,9 @@ time: 00:00, the earlier one when a DST switch makes 00:00 occur twice, and the 
 when a DST switch skips 00:00 (#2994; before that such a day dropped `after:` / `before:` and made
 `taken:` match nothing).
 
-A date of `after:` / `before:` is readable from the year 1602 to 30827, the years Windows can hold
-as a time. Any other year counts as a value that cannot be read (#3430; before that it ended the
-app). So `after:26-12-20`, which is the year 26, is no condition.
+A date of `after:` / `before:` is readable from 1601-01-02 to +30828-09-13, the dates Windows can
+hold as a time in every time zone. Any other date counts as a value that cannot be read (#3430;
+before that it ended the app). So `after:26-12-20`, which is the year 26, is no condition.
 
 Common rules of the token grammar: it is `key:value` separated by spaces, and a token with an unknown
 key is left as it is in the search term. Even for a known key, if the value cannot be read the

@@ -29,7 +29,7 @@ use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
 use crate::domain::name_matcher::{self, NameMatcher};
 use chrono::{
-    Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
+    Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
 };
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -38,11 +38,13 @@ use std::time::SystemTime;
 /// The date format shared by URL queries and Omnibar tokens.
 const DATE_FORMAT: &str = "%Y-%m-%d";
 
-/// The years a date condition can have (#3430): the ones a `SystemTime` holds whole in every time
-/// zone. On Windows it runs from 1601-01-01 to 30828-09-14 UTC, and chrono's conversion panics
-/// outside. [`DATE_FORMAT`] alone does not bound the year: `26-12-20` is the year 26, and a sign
-/// allows more than four digits (`+40000-01-01`).
-const DATE_YEARS: RangeInclusive<i32> = 1602..=30827;
+/// The dates a date condition can have (#3430): the ones whose start of day a `SystemTime` holds
+/// in every time zone. On Windows it runs from 1601-01-01 to 30828-09-14 UTC, and chrono's
+/// conversion panics outside; on those two days it depends on the time zone, so they are left out.
+/// [`DATE_FORMAT`] alone does not bound the year: `26-12-20` is the year 26, and a sign allows
+/// more than four digits (`+40000-01-01`).
+const DATE_RANGE: RangeInclusive<NaiveDate> =
+    NaiveDate::from_ymd_opt(1601, 1, 2).unwrap()..=NaiveDate::from_ymd_opt(30828, 9, 13).unwrap();
 
 /// Keys of the Omnibar token grammar.
 const KEY_TYPE: &str = "type";
@@ -1040,12 +1042,12 @@ pub fn parse_empty(value: &str) -> bool {
 }
 
 /// Interprets `YYYY-MM-DD`. `None` (treated as no condition) for an invalid notation and for a
-/// year outside [`DATE_YEARS`]. Every `after:` / `before:` date is read here, from the Omnibar
+/// date outside [`DATE_RANGE`]. Every `after:` / `before:` date is read here, from the Omnibar
 /// and from a URL, which keeps the precondition of [`start_of_day_in`].
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.trim(), DATE_FORMAT)
         .ok()
-        .filter(|date| DATE_YEARS.contains(&date.year()))
+        .filter(|date| DATE_RANGE.contains(date))
 }
 
 /// Writes a date as `YYYY-MM-DD`. [`parse_date`] turns it back into the original date.
@@ -1056,7 +1058,7 @@ pub fn format_date(date: NaiveDate) -> String {
 /// Resolves a date to the absolute time at which that day starts in `tz` (#2994). Production
 /// passes `Local`; `None` only for a date chrono cannot represent.
 ///
-/// **The caller keeps `date` within the years a `SystemTime` holds**: the conversion panics
+/// **The caller keeps `date` within the dates a `SystemTime` holds**: the conversion panics
 /// outside (#3430). `after:` / `before:` do it in [`parse_date`], and `taken:` with its own
 /// narrower range of years.
 ///
@@ -1195,6 +1197,7 @@ mod tests {
     use super::midnight_dst_zone::{MidnightDstZone, utc, wall};
     use super::*;
     use crate::domain::file_system::FileType;
+    use chrono::FixedOffset;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -2039,26 +2042,48 @@ mod tests {
         assert_eq!(parse_date("30827-12-31"), None);
     }
 
-    /// Only years a `SystemTime` holds whole are readable (#3430). The ends of the range resolve
-    /// to an instant; a year past either end, where building the `SystemTime` panicked, is
-    /// unreadable — the two-digit year of `26-12-20` (the year 26) among them.
+    /// Only dates whose start a `SystemTime` holds in every time zone are readable (#3430). The
+    /// first and the last one resolve to an instant at both extremes of the UTC offset; the day
+    /// beyond either, where building the `SystemTime` can panic, is unreadable — and so is the
+    /// two-digit year of `26-12-20` (the year 26).
     #[test]
-    fn parse_date_accepts_only_years_a_system_time_holds() {
-        for s in ["1602-01-01", "1969-12-31", "9999-12-31", "+30827-12-31"] {
+    fn parse_date_accepts_only_dates_a_system_time_holds() {
+        for s in ["1601-01-02", "1601-12-31", "9999-12-31", "+30828-09-13"] {
             assert!(start_of_day_in(&Local, date(s)).is_some(), "{s}");
+            for hours in [-12, 0, 14] {
+                let tz = FixedOffset::east_opt(hours * 3600).unwrap();
+                assert!(start_of_day_in(&tz, date(s)).is_some(), "{s} at {hours}");
+            }
         }
         for s in [
-            "1601-12-31",
+            "1601-01-01",
             "1500-01-01",
             "202-01-01",
             "26-12-20",
             "0-01-01",
             "-0001-01-01",
-            "+30828-01-01",
+            "+30828-09-14",
             "+40000-01-01",
             "+262142-12-31",
         ] {
             assert_eq!(parse_date(s), None, "{s}");
+        }
+    }
+
+    /// A date in the first or the last year keeps its meaning (PR #3447 review): dropped, a saved
+    /// tag rule `*.jpg before:1601-12-31` would tag every JPEG.
+    #[test]
+    fn a_condition_in_a_boundary_year_still_filters() {
+        let modern = modified(file("photo.jpg"), utc(2026, 1, 1, 0, 0));
+        for (text, matches) in [
+            ("*.jpg before:1601-12-31", false),
+            ("*.jpg after:1601-12-31", true),
+            ("*.jpg before:+30828-01-01", true),
+            ("*.jpg after:+30828-01-01", false),
+        ] {
+            let q = SearchQuery::parse_omnibar_text(text);
+            assert_eq!(q.matcher().matches(&modern), matches, "{text}");
+            assert_eq!(q.to_omnibar_text(), text);
         }
     }
 
