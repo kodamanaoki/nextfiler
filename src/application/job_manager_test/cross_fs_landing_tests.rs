@@ -502,6 +502,7 @@ fn streaming_copy_into_existing_folder_lists_what_arrived() {
     assert_eq!(
         outcomes[0].descendants,
         vec![super::super::DescendantLanding {
+            whole: false,
             src: PathBuf::from("C:\\src\\a\\x.txt"),
             dest: PathBuf::from("C:\\dest\\a\\x.txt"),
             rel_dir: vec!["a".to_string()],

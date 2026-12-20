@@ -107,6 +107,8 @@ pub struct ProgressSink {
     /// open without write sharing until then ([`HeldSource`]). `None` for an operation that does
     /// not carry file contents (create, rename, delete).
     sparse: Option<RefCell<HashMap<OsString, HeldSource>>>,
+    /// The folders of a move that are carried item by item and tell names apart by case (#3446).
+    exact_folders: Option<Rc<RefCell<Vec<PathBuf>>>>,
 }
 
 // SAFETY: windows-rs 0.101 requires every `#[implement]` type to be `Send + Sync`; these impls
@@ -156,6 +158,41 @@ impl ProgressSink {
             capture,
             total_bytes_scan,
             sparse: None,
+            exact_folders: None,
+        }
+    }
+
+    /// Collects the source folders of a move that are carried item by item and tell names apart by
+    /// case (#3446). For the sink of a move.
+    pub fn noting_exact_folders(mut self, folders: Rc<RefCell<Vec<PathBuf>>>) -> Self {
+        self.exact_folders = Some(folders);
+        self
+    }
+
+    /// `PostMoveItem`: the event of such a folder comes before those of its children (measured), so it
+    /// is still there to be asked. At the end of the move it is gone.
+    fn note_exact_folder(
+        &self,
+        src_item: windows::core::Result<&IShellItem>,
+        new_item: windows::core::Result<&IShellItem>,
+        hr: HRESULT,
+    ) {
+        let Some(folders) = &self.exact_folders else {
+            return;
+        };
+        let hr = hr.0 as u32;
+        // A file is carried in one piece, so it is not asked.
+        if win32_error_codes::carried_in_one_piece(hr)
+            || win32_error_codes::classify_post_item(hr, !Self::get_item_path(new_item).is_empty())
+                != PostItemVerdict::Transferred
+        {
+            return;
+        }
+        let src = PathBuf::from(Self::get_item_path(src_item));
+        if crate::infrastructure::local_filesystem::query::directory_name_equivalence(&src, &[])
+            == crate::domain::file_system::NameEquivalence::Exact
+        {
+            folders.borrow_mut().push(src);
         }
     }
 
@@ -507,6 +544,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrmove);
+        self.note_exact_folder(psiitem.ok(), psinewlycreated.ok(), hrmove);
         self.restore_sparse(psiitem.ok(), psinewlycreated.ok(), hrmove, false);
         self.check_cancel()
     }

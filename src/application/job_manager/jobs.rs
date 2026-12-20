@@ -58,10 +58,9 @@ struct TransferUndoAccumulator {
     descended_placements:
         std::collections::HashMap<PathBuf, crate::domain::file_system::DescendedPlacement>,
     /// The landings of descendants that a cross-FS transfer noted (#2531). The key is the source of
-    /// the top-level item. Only `Copied` / `Converted` / `Landed` go in (for `CopiedPartial` and
-    /// the like, the destination tree does not correspond to the source). `Landed` (a merge into
-    /// an existing folder, #2532) also carried its descendants for real, so it is needed to make
-    /// tags follow.
+    /// the top-level item. Only `Copied` / `Converted` go in (for `CopiedPartial` and the like, the
+    /// destination tree does not correspond to the source, and those of a `Landed` are in
+    /// `merged_arrivals`).
     descendant_items: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
     /// `(source FS, source)` of the top-level items whose source remained after a move (#2543).
     /// Only `mark_sources_retained` pushes to it.
@@ -85,6 +84,8 @@ struct TransferUndoAccumulator {
     arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
     /// Handed to [`TransferUndoInfo::partly_arrived`] (#3444).
     partly_arrived: Vec<super::PartialArrival>,
+    /// Handed to [`TransferUndoInfo::merged_arrivals`] (#3446).
+    merged_arrivals: Vec<super::MergedArrival>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -219,6 +220,7 @@ impl TransferUndoAccumulator {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         }
     }
 
@@ -378,22 +380,28 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// Notes what the shell copied into folders that were there before
+    /// Notes what the shell carried into folders that were there before
     /// (`NativeCopyOutcome::merged_arrivals`) in the same form as the descendants of a streaming
     /// transfer (#3429).
+    ///
+    /// `is_move`: the folders of the source can be gone, so they are not asked. Those that tell names
+    /// apart by case are in `NativeCopyOutcome::exact_opened` then (#3446).
     fn add_merged_arrivals(
         &mut self,
         src_fs: &Arc<dyn FileSystem>,
         dest_fs: &Arc<dyn FileSystem>,
-        merged: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)>,
+        merged: Vec<crate::domain::file_system::MergedArrivals>,
+        is_move: bool,
     ) {
         let mut asked = std::collections::HashSet::new();
         let mut names = std::collections::HashMap::new();
-        for (top, pairs) in merged {
-            let depth = top.components().count();
-            let mut landings = Vec::with_capacity(pairs.len());
-            for (src, dest) in pairs {
-                note_exact_above(src_fs, &src, &mut asked, &mut self.exact_sent_dirs);
+        for item in merged {
+            let depth = item.src.components().count();
+            let mut landings = Vec::with_capacity(item.below.len());
+            for crate::domain::file_system::ArrivedBelow { src, dest, whole } in item.below {
+                if !is_move {
+                    note_exact_above(src_fs, &src, &mut asked, &mut self.exact_sent_dirs);
+                }
                 let below = src.components().count() - depth;
                 let dest = match dest.ancestors().nth(below).map(Path::to_path_buf) {
                     Some(at) => real_landing(dest_fs.as_ref(), &at, dest, &mut names),
@@ -408,9 +416,19 @@ impl TransferUndoAccumulator {
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
                 rel_dir.reverse();
-                landings.push(super::DescendantLanding { src, dest, rel_dir });
+                landings.push(super::DescendantLanding {
+                    src,
+                    dest,
+                    rel_dir,
+                    whole,
+                });
             }
-            self.descendant_items.insert(top, landings);
+            self.merged_arrivals.push(super::MergedArrival {
+                fs: super::SourceFs(src_fs.clone()),
+                src: item.src,
+                whole: item.whole,
+                descendants: landings,
+            });
         }
     }
 
@@ -446,17 +464,19 @@ impl TransferUndoAccumulator {
                 | ItemOutcomeKind::Landed { dest } => {
                     self.items.push((o.src.clone(), dest.clone()));
                     self.item_src_fs.push(super::SourceFs(src_fs.clone()));
-                    if !o.descendants.is_empty() {
+                    for child in &o.descendants {
+                        note_exact_above(src_fs, &child.src, &mut asked, &mut self.exact_sent_dirs);
+                    }
+                    if matches!(o.kind, ItemOutcomeKind::Landed { .. }) {
+                        self.merged_arrivals.push(super::MergedArrival {
+                            fs: super::SourceFs(src_fs.clone()),
+                            src: o.src.clone(),
+                            whole: false,
+                            descendants: o.descendants.clone(),
+                        });
+                    } else if !o.descendants.is_empty() {
                         self.descendant_items
                             .insert(o.src.clone(), o.descendants.clone());
-                        for child in &o.descendants {
-                            note_exact_above(
-                                src_fs,
-                                &child.src,
-                                &mut asked,
-                                &mut self.exact_sent_dirs,
-                            );
-                        }
                     }
                 }
                 // Not in `items`, so that it stays out of every record that can be undone, but the tags
@@ -500,22 +520,28 @@ impl TransferUndoAccumulator {
     /// the disk ([`real_landing`], #3429). After [`add_streaming`](Self::add_streaming).
     fn name_streamed_landings(&mut self, dest_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
         let mut names = std::collections::HashMap::new();
+        // By source, so that the results are not searched once per item.
+        let mut tops = std::collections::HashMap::<&Path, Vec<&Path>>::new();
         for o in outcomes {
-            let ItemOutcomeKind::Landed { dest: top } = &o.kind else {
-                continue;
-            };
-            let mut name = |landed: &mut PathBuf| {
-                *landed = real_landing(dest_fs.as_ref(), top, std::mem::take(landed), &mut names);
-            };
-            for (_, landed) in self
-                .items
-                .iter_mut()
-                .filter(|(src, landed)| *src == o.src && landed == top)
-            {
-                name(landed);
+            if let ItemOutcomeKind::Landed { dest: top } = &o.kind {
+                tops.entry(&o.src).or_default().push(top);
             }
-            for child in self.descendant_items.get_mut(&o.src).into_iter().flatten() {
-                name(&mut child.dest);
+        }
+        let mut name = |top: &Path, landed: &mut PathBuf| {
+            *landed = real_landing(dest_fs.as_ref(), top, std::mem::take(landed), &mut names);
+        };
+        let of = |src: &Path| tops.get(src).map_or(&[][..], Vec::as_slice);
+        for (src, landed) in &mut self.items {
+            if let Some(top) = of(src).iter().find(|top| landed == *top) {
+                name(top, landed);
+            }
+        }
+        for merged in &mut self.merged_arrivals {
+            let tops = of(&merged.src);
+            for child in &mut merged.descendants {
+                if let Some(top) = tops.iter().find(|top| child.dest.starts_with(top)) {
+                    name(top, &mut child.dest);
+                }
             }
         }
     }
@@ -569,6 +595,7 @@ impl TransferUndoAccumulator {
             exact_sent_dirs: self.exact_sent_dirs,
             arrived_names: self.arrived_names,
             partly_arrived: self.partly_arrived,
+            merged_arrivals: self.merged_arrivals,
         });
     }
 }
@@ -1497,6 +1524,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         exact_sent_dirs: Default::default(),
         arrived_names: Default::default(),
         partly_arrived: Vec::new(),
+        merged_arrivals: Vec::new(),
     });
 }
 
@@ -1533,6 +1561,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         exact_sent_dirs: Default::default(),
         arrived_names: Default::default(),
         partly_arrived: Vec::new(),
+        merged_arrivals: Vec::new(),
     });
 }
 
@@ -1564,6 +1593,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         exact_sent_dirs: Default::default(),
         arrived_names: Default::default(),
         partly_arrived: Vec::new(),
+        merged_arrivals: Vec::new(),
     });
 }
 
@@ -2754,6 +2784,7 @@ impl FileJob for CreateLinksJob {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         });
 
         match error {
@@ -2826,6 +2857,7 @@ impl FileJob for RenameJob {
                 exact_sent_dirs: Default::default(),
                 arrived_names: Default::default(),
                 partly_arrived: Vec::new(),
+                merged_arrivals: Vec::new(),
             });
         }
         match outcome.error {
@@ -2931,6 +2963,7 @@ impl FileJob for BatchRenameJob {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -3429,6 +3462,7 @@ impl FileJob for DeleteJob {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         });
         result
     }
@@ -3571,6 +3605,7 @@ impl FileJob for UndoLinksJob {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         });
 
         delete_result?;
@@ -3766,6 +3801,7 @@ impl FileJob for RestoreAllItemsJob {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         });
         result
     }
@@ -4121,7 +4157,7 @@ impl FileJob for CopyJob {
                     undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, (&self.dest_fs, &self.dest), &paths, dests);
                     undo.exact_sent_dirs.extend(exact_opened);
-                    undo.add_merged_arrivals(&src_fs, &self.dest_fs, merged_arrivals);
+                    undo.add_merged_arrivals(&src_fs, &self.dest_fs, merged_arrivals, false);
                     // The transfer's error is propagated with priority. "It is not at the
                     // destination" is the matter to fix first, and a permission mismatch can be
                     // said only about the items that could be carried.
@@ -4415,6 +4451,7 @@ impl MoveJob {
             merged_folders,
             changed_folders,
             exact_opened,
+            merged_arrivals,
             ..
         } = outcome;
 
@@ -4495,6 +4532,8 @@ impl MoveJob {
         undo.changed_any |= changed_folders;
         undo.add_native(src_fs, (&self.dest_fs, &self.dest), &paths, dests);
         undo.exact_sent_dirs.extend(exact_opened);
+        // The sources are still there: this is a copy, and they are deleted below.
+        undo.add_merged_arrivals(src_fs, &self.dest_fs, merged_arrivals, false);
 
         // If the pairs could not be noted, nothing can be compared — leave everything as
         // "unverified" (the safe side).
@@ -4856,6 +4895,7 @@ impl FileJob for MoveJob {
                         merged_folders,
                         changed_folders,
                         exact_opened,
+                        merged_arrivals,
                         ..
                     } = outcome;
                     if super::same_name::list_kept_repeat(&conflict, group, &mut unfinished) {
@@ -4891,6 +4931,7 @@ impl FileJob for MoveJob {
                     undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, (&self.dest_fs, &self.dest), &paths, dests);
                     undo.exact_sent_dirs.extend(exact_opened);
+                    undo.add_merged_arrivals(&src_fs, &self.dest_fs, merged_arrivals, true);
                     res.and(acl_res)?;
                     super::same_name::note_carried(
                         &mut conflict,
@@ -4952,6 +4993,7 @@ impl FileJob for MoveJob {
                     );
 
                     undo.add_streaming(&src_fs, &outcomes);
+                    undo.name_streamed_landings(&self.dest_fs, &outcomes);
                     unfinished.extend(&src_fs, not_transferred);
 
                     // An item that was converted and written out keeps its source (#1874). It is the
@@ -5272,6 +5314,7 @@ impl FileJob for DuplicateJob {
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
+            merged_arrivals: Vec::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -9831,10 +9874,18 @@ mod transfer_undo_accumulator_tests {
                 )
             }],
         );
-        let pair = (at("s\\box\\sub\\a.txt"), at("d\\box\\sub\\a.txt"));
-        acc.add_merged_arrivals(&fs, &fs, vec![(at("s\\box"), vec![pair])]);
+        let merged = crate::domain::file_system::MergedArrivals {
+            src: at("s\\box"),
+            whole: false,
+            below: vec![crate::domain::file_system::ArrivedBelow {
+                src: at("s\\box\\sub\\a.txt"),
+                dest: at("d\\box\\sub\\a.txt"),
+                whole: false,
+            }],
+        };
+        acc.add_merged_arrivals(&fs, &fs, vec![merged], false);
         assert_eq!(acc.items, [(at("s\\box"), at("d\\BOX"))]);
-        let child = &acc.descendant_items[&at("s\\box")][0];
+        let child = &acc.merged_arrivals[0].descendants[0];
         assert_eq!(child.dest, at("d\\BOX\\SUB\\A.TXT"));
         assert_eq!(child.rel_dir, ["BOX", "SUB"]);
 
@@ -9842,6 +9893,7 @@ mod transfer_undo_accumulator_tests {
             src: PathBuf::from("/home/box"),
             kind: ItemOutcomeKind::Landed { dest: at("d\\box") },
             descendants: vec![super::super::DescendantLanding {
+                whole: false,
                 src: PathBuf::from("/home/box/a.txt"),
                 dest: at("d\\box\\sub\\a.txt"),
                 rel_dir: vec!["box".to_string(), "sub".to_string()],
@@ -9852,7 +9904,7 @@ mod transfer_undo_accumulator_tests {
         acc.name_streamed_landings(&fs, &outcomes);
         assert_eq!(acc.items[0].1, at("d\\BOX"));
         assert_eq!(
-            acc.descendant_items[&outcomes[0].src][0].dest,
+            acc.merged_arrivals[0].descendants[0].dest,
             at("d\\BOX\\SUB\\A.TXT")
         );
 
@@ -9886,6 +9938,7 @@ mod transfer_undo_accumulator_tests {
         }
         let src_fs: Arc<dyn FileSystem> = Arc::new(fs);
         let child = |src: &str| super::super::DescendantLanding {
+            whole: false,
             src: PathBuf::from(src),
             dest: PathBuf::from("new"),
             rel_dir: vec!["d".to_string()],
@@ -9938,21 +9991,27 @@ mod transfer_undo_accumulator_tests {
             .unwrap()
             .insert(PathBuf::from("C:\\src\\d\\sub"), NameEquivalence::Exact);
         let src_fs: Arc<dyn FileSystem> = Arc::new(fs);
-        let pair = |src: &str, dest: &str| (PathBuf::from(src), PathBuf::from(dest));
-        let top = PathBuf::from("C:\\src\\d");
+        let pair = |src: &str, dest: &str| crate::domain::file_system::ArrivedBelow {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            whole: false,
+        };
         let mut acc = TransferUndoAccumulator::new();
         acc.add_merged_arrivals(
             &src_fs,
             &src_fs,
-            vec![(
-                top.clone(),
-                vec![
+            vec![crate::domain::file_system::MergedArrivals {
+                src: PathBuf::from("C:\\src\\d"),
+                whole: false,
+                below: vec![
                     pair("C:\\src\\d\\a.txt", "C:\\dst\\D\\a.txt"),
                     pair("C:\\src\\d\\sub\\x.txt", "C:\\dst\\D\\SUB\\x.txt"),
                 ],
-            )],
+            }],
+            false,
         );
-        let places: Vec<Vec<String>> = acc.descendant_items[&top]
+        let places: Vec<Vec<String>> = acc.merged_arrivals[0]
+            .descendants
             .iter()
             .map(|child| child.rel_dir.clone())
             .collect();

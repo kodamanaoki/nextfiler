@@ -5,7 +5,7 @@
 //! instead of failing.
 
 use super::*;
-use crate::domain::file_system::{NativeCopyOutcome, UnfinishedKind};
+use crate::domain::file_system::{ArrivedBelow, MergedArrivals, NativeCopyOutcome, UnfinishedKind};
 use crate::domain::job_ui::UnattendedPolicy::{self, KeepBoth, KeepNewer, Overwrite, Skip};
 use crate::infrastructure::com_scope::ComScope;
 use crate::infrastructure::local_filesystem::query::set_case_sensitive;
@@ -578,8 +578,8 @@ fn a_collision_below_merged_case_variants_is_found() {
 
 /// #3429: what the shell copied into a folder that was there before is named with its real landing —
 /// also in a new subfolder, and in an existing one of another case — and what it skipped is not. Nor is
-/// what `box`, submitted beside its own parent folder, brought elsewhere. A folder that was created, and
-/// a move, name nothing.
+/// what `box`, submitted beside its own parent folder, brought elsewhere. A folder that was created names
+/// nothing. A move names the new subfolder as carried in one piece instead of what is in it (#3446).
 ///
 /// Fails when: the skipped file is listed, the spelling of the source is taken for the landing, or the
 /// destination is not looked at.
@@ -600,28 +600,40 @@ fn the_items_that_arrived_below_a_merged_folder_are_named() {
             srcs.push(f.at(r"s\F\box"));
         }
         let outcome = f.run(mode, KeepNewer, &srcs);
-        let mut named: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = outcome.merged_arrivals;
-        for (_, pairs) in &mut named {
-            pairs.retain(|(src, _)| !src.is_dir());
-            pairs.sort();
-        }
-        named.sort();
-        if mode == Mode::Move {
-            assert_eq!(named, vec![]);
-            continue;
-        }
-        let pair = |src: &str, dest: &str| (f.at(src), f.at(dest));
+        let [named] = outcome.merged_arrivals.as_slice() else {
+            panic!("{mode:?}: {:?}", outcome.merged_arrivals);
+        };
         assert_eq!(
-            named,
-            vec![(
-                f.at(r"s\F"),
-                vec![
-                    pair(r"s\F\box\n.txt", r"d\F\BOX\n.txt"),
-                    pair(r"s\F\new.txt", r"d\F\new.txt"),
-                    pair(r"s\F\sub\deep\m.txt", r"d\F\sub\deep\m.txt"),
-                ]
-            )]
+            (&named.src, named.whole),
+            (&f.at(r"s\F"), false),
+            "{mode:?}"
         );
+        let mut pairs = named.below.clone();
+        pairs.sort();
+        let folders: Vec<_> = pairs.extract_if(.., |p| p.dest.is_dir()).collect();
+        let pairs: Vec<_> = pairs.into_iter().map(|p| (p.src, p.dest)).collect();
+        let pair = |src: &str, dest: &str| (f.at(src), f.at(dest));
+        let mut want = vec![
+            pair(r"s\F\box\n.txt", r"d\F\BOX\n.txt"),
+            pair(r"s\F\new.txt", r"d\F\new.txt"),
+        ];
+        if mode == Mode::Copy {
+            want.push(pair(r"s\F\sub\deep\m.txt", r"d\F\sub\deep\m.txt"));
+        } else {
+            let below = |src: &str, dest: &str, whole| ArrivedBelow {
+                src: f.at(src),
+                dest: f.at(dest),
+                whole,
+            };
+            assert_eq!(
+                folders,
+                [
+                    below(r"s\F\box", r"d\F\BOX", false),
+                    below(r"s\F\sub", r"d\F\sub", true),
+                ]
+            );
+        }
+        assert_eq!(pairs, want, "{mode:?}");
     }
 }
 
@@ -630,7 +642,12 @@ fn the_items_that_arrived_below_a_merged_folder_are_named() {
 #[test]
 fn the_items_that_arrived_below_case_twins_are_kept_apart() {
     use crate::domain::file_system::FileSystem;
-    for twins_first in [false, true] {
+    for (mode, twins_first) in [
+        (Mode::Copy, false),
+        (Mode::Copy, true),
+        (Mode::Move, false),
+        (Mode::Move, true),
+    ] {
         let f = Fixture::new();
         if !f.case_sensitive("s") || !f.case_sensitive("d") {
             return;
@@ -643,13 +660,20 @@ fn the_items_that_arrived_below_case_twins_are_kept_apart() {
         if twins_first {
             srcs.reverse();
         }
-        let outcome = f.run(Mode::Copy, Overwrite, &srcs);
+        let outcome = f.run(mode, Overwrite, &srcs);
         assert_eq!(f.tree("d"), [r"Box\f.txt=Box", r"box\f.txt=box"]);
         let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
-        for (src, pairs) in outcome.merged_arrivals.iter() {
+        for MergedArrivals { src, below, .. } in outcome.merged_arrivals.iter() {
             let dir = src.file_name().unwrap();
-            let child = (src.join("f.txt"), f.at("d").join(dir).join("f.txt"));
-            assert_eq!(pairs, &vec![child], "{twins_first}");
+            let [child] = below.as_slice() else {
+                panic!("{mode:?} {twins_first}: {below:?}");
+            };
+            let want = (src.join("f.txt"), f.at("d").join(dir).join("f.txt"));
+            assert_eq!(
+                (&child.src, &child.dest),
+                (&want.0, &want.1),
+                "{twins_first}"
+            );
             assert_eq!(
                 fs.get_item(&f.at("d").join(dir)).unwrap().name,
                 *dir.to_str().unwrap()
@@ -681,13 +705,42 @@ fn the_items_that_arrived_below_a_created_case_twin_are_not_named() {
             f.tree("d"),
             [r"Box\f.txt=kept", r"Box\sibling.txt=Box", r"box\f.txt=box"]
         );
+        let [named] = outcome.merged_arrivals.as_slice() else {
+            panic!("{created_first}: {:?}", outcome.merged_arrivals);
+        };
+        assert_eq!(named.src, f.at(r"s\Box"), "{created_first}");
+        let pairs: Vec<_> = named.below.iter().map(|p| (&p.src, &p.dest)).collect();
         assert_eq!(
-            outcome.merged_arrivals,
-            [(
-                f.at(r"s\Box"),
-                vec![(f.at(r"s\Box\sibling.txt"), f.at(r"d\Box\sibling.txt"))]
-            )],
+            pairs,
+            [(&f.at(r"s\Box\sibling.txt"), &f.at(r"d\Box\sibling.txt"))],
             "{created_first}"
         );
     }
+}
+
+/// #3446: a merge in which nothing arrived is still named, with nothing below it, and a move names the
+/// merged folders that tell names apart by case, which it removes. Fails when: such a merge cannot be told
+/// from a route that notes nothing, or the folders are asked after the move.
+#[test]
+fn a_move_names_an_empty_merge_and_its_exact_folders() {
+    let f = Fixture::new();
+    f.put(r"s\F\old.txt", "sent", 3);
+    f.put(r"d\F\old.txt", "kept", 1);
+    let outcome = f.run(Mode::Move, KeepNewer, &[f.at(r"s\F")]);
+    let want = MergedArrivals {
+        src: f.at(r"s\F"),
+        whole: false,
+        below: Vec::new(),
+    };
+    assert_eq!(outcome.merged_arrivals, [want]);
+
+    if !f.case_sensitive(r"s\G\exact") || !f.case_sensitive(r"s\G\whole") {
+        return;
+    }
+    f.put(r"s\G\exact\a.txt", "sent", 3);
+    f.put(r"s\G\whole\a.txt", "sent", 3);
+    f.put(r"d\G\exact\b.txt", "kept", 1);
+    let outcome = f.run(Mode::Move, KeepNewer, &[f.at(r"s\G")]);
+    assert!(!f.at(r"s\G").exists());
+    assert_eq!(outcome.exact_opened, [f.at(r"s\G\exact")]);
 }

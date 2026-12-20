@@ -97,6 +97,21 @@ pub fn classify_post_item(hr: u32, has_dest: bool) -> PostItemVerdict {
     }
 }
 
+/// Whether the `hr` of a Post event says that a transferred item was carried in one piece, so that
+/// nothing below it gets an event of its own (#3446).
+///
+/// Measured for a move (`probe_move_merge_events`; Japanese Windows 11, within a volume and to
+/// another one): a folder that the destination does not have, and every file, arrive with
+/// `COPYENGINE_S_DONT_PROCESS_CHILDREN`. A folder that merges into an existing one, or that is made
+/// again on another volume, arrives with `COPYENGINE_S_NOT_HANDLED` or `COPYENGINE_S_MERGE`, and what
+/// is below it is reported item by item.
+///
+/// The codes are not a contract. Any other one is taken for "reported item by item": then a tag is not
+/// moved along, but none is put on an unrelated file.
+pub fn carried_in_one_piece(hr: u32) -> bool {
+    hr == windows::Win32::UI::Shell::COPYENGINE_S_DONT_PROCESS_CHILDREN.0 as u32
+}
+
 /// Extracts the Win32 error code (the equivalent of `GetLastError`) from a
 /// [`windows::core::Error`]. Returns [`None`] unless it has the `HRESULT_FROM_WIN32` form
 /// (`0x8007xxxx`).
