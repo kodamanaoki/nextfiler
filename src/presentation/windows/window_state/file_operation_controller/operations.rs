@@ -19782,6 +19782,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -20253,6 +20254,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 

@@ -732,7 +732,10 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     rows that did not arrive (`TransferUndoInfo::unarrived`) are not enough: a file that was gone from the source leaves none, nor does one kept as `a (2).txt`. The
     pairs are in `TransferUndoInfo::descendant_items`, from the events of the shell (`NativeCopyOutcome::merged_arrivals`) or from the streaming copy.
     At a local destination the job reads the names from the disk (`real_landing`): the shell reports the spelling of the source where the user chose to overwrite.
-  - A streaming copy that skipped an item below the folder is not in the results at all, so nothing is applied for it (#3444).
+  - A folder that a streaming transfer brought only in part is not in the results, because it cannot be undone and stays in the record for the next try. It is in
+    `TransferUndoInfo::partly_arrived` (#3444), and `partly_arrived_tag_changes` copies the tags of what arrived at this completion only: by the pairs where the folder
+    was there before, otherwise by leaving out the rows that did not arrive. The Undo / Redo of a move copies them too, because a move that skipped something keeps
+    the whole sending side. A first copy or move does the same in `TagFollowPlan::unrecorded_changes`. A folder in which a file failed is not covered (#3449).
   - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
     that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.
   - When a merge is taken apart because a file and a folder collide inside it (#3409), the children that overwrote a file or merged into a folder are handled the same
@@ -753,7 +756,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     (`landed_move_tag_changes`). The files under an item that were skipped or failed stay on the sending side, and so do their tags: the
     job carries those rows in `TransferUndoInfo::unarrived`, and `history_applied_tag_changes` leaves their changes out of what it
     applies, for merged and carried items alike (#3403). A first copy or move leaves out the same keys when it builds the changes
-    (`resolve_transfer_like`). The rows are boundary paths and are matched against the keys by `tag_follow::UnarrivedRows`; the job notes, for each component of a row's path, whether the folder holding it tells names apart by case (`UnarrivedItem::exact_components`, #3386), and there that component — the name or a parent folder such as `Box` against `box` — is matched as spelled.
+    (`arrived_item_changes`). The rows are boundary paths and are matched against the keys by `tag_follow::UnarrivedRows`; the job notes, for each component of a row's path, whether the folder holding it tells names apart by case (`UnarrivedItem::exact_components`, #3386), and there that component — the name or a parent folder such as `Box` against `box` — is matched as spelled.
   - **Two items whose names differ only in case keep their own tags** (#3401). A tag key is matched with an item as spelled first, and with case
     folded only when nothing matches as spelled (`tag_follow::partition_under`, `landing_tops`, `descendant_flat_landings`). That alone is not enough
     when the other item is untagged or was not carried, so a landing under another name is looked up only among the item's own changes

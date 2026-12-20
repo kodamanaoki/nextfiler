@@ -556,6 +556,7 @@ fn move_deletes_only_the_sources_it_carried_as_is() {
             src: PathBuf::from("gdrive://DIR"),
             kind: ItemOutcomeKind::CopiedPartial {
                 dest: PathBuf::from("C:\\dest\\フォルダー"),
+                merged: false,
             },
             descendants: Vec::new(),
         },
@@ -603,6 +604,7 @@ fn converted_sources_are_marked_retained_and_copied_ones_are_not() {
             src: PathBuf::from("gdrive://DIR"),
             kind: ItemOutcomeKind::CopiedPartial {
                 dest: PathBuf::from("C:\\dest\\フォルダー"),
+                merged: false,
             },
             descendants: Vec::new(),
         },

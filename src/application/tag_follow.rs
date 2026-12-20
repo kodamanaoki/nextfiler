@@ -619,6 +619,111 @@ pub fn arrived_copies(
     out
 }
 
+/// The changes of one item of a record that arrived only in part in the Undo / Redo of a move or the
+/// Redo of a copy (`TransferUndoInfo::partly_arrived`, #3444), as copies of the tags of what arrived: a
+/// move keeps the whole sending side then.
+///
+/// `changes` are those of the item, `planned` is the landing they describe, `previous` is what the
+/// record of a copy noted below it, and `landing_is_to` is false for an Undo.
+pub fn partly_arrived_copies(
+    changes: &[TagKeyChange],
+    partial: &crate::application::job_manager::PartialArrival,
+    planned: &Path,
+    previous: &[crate::application::job_manager::DescendantLanding],
+    landing_is_to: bool,
+    unarrived: &[crate::application::job_manager::UnarrivedItem],
+    exact_dirs: &HashSet<PathBuf>,
+) -> Vec<TagKeyChange> {
+    use crate::application::job_manager::DescendantLanding;
+    let side = if landing_is_to {
+        LandingSide::MovedTo
+    } else {
+        LandingSide::MovedFrom
+    };
+    let as_copy = |change: &TagKeyChange| match change {
+        TagKeyChange::Moved { tags, .. } => Some(TagKeyChange::Copied {
+            to: side.key(change)?.clone(),
+            tags: tags.clone(),
+        }),
+        TagKeyChange::Copied { .. } => Some(change.clone()),
+        // A source folder that a move removed. This one removed nothing.
+        TagKeyChange::Forgotten { .. } => None,
+    };
+    let landing = MoveLanding {
+        planned: planned.to_path_buf(),
+        actual: partial.dest.clone(),
+        change_range: None,
+    };
+    let by_identity = |c: &TagKeyChange| {
+        side.key(c).is_some_and(|key| {
+            is_flat_id_key(key) || names_by_identity(&VirtualPath::from_string(key))
+        })
+    };
+    if changes.iter().any(by_identity) {
+        // A move back to a place whose keys are IDs or handles: what arrived has new ones, and what
+        // did not has none.
+        let mut landings =
+            descendant_flat_landings(changes, &partial.descendants, landing_is_to, exact_dirs);
+        landings.push(landing);
+        let arrived: HashSet<String> = landings
+            .iter()
+            .map(|l| VirtualPath::from_string(&l.planned.to_string_lossy()).fs_boundary_path())
+            .map(|planned| planned.to_string_lossy().into_owned())
+            .collect();
+        return changes
+            .iter()
+            .zip(retarget_move_landings(changes, &landings, landing_is_to))
+            .filter(|(old, _)| {
+                side.key(old).is_some_and(|key| {
+                    let at = VirtualPath::from_string(key).fs_boundary_path();
+                    arrived.contains(at.to_string_lossy().as_ref())
+                })
+            })
+            .filter_map(|(_, new)| as_copy(&new))
+            .collect();
+    }
+    if !partial.merged && partial.descendants.is_empty() {
+        let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
+        let arrived: Vec<TagKeyChange> = changes
+            .iter()
+            .filter_map(as_copy)
+            .filter(|c| !rows.covers_copy(c))
+            .collect();
+        return retarget_copy_landings(&arrived, &[landing]);
+    }
+    // A change of a move holds its sending side too, which tells the place of a child whose own path
+    // has no names (an ID or a handle).
+    let mut places: HashMap<PathBuf, &String> = HashMap::new();
+    for change in changes {
+        if let (TagKeyChange::Moved { from, to, .. }, Some(at)) = (change, side.key(change)) {
+            let sent = VirtualPath::from_string(if landing_is_to { from } else { to });
+            places.insert(sent.fs_boundary_path(), at);
+            places.insert(PathBuf::from(sent.to_canonical_url()), at);
+        }
+    }
+    let mut noted = previous.to_vec();
+    for child in &partial.descendants {
+        let at = places
+            .get(&child.src)
+            .or_else(|| places.get(Path::new(&boundary_url(&child.src))));
+        if let Some(at) = at {
+            noted.push(DescendantLanding {
+                dest: PathBuf::from(at),
+                ..child.clone()
+            });
+        }
+    }
+    let copies: Vec<TagKeyChange> = changes.iter().filter_map(as_copy).collect();
+    let item = MergedCopy {
+        sent: &partial.src,
+        planned,
+        actual: &partial.dest,
+        arrived: &partial.descendants,
+        previous: &noted,
+    };
+    arrived_copies(&copies, &item, exact_dirs)
+}
+
 /// The last `count` segments of a canonical URL, decoded.
 fn last_names(url: &str, count: usize) -> Vec<String> {
     let mut names: Vec<String> = url
@@ -1379,7 +1484,11 @@ impl TagFollowPlan {
     /// Changes that are applied but **not put in the record** (#2784). Among the folders removed by
     /// the cleanup of a move, those for which no item passes through what is under them (not
     /// recreated by Undo). If put in the record, Undo's cancellation would return tags to a key
-    /// with no entity. Empty except for a `Transfer` move.
+    /// with no entity. Only a `Transfer` move has them.
+    ///
+    /// The same goes for a folder that arrived only in part (`TransferUndoInfo::partly_arrived`,
+    /// #3444): it is in no record that can be undone, but what arrived is there to stay, so the tags
+    /// of its source are copied. They are copied for a move too, because it keeps the whole source.
     ///
     /// Build it with the same store (before application) as
     /// [`resolve_with_spans`](Self::resolve_with_spans).
@@ -1390,16 +1499,74 @@ impl TagFollowPlan {
     ) -> Vec<TagKeyChange> {
         let (
             Self::Transfer {
-                is_move: true,
-                sources,
-                ..
+                is_move, sources, ..
             },
             Some(info),
         ) = (self, info)
         else {
             return Vec::new();
         };
-        removed_source_forgets(store, info, sources).unanchored
+        let mut changes = if *is_move {
+            removed_source_forgets(store, info, sources).unanchored
+        } else {
+            Vec::new()
+        };
+        if !info.partly_arrived.is_empty() {
+            let entries: Vec<ArrivedItem> = info
+                .partly_arrived
+                .iter()
+                .map(|partial| ArrivedItem {
+                    src: &partial.src,
+                    dest: &partial.dest,
+                    fs: partial.fs.0.as_ref(),
+                    descendants: Some(&partial.descendants),
+                    only_descendants: partial.merged,
+                })
+                .collect();
+            let partial = self.transfer_changes(store, info, &entries, false);
+            changes.extend(partial.into_iter().flatten());
+        }
+        changes
+    }
+
+    /// The changes of each of `entries`, items in the results of a [`Transfer`](Self::Transfer).
+    fn transfer_changes(
+        &self,
+        store: &TagManager,
+        info: &crate::application::job_manager::TransferUndoInfo,
+        entries: &[ArrivedItem<'_>],
+        is_move: bool,
+    ) -> Vec<Vec<TagKeyChange>> {
+        let Self::Transfer {
+            dest_dir,
+            sources,
+            rel_dirs,
+            dest_fs,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        // The scan of the assignment table is once per operation. Looking up again per item would
+        // be the number of items × the number of assignments.
+        let keys = store.assigned_keys();
+        arrived_item_changes(
+            store,
+            &keys,
+            info,
+            entries,
+            sources,
+            is_move,
+            |fs| {
+                dest_fs
+                    .as_ref()
+                    .map(|d| is_same_filesystem(fs, d.0.as_ref()))
+            },
+            |src| {
+                let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
+                Some((dest_dir, rel))
+            },
+        )
     }
 
     /// The list of changes and the per-item counts of [`Transfer`](Self::Transfer). Both empty if
@@ -1411,36 +1578,16 @@ impl TagFollowPlan {
     ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
         let (
             Self::Transfer {
-                is_move,
-                dest_dir,
-                sources,
-                rel_dirs,
-                dest_fs,
+                is_move, sources, ..
             },
             Some(info),
         ) = (self, info)
         else {
             return (Vec::new(), Vec::new());
         };
-        // The scan of the assignment table is once per operation. Looking up again per item would
-        // be the number of items × the number of assignments.
-        let keys = store.assigned_keys();
-        resolve_transfer_like(
-            store,
-            &keys,
-            info,
-            sources,
-            *is_move,
-            |fs| {
-                dest_fs
-                    .as_ref()
-                    .map(|d| is_same_filesystem(fs, d.0.as_ref()))
-            },
-            |src| {
-                let rel = rel_dirs.get(src).map(Vec::as_slice).unwrap_or(&[]);
-                Some((dest_dir, rel))
-            },
-        )
+        with_removed_sources(store, info, sources, |entries| {
+            self.transfer_changes(store, info, entries, *is_move)
+        })
     }
 
     fn resolve_changes(
@@ -1464,15 +1611,18 @@ impl TagFollowPlan {
                 // A duplicate is a copy (`is_move: false`) and has no hierarchy preservation
                 // (`rel_dir`). The destination is per item (`dest_dirs`) — a duplicate from search
                 // results can have a different parent per item (#2261).
-                resolve_transfer_like(
-                    store,
-                    &keys,
-                    info,
-                    sources,
-                    false,
-                    |_| None,
-                    |src| dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..])),
-                )
+                with_removed_sources(store, info, sources, |entries| {
+                    arrived_item_changes(
+                        store,
+                        &keys,
+                        info,
+                        entries,
+                        sources,
+                        false,
+                        |_| None,
+                        |src| dest_dirs.get(src).map(|dest_dir| (dest_dir, &[][..])),
+                    )
+                })
                 .0
             }
             Self::Rename { key, new_name } => {
@@ -1550,9 +1700,21 @@ fn batch_rename_changes(
     (changes, spans)
 }
 
+/// One item of the results of a transfer, as [`arrived_item_changes`] takes it.
+struct ArrivedItem<'a> {
+    src: &'a PathBuf,
+    dest: &'a Path,
+    fs: &'a dyn FileSystem,
+    /// What arrived below the item, if the job noted it.
+    descendants: Option<&'a [crate::application::job_manager::DescendantLanding]>,
+    /// Whether what is below the item counts as arrived only if it is in `descendants` (#3444). Not
+    /// so for an item in `TransferUndoInfo::items`: there the job may have noted nothing.
+    only_descendants: bool,
+}
+
 /// The loop shared by [`TagFollowPlan::Transfer`] / [`TagFollowPlan::Duplicate`] that builds the
-/// list of changes that moves / copies by building the destination key from the results' `(source,
-/// product)` pairs (#2261).
+/// changes that move / copy by building the destination key from the results' `(source, product)`
+/// pairs (#2261).
 ///
 /// The two differ **only in how the destination is looked up** — `Transfer` uses the same
 /// `dest_dir` for all items, and `Duplicate` can have a different destination per item (source
@@ -1580,26 +1742,18 @@ fn batch_rename_changes(
 ///   (`landed_identity`). Both the apex and what is under it are new handles, so they cannot be
 ///   built by prefix — [`streamed_into_handles_changes`].
 ///
-/// The second element is the number of changes per item `(source, count)` (#2496). The convention
-/// is the same as [`batch_rename_changes`] — the same order and count as the results, and 0 for
-/// out-of-scope items. Empty when the results' lists are broken and it does not follow.
-fn resolve_transfer_like<'a>(
+/// One list per entry, in the same order; empty for an out-of-scope item.
+#[allow(clippy::too_many_arguments)]
+fn arrived_item_changes<'a>(
     store: &TagManager,
     keys: &[String],
     info: &crate::application::job_manager::TransferUndoInfo,
+    entries: &[ArrivedItem<'_>],
     sources: &TagSourceKeys,
     is_move: bool,
     landed_natively: impl Fn(&dyn FileSystem) -> Option<bool>,
     dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
-) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
-    if info.item_src_fs.len() != info.items.len() {
-        log::error!(
-            "Tag following: the list of source FSes in the results ({}) does not match the number of items ({}), so it does not follow",
-            info.item_src_fs.len(),
-            info.items.len()
-        );
-        return (Vec::new(), Vec::new());
-    }
+) -> Vec<Vec<TagKeyChange>> {
     // The rows that did not arrive, per source file system (normally one).
     let mut unarrived: Vec<(
         &dyn FileSystem,
@@ -1618,7 +1772,8 @@ fn resolve_transfer_like<'a>(
         .into_iter()
         .map(|(fs, items)| (fs, UnarrivedRows::new(items)))
         .collect();
-    let item_changes = |src: &PathBuf, dest: &Path, fs: &dyn FileSystem| {
+    let item_changes = |entry: &ArrivedItem<'_>| {
+        let (src, dest, fs) = (entry.src, entry.dest, entry.fs);
         let from = match sources.get(fs, src) {
             Some(from) => from.clone(),
             // An item that was split into children by expansion (#1984 / #1439). The source key is
@@ -1647,7 +1802,7 @@ fn resolve_transfer_like<'a>(
                 src,
                 dest,
                 dest_dir,
-                info.descendant_items.get(src).map(Vec::as_slice),
+                entry.descendants,
                 item_is_move,
             ));
         }
@@ -1695,8 +1850,7 @@ fn resolve_transfer_like<'a>(
         // key. If all keys of the assignment table were scanned per child, it would be the number
         // of descendants × the number of assignments.
         if is_flat_id_key(&from) || from_by_identity {
-            let items = info.descendant_items.get(src);
-            for child in items.into_iter().flatten() {
+            for child in entry.descendants.into_iter().flatten() {
                 let child_from = if from_by_identity {
                     match descendant_source_key(&from, src, &child.src) {
                         Some(key) => key,
@@ -1724,17 +1878,65 @@ fn resolve_transfer_like<'a>(
                     TagKeyChange::Copied { to: child_to, tags }
                 });
             }
+        } else if entry.only_descendants {
+            // The folder was there before, so the place of a file that did not arrive can hold an
+            // unrelated one.
+            let top = VirtualPath::from_string(&to).fs_boundary_path();
+            let item = MergedCopy {
+                sent: src,
+                planned: &top,
+                actual: &top,
+                arrived: entry.descendants.unwrap_or_default(),
+                previous: &[],
+            };
+            changes = arrived_copies(&changes, &item, &info.exact_sent_dirs);
         }
         Some(changes)
     };
+    entries
+        .iter()
+        .map(|entry| item_changes(entry).unwrap_or_default())
+        .collect()
+}
+
+/// The list of changes of the items in the results (`resolve` builds one list per item), with those
+/// of the removed source folders ([`removed_source_forgets`]) added to the items they go with.
+///
+/// The second element is the number of changes per item `(source, count)` (#2496). The convention
+/// is the same as [`batch_rename_changes`] — the same order and count as the results, and 0 for
+/// out-of-scope items. Empty when the results' lists are broken and it does not follow.
+fn with_removed_sources(
+    store: &TagManager,
+    info: &crate::application::job_manager::TransferUndoInfo,
+    sources: &TagSourceKeys,
+    resolve: impl FnOnce(&[ArrivedItem<'_>]) -> Vec<Vec<TagKeyChange>>,
+) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
+    if info.item_src_fs.len() != info.items.len() {
+        log::error!(
+            "Tag following: the list of source FSes in the results ({}) does not match the number of items ({}), so it does not follow",
+            info.item_src_fs.len(),
+            info.items.len()
+        );
+        return (Vec::new(), Vec::new());
+    }
+    let entries: Vec<ArrivedItem> = info
+        .items
+        .iter()
+        .zip(&info.item_src_fs)
+        .map(|((src, dest), fs)| ArrivedItem {
+            src,
+            dest,
+            fs: fs.0.as_ref(),
+            descendants: info.descendant_items.get(src).map(Vec::as_slice),
+            only_descendants: false,
+        })
+        .collect();
     let mut removed = removed_source_forgets(store, info, sources).anchored;
     let mut changes = Vec::new();
     let mut spans = Vec::with_capacity(info.items.len());
-    for (i, ((src, dest), fs)) in info.items.iter().zip(&info.item_src_fs).enumerate() {
+    for (i, ((src, _), own)) in info.items.iter().zip(resolve(&entries)).enumerate() {
         let before = changes.len();
-        if let Some(c) = item_changes(src, dest, fs.0.as_ref()) {
-            changes.extend(c);
-        }
+        changes.extend(own);
         if let Some(forgets) = removed.remove(&i) {
             changes.extend(forgets);
         }
@@ -1781,7 +1983,7 @@ fn removed_source_forgets(
         unanchored: Vec::new(),
     };
     if info.item_src_fs.len() != info.items.len() {
-        return out; // The results' lists are broken (`resolve_transfer_like` does not follow).
+        return out; // The results' lists are broken (`with_removed_sources` does not follow).
     }
     for removed in &info.removed_sources {
         let Some(key) = removed_source_key(sources, removed) else {
@@ -2224,6 +2426,7 @@ mod tests {
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
             arrived_names: Default::default(),
+            partly_arrived: Vec::new(),
         }
     }
 
@@ -5192,6 +5395,60 @@ mod tests {
         let changes = plan.resolve(&store, true, Some(&info));
         assert!(apply_all(&store, &changes));
         assert_eq!(store.assigned_ids(&url(r"D:\out\F\A.txt")), vec![red]);
+    }
+
+    /// #3444: a folder that arrived only in part from Google Drive or into MEGA. The children have keys
+    /// of their own there, so they are known from the pairs. The source keeps its tags, for a move too.
+    /// Fails when: the pairs of such a folder are not read, or the tags of a move are taken away.
+    #[test]
+    fn a_partly_arrived_folder_follows_ids_and_handles() {
+        let partial = |fs: &Arc<dyn FileSystem>, src: &str, dest: &str, child| {
+            let mut info = info(vec![], vec![], vec![], vec![], HashMap::new());
+            info.partly_arrived = vec![crate::application::job_manager::PartialArrival {
+                fs: SourceFs(fs.clone()),
+                src: PathBuf::from(src),
+                dest: PathBuf::from(dest),
+                merged: true,
+                descendants: vec![child],
+            }];
+            info
+        };
+        for is_move in [false, true] {
+            let (store, red, _) = store_with(&[&flat_key("gdrive://t"), &flat_key("gdrive://c")]);
+            let fs = mock_fs();
+            let top = flat_key("gdrive://t");
+            let plan = transfer(&fs, is_move, r"D:\out", &[("gdrive://t", &top)]);
+            let child = descendant("gdrive://c", r"D:\out\T\c (2).txt", &["T"]);
+            let info = partial(&fs, "gdrive://t", r"D:\out\T", child);
+            apply_all(&store, &plan.unrecorded_changes(&store, Some(&info)));
+            for key in [url(r"D:\out\T"), url(r"D:\out\T\c (2).txt"), top] {
+                assert_eq!(store.assigned_ids(&key), vec![red.clone()], "{key}");
+            }
+
+            let (store, red, _) = store_with(&[&url(r"C:\S\F\c.txt"), &url(r"C:\S\F\skip.txt")]);
+            let (src_fs, dest_fs) = (mock_fs(), mock_fs());
+            let plan = TagFollowPlan::Transfer {
+                is_move,
+                dest_dir: VirtualPath::from_string(MEGA_DEST),
+                sources: TagSourceKeys::single_fs(
+                    src_fs.clone(),
+                    [(PathBuf::from(r"C:\S\F"), url(r"C:\S\F"))].into(),
+                ),
+                rel_dirs: HashMap::new(),
+                dest_fs: Some(SourceFs(dest_fs)),
+            };
+            let child = descendant(r"C:\S\F\c.txt", "/DIRB0002/NEWTOP01/NEWFIL01", &["F"]);
+            let info = partial(&src_fs, r"C:\S\F", "/DIRB0002/NEWTOP01", child);
+            let changes = plan.unrecorded_changes(&store, Some(&info));
+            let to = VirtualPath::from_string(&format!("{MEGA_DEST}/NEWTOP01/NEWFIL01"));
+            assert_eq!(
+                changes,
+                vec![TagKeyChange::Copied {
+                    to: to.to_canonical_url(),
+                    tags: vec![red]
+                }]
+            );
+        }
     }
 
     /// Whether the source remained is decided per item. A child of A, which was actually deleted,

@@ -654,8 +654,9 @@ pub struct TransferUndoInfo {
     /// [`items`](Self::items)).
     ///
     /// Only the cross-file-system route of a transfer (`add_streaming`) fills it, for `Copied` /
-    /// `Converted` items (`CopiedPartial` / `Skipped` / `Failed` are not put in — the destination's
-    /// tree does not correspond to the source). `Converted` is put in so that a copy carries over
+    /// `Converted` items (`Skipped` / `Failed` are not put in — the destination's tree does not
+    /// correspond to the source; that of a `CopiedPartial` is in
+    /// [`partly_arrived`](Self::partly_arrived)). `Converted` is put in so that a copy carries over
     /// the tags underneath. Whether a move left the source is expressed per item by
     /// [`retained_sources`](Self::retained_sources). It has content only when the source or the
     /// destination is an ID-based file system, or when the item landed on an existing one
@@ -774,6 +775,25 @@ pub struct TransferUndoInfo {
     /// existing folder can be spelled in another case than both the record and the source, and a tag
     /// is looked up by the spelling that the list shows. The reader is tag following.
     pub arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
+    /// The top-level folders that arrived only in part, because something below was skipped (#3444).
+    /// They are not in [`items`](Self::items): they cannot be undone, and a move keeps their source.
+    /// Only the streaming route fills it. The reader is tag following, which copies the tags of what
+    /// arrived.
+    pub partly_arrived: Vec<PartialArrival>,
+}
+
+/// A top-level folder that arrived only in part ([`TransferUndoInfo::partly_arrived`], #3444).
+#[derive(Debug, Clone)]
+pub struct PartialArrival {
+    /// The source file system of the folder.
+    pub fs: SourceFs,
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    /// Whether the folder was at the destination before ([`ItemOutcomeKind::CopiedPartial`]).
+    pub merged: bool,
+    /// What arrived below it. Empty between path-based file systems if it did not merge: then there is
+    /// nothing at the destination but what was carried, and [`TransferUndoInfo::unarrived`] is enough.
+    pub descendants: Vec<DescendantLanding>,
 }
 
 /// One item of a transfer that did not arrive ([`TransferUndoInfo::unarrived`], #3403).
@@ -3461,7 +3481,10 @@ pub enum ItemOutcomeKind {
     /// A partial copy where the directory was created / duplicated but items skipped because of
     /// conflicts remain underneath. To prevent the loss of uncopied items, a Move must not delete
     /// the source.
-    CopiedPartial { dest: PathBuf },
+    ///
+    /// `merged` is whether the folder was at the destination before (#2532). Then it can hold files
+    /// of the user's own, so tag following trusts only what is in `descendants` (#3444).
+    CopiedPartial { dest: PathBuf, merged: bool },
     /// **Converted and written out** (#1874). Nothing is left untransferred, but what is at the
     /// destination is not the same as the source (turning a Google document into `.docx` loses
     /// comments, revision history and the co-editing state).
@@ -4696,7 +4719,10 @@ fn copy_one_item(
     // Undo record as an undoable item" — a converted item leaves its source, so the Move record
     // becomes one that cannot be undone anyway through `move_source_retained`.
     let kind = if skipped_descendant {
-        ItemOutcomeKind::CopiedPartial { dest }
+        ItemOutcomeKind::CopiedPartial {
+            dest,
+            merged: landed,
+        }
     } else if converted {
         ItemOutcomeKind::Converted { dest }
     } else if landed {
