@@ -29,13 +29,20 @@ use crate::domain::file_system::FileItem;
 use crate::domain::file_type_group::FileTypeGroup;
 use crate::domain::name_matcher::{self, NameMatcher};
 use chrono::{
-    Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
+    Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
 };
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The date format shared by URL queries and Omnibar tokens.
 const DATE_FORMAT: &str = "%Y-%m-%d";
+
+/// The years a date condition can have (#3430): the ones a `SystemTime` holds whole in every time
+/// zone. On Windows it runs from 1601-01-01 to 30828-09-14 UTC, and chrono's conversion panics
+/// outside. [`DATE_FORMAT`] alone does not bound the year: `26-12-20` is the year 26, and a sign
+/// allows more than four digits (`+40000-01-01`).
+const DATE_YEARS: RangeInclusive<i32> = 1602..=30827;
 
 /// Keys of the Omnibar token grammar.
 const KEY_TYPE: &str = "type";
@@ -1032,9 +1039,13 @@ pub fn parse_empty(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case(EMPTY_VALUE_FOLDERS)
 }
 
-/// Interprets `YYYY-MM-DD`. `None` (treated as no condition) for an invalid notation.
+/// Interprets `YYYY-MM-DD`. `None` (treated as no condition) for an invalid notation and for a
+/// year outside [`DATE_YEARS`]. Every date condition is read here, so [`start_of_day_in`] never
+/// gets a date that it cannot turn into a `SystemTime`.
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(s.trim(), DATE_FORMAT).ok()
+    NaiveDate::parse_from_str(s.trim(), DATE_FORMAT)
+        .ok()
+        .filter(|date| DATE_YEARS.contains(&date.year()))
 }
 
 /// Writes a date as `YYYY-MM-DD`. [`parse_date`] turns it back into the original date.
@@ -2019,6 +2030,53 @@ mod tests {
     fn date_roundtrips() {
         assert_eq!(format_date(date("2026-01-01")), "2026-01-01");
         assert_eq!(parse_date("2026-12-31"), Some(date("2026-12-31")));
+    }
+
+    /// Only years a `SystemTime` holds whole are readable (#3430). The ends of the range resolve
+    /// to an instant; a year past either end, where building the `SystemTime` panicked, is
+    /// unreadable — the two-digit year of `26-12-20` (the year 26) among them.
+    #[test]
+    fn parse_date_accepts_only_years_a_system_time_holds() {
+        for s in ["1602-01-01", "1969-12-31", "9999-12-31", "+30827-12-31"] {
+            assert!(start_of_day_in(&Local, date(s)).is_some(), "{s}");
+        }
+        for s in [
+            "1601-12-31",
+            "1500-01-01",
+            "202-01-01",
+            "26-12-20",
+            "0-01-01",
+            "-0001-01-01",
+            "+30828-01-01",
+            "+40000-01-01",
+            "+262142-12-31",
+        ] {
+            assert_eq!(parse_date(s), None, "{s}");
+        }
+    }
+
+    /// Such a date is treated like `after:tomorrow` (#3430): no condition for a filter, which
+    /// used to panic when it built the matcher, and an unreadable token for the operations that
+    /// refuse one before they move or mark files.
+    #[test]
+    fn an_out_of_range_date_is_no_condition_and_is_reported() {
+        for token in [
+            "after:26-12-20",
+            "before:26-12-20",
+            "modified_since:1500-01-01",
+            "modified_before:1500-01-01",
+            "after:+40000-01-01",
+            "before:+40000-01-01",
+        ] {
+            let q = SearchQuery::parse_omnibar_text(token);
+            assert!(q.matcher().matches(&file("undated.txt")), "{token}");
+            assert!(q.is_empty(), "{token}");
+            assert_eq!(
+                SearchQuery::unreadable_condition_tokens(token),
+                vec![token],
+                "{token}"
+            );
+        }
     }
 
     /// Returns, with the input's spelling as it is, only the tokens that have a known key and an
