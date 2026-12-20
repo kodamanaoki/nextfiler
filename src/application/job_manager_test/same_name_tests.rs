@@ -1152,33 +1152,33 @@ fn an_opened_folder_that_tells_case_apart_is_in_the_undo_record() {
             std::collections::HashSet::from([f.at("x/dir")]),
             "{is_move}"
         );
-        assert!(ran.undo.exact_arrived_dirs.is_empty(), "{is_move}");
     }
 }
 
-/// #3401: the other way round, into a folder that tells names apart by case.
+/// #3401: a job that opened a colliding folder hands over the names that the arriving folders really
+/// have, from below its destination.
 ///
-/// Fails when: the rule of the arriving folders is not handed over, or is mixed up with that of the
-/// source.
+/// Fails when: the spelling of the source is handed over, or the folders above the destination are.
 #[test]
-fn the_arriving_folders_that_tell_case_apart_are_in_the_undo_record() {
+fn the_real_names_of_the_arriving_folders_are_in_the_undo_record() {
     for is_move in [false, true] {
         let f = Fixture::new();
         f.put("x/dir/sub/a.txt", "x", 1);
-        std::fs::create_dir_all(f.at("d/dir")).expect("folder");
-        if !set_case_sensitive(&f.at("d/dir"), true) {
-            eprintln!("skipped: cannot set the case-sensitive attribute here");
-            return;
-        }
-        std::fs::create_dir(f.at("d/dir/sub")).expect("folder");
+        std::fs::create_dir_all(f.at("d/DIR/Sub")).expect("folder");
         let local: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
         let items = f.sources(&local, &["x/dir"]);
 
         let ran = f.run(is_move, Some(Skip), &[], items, local);
 
-        assert_eq!(f.tree("d"), ["dir\\sub\\a.txt=x"], "{is_move}");
-        assert!(ran.undo.exact_arrived_dirs.contains(&f.at("d/dir")));
-        assert!(!ran.undo.exact_arrived_dirs.contains(&f.at("d")));
+        assert_eq!(f.tree("d"), ["DIR\\Sub\\a.txt=x"], "{is_move}");
+        assert_eq!(
+            ran.undo.arrived_names,
+            std::collections::HashMap::from([(
+                f.at("x/dir/sub"),
+                vec!["DIR".to_string(), "Sub".to_string()]
+            )]),
+            "{is_move}"
+        );
         assert!(ran.undo.exact_sent_dirs.is_empty(), "{is_move}");
     }
 }

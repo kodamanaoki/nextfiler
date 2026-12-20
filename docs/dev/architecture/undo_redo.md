@@ -748,8 +748,8 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     (`TransferUndoInfo::exact_sent_dirs`) before a move removes them, because a child that was not carried leaves no row after a
     cancellation, nor when it was already gone. The rule of the arriving folder does not count: out of a folder that ignores case, `A.txt` is the
     recorded `a.txt` under a new spelling, so it keeps the change, which is pointed at the name that arrived.
-    A folder on the way is respelled too where the arriving folder tells names apart (`TransferUndoInfo::exact_arrived_dirs`); elsewhere an existing
-    folder keeps its own spelling.
+    The folders on the way get the names that the existing ones really have, which the job looks up (`TransferUndoInfo::arrived_names`): a tag is
+    looked up by the exact key.
   - A redo in unattended mode descends into the colliding folder and carries the children. The left side of the results is under the sending side and the sending side itself does not
     appear, so the record is expanded to the children that were carried (expansion is only for local-to-local). The notes of the access rights of the expanded children are copied from the
     `acl_snapshots` of the results (if they were not copied, the permissions of the children would not come back on the next move back).

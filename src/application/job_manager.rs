@@ -767,11 +767,11 @@ pub struct TransferUndoInfo {
     /// the recorded `a.txt` under a new spelling, whatever the arriving folder does. Decided by the
     /// job, before a move removes the folders.
     pub exact_sent_dirs: std::collections::HashSet<PathBuf>,
-    /// The folders on the arriving side that tell names apart by case, among those above the
-    /// children carried out of an opened folder (#3401). There the path of a child is the one
-    /// spelled as it was carried, also for the folders on the way; elsewhere an existing folder
-    /// keeps its own spelling. The reader is tag following.
-    pub exact_arrived_dirs: std::collections::HashSet<PathBuf>,
+    /// Where the children carried out of each opened folder arrived (#3401): the source folder, and
+    /// the real names of the folders from below the job's destination down to the arriving one. An
+    /// existing folder can be spelled in another case than both the record and the source, and a tag
+    /// is looked up by the spelling that the list shows. The reader is tag following.
+    pub arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
 }
 
 /// One item of a transfer that did not arrive ([`TransferUndoInfo::unarrived`], #3403).

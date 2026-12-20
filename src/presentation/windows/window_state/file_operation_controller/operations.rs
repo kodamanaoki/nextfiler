@@ -19781,7 +19781,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
-            exact_arrived_dirs: Default::default(),
+            arrived_names: Default::default(),
         }
     }
 
@@ -20252,7 +20252,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
-            exact_arrived_dirs: Default::default(),
+            arrived_names: Default::default(),
         }
     }
 
