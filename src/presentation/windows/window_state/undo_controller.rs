@@ -2344,6 +2344,7 @@ fn retargeted_history_tag_changes(
             })
             .collect();
         landings.extend(tag_follow::relanded_renamed_copy_descendants(
+            &entry.tag_changes,
             descendant_landings,
             &info.renamed_below,
             &tops,
@@ -15712,7 +15713,9 @@ mod tests {
     /// the source, so the Redo writes `A.txt` under its own name; or the other way round, a first copy
     /// with no rename and a Redo that renames `a.txt` to `a~1.txt`. Only one run has a pair, and the tag
     /// goes to where the file is, both in what is applied and in the record pushed to the Undo, whose
-    /// pairs are those of this run. Fails when: a child is matched only when both runs have a pair.
+    /// pairs are those of this run. A file new at the source whose name differs only in case from the
+    /// tagged one does not take its tag when it is the one renamed. Fails when: a child is matched only
+    /// when both runs have a pair, or a guessed earlier landing is matched with case folded.
     #[test]
     fn copy_redo_follows_a_child_that_only_one_run_renamed() {
         let p = |s: &str| PathBuf::from(s);
@@ -15766,6 +15769,13 @@ mod tests {
                 entry(Vec::new(), "C:\\dst\\F\\a.txt"),
                 redone(vec![pair("C:\\src\\F\\a.txt", "C:\\dst\\F\\a~1.txt")]),
                 "C:\\dst\\F\\a~1.txt",
+            ),
+            // An untagged `A.txt` new at the source is the one renamed; the tagged `a.txt` keeps
+            // its name, and its tag stays there (PR#3456 review).
+            (
+                entry(Vec::new(), "C:\\dst\\F\\a.txt"),
+                redone(vec![pair("C:\\src\\F\\A.txt", "C:\\dst\\F\\A~1.txt")]),
+                "C:\\dst\\F\\a.txt",
             ),
         ];
         for (entry, info, want) in cases {

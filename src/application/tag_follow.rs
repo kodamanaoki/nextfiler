@@ -468,11 +468,22 @@ pub fn relanded_copy_descendants(
 /// the two runs renamed (the other file of the pair was gone, or came back) also gets its landing.
 ///
 /// `tops` are `(source, previous top, current top)` of such items.
+///
+/// A child without a pair in the previous run is not known to have been copied then: it can be new
+/// at the source. Its previous landing is taken only where a change of `changes` is spelled exactly
+/// like it, or the change of another file whose name differs in case (`a.txt` for a new `A.txt`)
+/// would be taken for it (PR#3456 review).
 pub fn relanded_renamed_copy_descendants(
+    changes: &[TagKeyChange],
     previous: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
     current: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
     tops: &[(&Path, &Path, &Path)],
 ) -> Vec<MoveLanding> {
+    let recorded: HashSet<PathBuf> = changes
+        .iter()
+        .filter_map(|c| LandingSide::Copied.key(c))
+        .map(|key| VirtualPath::from_string(key).fs_boundary_path())
+        .collect();
     let none = Vec::new();
     let mut out = Vec::new();
     for (src, before_top, now_top) in tops {
@@ -504,7 +515,8 @@ pub fn relanded_renamed_copy_descendants(
                 landing(before, before_top, child),
                 landing(now, now_top, child),
             );
-            if old != new {
+            let guessed = !before.iter().any(|c| c.src == child.src);
+            if old != new && (!guessed || recorded.contains(&old)) {
                 out.push(MoveLanding {
                     planned: old,
                     actual: new,
