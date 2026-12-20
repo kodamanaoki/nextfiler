@@ -1331,6 +1331,7 @@ mod reproduced_dirs {
                     merged_folders: Vec::new(),
                     changed_folders: false,
                     exact_opened: Vec::new(),
+                    merged_arrivals: Vec::new(),
                 },
                 Ok(()),
             )

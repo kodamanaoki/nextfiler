@@ -478,6 +478,178 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
+/// One copied item that landed on an existing one, for [`arrived_copies`].
+pub struct MergedCopy<'a> {
+    /// The source of the item.
+    pub sent: &'a Path,
+    /// The landing that the changes describe.
+    pub planned: &'a Path,
+    /// The landing in the results.
+    pub actual: &'a Path,
+    /// What arrived below the item (`TransferUndoInfo::descendant_items`).
+    pub arrived: &'a [crate::application::job_manager::DescendantLanding],
+    /// What arrived below it when the changes were made. Only an ID-based file system needs it.
+    pub previous: &'a [crate::application::job_manager::DescendantLanding],
+}
+
+/// The changes of a copied item that landed on an existing one, **only for what arrived**, with the
+/// keys pointed at where it did (#3429).
+///
+/// The folder was there before, so a file in it can be the user's own under the name that a change
+/// describes: the copied one was skipped, was gone from the source, or landed as `a (2).txt`. The
+/// rows that did not arrive name only the first of these, so a change is applied only when a pair
+/// `(source, landing)` of the results stands for it.
+///
+/// `exact_dirs` is `TransferUndoInfo::exact_sent_dirs`: in those folders, a change does not take the
+/// pair of an item whose name differs in case.
+pub fn arrived_copies(
+    changes: &[TagKeyChange],
+    item: &MergedCopy<'_>,
+    exact_dirs: &HashSet<PathBuf>,
+) -> Vec<TagKeyChange> {
+    let side = LandingSide::Copied;
+    let planned_url = boundary_url(item.planned);
+    // The part of the key that is the item, for each change.
+    let split = |key: &str| {
+        let is_item = |a: &str| {
+            VirtualPath::from_string(a).fs_boundary_path() == item.planned
+                || same_location(a, &planned_url)
+        };
+        match key_and_ancestors(key).find(|a| is_item(a)) {
+            Some(top) => Some(top.len()),
+            // The boundary path of a flat ID has two forms (`landing_tops`), and nothing is below it.
+            None => is_flat_id_key(key).then_some(key.len()),
+        }
+    };
+    let mut tops = Vec::new();
+    let mut below = Vec::new();
+    for change in changes {
+        let Some(key) = side.key(change) else {
+            continue;
+        };
+        match split(key) {
+            Some(at) if at == key.len() => tops.push(change.clone()),
+            Some(at) => below.push((change, at)),
+            None => {}
+        }
+    }
+    let landing = MoveLanding {
+        planned: item.planned.to_path_buf(),
+        actual: item.actual.to_path_buf(),
+        change_range: None,
+    };
+    let mut out = retarget_copy_landings(&tops, &[landing]);
+    if below.is_empty() {
+        return out;
+    }
+
+    // Looked up by the names below the item, so that the number of changes is not multiplied by that
+    // of the arrived items.
+    let previous: HashMap<&Path, &PathBuf> = item
+        .previous
+        .iter()
+        .map(|c| (c.src.as_path(), &c.dest))
+        .collect();
+    let mut by_names: HashMap<Vec<String>, &crate::application::job_manager::DescendantLanding> =
+        HashMap::new();
+    let mut by_folded: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    for child in item.arrived {
+        let place = previous
+            .get(child.src.as_path())
+            .map_or(child.src.as_path(), |dest| dest.as_path());
+        let names = names_of(place, child.rel_dir.len());
+        by_folded
+            .entry(location_match_key(&format!(
+                "{planned_url}/{}",
+                encoded(&names)
+            )))
+            .or_default()
+            .push(names.clone());
+        by_names.insert(names, child);
+    }
+    for (change, at) in below {
+        let Some(key) = side.key(change) else {
+            continue;
+        };
+        let names = last_names(key, key[at..].matches('/').count());
+        let child = by_names.get(&names).or_else(|| {
+            by_folded
+                .get(&location_match_key(key))?
+                .iter()
+                .find(|spelled| {
+                    let Some(child) = by_names.get(*spelled) else {
+                        return false;
+                    };
+                    let exact = exact_components(&child.src, exact_dirs);
+                    let exact = exact.iter().skip(item.sent.components().count());
+                    names
+                        .iter()
+                        .zip(spelled.iter())
+                        .zip(exact)
+                        .all(|((a, b), exact)| !exact || a == b)
+                })
+                .and_then(|spelled| by_names.get(spelled))
+        });
+        let Some(child) = child else {
+            continue;
+        };
+        let landed = names_of(&child.dest, names.len());
+        let top = names_of(item.actual, 1);
+        let same_top = last_names(&key[..at], 1) == top;
+        if landed == names && same_top {
+            out.push(change.clone());
+            continue;
+        }
+        let top_key = match top.first() {
+            Some(name) if !same_top => renamed_identity_key(&key[..at], name)
+                // A key of handles (MEGA) has no names to rename.
+                .or_else(|| relanded_handle_key(&key[..at], item.planned, item.actual)),
+            _ => Some(key[..at].to_string()),
+        };
+        let Some(top_key) = top_key else {
+            continue;
+        };
+        let rebuilt = landed
+            .iter()
+            .try_fold(VirtualPath::from_string(&top_key), |at, name| at.join(name));
+        if let Some(rebuilt) = rebuilt {
+            out.push(side.rebase(change, |_| rebuilt.to_canonical_url()));
+        }
+    }
+    out
+}
+
+/// The last `count` segments of a canonical URL, decoded.
+fn last_names(url: &str, count: usize) -> Vec<String> {
+    let mut names: Vec<String> = url
+        .rsplit('/')
+        .take(count)
+        .map(|seg| urlencoding::decode(seg).map_or_else(|_| seg.to_string(), |s| s.into_owned()))
+        .collect();
+    names.reverse();
+    names
+}
+
+/// The last `count` names of a boundary path. One on a server (`/home/F`) has no URL of its own, and
+/// its names are not encoded.
+fn names_of(path: &Path, count: usize) -> Vec<String> {
+    let text = path.to_string_lossy();
+    if text.contains("://") {
+        return last_names(&boundary_url(path), count);
+    }
+    let names: Vec<&str> = text.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    names[names.len().saturating_sub(count)..]
+        .iter()
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// `names` as the end of a canonical URL (the reverse of [`last_names`]).
+fn encoded(names: &[String]) -> String {
+    let names: Vec<_> = names.iter().map(|name| urlencoding::encode(name)).collect();
+    names.join("/")
+}
+
 /// Sorts the copy's copies (`Copied::to` / `Forgotten::key`) by which of `tops` (FS boundary paths)
 /// the landing-side key is under (including itself) (#2521). The return value has the same order
 /// and count as `tops`.
@@ -3153,6 +3325,46 @@ mod tests {
                 copied(r"C:\dst\b.txt"),
                 moved(r"C:\dst\a.txt", r"C:\dst\z.txt"),
             ]
+        );
+    }
+
+    /// #3429: the keys of a connection-type file system hold the connection, while the results hold
+    /// only the path on the server, and the names can need encoding. Case is not folded there. Fails
+    /// when: the keys are rebuilt from the paths of the results, or the names are compared encoded.
+    #[test]
+    fn arrived_copies_reads_the_keys_of_a_connection() {
+        let copied_to = |p: &str| TagKeyChange::Copied {
+            to: VirtualPath::from_string(&format!("sftp://me@host:22/home/F{p}"))
+                .to_canonical_url(),
+            tags: Vec::new(),
+        };
+        let changes = ["", "/100% a#.txt", "/s/b.txt", "/gone.txt", "/B.txt"].map(copied_to);
+        let dl = |src: &str, dest: &str, rel: &[&str]| {
+            crate::application::job_manager::DescendantLanding {
+                src: PathBuf::from(src),
+                dest: PathBuf::from(dest),
+                rel_dir: rel.iter().map(|s| s.to_string()).collect(),
+            }
+        };
+        let arrived = [
+            dl(r"C:\s\F\100% a#.txt", "/home/F/100% a#.txt", &["F"]),
+            dl(r"C:\s\F\s\b.txt", "/home/F/s/b (2).txt", &["F", "s"]),
+            dl(r"C:\s\F\b.txt", "/home/F/b.txt", &["F"]),
+        ];
+        let landing = Path::new("/home/F");
+        assert_eq!(
+            arrived_copies(
+                &changes,
+                &MergedCopy {
+                    sent: Path::new(r"C:\s\F"),
+                    planned: landing,
+                    actual: landing,
+                    arrived: &arrived,
+                    previous: &[],
+                },
+                &HashSet::new(),
+            ),
+            ["", "/100% a#.txt", "/s/b (2).txt"].map(copied_to)
         );
     }
 

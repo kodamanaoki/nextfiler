@@ -575,3 +575,52 @@ fn a_collision_below_merged_case_variants_is_found() {
         assert_eq!(left(&outcome).len(), 2, "{policy:?}");
     }
 }
+
+/// #3429: what the shell copied into a folder that was there before is named with its real landing —
+/// also in a new subfolder, and in an existing one of another case — and what it skipped is not. Nor is
+/// what `box`, submitted beside its own parent folder, brought elsewhere. A folder that was created, and
+/// a move, name nothing.
+///
+/// Fails when: the skipped file is listed, the spelling of the source is taken for the landing, or the
+/// destination is not looked at.
+#[test]
+fn the_items_that_arrived_below_a_merged_folder_are_named() {
+    for mode in [Mode::Copy, Mode::Move] {
+        let f = Fixture::new();
+        for rel in ["new.txt", "old.txt", r"box\n.txt", r"sub\deep\m.txt"] {
+            f.put(&format!(r"s\F\{rel}"), "sent", 3);
+        }
+        f.put(r"s\G\g.txt", "sent", 3);
+        f.put(r"d\F\old.txt", "kept", 1);
+        f.put(r"d\F\BOX\other.txt", "kept", 1);
+        f.put(r"d\box\other.txt", "kept", 1);
+
+        let mut srcs = vec![f.at(r"s\F"), f.at(r"s\G")];
+        if mode == Mode::Copy {
+            srcs.push(f.at(r"s\F\box"));
+        }
+        let outcome = f.run(mode, KeepNewer, &srcs);
+        let mut named: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = outcome.merged_arrivals;
+        for (_, pairs) in &mut named {
+            pairs.retain(|(src, _)| !src.is_dir());
+            pairs.sort();
+        }
+        named.sort();
+        if mode == Mode::Move {
+            assert_eq!(named, vec![]);
+            continue;
+        }
+        let pair = |src: &str, dest: &str| (f.at(src), f.at(dest));
+        assert_eq!(
+            named,
+            vec![(
+                f.at(r"s\F"),
+                vec![
+                    pair(r"s\F\box\n.txt", r"d\F\BOX\n.txt"),
+                    pair(r"s\F\new.txt", r"d\F\new.txt"),
+                    pair(r"s\F\sub\deep\m.txt", r"d\F\sub\deep\m.txt"),
+                ]
+            )]
+        );
+    }
+}

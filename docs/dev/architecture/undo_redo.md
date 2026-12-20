@@ -727,14 +727,18 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   (`split_copy`). The forward placements `placements` move together with the items, and the copies of tags are sorted by the per-item counts
   `tag_spans`. How the redo of a copy is split is the same type as the Redo of a duplicate above (#2513 / #2514 / #2521).
 - **What a redo of a copy merged into an existing item is in no record, but its tags are applied** (#3429). The files were carried, so
-  `landed_copy_tag_changes` copies their tags at this completion only, with the keys pointed at the real name of the existing item, even when only the case differs.
-  - The files that were skipped or failed (`TransferUndoInfo::unarrived`) are left out, for merged and carried items alike, because their place can hold an unrelated
-    file. A `Copied` change holds only the arriving side, so the rows are carried over to it by the item they are under
-    (`UnarrivedRows::landed_under`). The record keeps these changes for the next redo, which can bring the file.
+  `landed_copy_tag_changes` copies their tags at this completion only, with the keys pointed at the real landing, even when only the case differs.
+  - A tag is applied only for a pair `(source, landing)` in the results (`tag_follow::arrived_copies`), because the place in the record can hold an unrelated file. The
+    rows that did not arrive (`TransferUndoInfo::unarrived`) are not enough: a file that was gone from the source leaves none, nor does one kept as `a (2).txt`. The
+    pairs are in `TransferUndoInfo::descendant_items`, from the events of the shell (`NativeCopyOutcome::merged_arrivals`) or from the streaming copy.
+  - A streaming copy that skipped an item below the folder is not in the results at all, so nothing is applied for it (#3444).
+  - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
+    that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.
   - When a merge is taken apart because a file and a folder collide inside it (#3409), the children that overwrote a file or merged into a folder are handled the same
-    way, for a copy and for both directions of a move (`landed_children`).
-  - After a cancellation nothing is applied for what merged: the files whose turn did not come leave no row, so they cannot be told from those that
-    arrived. `JobEnd` tells a cancellation from a failure. The move of a merged item (`landed_move_tag_changes`) does not look at it.
+    way (`landed_children`). For a move, in both directions, the rows that did not arrive are what is left out, because the shell moves an untouched subfolder in one
+    event and does not name what is below it.
+  - After a cancellation nothing is applied for what merged (`JobEnd` tells a cancellation from a failure). The move of a merged item (`landed_move_tag_changes`) does
+    not look at it.
 - **The Undo / Redo of a move is split four ways: the items that could be carried, the items that landed on existing items, the items that were descended into and expanded, and the rest**
   (`split_move`. Failure #2496, the case where an item that was [Skip]ped remains even on success #2502, landing on another name #2499 / #2507,
   merge into an existing item and descent #2527 / #2528).

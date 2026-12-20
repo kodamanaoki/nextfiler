@@ -470,3 +470,41 @@ fn skipping_a_top_level_file_reports_skipped() {
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].kind, ItemOutcomeKind::Skipped);
 }
+
+/// #3429: what went into an existing folder is listed with its landing, also between path-based file
+/// systems, because the folder can hold the user's own files. Fails when: the items below are noted
+/// only for an ID-based file system.
+#[test]
+fn streaming_copy_into_existing_folder_lists_what_arrived() {
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\a"]));
+    dest.mark_as_dir(PathBuf::from("C:\\dest\\a"));
+    let src = source_with_file("C:\\src\\a\\x.txt", b"x");
+    src.mark_as_dir(PathBuf::from("C:\\src\\a"));
+    src.set_directory_listing(
+        PathBuf::from("C:\\src\\a"),
+        vec![FileItem::new(
+            "x.txt".to_string(),
+            PathBuf::from("C:\\src\\a\\x.txt"),
+            crate::domain::file_system::FileType::File,
+            1,
+            None,
+            0,
+        )],
+    );
+    let outcomes = copy_outcomes(
+        vec![PathBuf::from("C:\\src\\a")],
+        src,
+        DEST_ROOT,
+        Arc::new(DestFs(dest)),
+        OverwriteChoice::Overwrite,
+    );
+    assert!(matches!(outcomes[0].kind, ItemOutcomeKind::Landed { .. }));
+    assert_eq!(
+        outcomes[0].descendants,
+        vec![super::super::DescendantLanding {
+            src: PathBuf::from("C:\\src\\a\\x.txt"),
+            dest: PathBuf::from("C:\\dest\\a\\x.txt"),
+            rel_dir: vec!["a".to_string()],
+        }]
+    );
+}

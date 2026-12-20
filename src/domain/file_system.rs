@@ -2059,6 +2059,14 @@ pub struct NativeCopyOutcome {
     /// (#3401). Asked before the transfer, because a move removes the emptied ones. Only the local
     /// shell route fills it.
     pub exact_opened: Vec<PathBuf>,
+    /// What a copy brought into the folders that were there before (`dests` with
+    /// [`overwrote`](TransferDest::overwrote)): the `src` of such a folder, and the
+    /// `(source, real destination)` of each item below it that arrived (#3429).
+    ///
+    /// `unfinished` cannot stand in for it: a file that was already gone from the source leaves no
+    /// row, nor does one that landed under another name. Only the copy of the local shell route
+    /// fills it.
+    pub merged_arrivals: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)>,
 }
 
 impl NativeCopyOutcome {
@@ -2073,6 +2081,7 @@ impl NativeCopyOutcome {
             merged_folders: Vec::new(),
             changed_folders: false,
             exact_opened: Vec::new(),
+            merged_arrivals: Vec::new(),
         }
     }
 }

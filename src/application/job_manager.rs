@@ -658,7 +658,9 @@ pub struct TransferUndoInfo {
     /// tree does not correspond to the source). `Converted` is put in so that a copy carries over
     /// the tags underneath. Whether a move left the source is expressed per item by
     /// [`retained_sources`](Self::retained_sources). It has content only when the source or the
-    /// destination is an ID-based file system.
+    /// destination is an ID-based file system, or when the item landed on an existing one
+    /// ([`overwritten`](Self::overwritten), #3429). Then the route within the local file system
+    /// (`add_merged_arrivals`) fills it too, for a copy.
     ///
     /// The key is only the boundary path for the same reason as
     /// [`descended_placements`](Self::descended_placements) — a flat-ID source is unique by ID, and
@@ -4042,7 +4044,7 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(created_dir.clone());
-            } else if ctx.record_descendants {
+            } else if ctx.record_descendants || landed {
                 descendants.push(DescendantLanding {
                     src: src_path.clone(),
                     dest: created_dir.clone(),
@@ -4655,7 +4657,7 @@ fn copy_one_item(
 
             if is_root {
                 root_dest = Some(landed_at);
-            } else if ctx.record_descendants {
+            } else if ctx.record_descendants || landed {
                 descendants.push(DescendantLanding {
                     src: src_path.clone(),
                     dest: landed_at,

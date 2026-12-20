@@ -351,6 +351,36 @@ impl TransferUndoAccumulator {
         }
     }
 
+    /// Notes what the shell copied into folders that were there before
+    /// (`NativeCopyOutcome::merged_arrivals`) in the same form as the descendants of a streaming
+    /// transfer (#3429).
+    fn add_merged_arrivals(
+        &mut self,
+        src_fs: &Arc<dyn FileSystem>,
+        merged: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)>,
+    ) {
+        let mut asked = std::collections::HashSet::new();
+        for (top, pairs) in merged {
+            let depth = top.components().count();
+            let mut landings = Vec::with_capacity(pairs.len());
+            for (src, dest) in pairs {
+                note_exact_above(src_fs, &src, &mut asked, &mut self.exact_sent_dirs);
+                // The names at the destination from that of the top-level item down to the parent.
+                let below = src.components().count() - depth;
+                let mut rel_dir: Vec<String> = dest
+                    .components()
+                    .rev()
+                    .skip(1)
+                    .take(below)
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                rel_dir.reverse();
+                landings.push(super::DescendantLanding { src, dest, rel_dir });
+            }
+            self.descendant_items.insert(top, landings);
+        }
+    }
+
     /// Takes in the result of the streaming copy (`ItemOutcome`). Anything other than a complete
     /// copy is irreversible.
     ///
@@ -3889,6 +3919,7 @@ impl FileJob for CopyJob {
                         merged_folders,
                         changed_folders,
                         exact_opened,
+                        merged_arrivals,
                     } = outcome;
                     if super::same_name::list_kept_repeat(&conflict, group, &mut unfinished) {
                         undo.clean = false;
@@ -3987,6 +4018,7 @@ impl FileJob for CopyJob {
                     undo.changed_any |= changed_folders;
                     undo.add_native(&src_fs, (&self.dest_fs, &self.dest), &paths, dests);
                     undo.exact_sent_dirs.extend(exact_opened);
+                    undo.add_merged_arrivals(&src_fs, merged_arrivals);
                     // The transfer's error is propagated with priority. "It is not at the
                     // destination" is the matter to fix first, and a permission mismatch can be
                     // said only about the items that could be carried.
@@ -9702,6 +9734,42 @@ mod transfer_undo_accumulator_tests {
         assert_eq!(
             acc.exact_sent_dirs,
             std::collections::HashSet::from([PathBuf::from("C:\\src\\d")])
+        );
+    }
+
+    /// #3429: what the shell copied into an existing folder is noted with the names of the folders at
+    /// the destination, and with the source folders that tell names apart by case. Fails when: the
+    /// names of the source are noted, or the folders are not asked.
+    #[test]
+    fn add_merged_arrivals_notes_the_places_at_the_destination() {
+        use crate::domain::file_system::NameEquivalence;
+        let fs = MockFileSystem::new(vec!["C:\\src"]);
+        fs.name_equivalence_in
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from("C:\\src\\d\\sub"), NameEquivalence::Exact);
+        let src_fs: Arc<dyn FileSystem> = Arc::new(fs);
+        let pair = |src: &str, dest: &str| (PathBuf::from(src), PathBuf::from(dest));
+        let top = PathBuf::from("C:\\src\\d");
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_merged_arrivals(
+            &src_fs,
+            vec![(
+                top.clone(),
+                vec![
+                    pair("C:\\src\\d\\a.txt", "C:\\dst\\D\\a.txt"),
+                    pair("C:\\src\\d\\sub\\x.txt", "C:\\dst\\D\\SUB\\x.txt"),
+                ],
+            )],
+        );
+        let places: Vec<Vec<String>> = acc.descendant_items[&top]
+            .iter()
+            .map(|child| child.rel_dir.clone())
+            .collect();
+        assert_eq!(places, [vec!["D"], vec!["D", "SUB"]]);
+        assert_eq!(
+            acc.exact_sent_dirs,
+            std::collections::HashSet::from([PathBuf::from("C:\\src\\d\\sub")])
         );
     }
 

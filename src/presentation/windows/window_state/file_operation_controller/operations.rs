@@ -20642,7 +20642,9 @@ mod tests {
     /// ones that tag following really makes.
     #[test]
     fn a_copy_redo_that_merges_tags_what_arrived() {
-        use crate::application::job_manager::{SourceFs, TransferUndoInfo, UnarrivedItem, file_op};
+        use crate::application::job_manager::{
+            DescendantLanding, SourceFs, TransferUndoInfo, UnarrivedItem, file_op,
+        };
         use crate::application::tag_manager::TagManager;
         use crate::domain::error::AppError;
         use crate::domain::tag::{TagColor, TagStore};
@@ -20737,6 +20739,14 @@ mod tests {
                     clean: false,
                     overwrote: true,
                     overwritten: vec![PathBuf::from(src)],
+                    descendant_items: std::collections::HashMap::from([(
+                        PathBuf::from(src),
+                        vec![DescendantLanding {
+                            src: PathBuf::from(format!(r"{src}\a.txt")),
+                            dest: PathBuf::from(format!(r"{dst}\a.txt")),
+                            rel_dir: vec!["F".to_string()],
+                        }],
+                    )]),
                     unarrived: vec![UnarrivedItem {
                         fs: SourceFs(fs.clone()),
                         path: PathBuf::from(format!(r"{src}\skip.txt")),

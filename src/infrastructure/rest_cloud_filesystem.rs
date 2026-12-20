@@ -2298,6 +2298,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     merged_folders: Vec::new(),
                     changed_folders: false,
                     exact_opened: Vec::new(),
+                    merged_arrivals: Vec::new(),
                 },
                 result,
             ),
