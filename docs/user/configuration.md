@@ -1101,8 +1101,8 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
   - When the files go through the PC (for example from the PC to the cloud), a folder that meets a
     file of its name is listed with the reason under every setting, also under `"keep-both"`.
   - When the service carries the items itself (usually within one account), OneDrive, SharePoint,
-    MEGA, Seafile and S3 stop the whole operation at such an item with `"overwrite"`. Nothing is
-    replaced there either.
+    MEGA and Seafile stop the whole operation at such an item with `"overwrite"`. S3 stops for a
+    folder too, and puts a file beside the folder of its name. Nothing is replaced there either.
   - On WebDAV, Dropbox, Box, Google Drive and pCloud, a folder that meets a **folder** of its name is
     also left and listed in that case, because these services would delete the existing folder instead
     of merging.
