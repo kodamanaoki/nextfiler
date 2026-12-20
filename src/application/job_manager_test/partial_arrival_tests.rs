@@ -243,7 +243,7 @@ fn a_partly_created_folder_gets_the_tags_of_what_arrived() {
         let dest = Arc::new(MockFileSystem::new(vec![]));
         let (info, _) = transfer(is_move, &from, &to, src, dest, &store);
         assert!(!info.partly_arrived[0].merged);
-        assert!(info.partly_arrived[0].descendants.is_empty());
+        assert!(!info.partly_arrived[0].paired);
         assert_eq!(store.assigned_ids(&to.key(&["F", "new.txt"])), red);
         assert_eq!(store.assigned_ids(&keys[0]), red, "is_move={is_move}");
     }

@@ -791,8 +791,12 @@ pub struct PartialArrival {
     pub dest: PathBuf,
     /// Whether the folder was at the destination before ([`ItemOutcomeKind::CopiedPartial`]).
     pub merged: bool,
-    /// What arrived below it. Empty between path-based file systems if it did not merge: then there is
-    /// nothing at the destination but what was carried, and [`TransferUndoInfo::unarrived`] is enough.
+    /// Whether what arrived below it is in [`descendants`](Self::descendants). It is not between
+    /// path-based file systems if the folder did not merge: then there is nothing at the destination but
+    /// what was carried, and [`TransferUndoInfo::unarrived`] is enough. If it is, an empty list means
+    /// that nothing below arrived.
+    pub paired: bool,
+    /// What arrived below it.
     pub descendants: Vec<DescendantLanding>,
 }
 
@@ -3483,8 +3487,13 @@ pub enum ItemOutcomeKind {
     /// the source.
     ///
     /// `merged` is whether the folder was at the destination before (#2532). Then it can hold files
-    /// of the user's own, so tag following trusts only what is in `descendants` (#3444).
-    CopiedPartial { dest: PathBuf, merged: bool },
+    /// of the user's own, so tag following trusts only what is in `descendants` (#3444). `paired` is
+    /// whether the descendants were noted at all.
+    CopiedPartial {
+        dest: PathBuf,
+        merged: bool,
+        paired: bool,
+    },
     /// **Converted and written out** (#1874). Nothing is left untransferred, but what is at the
     /// destination is not the same as the source (turning a Google document into `.docx` loses
     /// comments, revision history and the co-editing state).
@@ -4722,6 +4731,7 @@ fn copy_one_item(
         ItemOutcomeKind::CopiedPartial {
             dest,
             merged: landed,
+            paired: ctx.record_descendants || landed,
         }
     } else if converted {
         ItemOutcomeKind::Converted { dest }

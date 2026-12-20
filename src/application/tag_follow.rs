@@ -478,7 +478,7 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
-/// One copied item that landed on an existing one, for [`arrived_copies`].
+/// One copied item whose descendants are known from pairs, for [`arrived_copies`].
 pub struct MergedCopy<'a> {
     /// The source of the item.
     pub sent: &'a Path,
@@ -488,7 +488,8 @@ pub struct MergedCopy<'a> {
     pub actual: &'a Path,
     /// What arrived below the item (`TransferUndoInfo::descendant_items`).
     pub arrived: &'a [crate::application::job_manager::DescendantLanding],
-    /// What arrived below it when the changes were made. Only an ID-based file system needs it.
+    /// Where the changes have the children of `arrived`, by source. Only a place that the names of the
+    /// source do not tell needs it (a name given by a conflict, an ID or a handle on either side).
     pub previous: &'a [crate::application::job_manager::DescendantLanding],
 }
 
@@ -499,6 +500,9 @@ pub struct MergedCopy<'a> {
 /// describes: the copied one was skipped, was gone from the source, or landed as `a (2).txt`. The
 /// rows that did not arrive name only the first of these, so a change is applied only when a pair
 /// `(source, landing)` of the results stands for it.
+///
+/// A folder that arrived only in part comes here too, also one that was not there before if its pairs
+/// were noted (`PartialArrival::paired`, #3444).
 ///
 /// `exact_dirs` is `TransferUndoInfo::exact_sent_dirs`: in those folders, a change does not take the
 /// pair of an item whose name differs in case.
@@ -682,7 +686,7 @@ pub fn partly_arrived_copies(
             .filter_map(|(_, new)| as_copy(&new))
             .collect();
     }
-    if !partial.merged && partial.descendants.is_empty() {
+    if !partial.paired {
         let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
         let arrived: Vec<TagKeyChange> = changes
             .iter()
@@ -692,7 +696,8 @@ pub fn partly_arrived_copies(
         return retarget_copy_landings(&arrived, &[landing]);
     }
     // A change of a move holds its sending side too, which tells the place of a child whose own path
-    // has no names (an ID or a handle).
+    // has no names (an ID or a handle). A copy into IDs or handles comes here as well: its changes
+    // hold only the arriving side, and `previous` tells the places.
     let mut places: HashMap<PathBuf, &String> = HashMap::new();
     for change in changes {
         if let (TagKeyChange::Moved { from, to, .. }, Some(at)) = (change, side.key(change)) {
@@ -5409,6 +5414,7 @@ mod tests {
                 src: PathBuf::from(src),
                 dest: PathBuf::from(dest),
                 merged: true,
+                paired: true,
                 descendants: vec![child],
             }];
             info

@@ -17465,6 +17465,7 @@ mod tests {
             src: sent.to_path_buf(),
             dest: at.to_path_buf(),
             merged,
+            paired: merged,
             descendants: arrived
                 .iter()
                 .map(|(from, to)| DescendantLanding {
@@ -17596,6 +17597,7 @@ mod tests {
         items[0].0 = PathBuf::from("gdrive://top");
 
         let mut info = partly_arrived_info(&dest, Path::new("newtop"), false, &[], "A.txt");
+        info.partly_arrived[0].paired = true;
         info.partly_arrived[0].descendants = vec![dl(dest.join("b.txt").to_str().unwrap(), "newb")];
         let want: Vec<TagKeyChange> = ["newtop", "newb"]
             .map(|key| TagKeyChange::Forgotten {
@@ -17616,6 +17618,89 @@ mod tests {
             history_applied_tag_changes(&entry, false, true, Some(&info)),
             vec![copied_at(&dest), copied_at(&dest.join("b.txt"))]
         );
+    }
+
+    /// #3444: a folder that arrives in MEGA only in part, by the Redo of a copy and by the Undo of a
+    /// move out of it. Each node has a new handle, so the skipped file has no key there, not even when
+    /// nothing below the folder arrived. Fails when: the old handles are kept, or an empty list of pairs
+    /// is taken for a transfer that notes none.
+    #[test]
+    fn a_folder_partly_arrived_in_mega_gets_the_new_handles() {
+        let key = |tail: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(&format!(
+                "mega://me@example.com/DIRA0001/{tail}"
+            ))
+            .to_canonical_url()
+        };
+        let arrived_in_mega = |sent: &Path, pairs: &[(&str, &str)]| {
+            let at = Path::new("/DIRA0001/NEWTOP01");
+            let mut info = partly_arrived_info(sent, at, false, &[], "skip.txt");
+            info.partly_arrived[0].paired = true;
+            info.partly_arrived[0].descendants = pairs
+                .iter()
+                .map(|(from, to)| dl(sent.join(from).to_str().unwrap(), to))
+                .collect();
+            info
+        };
+        let pairs = [("a.txt", "/DIRA0001/NEWTOP01/NEWFIL01")];
+        let want = ["NEWTOP01", "NEWTOP01/NEWFIL01"];
+
+        let mut copy = mega_copy_entry();
+        let sub = Path::new("C:\\src\\Sub");
+        copy.tag_changes.push(TagKeyChange::Copied {
+            to: key("OLDTOP01/OLDSKIP1"),
+            tags: Vec::new(),
+        });
+        copy.tag_spans = Some(vec![3]);
+        let OperationRecord::Copy {
+            descendant_landings,
+            ..
+        } = &mut copy.record
+        else {
+            panic!("a Copy");
+        };
+        descendant_landings
+            .get_mut(sub)
+            .unwrap()
+            .push(dl("C:\\src\\Sub\\skip.txt", "/DIRA0001/OLDTOP01/OLDSKIP1"));
+
+        let dest = move_dir_dest();
+        let moved = |from: &str, to: PathBuf| TagKeyChange::Moved {
+            from: key(from),
+            to: path_key(&to),
+            tags: Vec::new(),
+        };
+        let mut mv = HistoryEntry {
+            tag_changes: vec![
+                moved("OLDTOP01", dest.clone()),
+                moved("OLDTOP01/OLDFIL01", dest.join("a.txt")),
+                moved("OLDTOP01/OLDSKIP1", dest.join("skip.txt")),
+            ],
+            tag_spans: Some(vec![3]),
+            ..move_dir_entry()
+        };
+        let OperationRecord::Move { items, .. } = &mut mv.record else {
+            panic!("a Move");
+        };
+        items[0].0 = PathBuf::from("/DIRA0001/OLDTOP01");
+
+        for count in [0, 1] {
+            let info = arrived_in_mega(sub, &pairs[..count]);
+            let copies: Vec<TagKeyChange> = want[..=count]
+                .iter()
+                .map(|tail| TagKeyChange::Copied {
+                    to: key(tail),
+                    tags: Vec::new(),
+                })
+                .collect();
+            let applied = history_applied_tag_changes(&copy, false, true, Some(&info));
+            assert_eq!(applied, copies, "copy, {count} children");
+
+            let info = arrived_in_mega(&dest, &pairs[..count]);
+            let copies: Vec<TagKeyChange> = copies.iter().map(TagKeyChange::revert).collect();
+            let applied = history_applied_tag_changes(&mv, true, true, Some(&info));
+            assert_eq!(applied, copies, "move, {count} children");
+        }
     }
 
     /// #3429: after a cancellation no row names the files whose turn did not come, so nothing is

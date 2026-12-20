@@ -461,7 +461,11 @@ impl TransferUndoAccumulator {
                 }
                 // Not in `items`, so that it stays out of every record that can be undone, but the tags
                 // of what arrived follow (#3444).
-                ItemOutcomeKind::CopiedPartial { dest, merged } => {
+                ItemOutcomeKind::CopiedPartial {
+                    dest,
+                    merged,
+                    paired,
+                } => {
                     self.clean = false;
                     for child in &o.descendants {
                         note_exact_above(src_fs, &child.src, &mut asked, &mut self.exact_sent_dirs);
@@ -471,6 +475,7 @@ impl TransferUndoAccumulator {
                         src: o.src.clone(),
                         dest: dest.clone(),
                         merged: *merged,
+                        paired: *paired,
                         descendants: o.descendants.clone(),
                     });
                 }
@@ -9856,6 +9861,7 @@ mod transfer_undo_accumulator_tests {
         outcomes[0].kind = ItemOutcomeKind::CopiedPartial {
             dest: at("d\\box"),
             merged: true,
+            paired: true,
         };
         let mut acc = TransferUndoAccumulator::new();
         acc.add_streaming(&fs, &outcomes);
@@ -9909,6 +9915,7 @@ mod transfer_undo_accumulator_tests {
                 kind: ItemOutcomeKind::CopiedPartial {
                     dest: PathBuf::from("new_top"),
                     merged: true,
+                    paired: true,
                 },
                 descendants: vec![child("C:\\src\\d\\sub\\x.txt")],
             }],
