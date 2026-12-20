@@ -19780,7 +19780,7 @@ mod tests {
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
-            descended_exact: Default::default(),
+            exact_sent_dirs: Default::default(),
         }
     }
 
@@ -20250,7 +20250,7 @@ mod tests {
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
-            descended_exact: Default::default(),
+            exact_sent_dirs: Default::default(),
         }
     }
 

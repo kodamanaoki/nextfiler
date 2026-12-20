@@ -78,7 +78,7 @@ use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{VirtualPath, location_match_key, same_location};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -334,6 +334,8 @@ pub fn retarget_removed_folders(
 /// landing-side key is a flat ID, and makes it the landing `(old ID, new ID)`. After that, the
 /// flat-ID branch of [`landing_tops`] re-points to the key of the new ID.
 ///
+/// `exact_dirs` is `TransferUndoInfo::exact_sent_dirs`.
+///
 /// MEGA (#2764) is the same: recreating by revert or redo changes the handle, and even though the
 /// keys under it are under the apex's key, replacing the apex's prefix gives a key that does not
 /// exist. It also picks up changes whose landing-side key is MEGA, makes them landings per child,
@@ -342,6 +344,7 @@ pub fn descendant_flat_landings<'a>(
     changes: &[TagKeyChange],
     descendants: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
     landing_is_to: bool,
+    exact_dirs: &HashSet<PathBuf>,
 ) -> Vec<MoveLanding> {
     let (depart, land) = if landing_is_to {
         (LandingSide::MovedFrom, LandingSide::MovedTo)
@@ -361,6 +364,8 @@ pub fn descendant_flat_landings<'a>(
     //
     // A change that some child matches exactly is left out of the second index (#3401): with an
     // untagged `a.txt` beside a tagged `A.txt`, the former would otherwise take the latter's change.
+    // `A.txt` can also be missing altogether, so the second index does not bridge a difference in a
+    // folder that tells names apart by case (`exact_dirs`).
     let mut by_boundary: HashMap<PathBuf, &String> = HashMap::new();
     for c in changes {
         if let (Some(from), Some(to)) = (depart.key(c), land.key(c))
@@ -375,16 +380,19 @@ pub fn descendant_flat_landings<'a>(
         return Vec::new();
     }
     let descendants: Vec<_> = descendants.into_iter().collect();
-    let sent: std::collections::HashSet<&Path> = descendants
+    let sent: HashSet<&Path> = descendants
         .iter()
         .map(|child| child.src.as_path())
         .collect();
-    let mut by_match_key: HashMap<String, &String> = HashMap::new();
+    let mut by_match_key: HashMap<String, Vec<(PathBuf, &String)>> = HashMap::new();
     for c in changes {
         if let (Some(from), Some(to)) = (depart.key(c), land.key(c)) {
             let at = VirtualPath::from_string(from).fs_boundary_path();
             if by_boundary.contains_key(&at) && !sent.contains(at.as_path()) {
-                by_match_key.entry(location_match_key(from)).or_insert(to);
+                by_match_key
+                    .entry(location_match_key(from))
+                    .or_default()
+                    .push((at, to));
             }
         }
     }
@@ -392,9 +400,12 @@ pub fn descendant_flat_landings<'a>(
         .into_iter()
         .filter_map(|child| {
             let landed = by_boundary.get(&child.src).copied().or_else(|| {
+                let exact = exact_components(&child.src, exact_dirs);
                 by_match_key
-                    .get(&location_match_key(&boundary_url(&child.src)))
-                    .copied()
+                    .get(&location_match_key(&boundary_url(&child.src)))?
+                    .iter()
+                    .find(|(at, _)| spelled_like(at, &child.src, &exact))
+                    .map(|(_, to)| *to)
             })?;
             Some(MoveLanding {
                 planned: VirtualPath::from_string(landed).fs_boundary_path(),
@@ -483,7 +494,10 @@ pub fn retarget_copy_landings(
 /// A change that matches a top only with case folded can still belong to another item that was not
 /// carried (`A.txt` skipped beside a carried `a.txt`). `exact` holds, for each top in the same
 /// order, one flag per component of its path: whether that component must be spelled the same
-/// (`TransferUndoInfo::descended_exact`). Missing flags fold.
+/// (`TransferUndoInfo::exact_sent_dirs`). Missing flags fold. A change matched with case folded is
+/// returned with the top's own name as the top spells it: the sent file was given another spelling
+/// since, and the arriving folder may take the recorded one for another file. The folders above keep
+/// their spelling, which can be that of an existing folder.
 pub fn partition_copies_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
@@ -524,22 +538,32 @@ fn partition_under(
         let Some(key) = side.key(change) else {
             continue;
         };
-        let hit = key_and_ancestors(key)
-            .find_map(|a| {
-                let at = VirtualPath::from_string(a).fs_boundary_path();
-                tops.iter().position(|top| at == *top)
-            })
-            .or_else(|| {
-                key_and_ancestors(key).find_map(|a| {
-                    let at = VirtualPath::from_string(a).fs_boundary_path();
-                    (0..tops.len()).find(|&i| {
-                        same_location(a, &urls[i])
-                            && spelled_like(&at, &tops[i], exact.get(i).map_or(&[], Vec::as_slice))
-                    })
-                })
-            });
-        if let Some(i) = hit {
+        let spelled = key_and_ancestors(key).find_map(|a| {
+            let at = VirtualPath::from_string(a).fs_boundary_path();
+            tops.iter().position(|top| at == *top)
+        });
+        if let Some(i) = spelled {
             out[i].push(change.clone());
+            continue;
+        }
+        let folded = key_and_ancestors(key).find_map(|a| {
+            let at = VirtualPath::from_string(a).fs_boundary_path();
+            (0..tops.len())
+                .find(|&i| {
+                    same_location(a, &urls[i])
+                        && spelled_like(&at, &tops[i], exact.get(i).map_or(&[], Vec::as_slice))
+                })
+                .map(|i| (i, a))
+        });
+        if let Some((i, a)) = folded {
+            let top = tops[i]
+                .file_name()
+                .and_then(|name| renamed_identity_key(a, &name.to_string_lossy()));
+            out[i].push(side.rebase(change, |key| {
+                top.as_deref()
+                    .and_then(|top| rebase_identity_key(key, a, top))
+                    .unwrap_or_else(|| key.clone())
+            }));
         }
     }
     out
@@ -561,6 +585,19 @@ fn partition_under(
 pub struct UnarrivedRows {
     /// `(boundary path, location_match_key of its canonical URL, per-component exactness)`.
     rows: Vec<(PathBuf, String, Vec<bool>)>,
+}
+
+/// One flag per component of `path`: whether the folder holding it is in `exact_dirs`, the folders
+/// that tell names apart by case (`TransferUndoInfo::exact_sent_dirs`, #3401).
+pub fn exact_components(path: &Path, exact_dirs: &HashSet<PathBuf>) -> Vec<bool> {
+    let mut dir = PathBuf::new();
+    path.components()
+        .map(|component| {
+            let exact = exact_dirs.contains(&dir);
+            dir.push(component);
+            exact
+        })
+        .collect()
 }
 
 /// Whether `at` is spelled like `row` in every component that `exact` marks as exact. Paths of a
@@ -1946,7 +1983,7 @@ mod tests {
             deleted_src_fs,
             deleted_paths: deleted,
             unarrived: Vec::new(),
-            descended_exact: Default::default(),
+            exact_sent_dirs: Default::default(),
         }
     }
 
@@ -2622,7 +2659,11 @@ mod tests {
             )
         };
         assert_eq!(sort(true), vec![Vec::new()]);
-        assert_eq!(sort(false), vec![vec![twin.clone()]]);
+        // Where case is ignored it is the same file, which arrives under its present spelling.
+        assert_eq!(
+            sort(false),
+            vec![vec![moved(r"C:\S\a\X.txt", r"C:\D\a\x.txt")]]
+        );
     }
 
     /// #3401: the folder goes back to Google Drive with an untagged `a.txt` and a tagged `A.txt`.
@@ -2640,7 +2681,7 @@ mod tests {
         let lower = descendant(r"C:\D\Top\a.txt", "new_lower", &["Top"]);
         let upper = descendant(r"C:\D\Top\A.txt", "new_upper", &["Top"]);
         for children in [[&lower, &upper], [&upper, &lower]] {
-            let landings = descendant_flat_landings(&changes, children, false);
+            let landings = descendant_flat_landings(&changes, children, false, &HashSet::new());
             assert_eq!(
                 retarget_move_landings(&changes, &landings, false),
                 vec![TagKeyChange::Moved {
@@ -2652,9 +2693,17 @@ mod tests {
         }
         let respelled = descendant(r"c:\d\Top\A.txt", "new_upper", &["Top"]);
         assert_eq!(
-            descendant_flat_landings(&changes, [&respelled], false).len(),
+            descendant_flat_landings(&changes, [&respelled], false, &HashSet::new()).len(),
             1
         );
+        // `A.txt` was removed outside the app, so only `a.txt` went back.
+        let landings = |dir: &str| {
+            let exact = HashSet::from([PathBuf::from(dir)]);
+            descendant_flat_landings(&changes, [&lower], false, &exact).len()
+        };
+        assert_eq!(landings(r"C:\D\Top"), 0);
+        // Where case is ignored, it is `A.txt` itself under a new spelling.
+        assert_eq!(landings(r"C:\D"), 1);
     }
 
     /// #2527: the landing side of a revert (Undo) is `from`. Even for the same change, it is sorted
@@ -4997,7 +5046,12 @@ mod tests {
             descendant(r"D:\out\Top\S\b.txt", "new_b", &["Top", "S"]),
         ];
         let mut landings = vec![move_landing("gdrive://top", "new_top")];
-        landings.extend(descendant_flat_landings(&changes, &reverse, false));
+        landings.extend(descendant_flat_landings(
+            &changes,
+            &reverse,
+            false,
+            &HashSet::new(),
+        ));
 
         assert_eq!(
             retarget_move_landings(&changes, &landings, false),
@@ -5067,7 +5121,12 @@ mod tests {
             ),
         ];
         let mut landings = vec![move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
-        landings.extend(descendant_flat_landings(&changes, &reverse, false));
+        landings.extend(descendant_flat_landings(
+            &changes,
+            &reverse,
+            false,
+            &HashSet::new(),
+        ));
 
         assert_eq!(
             retarget_move_landings(&changes, &landings, false),
@@ -5104,7 +5163,12 @@ mod tests {
             &["Sub"],
         )];
         let mut landings = vec![move_landing("/DIRA0001/SUBC0003", "/DIRA0001/NEWTOP01")];
-        landings.extend(descendant_flat_landings(&changes, &reverse, false));
+        landings.extend(descendant_flat_landings(
+            &changes,
+            &reverse,
+            false,
+            &HashSet::new(),
+        ));
 
         assert_eq!(
             retarget_move_landings(&changes, &landings, false),
@@ -5153,7 +5217,7 @@ mod tests {
             tags: Vec::new(),
         }];
         let reverse = [descendant("/home/Top/b.txt", "new_b", &["Top"])];
-        let landings = descendant_flat_landings(&changes, &reverse, false);
+        let landings = descendant_flat_landings(&changes, &reverse, false, &HashSet::new());
 
         assert_eq!(
             retarget_move_landings(&changes, &landings, false),

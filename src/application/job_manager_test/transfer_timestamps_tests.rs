@@ -1330,6 +1330,7 @@ mod reproduced_dirs {
                     server_copied: None,
                     merged_folders: Vec::new(),
                     changed_folders: false,
+                    exact_opened: Vec::new(),
                 },
                 Ok(()),
             )

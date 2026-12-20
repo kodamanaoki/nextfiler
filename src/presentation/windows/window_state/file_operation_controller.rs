@@ -2944,7 +2944,7 @@ mod tests {
                     retained_sources: Default::default(),
                     item_src_fs: Vec::new(),
                     unarrived: Vec::new(),
-                    descended_exact: Default::default(),
+                    exact_sent_dirs: Default::default(),
                 }),
                 transfer_report: None,
             },
@@ -3185,7 +3185,7 @@ mod tests {
                             retained_sources: Default::default(),
                             item_src_fs: Vec::new(),
                             unarrived: Vec::new(),
-                            descended_exact: Default::default(),
+                            exact_sent_dirs: Default::default(),
                         }
                     }),
                     transfer_report: None,
@@ -7957,7 +7957,7 @@ mod tests {
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
-            descended_exact: Default::default(),
+            exact_sent_dirs: Default::default(),
         };
         let id = JobId::from_raw(1);
         let setup = |after: &str, dir: &str| {

@@ -757,14 +757,16 @@ pub struct TransferUndoInfo {
     /// NotVerified arrived, so they stay out. The reader is the tag follow-up. Only the transfer
     /// jobs (CopyJob / MoveJob) fill it; it is empty for other operations.
     pub unarrived: Vec<UnarrivedItem>,
-    /// For each child that a transfer carried after opening a colliding folder (`src` of
-    /// [`items`](Self::items)), one flag per component of that path: whether the folder holding the
-    /// component tells names apart by case, at the source or at the destination (#3401). The reader
-    /// is tag following, which must not take the tag of an `A.txt` that was not carried — skipped,
-    /// canceled before its turn, or gone — for that of the carried `a.txt`. The rows of
-    /// [`unarrived`](Self::unarrived) cannot tell: a cancellation makes none. Decided by the job,
-    /// like [`UnarrivedItem::exact_components`].
-    pub descended_exact: std::collections::HashMap<PathBuf, Vec<bool>>,
+    /// The folders on the sending side that tell names apart by case, among those whose children
+    /// this transfer reported one by one: the colliding folders it opened, and the folders above
+    /// each of [`descendant_items`](Self::descendant_items) (#3401). The reader is tag following,
+    /// which must not take the tag of an `A.txt` that was not carried — skipped, canceled before
+    /// its turn, or gone — for that of the carried `a.txt`. The rows of
+    /// [`unarrived`](Self::unarrived) cannot tell: a cancellation makes none, nor does a file that
+    /// was already gone. Only the sending side counts: where that folder ignores case, `A.txt` is
+    /// the recorded `a.txt` under a new spelling, whatever the arriving folder does. Decided by the
+    /// job, before a move removes the folders.
+    pub exact_sent_dirs: std::collections::HashSet<PathBuf>,
 }
 
 /// One item of a transfer that did not arrive ([`TransferUndoInfo::unarrived`], #3403).
