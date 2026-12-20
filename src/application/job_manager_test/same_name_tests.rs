@@ -1125,6 +1125,64 @@ fn a_server_that_tells_case_apart_gets_both() {
     }
 }
 
+/// #3401: a job that opened a colliding folder hands over that the source folder tells names apart by
+/// case, for the tags to follow. The move has removed that folder by then.
+///
+/// Fails when: the copy or the move does not take what the file system noted.
+#[test]
+fn an_opened_folder_that_tells_case_apart_is_in_the_undo_record() {
+    for is_move in [false, true] {
+        let f = Fixture::new();
+        f.put("x/dir/a.txt", "x", 1);
+        std::fs::remove_file(f.at("x/dir/a.txt")).expect("empty it");
+        if !set_case_sensitive(&f.at("x/dir"), true) {
+            eprintln!("skipped: cannot set the case-sensitive attribute here");
+            return;
+        }
+        f.put("x/dir/a.txt", "x", 1);
+        std::fs::create_dir_all(f.at("d/dir")).expect("folder");
+        let local: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let items = f.sources(&local, &["x/dir"]);
+
+        let ran = f.run(is_move, Some(Skip), &[], items, local);
+
+        assert_eq!(f.tree("d"), ["dir\\a.txt=x"], "{is_move}");
+        assert_eq!(
+            ran.undo.exact_sent_dirs,
+            std::collections::HashSet::from([f.at("x/dir")]),
+            "{is_move}"
+        );
+    }
+}
+
+/// #3401: a job that opened a colliding folder hands over the names that the arriving folders really
+/// have, from below its destination.
+///
+/// Fails when: the spelling of the source is handed over, or the folders above the destination are.
+#[test]
+fn the_real_names_of_the_arriving_folders_are_in_the_undo_record() {
+    for is_move in [false, true] {
+        let f = Fixture::new();
+        f.put("x/dir/sub/a.txt", "x", 1);
+        std::fs::create_dir_all(f.at("d/DIR/Sub")).expect("folder");
+        let local: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let items = f.sources(&local, &["x/dir"]);
+
+        let ran = f.run(is_move, Some(Skip), &[], items, local);
+
+        assert_eq!(f.tree("d"), ["DIR\\Sub\\a.txt=x"], "{is_move}");
+        assert_eq!(
+            ran.undo.arrived_names,
+            std::collections::HashMap::from([(
+                f.at("x/dir/sub"),
+                vec!["DIR".to_string(), "Sub".to_string()]
+            )]),
+            "{is_move}"
+        );
+        assert!(ran.undo.exact_sent_dirs.is_empty(), "{is_move}");
+    }
+}
+
 /// A server-side transfer carries a folder as a whole, and a folder of another file system is then
 /// streamed into it.
 ///

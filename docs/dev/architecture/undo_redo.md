@@ -740,6 +740,16 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     job carries those rows in `TransferUndoInfo::unarrived`, and `history_applied_tag_changes` leaves their changes out of what it
     applies, for merged and carried items alike (#3403). A first copy or move leaves out the same keys when it builds the changes
     (`resolve_transfer_like`). The rows are boundary paths and are matched against the keys by `tag_follow::UnarrivedRows`; the job notes, for each component of a row's path, whether the folder holding it tells names apart by case (`UnarrivedItem::exact_components`, #3386), and there that component — the name or a parent folder such as `Box` against `box` — is matched as spelled.
+  - **Two items whose names differ only in case keep their own tags** (#3401). A tag key is matched with an item as spelled first, and with case
+    folded only when nothing matches as spelled (`tag_follow::partition_under`, `landing_tops`, `descendant_flat_landings`). That alone is not enough
+    when the other item is untagged or was not carried, so a landing under another name is looked up only among the item's own changes
+    (`MoveLanding::change_range`, from `tag_spans`), and when an expanded folder's changes are sorted by child, or the new IDs of the descendants are looked up, case is
+    folded only where the **sending** folder does not tell names apart by case. The job notes the folders that do
+    (`TransferUndoInfo::exact_sent_dirs`) before a move removes them, because a child that was not carried leaves no row after a
+    cancellation, nor when it was already gone. The rule of the arriving folder does not count: out of a folder that ignores case, `A.txt` is the
+    recorded `a.txt` under a new spelling, so it keeps the change, which is pointed at the name that arrived.
+    The folders on the way get the names that the existing ones really have, which the job looks up (`TransferUndoInfo::arrived_names`): a tag is
+    looked up by the exact key.
   - A redo in unattended mode descends into the colliding folder and carries the children. The left side of the results is under the sending side and the sending side itself does not
     appear, so the record is expanded to the children that were carried (expansion is only for local-to-local). The notes of the access rights of the expanded children are copied from the
     `acl_snapshots` of the results (if they were not copied, the permissions of the children would not come back on the next move back).

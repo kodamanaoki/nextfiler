@@ -19780,6 +19780,8 @@ mod tests {
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
+            exact_sent_dirs: Default::default(),
+            arrived_names: Default::default(),
         }
     }
 
@@ -20249,6 +20251,8 @@ mod tests {
             retained_sources: Default::default(),
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
+            exact_sent_dirs: Default::default(),
+            arrived_names: Default::default(),
         }
     }
 

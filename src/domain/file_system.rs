@@ -2046,6 +2046,10 @@ pub struct NativeCopyOutcome {
     /// (#3388). Neither is in `dests`, so that after a failure this can be the only sign of a change.
     /// Only the local shell route sets it.
     pub changed_folders: bool,
+    /// The source folders whose children were carried one by one and that tell names apart by case
+    /// (#3401). Asked before the transfer, because a move removes the emptied ones. Only the local
+    /// shell route fills it.
+    pub exact_opened: Vec<PathBuf>,
 }
 
 impl NativeCopyOutcome {
@@ -2059,6 +2063,7 @@ impl NativeCopyOutcome {
             server_copied: None,
             merged_folders: Vec::new(),
             changed_folders: false,
+            exact_opened: Vec::new(),
         }
     }
 }

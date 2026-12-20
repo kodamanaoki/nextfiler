@@ -757,6 +757,21 @@ pub struct TransferUndoInfo {
     /// NotVerified arrived, so they stay out. The reader is the tag follow-up. Only the transfer
     /// jobs (CopyJob / MoveJob) fill it; it is empty for other operations.
     pub unarrived: Vec<UnarrivedItem>,
+    /// The folders on the sending side that tell names apart by case, among those whose children
+    /// this transfer reported one by one: the colliding folders it opened, and the folders above
+    /// each of [`descendant_items`](Self::descendant_items) (#3401). The reader is tag following,
+    /// which must not take the tag of an `A.txt` that was not carried — skipped, canceled before
+    /// its turn, or gone — for that of the carried `a.txt`. The rows of
+    /// [`unarrived`](Self::unarrived) cannot tell: a cancellation makes none, nor does a file that
+    /// was already gone. Only the sending side counts: where that folder ignores case, `A.txt` is
+    /// the recorded `a.txt` under a new spelling, whatever the arriving folder does. Decided by the
+    /// job, before a move removes the folders.
+    pub exact_sent_dirs: std::collections::HashSet<PathBuf>,
+    /// Where the children carried out of each opened folder arrived (#3401): the source folder, and
+    /// the real names of the folders from below the job's destination down to the arriving one. An
+    /// existing folder can be spelled in another case than both the record and the source, and a tag
+    /// is looked up by the spelling that the list shows. The reader is tag following.
+    pub arrived_names: std::collections::HashMap<PathBuf, Vec<String>>,
 }
 
 /// One item of a transfer that did not arrive ([`TransferUndoInfo::unarrived`], #3403).

@@ -126,6 +126,27 @@ fn left(outcome: &NativeCopyOutcome) -> Vec<PathBuf> {
         .collect()
 }
 
+/// #3401: the opened source folders that tell names apart by case are named, also when the move
+/// removed them as empty. Fails when: they are asked after the move, every opened folder is named,
+/// or the rule of the destination is taken for that of the source.
+#[test]
+fn the_opened_folders_that_tell_names_apart_are_named() {
+    for mode in [Mode::Copy, Mode::Move] {
+        let f = Fixture::new();
+        if !f.case_sensitive("s/exact") || !f.case_sensitive("d/plain") {
+            return;
+        }
+        for dir in ["exact", "plain"] {
+            f.put(&format!("s/{dir}/a.txt"), "a", 1);
+            std::fs::create_dir_all(f.at(&format!("d/{dir}"))).expect("folder");
+        }
+        let srcs = [f.at("s/exact"), f.at("s/plain")];
+        let outcome = f.run(mode, UnattendedPolicy::Skip, &srcs);
+        assert_eq!(outcome.exact_opened, vec![f.at("s/exact")], "{mode:?}");
+        assert_eq!(f.at("s/exact").exists(), matches!(mode, Mode::Copy));
+    }
+}
+
 /// `\\localhost\C$\…`, which the shell treats as another volume than `C:`. `None` where the
 /// administrative share cannot be reached.
 fn over_the_share(path: &Path) -> Option<PathBuf> {

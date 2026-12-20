@@ -1031,6 +1031,16 @@ fn transfer_items(
         Err(e) => return (NativeCopyOutcome::default(), Err(e)),
     };
     unresolved.extend(undeliverable);
+    // Asked now, while the folders are there: a move removes the emptied ones (#3401).
+    let exact_opened: Vec<PathBuf> = opened_sources
+        .iter()
+        .chain(&settled.opened)
+        .filter(|dir| {
+            super::query::directory_name_equivalence(dir, &[])
+                == crate::domain::file_system::NameEquivalence::Exact
+        })
+        .cloned()
+        .collect();
     // The src handed to the shell is derived from `intended`. If the two lists were made
     // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
     let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
@@ -1513,6 +1523,7 @@ fn transfer_items(
             server_copied: None,
             merged_folders: settled.merged,
             changed_folders: settled.created_any || removed_any,
+            exact_opened,
         },
         result,
     )
