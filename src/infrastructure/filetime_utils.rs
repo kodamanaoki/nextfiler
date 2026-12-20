@@ -56,11 +56,12 @@ pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
 /// Converts a time in seconds from the UNIX epoch (negative before it) plus nanoseconds to a
 /// `SystemTime`, or `None` if a `SystemTime` cannot hold it.
 ///
-/// A date that comes from a file or a server, in a format that does not bound its year, goes
-/// through here or through [`datetime_to_system_time`]. On Windows a `SystemTime` ends in the year 30828, and the plain
-/// `UNIX_EPOCH + Duration` (or chrono's `From`) panics past it: one such date in a tar, a 7z, a
-/// UDF image or a server listing used to fail the whole listing (#3415). Each caller keeps its
-/// own rule for dates before 1970; this function does not refuse them.
+/// A date that comes from a file or a server, in a format that does not bound its year at both
+/// ends, goes through here or through [`datetime_to_system_time`]. On Windows a `SystemTime` runs
+/// from 1601 to the year 30828, and the plain `UNIX_EPOCH + Duration` (or chrono's `From`) panics
+/// outside: one such date in a tar, a 7z, a UDF image or a server listing used to fail the whole
+/// listing (#3415), and a four-digit year alone still lets in a date before 1601 (#3448). Each
+/// caller keeps its own rule for dates before 1970; this function does not refuse them.
 pub fn unix_to_system_time(secs: i64, nanos: u32) -> Option<SystemTime> {
     let whole = if secs >= 0 {
         UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs()))?

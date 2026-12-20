@@ -3,6 +3,7 @@
 //! percent-encoding and URL construction logic is gathered here.
 
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::filetime_utils::datetime_to_system_time;
 use serde::Deserialize;
 use std::time::SystemTime;
 
@@ -66,10 +67,12 @@ impl GraphItem {
 /// The modification time and the creation time go through **the same single function**. If only
 /// one of them were written differently, a mix-up of the field names would go unnoticed because
 /// the shape of the value is the same (#1748).
+///
+/// A date that a `SystemTime` cannot hold is no date: the format has a four-digit year, so it can
+/// be before 1601 (such as `0001-01-01T00:00:00Z`), where chrono's `From` panics (#3448).
 fn parse_graph_time(text: Option<&str>) -> Option<SystemTime> {
-    chrono::DateTime::parse_from_rfc3339(text?)
-        .ok()
-        .map(SystemTime::from)
+    let datetime = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
+    datetime_to_system_time(&datetime)
 }
 
 /// The `parentReference` of a driveItem (#1301).

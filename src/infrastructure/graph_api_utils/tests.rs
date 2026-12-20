@@ -249,3 +249,22 @@ fn graph_item_rejects_unparsable_created_date_time() {
 
     assert_eq!(gi.created_time(), None);
 }
+
+/// A date before 1601, which a `SystemTime` cannot hold, is no date; it used to panic and fail the
+/// whole listing of the folder (#3448). The first date that fits is kept.
+#[test]
+fn graph_item_with_a_date_before_1601_has_no_date() {
+    let gi: GraphItem = serde_json::from_str(
+        r#"{"name":"a.txt","size":1,"lastModifiedDateTime":"0001-01-01T00:00:00Z",
+             "createdDateTime":"1600-12-31T23:59:59Z"}"#,
+    )
+    .expect("the restoration itself should succeed");
+    assert_eq!(gi.last_modified_time(), None);
+    assert_eq!(gi.created_time(), None);
+
+    let gi: GraphItem = serde_json::from_str(
+        r#"{"name":"a.txt","size":1,"lastModifiedDateTime":"1601-01-01T00:00:00Z"}"#,
+    )
+    .expect("the restoration itself should succeed");
+    assert!(gi.last_modified_time().is_some());
+}
