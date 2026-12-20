@@ -3963,7 +3963,12 @@ fn copy_one_item(
             let mut merges = false;
             if is_root || merged_dirs.contains(&current_dest_dir) {
                 let spot = folder_spot(ctx, &current_dest_dir, placed_name, &target_path)?;
-                if spot.as_ref().is_some_and(|existing| !existing.is_dir()) {
+                // A link may lead to a folder (FTP lists it without following it), so it is not known
+                // to be of the other kind: as before, the transfer goes on into it.
+                if spot.as_ref().is_some_and(|existing| {
+                    !existing.is_dir()
+                        && existing.file_type != crate::domain::file_system::FileType::Symlink
+                }) {
                     *processed_items += 1;
                     ctx.note_failed_with(
                         &src_path,
@@ -4157,8 +4162,8 @@ fn copy_one_item(
 
             // Existing-item detection (conflict decision): ID-based file systems look for the entity
             // (real id) with resolve_existing. In the default case (None), it is treated as
-            // path-based and the existence of the synthetic path is checked with the generic
-            // exists.
+            // path-based and the existence of the synthetic path is checked. A lookup that fails stops
+            // the transfer (#3423): taken for "absent", the write would replace an item unasked.
             let existing = match ctx
                 .w_dest_fs
                 .resolve_existing(&current_dest_dir, dest_name)?
@@ -4166,7 +4171,7 @@ fn copy_one_item(
                 Some(handle) => Some(handle),
                 None if !ctx.w_dest_fs.requires_create_before_write() => ctx
                     .dest_fs
-                    .exists(&target_path)
+                    .try_exists(&target_path)?
                     .then(|| target_path.clone()),
                 None => None,
             };

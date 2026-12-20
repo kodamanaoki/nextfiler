@@ -32,6 +32,19 @@ fn register_drive_mocks(server: &mut mockito::Server) -> (mockito::Mock, mockito
     (site_mock, drives_mock)
 }
 
+/// Answers the lookup of every item under `dest` with "not found". Without it the mock server answers
+/// 501, and a lookup that fails stops the transfer (#3423).
+fn nothing_at_the_destination(server: &mut mockito::Server) -> mockito::Mock {
+    server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex("/drives/drive1/root:/dest".to_string()),
+        )
+        .with_status(404)
+        .with_body(r#"{"error":{"code":"itemNotFound","message":"not found"}}"#)
+        .create()
+}
+
 fn no_op_progress(_: ProgressInfo) {}
 
 /// For tests: calls `cross_fs_copy_items` with no-op progress, no cancellation, and always
@@ -69,6 +82,7 @@ fn test_cross_fs_copy_small_file() {
     let base_url = server.url();
 
     let (_m_site, _m_drives) = register_drive_mocks(&mut server);
+    let _absent = nothing_at_the_destination(&mut server);
     let put_mock = server
         .mock("PUT", "/drives/drive1/root:/dest/hello.txt:/content")
         .with_status(200)
@@ -98,6 +112,7 @@ fn test_cross_fs_copy_large_file() {
     let upload_session_url = format!("{}/upload-session", base_url);
 
     let (_m_site, _m_drives) = register_drive_mocks(&mut server);
+    let _absent = nothing_at_the_destination(&mut server);
     let session_mock = server
         .mock(
             "POST",
@@ -140,15 +155,7 @@ fn test_cross_fs_copy_directory_recursion() {
     let base_url = server.url();
 
     let (_m_site, _m_drives) = register_drive_mocks(&mut server);
-    // Nothing has the name of the folder at the destination (#3423).
-    let _absent = server
-        .mock(
-            "GET",
-            mockito::Matcher::Regex(r"/drives/drive1/root:/dest.*/subdir".to_string()),
-        )
-        .with_status(404)
-        .with_body(r#"{"error":{"code":"itemNotFound","message":"not found"}}"#)
-        .create();
+    let _absent = nothing_at_the_destination(&mut server);
     // create_dir sends POST to the parent dir's /children endpoint
     let mkdir_mock = server
         .mock("POST", "/drives/drive1/root:/dest:/children")
@@ -191,6 +198,7 @@ fn test_cross_fs_copy_cancellation() {
     let base_url = server.url();
 
     let (_m_site, _m_drives) = register_drive_mocks(&mut server);
+    let _absent = nothing_at_the_destination(&mut server);
     // This PUT must NOT be called
     let put_mock = server
         .mock("PUT", "/drives/drive1/root:/dest/cancel.txt:/content")
@@ -244,6 +252,7 @@ fn test_cross_fs_copy_progress_callbacks() {
     let base_url = server.url();
 
     let (_m_site, _m_drives) = register_drive_mocks(&mut server);
+    let _absent = nothing_at_the_destination(&mut server);
     let _put_mock = server
         .mock("PUT", "/drives/drive1/root:/dest/data.txt:/content")
         .with_status(200)

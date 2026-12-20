@@ -206,6 +206,56 @@ fn unknown_presence_of_the_destination_folder_stops_the_transfer() {
     );
 }
 
+/// The same for a file (#3423): nothing is written when it is unknown whether an item is there. Fails
+/// when: the failed lookup is taken for "absent" (the write would replace an existing file unasked).
+#[test]
+fn unknown_presence_of_the_destination_file_stops_the_transfer() {
+    let dest = Arc::new(MockFileSystem::new(vec![]).presence_unknown(vec!["C:\\dest\\a.txt"]));
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+
+    let (outcomes, _, result) = cross_fs_copy_items(
+        vec![PathBuf::from("C:\\src\\a.txt")],
+        None,
+        None,
+        Arc::new(source_with_file("C:\\src\\a.txt", b"new")),
+        PathBuf::from(DEST_ROOT),
+        Arc::new(DestFs(dest.clone())),
+        &|_| {},
+        None,
+        &mut conflict,
+        false,
+        None,
+        None,
+    );
+
+    assert!(result.is_err());
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+    assert_eq!(dest.get_write_data(Path::new("C:\\dest\\a.txt")), None);
+}
+
+/// A link of the folder's name is entered as before (#3423): FTP lists a link to a folder without
+/// following it. Fails when: whatever is not `Directory` is taken for an item of the other kind.
+#[test]
+fn a_link_of_the_folders_name_is_merged_into() {
+    let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\a"]));
+    dest.mark_as_symlink(PathBuf::from("C:\\dest\\a"));
+
+    let outcomes = copy_outcomes(
+        vec![PathBuf::from("C:\\src\\a")],
+        source_with_empty_folder("C:\\src\\a"),
+        DEST_ROOT,
+        Arc::new(DestFs(dest)),
+        OverwriteChoice::Overwrite,
+    );
+
+    assert!(
+        matches!(outcomes[0].kind, ItemOutcomeKind::Landed { .. }),
+        "{:?}",
+        outcomes[0].kind
+    );
+}
+
 /// Only the top-level folder is looked up when the tree is created anew: nothing can be in the folders
 /// the transfer has just made. Fails when: every folder underneath costs a round trip (#3423).
 #[test]

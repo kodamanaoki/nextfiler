@@ -7317,8 +7317,8 @@ impl SyncApplyJob {
 }
 
 /// The items a streaming transfer of one sync group left out while it went on (#3234): the
-/// `Failed` rows, which `cross_fs_copy_items` notes only for a name that cannot be placed under the
-/// destination (#3211). Each is named by its path relative to the sync roots — the form of the
+/// `Failed` rows, which `cross_fs_copy_items` notes for a name that cannot be placed under the
+/// destination (#3211) and for an item of the other kind there (#3423). Each is named by its path relative to the sync roots — the form of the
 /// preview's path column — because a rejected name such as `..` alone does not say which item it
 /// was. The other kinds are not reported: `Skipped` is the user's choice in a conflict dialog, and
 /// `NotAttempted` only accompanies an error that stops the sync anyway.
