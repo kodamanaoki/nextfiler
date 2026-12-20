@@ -81,6 +81,8 @@ struct TransferUndoAccumulator {
     unarrived: Vec<super::UnarrivedItem>,
     /// Handed to [`TransferUndoInfo::exact_sent_dirs`] (#3401).
     exact_sent_dirs: std::collections::HashSet<PathBuf>,
+    /// Handed to [`TransferUndoInfo::exact_arrived_dirs`] (#3401).
+    exact_arrived_dirs: std::collections::HashSet<PathBuf>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -127,6 +129,24 @@ impl FolderRules {
     }
 }
 
+/// Adds the folders above `path` that tell names apart by case to `exact`, each asked once (`asked`).
+fn note_exact_above(
+    fs: &Arc<dyn FileSystem>,
+    path: &Path,
+    asked: &mut std::collections::HashSet<PathBuf>,
+    exact: &mut std::collections::HashSet<PathBuf>,
+) {
+    for dir in path.ancestors().skip(1) {
+        // The folders above one that was asked were asked with it.
+        if dir.as_os_str().is_empty() || !asked.insert(dir.to_path_buf()) {
+            break;
+        }
+        if fs.name_equivalence_in(dir, &[]) == crate::domain::file_system::NameEquivalence::Exact {
+            exact.insert(dir.to_path_buf());
+        }
+    }
+}
+
 impl TransferUndoAccumulator {
     fn new() -> Self {
         Self {
@@ -145,6 +165,7 @@ impl TransferUndoAccumulator {
             ensured_dirs: Default::default(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -258,10 +279,12 @@ impl TransferUndoAccumulator {
     /// child, its placement cannot be looked up, and Redo falls directly under the destination and
     /// the move's Undo directly under the source.
     /// It is not pushed to `overwritten` (the per-item landings) — the Redo / Undo split takes the
-    /// descended child out of the expansion.
+    /// descended child out of the expansion. The folders it arrived in (on `dest_fs`) that tell
+    /// names apart by case are noted for tag following (#3401).
     fn add_native(
         &mut self,
         src_fs: &Arc<dyn FileSystem>,
+        dest_fs: &Arc<dyn FileSystem>,
         paths: &[PathBuf],
         dests: Vec<TransferDest>,
     ) {
@@ -275,12 +298,13 @@ impl TransferUndoAccumulator {
         let normalize = crate::domain::virtual_path::normalize_path_buf;
         let submitted: std::collections::HashSet<PathBuf> =
             paths.iter().map(|p| normalize(p)).collect();
-        if dests
-            .iter()
-            .any(|d| !submitted.contains(&normalize(&d.src)))
-        {
-            self.clean = false;
-            self.overwrote = true;
+        let mut asked = std::collections::HashSet::new();
+        for d in &dests {
+            if !submitted.contains(&normalize(&d.src)) {
+                self.clean = false;
+                self.overwrote = true;
+                note_exact_above(dest_fs, &d.dest, &mut asked, &mut self.exact_arrived_dirs);
+            }
         }
         for d in dests {
             if d.overwrote {
@@ -328,7 +352,14 @@ impl TransferUndoAccumulator {
                     if !o.descendants.is_empty() {
                         self.descendant_items
                             .insert(o.src.clone(), o.descendants.clone());
-                        self.note_exact_dirs(src_fs, &o.descendants, &mut asked);
+                        for child in &o.descendants {
+                            note_exact_above(
+                                src_fs,
+                                &child.src,
+                                &mut asked,
+                                &mut self.exact_sent_dirs,
+                            );
+                        }
                     }
                 }
                 ItemOutcomeKind::CopiedPartial { .. } | ItemOutcomeKind::Skipped => {
@@ -343,28 +374,6 @@ impl TransferUndoAccumulator {
                 ItemOutcomeKind::Failed { wrote } => {
                     self.clean = false;
                     self.changed_any |= wrote;
-                }
-            }
-        }
-    }
-
-    /// Notes the folders above `children` that tell names apart by case, each asked once (`asked`).
-    fn note_exact_dirs(
-        &mut self,
-        fs: &Arc<dyn FileSystem>,
-        children: &[super::DescendantLanding],
-        asked: &mut std::collections::HashSet<PathBuf>,
-    ) {
-        for child in children {
-            for dir in child.src.ancestors().skip(1) {
-                // The folders above one that was asked were asked with it.
-                if dir.as_os_str().is_empty() || !asked.insert(dir.to_path_buf()) {
-                    break;
-                }
-                if fs.name_equivalence_in(dir, &[])
-                    == crate::domain::file_system::NameEquivalence::Exact
-                {
-                    self.exact_sent_dirs.insert(dir.to_path_buf());
                 }
             }
         }
@@ -401,6 +410,7 @@ impl TransferUndoAccumulator {
             ensured_dirs: self.ensured_dirs,
             unarrived: self.unarrived,
             exact_sent_dirs: self.exact_sent_dirs,
+            exact_arrived_dirs: self.exact_arrived_dirs,
         });
     }
 }
@@ -1327,6 +1337,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         item_src_fs: Vec::new(),
         unarrived: Vec::new(),
         exact_sent_dirs: Default::default(),
+        exact_arrived_dirs: Default::default(),
     });
 }
 
@@ -1361,6 +1372,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         item_src_fs: Vec::new(),
         unarrived: Vec::new(),
         exact_sent_dirs: Default::default(),
+        exact_arrived_dirs: Default::default(),
     });
 }
 
@@ -1390,6 +1402,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         item_src_fs: Vec::new(),
         unarrived: Vec::new(),
         exact_sent_dirs: Default::default(),
+        exact_arrived_dirs: Default::default(),
     });
 }
 
@@ -2578,6 +2591,7 @@ impl FileJob for CreateLinksJob {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         });
 
         match error {
@@ -2648,6 +2662,7 @@ impl FileJob for RenameJob {
                 item_src_fs: Vec::new(),
                 unarrived: Vec::new(),
                 exact_sent_dirs: Default::default(),
+                exact_arrived_dirs: Default::default(),
             });
         }
         match outcome.error {
@@ -2751,6 +2766,7 @@ impl FileJob for BatchRenameJob {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -3247,6 +3263,7 @@ impl FileJob for DeleteJob {
             virtual_trashed,
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         });
         result
     }
@@ -3387,6 +3404,7 @@ impl FileJob for UndoLinksJob {
             retained_sources: Default::default(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         });
 
         delete_result?;
@@ -3580,6 +3598,7 @@ impl FileJob for RestoreAllItemsJob {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         });
         result
     }
@@ -3932,7 +3951,7 @@ impl FileJob for CopyJob {
                         &reproduced_dir_times,
                     );
                     undo.changed_any |= changed_folders;
-                    undo.add_native(&src_fs, &paths, dests);
+                    undo.add_native(&src_fs, &self.dest_fs, &paths, dests);
                     undo.exact_sent_dirs.extend(exact_opened);
                     // The transfer's error is propagated with priority. "It is not at the
                     // destination" is the matter to fix first, and a permission mismatch can be
@@ -4303,7 +4322,7 @@ impl MoveJob {
             &merged_folders,
         );
         undo.changed_any |= changed_folders;
-        undo.add_native(src_fs, &paths, dests);
+        undo.add_native(src_fs, &self.dest_fs, &paths, dests);
         undo.exact_sent_dirs.extend(exact_opened);
 
         // If the pairs could not be noted, nothing can be compared — leave everything as
@@ -4699,7 +4718,7 @@ impl FileJob for MoveJob {
                         &merged_folders,
                     );
                     undo.changed_any |= changed_folders;
-                    undo.add_native(&src_fs, &paths, dests);
+                    undo.add_native(&src_fs, &self.dest_fs, &paths, dests);
                     undo.exact_sent_dirs.extend(exact_opened);
                     res.and(acl_res)?;
                     super::same_name::note_carried(
@@ -5079,6 +5098,7 @@ impl FileJob for DuplicateJob {
             retained_sources: Default::default(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -9476,7 +9496,7 @@ mod transfer_undo_accumulator_tests {
             PathBuf::from("C:\\src\\fresh.txt"),
         ];
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_native(&src_fs, &paths, dests);
+        acc.add_native(&src_fs, &src_fs, &paths, dests);
         assert_eq!(acc.overwritten, vec![PathBuf::from("C:\\src\\over.txt")]);
         assert!(acc.overwrote);
         assert_eq!(acc.items.len(), 2);
@@ -9565,6 +9585,7 @@ mod transfer_undo_accumulator_tests {
         let mut acc = TransferUndoAccumulator::new();
         acc.add_native(
             &src_fs,
+            &src_fs,
             &paths,
             vec![dest("C:\\src\\d\\x.txt", "C:\\dest\\d\\x.txt")],
         );
@@ -9628,6 +9649,7 @@ mod transfer_undo_accumulator_tests {
         let mut acc = TransferUndoAccumulator::new();
         acc.add_native(
             &src_fs,
+            &src_fs,
             &paths,
             vec![
                 dest("C:\\src\\d\\x.txt", "C:\\dest\\d\\x.txt"),
@@ -9647,6 +9669,7 @@ mod transfer_undo_accumulator_tests {
         let paths = vec![PathBuf::from("C:\\src\\f.txt")];
         let mut acc = TransferUndoAccumulator::new();
         acc.add_native(
+            &src_fs,
             &src_fs,
             &paths,
             vec![dest("C:\\src\\f.txt", "C:\\dest\\f - コピー.txt")],

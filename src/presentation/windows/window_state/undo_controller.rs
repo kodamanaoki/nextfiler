@@ -3491,7 +3491,13 @@ fn split_move(
                         descended_exact(info, sent, if undo { c_dest } else { c_src }, top)
                     })
                     .collect();
-                let groups = tag_follow::partition_moves_under(slice, &tops, &exact, !undo);
+                let groups = tag_follow::partition_moves_under(
+                    slice,
+                    &tops,
+                    &exact,
+                    &info.exact_arrived_dirs,
+                    !undo,
+                );
                 let forward_name = placements
                     .dest_names
                     .get(src)
@@ -4099,7 +4105,12 @@ fn split_copy_redo(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryOutc
                     .iter()
                     .map(|(c_src, c_dest)| descended_exact(info, src, c_src, c_dest))
                     .collect();
-                let groups = tag_follow::partition_copies_under(slice, &tops, &exact);
+                let groups = tag_follow::partition_copies_under(
+                    slice,
+                    &tops,
+                    &exact,
+                    &info.exact_arrived_dirs,
+                );
                 let mut base = placements.rel_dirs.get(src).cloned().unwrap_or_default();
                 base.push(name_of(dest, String::new()));
                 for ((child_src, child_dest), group) in children.iter().zip(groups) {
@@ -6970,6 +6981,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -7894,6 +7906,7 @@ mod tests {
             changed_any: true,
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -7924,6 +7937,7 @@ mod tests {
             changed_any: true,
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -8214,6 +8228,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8278,6 +8293,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8389,6 +8405,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8469,6 +8486,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -8526,6 +8544,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -8680,6 +8699,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
 
         // A failure in which no item disappeared is not pushed (there is no real change).
@@ -8766,6 +8786,7 @@ mod tests {
                 item_src_fs: Vec::new(),
                 unarrived: Vec::new(),
                 exact_sent_dirs: Default::default(),
+                exact_arrived_dirs: Default::default(),
             }),
         );
 
@@ -8857,6 +8878,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -9060,6 +9082,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -10312,6 +10335,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -10784,6 +10808,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -11728,6 +11753,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -11956,6 +11982,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("records when results exist");
@@ -13095,6 +13122,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -16452,6 +16480,62 @@ mod tests {
         }
     }
 
+    /// #3401 (PR#3441 review): the same when a folder on the way was renamed from `Sub` to `SUB`. Into
+    /// folders that tell names apart by case, the tag goes to `SUB\x.txt`, where the file arrived.
+    /// Where the arriving folder ignores case, the existing folder keeps the recorded spelling.
+    /// Fails when: only the last component is respelled, or every one is.
+    #[test]
+    fn redo_descended_follows_a_respelled_folder_on_the_way() {
+        let copied = |rel: &str| TagKeyChange::Copied {
+            to: path_key(&dest_of(0).join(rel)),
+            tags: Vec::new(),
+        };
+        let moved = |rel: &str| TagKeyChange::Moved {
+            from: path_key(&move_dir_src().join("Sub\\x.txt")),
+            to: path_key(&move_dir_dest().join(rel)),
+            tags: Vec::new(),
+        };
+        for (arrived_exact, expected) in [(true, "SUB\\X.txt"), (false, "Sub\\X.txt")] {
+            let copy = HistoryEntry {
+                meta: EntryMeta::default(),
+                tag_changes: vec![copied("Sub\\x.txt")],
+                tag_spans: Some(vec![1, 0, 0]),
+                ..copy3(Vec::new(), None)
+            };
+            let mv = HistoryEntry {
+                meta: EntryMeta::default(),
+                tag_changes: vec![moved("Sub\\x.txt")],
+                tag_spans: Some(vec![1]),
+                ..move_dir_entry()
+            };
+            for (entry, mut info, dest, expected) in [
+                (
+                    copy,
+                    copy_redo_descended_progress(&["SUB\\X.txt"]),
+                    dest_of(0),
+                    copied(expected),
+                ),
+                (
+                    mv,
+                    move_redo_descended_info(&["SUB\\X.txt"]),
+                    move_dir_dest(),
+                    moved(expected),
+                ),
+            ] {
+                if arrived_exact {
+                    info.exact_arrived_dirs = std::collections::HashSet::from([dest]);
+                }
+                assert_eq!(
+                    history_applied_tag_changes(&entry, false, true, Some(&info)),
+                    vec![expected.clone()]
+                );
+                let mut s = UndoState::default();
+                complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+                assert_eq!(s.undo_stack[0].tag_changes, vec![expected]);
+            }
+        }
+    }
+
     /// #3401 (PR#3441 review): the Undo of a folder moved from Google Drive to a local folder that
     /// tells names apart by case. The tagged `A.txt` was removed outside the app, so no row names it,
     /// and only the untagged `a.txt` went back. Fails when: the folders noted by the job are not read,
@@ -17294,6 +17378,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -17716,6 +17801,7 @@ mod tests {
             item_src_fs: Vec::new(),
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -17786,6 +17872,7 @@ mod tests {
                 item_src_fs: Vec::new(),
                 unarrived: Vec::new(),
                 exact_sent_dirs: Default::default(),
+                exact_arrived_dirs: Default::default(),
             }),
         );
         match &rec {

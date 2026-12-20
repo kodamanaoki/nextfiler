@@ -496,14 +496,17 @@ pub fn retarget_copy_landings(
 /// order, one flag per component of its path: whether that component must be spelled the same
 /// (`TransferUndoInfo::exact_sent_dirs`). Missing flags fold. A change matched with case folded is
 /// returned with the top's own name as the top spells it: the sent file was given another spelling
-/// since, and the arriving folder may take the recorded one for another file. The folders above keep
-/// their spelling, which can be that of an existing folder.
+/// since, and the arriving folder may take the recorded one for another file. The same goes for a
+/// folder on the way that lies in one of `arrived`, the arriving folders that tell names apart by case
+/// (`TransferUndoInfo::exact_arrived_dirs`). Any other folder on the way keeps the recorded spelling:
+/// where case is ignored, the top's spelling is not necessarily that of the existing folder.
 pub fn partition_copies_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
     exact: &[Vec<bool>],
+    arrived: &HashSet<PathBuf>,
 ) -> Vec<Vec<TagKeyChange>> {
-    partition_under(changes, tops, exact, LandingSide::Copied)
+    partition_under(changes, tops, exact, arrived, LandingSide::Copied)
 }
 
 /// Sorts a move's re-pointing (`Moved`) by which of `tops` the landing-side key is under (including
@@ -515,6 +518,7 @@ pub fn partition_moves_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
     exact: &[Vec<bool>],
+    arrived: &HashSet<PathBuf>,
     landing_is_to: bool,
 ) -> Vec<Vec<TagKeyChange>> {
     let side = if landing_is_to {
@@ -522,7 +526,7 @@ pub fn partition_moves_under(
     } else {
         LandingSide::MovedFrom
     };
-    partition_under(changes, tops, exact, side)
+    partition_under(changes, tops, exact, arrived, side)
 }
 
 /// The body of [`partition_copies_under`] / [`partition_moves_under`].
@@ -530,6 +534,7 @@ fn partition_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
     exact: &[Vec<bool>],
+    arrived: &HashSet<PathBuf>,
     side: LandingSide,
 ) -> Vec<Vec<TagKeyChange>> {
     let urls: Vec<String> = tops.iter().map(|t| boundary_url(t)).collect();
@@ -556,9 +561,7 @@ fn partition_under(
                 .map(|i| (i, a))
         });
         if let Some((i, a)) = folded {
-            let top = tops[i]
-                .file_name()
-                .and_then(|name| renamed_identity_key(a, &name.to_string_lossy()));
+            let top = respelled(a, &tops[i], arrived);
             out[i].push(side.rebase(change, |key| {
                 top.as_deref()
                     .and_then(|top| rebase_identity_key(key, a, top))
@@ -567,6 +570,25 @@ fn partition_under(
         }
     }
     out
+}
+
+/// `key`, which is the location of `top` with case folded, with the name of `top` and the folders that
+/// lie in one of `arrived` spelled as in `top`. `None` if the two paths have a different shape.
+fn respelled(key: &str, top: &Path, arrived: &HashSet<PathBuf>) -> Option<String> {
+    let at = VirtualPath::from_string(key).fs_boundary_path();
+    let count = top.components().count();
+    if at.components().count() != count {
+        return None;
+    }
+    let exact = exact_components(top, arrived);
+    let path: PathBuf = at
+        .components()
+        .zip(top.components())
+        .zip(exact)
+        .enumerate()
+        .map(|(i, ((old, new), exact))| if exact || i + 1 == count { new } else { old })
+        .collect();
+    Some(boundary_url(&path))
 }
 
 /// The items of a transfer that did not arrive (`TransferUndoInfo::unarrived`, #3403), ready to
@@ -588,7 +610,7 @@ pub struct UnarrivedRows {
 }
 
 /// One flag per component of `path`: whether the folder holding it is in `exact_dirs`, the folders
-/// that tell names apart by case (`TransferUndoInfo::exact_sent_dirs`, #3401).
+/// that tell names apart by case (#3401).
 pub fn exact_components(path: &Path, exact_dirs: &HashSet<PathBuf>) -> Vec<bool> {
     let mut dir = PathBuf::new();
     path.components()
@@ -1984,6 +2006,7 @@ mod tests {
             deleted_paths: deleted,
             unarrived: Vec::new(),
             exact_sent_dirs: Default::default(),
+            exact_arrived_dirs: Default::default(),
         }
     }
 
@@ -2587,7 +2610,7 @@ mod tests {
             moved(r"C:\S\a\skip.txt", r"C:\D\a\skip.txt"),
         ];
         let tops = vec![PathBuf::from(r"C:\D\a\x.txt"), PathBuf::from(r"C:\D\a\sub")];
-        let got = partition_moves_under(&changes, &tops, &[], true);
+        let got = partition_moves_under(&changes, &tops, &[], &HashSet::new(), true);
         assert_eq!(
             got,
             vec![
@@ -2627,6 +2650,7 @@ mod tests {
                 ],
                 &tops,
                 &[],
+                &HashSet::new(),
                 true
             ),
             vec![vec![lower], vec![upper], vec![lower_dir], vec![upper_dir]]
@@ -2643,6 +2667,7 @@ mod tests {
                 std::slice::from_ref(&change),
                 &[PathBuf::from(r"C:\D\a\x.txt")],
                 &[vec![false, false, false, false, true]],
+                &HashSet::new(),
                 true
             ),
             vec![vec![change]]
@@ -2655,6 +2680,7 @@ mod tests {
                 std::slice::from_ref(&twin),
                 &top,
                 &[vec![false, false, false, false, exact]],
+                &HashSet::new(),
                 true,
             )
         };
@@ -2716,11 +2742,11 @@ mod tests {
         ];
         let tops = vec![PathBuf::from(r"C:\S\a\x.txt")];
         assert_eq!(
-            partition_moves_under(&changes, &tops, &[], false),
+            partition_moves_under(&changes, &tops, &[], &HashSet::new(), false),
             vec![vec![moved(r"C:\S\a\x.txt", r"C:\D\a\x.txt")]]
         );
         assert_eq!(
-            partition_moves_under(&changes, &tops, &[], true),
+            partition_moves_under(&changes, &tops, &[], &HashSet::new(), true),
             vec![Vec::<TagKeyChange>::new()]
         );
     }
