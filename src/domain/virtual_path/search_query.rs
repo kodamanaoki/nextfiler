@@ -1040,8 +1040,8 @@ pub fn parse_empty(value: &str) -> bool {
 }
 
 /// Interprets `YYYY-MM-DD`. `None` (treated as no condition) for an invalid notation and for a
-/// year outside [`DATE_YEARS`]. Every date condition is read here, so [`start_of_day_in`] never
-/// gets a date that it cannot turn into a `SystemTime`.
+/// year outside [`DATE_YEARS`]. Every `after:` / `before:` date is read here, from the Omnibar
+/// and from a URL, which keeps the precondition of [`start_of_day_in`].
 pub fn parse_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.trim(), DATE_FORMAT)
         .ok()
@@ -1055,6 +1055,10 @@ pub fn format_date(date: NaiveDate) -> String {
 
 /// Resolves a date to the absolute time at which that day starts in `tz` (#2994). Production
 /// passes `Local`; `None` only for a date chrono cannot represent.
+///
+/// **The caller keeps `date` within the years a `SystemTime` holds**: the conversion panics
+/// outside (#3430). `after:` / `before:` do it in [`parse_date`], and `taken:` with its own
+/// narrower range of years.
 ///
 /// - 00:00 exists once → that instant.
 /// - 00:00 occurs twice (a DST switch turns the clock back over midnight) → the earlier one.
@@ -2030,6 +2034,9 @@ mod tests {
     fn date_roundtrips() {
         assert_eq!(format_date(date("2026-01-01")), "2026-01-01");
         assert_eq!(parse_date("2026-12-31"), Some(date("2026-12-31")));
+        // A year of five digits is written with its sign, and needs it to be read (#3430).
+        assert_eq!(format_date(date("+30827-12-31")), "+30827-12-31");
+        assert_eq!(parse_date("30827-12-31"), None);
     }
 
     /// Only years a `SystemTime` holds whole are readable (#3430). The ends of the range resolve

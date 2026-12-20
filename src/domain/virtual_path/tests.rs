@@ -5128,6 +5128,19 @@ fn test_from_string_search_drops_out_of_range_dates() {
     );
 }
 
+/// A five-digit year keeps its `+` through the URL (#3430): read as a space, the sign would be
+/// trimmed and the condition would disappear.
+#[test]
+fn test_search_url_round_trips_a_five_digit_year() {
+    let url = "search://file:///C:/foo?q=a&modified_since=+12000-01-01";
+    let vp = VirtualPath::from_string(url);
+    let VirtualPath::Search { query, .. } = &vp else {
+        panic!("expected Search");
+    };
+    assert!(query.modified_since.is_some());
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
 // ─── Content search (content, #800) ───────────────────────────────────
 
 #[test]
