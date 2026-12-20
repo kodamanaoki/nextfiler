@@ -15,12 +15,13 @@
 //!   its objects is one of the suspects of #3087), and a line with its path. A second copy of
 //!   the test binary writes it from outside, since a process that dumps itself can hang (#3136).
 //!   That copy is started by `install`, before any test, and waits for a request: starting it
-//!   after the fault needs the process heap, and can need the loader lock, and hangs when another
-//!   thread holds the one it needs (#3413). The faulting thread's context in the dump is the one at the fault, but
-//!   the other threads keep running while it is written, so their stacks are from a little later.
-//!   If every test finishes in that time, libtest's `main` returns 0 and the process starts to
-//!   exit before the dump is done. An exit hook (`exit_with_the_crash_code`) then ends it with
-//!   the exception code, so the run still fails; only the dump line is missing.
+//!   after the fault needs the process heap, and can need the loader lock, and hangs when
+//!   another thread holds the one it needs (#3413). The faulting thread's context in the dump is
+//!   the one at the fault, but the other threads keep running until the copy starts to write it,
+//!   so their stacks are from slightly later.
+//!   If every test finishes before the dump is done, libtest's `main` returns 0 and the process
+//!   starts to exit. An exit hook (`exit_with_the_crash_code`) then ends it with the exception
+//!   code, so the run still fails; only the dump line is missing.
 //!
 //! A vectored handler also reports every access violation **first-chance**, before any frame
 //! can handle it, as a `*** first-chance exception` line and the same `*** in` line (#3176). A
@@ -98,9 +99,6 @@ extern "C" fn install() {
         // SAFETY: no preconditions; nothing else runs in the helper.
         unsafe { ExitProcess(code) };
     }
-    let _ = HELPER.set(
-        current_dump_dir().and_then(|dir| DumpHelper::start(&dir, exit_limit_from_environment())),
-    );
     // SAFETY: registering a process-wide filter has no preconditions. This crate installs no
     // other filter; a DLL loaded later (a shell extension) could still replace it, which
     // `crash_filter_is_installed_before_any_test_runs` reports with the replacing module.
@@ -110,6 +108,10 @@ extern "C" fn install() {
     // SAFETY: registers a plain `extern "C"` function with the CRT; it runs on a normal exit
     // (`main` returning), not on `ExitProcess` or a crash.
     unsafe { atexit(exit_with_the_crash_code) };
+    // After the handlers, so that a fault while the helper starts is reported too.
+    let _ = HELPER.set(
+        current_dump_dir().and_then(|dir| DumpHelper::start(&dir, exit_limit_from_environment())),
+    );
 }
 
 unsafe extern "C" {
@@ -743,7 +745,8 @@ const DUMP_FAILED: u32 = 2;
 
 /// The memory the process and its helper share. The process fills the first three fields before
 /// it sets the request event, and the helper `state` and the message before it sets the done
-/// event. `ready` is 1 once the helper watches the process. Atomics, because two processes access them; zeroed memory is a valid value.
+/// event. `ready` is 1 once the helper watches the process. Atomics, because two processes
+/// access them; zeroed memory is a valid value.
 #[repr(C)]
 struct DumpExchange {
     info: AtomicU64,
@@ -978,7 +981,8 @@ fn run_dump_helper(request: &str) -> Result<(), String> {
     let path = PathBuf::from(next("path")?);
 
     // SAFETY: no preconditions; the handle stays open until this process ends. If the parent is
-    // gone and its pid reused, the duplications below fail and nothing is touched.
+    // already gone, this fails, or, should its pid have been reused in these milliseconds, the
+    // duplications or the mapping below fail unless all three values happen to fit there.
     let parent = unsafe {
         OpenProcess(
             PROCESS_DUP_HANDLE
@@ -1432,12 +1436,18 @@ mod tests {
         assert_reported(&child, HEAP_CORRUPTION);
     }
 
-    /// Fails when: the second thread asks for a dump of its own, or ends the process while the
-    /// first one is waiting for the dump.
+    /// Fails when: the second thread prints a dump line of its own, prints no line at all, or ends
+    /// the process while the first one is waiting for the dump.
     #[test]
     fn two_crashes_at_once_make_one_dump() {
         let child = crash_in_a_child("two-threads", EXIT_LIMIT_MS);
         assert_reported(&child, ACCESS_VIOLATION);
+        assert_eq!(
+            child.stderr.matches("*** unhandled exception").count(),
+            2,
+            "not both threads were reported: {}",
+            child.stderr
+        );
     }
 
     /// Fails when: a fault inside the report ends the process before the dump line.
@@ -1457,7 +1467,7 @@ mod tests {
     /// Fails when: the helper does not enforce the exit limit (the child then sleeps for good).
     #[test]
     fn a_crashed_process_that_does_not_end_is_ended_by_the_helper() {
-        let child = crash_in_a_child("never-ends", 10_000);
+        let child = crash_in_a_child("never-ends", 25_000);
         assert_reported(&child, ACCESS_VIOLATION);
     }
 
@@ -1524,6 +1534,23 @@ mod tests {
                 std::hint::spin_loop();
             }
         }
+        /// Starts no report before both threads have faulted, and keeps the process for a moment
+        /// after the first one's, so that the other has printed its lines.
+        unsafe extern "system" fn report_two_at_once(info: *const EXCEPTION_POINTERS) -> i32 {
+            static FAULTED: AtomicU32 = AtomicU32::new(0);
+            FAULTED.fetch_add(1, Ordering::SeqCst);
+            while FAULTED.load(Ordering::SeqCst) < 2 {
+                std::hint::spin_loop();
+            }
+            // SAFETY: the system's pointer is passed on.
+            unsafe {
+                let result = on_unhandled_exception(info);
+                if REPORT_OWNER.load(Ordering::SeqCst) == GetCurrentThreadId() {
+                    Sleep(2_000);
+                }
+                result
+            }
+        }
         unsafe extern "system" fn report_and_stay(info: *const EXCEPTION_POINTERS) -> i32 {
             // SAFETY: the system's pointer is passed on.
             unsafe {
@@ -1563,14 +1590,9 @@ mod tests {
                 let _ = HeapFree(heap, HEAP_FLAGS(0), Some(block));
             },
             "two-threads" => {
-                let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-                let threads = [(); 2].map(|()| {
-                    let barrier = barrier.clone();
-                    std::thread::spawn(move || {
-                        barrier.wait();
-                        fault();
-                    })
-                });
+                // SAFETY: replaces this child's own filter.
+                unsafe { SetUnhandledExceptionFilter(Some(report_two_at_once)) };
+                let threads = [(); 2].map(|()| std::thread::spawn(fault));
                 for thread in threads {
                     let _ = thread.join();
                 }
@@ -1588,9 +1610,15 @@ mod tests {
                 let helper = HELPER.get().unwrap().as_ref().unwrap();
                 // Killed earlier, this process would be gone when the helper opens it, and the
                 // helper would end for that reason instead of by its watch.
+                let mut tries = 0;
                 while helper.exchange.ready.load(Ordering::SeqCst) == 0 {
-                    // SAFETY: no preconditions.
-                    unsafe { Sleep(5) };
+                    // SAFETY: the handle is open as long as `helper`.
+                    let ended = unsafe { WaitForSingleObject(raw(&helper.process), 10) };
+                    tries += 1;
+                    assert!(
+                        ended != WAIT_OBJECT_0 && tries < 3_000,
+                        "the helper ended, or took 30 s, before it was ready"
+                    );
                 }
                 // SAFETY: the handle is open.
                 let pid = unsafe { GetProcessId(raw(&helper.process)) };
