@@ -836,17 +836,33 @@ pub struct UnarrivedItem {
     pub exact_components: Vec<bool>,
 }
 
+/// [`TransferUndoInfo::merged_arrivals`] by source. An overwritten file has an entry too, so a search
+/// through the list for each of 10,000 items would hold up the UI thread.
+pub struct MergedIndex<'a>(std::collections::HashMap<&'a std::path::Path, Vec<&'a MergedArrival>>);
+
+impl<'a> MergedIndex<'a> {
+    /// What arrived below the item `src` of `fs` that landed on an existing one.
+    pub fn of(&self, fs: &dyn FileSystem, src: &std::path::Path) -> Option<&'a MergedArrival> {
+        self.0
+            .get(src)?
+            .iter()
+            .copied()
+            .find(|m| crate::domain::file_system::is_same_filesystem(m.fs.0.as_ref(), fs))
+    }
+
+    /// The same where all the items come from one file system (an Undo / Redo).
+    pub fn at(&self, src: &std::path::Path) -> Option<&'a MergedArrival> {
+        self.0.get(src)?.first().copied()
+    }
+}
+
 impl TransferUndoInfo {
-    /// What arrived below the item `src` of `fs` that landed on an existing one
-    /// ([`merged_arrivals`](Self::merged_arrivals)).
-    pub fn merged_arrival(
-        &self,
-        fs: &dyn FileSystem,
-        src: &std::path::Path,
-    ) -> Option<&MergedArrival> {
-        self.merged_arrivals.iter().find(|m| {
-            m.src == src && crate::domain::file_system::is_same_filesystem(m.fs.0.as_ref(), fs)
-        })
+    pub fn merged_index(&self) -> MergedIndex<'_> {
+        let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
+        for merged in &self.merged_arrivals {
+            by_src.entry(merged.src.as_path()).or_default().push(merged);
+        }
+        MergedIndex(by_src)
     }
 
     /// Whether the boundary path `src` of the source file system `fs` is a top-level item whose

@@ -13,7 +13,7 @@ use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::tests::mocks::MockFileSystem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct KeepBoth;
 
@@ -53,6 +53,18 @@ fn transfer(
     (dest, dest_fs): (&Path, Arc<dyn FileSystem>),
     unattended: Option<UnattendedPolicy>,
     store: &TagManager,
+) -> TransferUndoInfo {
+    transfer_until(mode, srcs, (dest, dest_fs), unattended, store, &|| false)
+}
+
+/// [`transfer`], cancelled as soon as `stop` is true on a progress report.
+fn transfer_until(
+    mode: Mode,
+    srcs: &[Source],
+    (dest, dest_fs): (&Path, Arc<dyn FileSystem>),
+    unattended: Option<UnattendedPolicy>,
+    store: &TagManager,
+    stop: &(dyn Fn() -> bool + Sync),
 ) -> TransferUndoInfo {
     // The shell needs COM, which the job manager starts on its worker thread.
     let _com = ComScope::new();
@@ -105,8 +117,12 @@ fn transfer(
             hwnd: None,
         })
     };
-    let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
+    let progress = |_: ProgressInfo| {
+        if stop() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
     let ctx = JobContext {
         job_id: super::super::JobId::from_raw(0),
         progress: &progress,
@@ -117,9 +133,10 @@ fn transfer(
         transfer_report: std::cell::RefCell::new(None),
     };
     let result = job.execute(&ctx);
-    assert!(result.is_ok(), "{mode:?}: {result:?}");
+    let cancelled = cancel.load(Ordering::SeqCst);
+    assert_eq!(result.is_ok(), !cancelled, "{mode:?}: {result:?}");
     let info = ctx.transfer_undo.borrow().clone().expect("the results");
-    let (recorded, _) = plan.resolve_with_spans(store, true, Some(&info));
+    let (recorded, _) = plan.resolve_with_spans(store, !cancelled, Some(&info));
     let unrecorded = plan.unrecorded_changes(store, Some(&info));
     apply_all(store, &recorded);
     apply_all(store, &unrecorded);
@@ -220,6 +237,46 @@ fn a_shell_merge_tags_only_what_arrived() {
             all.sort();
             assert_eq!(all, want, "{label}");
         }
+    }
+}
+
+/// A merge is cancelled when a few of its files have arrived: those take their tags along, and the tags of
+/// the others stay. Fails when: the tags of the whole folder follow, or none does.
+#[test]
+fn a_cancelled_merge_tags_what_arrived_before() {
+    for mode in [Mode::Copy, Mode::Move] {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join(r"s\F"), dir.path().join(r"d\F"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let names: Vec<String> = (0..60).map(|i| format!("{i:02}.txt")).collect();
+        for name in &names {
+            std::fs::write(from.join(name), "sent").unwrap();
+        }
+        let keys: Vec<String> = names.iter().map(|n| key(&from.join(n))).collect();
+        let (store, _) = store_with(&keys);
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        let src: Source = (from.clone(), fs.clone(), key(&from));
+        transfer_until(
+            mode,
+            &[src],
+            (to.parent().unwrap(), fs),
+            None,
+            &store,
+            &|| std::fs::read_dir(&to).unwrap().count() >= 3,
+        );
+        let arrived = names.iter().filter(|n| to.join(n).exists()).count();
+        assert!((3..names.len()).contains(&arrived), "{mode:?} {arrived}");
+        let mut want: Vec<String> = names
+            .iter()
+            .flat_map(|n| [from.join(n), to.join(n)])
+            .filter(|at| at.exists())
+            .map(|at| key(&at))
+            .collect();
+        want.sort();
+        let mut all = store.assigned_keys();
+        all.sort();
+        assert_eq!(all, want, "{mode:?}");
     }
 }
 

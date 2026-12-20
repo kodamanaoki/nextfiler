@@ -520,28 +520,28 @@ impl TransferUndoAccumulator {
     /// the disk ([`real_landing`], #3429). After [`add_streaming`](Self::add_streaming).
     fn name_streamed_landings(&mut self, dest_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
         let mut names = std::collections::HashMap::new();
+        // By source, so that the results are not searched once per item.
+        let mut tops = std::collections::HashMap::<&Path, Vec<&Path>>::new();
         for o in outcomes {
-            let ItemOutcomeKind::Landed { dest: top } = &o.kind else {
-                continue;
-            };
-            let mut name = |landed: &mut PathBuf| {
-                *landed = real_landing(dest_fs.as_ref(), top, std::mem::take(landed), &mut names);
-            };
-            for (_, landed) in self
-                .items
-                .iter_mut()
-                .filter(|(src, landed)| *src == o.src && landed == top)
-            {
-                name(landed);
+            if let ItemOutcomeKind::Landed { dest: top } = &o.kind {
+                tops.entry(&o.src).or_default().push(top);
             }
-            for child in self
-                .merged_arrivals
-                .iter_mut()
-                .filter(|m| m.src == o.src)
-                .flat_map(|m| &mut m.descendants)
-                .filter(|child| child.dest.starts_with(top))
-            {
-                name(&mut child.dest);
+        }
+        let mut name = |top: &Path, landed: &mut PathBuf| {
+            *landed = real_landing(dest_fs.as_ref(), top, std::mem::take(landed), &mut names);
+        };
+        let of = |src: &Path| tops.get(src).map_or(&[][..], Vec::as_slice);
+        for (src, landed) in &mut self.items {
+            if let Some(top) = of(src).iter().find(|top| landed == *top) {
+                name(top, landed);
+            }
+        }
+        for merged in &mut self.merged_arrivals {
+            let tops = of(&merged.src);
+            for child in &mut merged.descendants {
+                if let Some(top) = tops.iter().find(|top| child.dest.starts_with(top)) {
+                    name(top, &mut child.dest);
+                }
             }
         }
     }

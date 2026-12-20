@@ -2317,7 +2317,9 @@ impl SentItem {
 /// otherwise its children would be given to the one that merged.
 ///
 /// `whole` are the captured sources that were carried in one piece
-/// ([`win32_error_codes::carried_in_one_piece`], #3446).
+/// ([`win32_error_codes::carried_in_one_piece`], #3446). An item that is only inferred to be carried
+/// because its event was missed has nothing below it and is not `whole`: its tags stay where they were
+/// rather than go to files that were there before.
 fn arrivals_below_merged(
     sent: Vec<SentItem>,
     dests: &[TransferDest],

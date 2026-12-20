@@ -3283,6 +3283,7 @@ fn landed_move_tag_changes(
         return Vec::new();
     }
     let actual = actual_index(info);
+    let merged = info.merged_index();
     items
         .iter()
         .zip(&fates)
@@ -3291,21 +3292,20 @@ fn landed_move_tag_changes(
         .flat_map(|(((src, dest), _), slice)| {
             let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
             let at = actual.get(sent.as_path()).copied().unwrap_or(planned);
-            landed_moves(info, slice, sent, (planned, at), undo)
+            landed_moves(info, merged.at(sent), slice, sent, (planned, at), undo)
         })
         .collect()
 }
 
-/// [`tag_follow::landed_moves`] for the item `sent` of the results. The record holds a single file
-/// system per side, so the path alone tells the item.
+/// [`tag_follow::landed_moves`] for the item `sent` of the results, below which `merged` arrived.
 fn landed_moves(
     info: &TransferUndoInfo,
+    merged: Option<&crate::application::job_manager::MergedArrival>,
     changes: &[TagKeyChange],
     sent: &Path,
     landing: (&Path, &Path),
     undo: bool,
 ) -> Vec<TagKeyChange> {
-    let merged = info.merged_arrivals.iter().find(|m| m.src == sent);
     tag_follow::landed_moves(changes, sent, landing, merged, !undo, &info.exact_sent_dirs)
 }
 
@@ -3354,6 +3354,7 @@ fn landed_child_move_tag_changes(
         return Vec::new();
     }
     let actual = actual_index(info);
+    let merged = info.merged_index();
     let (_, slices) = item_tag_slices(entry, items.len());
     let directed: Vec<(&PathBuf, &PathBuf)> = items
         .iter()
@@ -3377,7 +3378,15 @@ fn landed_child_move_tag_changes(
                 !undo,
             )
             .concat();
-            out.extend(landed_moves(info, &changes, &child, (&planned, at), undo));
+            let merged = merged.at(&child);
+            out.extend(landed_moves(
+                info,
+                merged,
+                &changes,
+                &child,
+                (&planned, at),
+                undo,
+            ));
         }
     }
     out
@@ -3403,11 +3412,12 @@ fn landed_copy_tag_changes(entry: &HistoryEntry, info: &TransferUndoInfo) -> Vec
         return Vec::new();
     }
     let actual = actual_index(info);
+    let merged = info.merged_index();
     let arrived = |src: &Path, sent: &Path, planned: &Path, changes: &[TagKeyChange]| {
         let Some(at) = actual.get(sent) else {
             return Vec::new();
         };
-        let merged = info.merged_arrivals.iter().find(|m| m.src == sent);
+        let merged = merged.at(sent);
         tag_follow::arrived_copies(
             changes,
             &tag_follow::CarriedItem {
@@ -3567,10 +3577,10 @@ fn history_applied_tag_changes(
         return changes;
     };
     changes.extend(landed_move_tag_changes(entry, undo, info));
-    // The owner's decision (#3429): a canceled Redo tags nothing that merged into an existing item.
-    // For a move, the files whose turn did not come leave no row, so they cannot be told apart.
-    if end != JobEnd::Cancelled {
-        changes.extend(landed_child_move_tag_changes(entry, undo, info));
+    changes.extend(landed_child_move_tag_changes(entry, undo, info));
+    // The owner's decisions: a canceled Redo of a copy tags nothing that merged into an existing item
+    // (#3429), but in a move what arrived before the cancellation keeps its tags (#3446).
+    if end != JobEnd::Cancelled || matches!(entry.record, OperationRecord::Move { .. }) {
         changes.extend(partly_arrived_tag_changes(entry, undo, info));
         if !undo {
             changes.extend(landed_copy_tag_changes(entry, info));
@@ -17266,10 +17276,14 @@ mod tests {
             }
             // `sub` merged too, and nothing below it arrived.
             let info = results(&[("sub", "sub", false)]);
-            assert_eq!(applied(&info, JobEnd::Success), [dir.clone()], "{undo}");
+            assert_eq!(
+                applied(&info, JobEnd::Success),
+                std::slice::from_ref(&dir),
+                "{undo}"
+            );
             assert_eq!(
                 applied(&results(&[]), JobEnd::Success),
-                [dir.clone()],
+                std::slice::from_ref(&dir),
                 "{undo}"
             );
         }
@@ -17627,24 +17641,29 @@ mod tests {
             tag_spans: Some(vec![names.len()]),
             ..move_dir_entry()
         };
-        assert_eq!(
-            history_applied_tag_changes(&mv, false, true, Some(&results(&src, &dest))),
-            [
-                ("new.txt", "new.txt"),
-                ("x.txt", "x.txt"),
-                ("sub\\c.txt", "SUB\\c.txt")
-            ]
-            .map(|(from, to)| moved(src.join(from), dest.join(to)))
-        );
-        assert_eq!(
-            history_applied_tag_changes(&mv, true, true, Some(&results(&dest, &src))),
-            [
-                ("new.txt", "new.txt"),
-                ("x.txt", "x.txt"),
-                ("SUB\\c.txt", "sub\\c.txt")
-            ]
-            .map(|(from, to)| moved(src.join(from), dest.join(to)))
-        );
+        // Also after a cancellation: the results name what arrived (#3446).
+        for end in [JobEnd::Success, JobEnd::Cancelled] {
+            assert_eq!(
+                history_applied_tag_changes(&mv, false, end, Some(&results(&src, &dest))),
+                [
+                    ("new.txt", "new.txt"),
+                    ("x.txt", "x.txt"),
+                    ("sub\\c.txt", "SUB\\c.txt")
+                ]
+                .map(|(from, to)| moved(src.join(from), dest.join(to))),
+                "{end:?}"
+            );
+            assert_eq!(
+                history_applied_tag_changes(&mv, true, end, Some(&results(&dest, &src))),
+                [
+                    ("new.txt", "new.txt"),
+                    ("x.txt", "x.txt"),
+                    ("SUB\\c.txt", "sub\\c.txt")
+                ]
+                .map(|(from, to)| moved(src.join(from), dest.join(to))),
+                "{end:?}"
+            );
+        }
     }
 
     /// The results of carrying only a part of the folder `sent` to `at` (#3444): the pairs `arrived`
@@ -17753,11 +17772,13 @@ mod tests {
             if undo {
                 want = want.map(|c| c.revert());
             }
-            assert_eq!(
-                history_applied_tag_changes(&entry, undo, true, Some(&info)),
-                want,
-                "undo={undo}"
-            );
+            for end in [JobEnd::Success, JobEnd::Cancelled] {
+                assert_eq!(
+                    history_applied_tag_changes(&entry, undo, end, Some(&info)),
+                    want,
+                    "undo={undo} {end:?}"
+                );
+            }
         }
     }
 

@@ -2041,12 +2041,13 @@ fn with_removed_sources(
         );
         return (Vec::new(), Vec::new());
     }
+    let merged_index = info.merged_index();
     let entries: Vec<ArrivedItem> = info
         .items
         .iter()
         .zip(&info.item_src_fs)
         .map(|((src, dest), fs)| {
-            let merged = info.merged_arrival(fs.0.as_ref(), src);
+            let merged = merged_index.of(fs.0.as_ref(), src);
             ArrivedItem {
                 src,
                 dest,
