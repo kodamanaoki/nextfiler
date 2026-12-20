@@ -1,5 +1,6 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::filetime_utils::datetime_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::{
     ArchiveSource, SourceFailure, failure_or_io,
 };
@@ -75,7 +76,7 @@ fn dir_datetime_to_system_time(dt: &DirDateTime) -> Option<SystemTime> {
     let year = 1900i32 + bytes[0] as i32;
     // bytes[6] is the GMT offset in 15-minute units (signed i8)
     let gmt_offset = bytes[6] as i8;
-    naive_to_system_time_with_offset(
+    let datetime = datetime_with_offset(
         year,
         bytes[1] as u32,
         bytes[2] as u32,
@@ -83,12 +84,14 @@ fn dir_datetime_to_system_time(dt: &DirDateTime) -> Option<SystemTime> {
         bytes[4] as u32,
         bytes[5] as u32,
         gmt_offset,
-    )
+    )?;
+    datetime_to_system_time(&datetime)
 }
 
-/// Builds a `SystemTime` from the date-time fields and a GMT offset (a signed i8 in 15-minute
-/// units).
-fn naive_to_system_time_with_offset(
+/// Builds a date and time from its fields and a GMT offset (a signed i8 in 15-minute units).
+/// `None` if the fields are not a date. Whether a `SystemTime` can hold it is a separate question,
+/// which [`datetime_to_system_time`] answers.
+fn datetime_with_offset(
     year: i32,
     month: u32,
     day: u32,
@@ -96,12 +99,11 @@ fn naive_to_system_time_with_offset(
     m: u32,
     s: u32,
     gmt_offset: i8,
-) -> Option<SystemTime> {
+) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     use chrono::{FixedOffset, TimeZone};
     let offset_secs = gmt_offset as i32 * 15 * 60;
     let tz = FixedOffset::east_opt(offset_secs)?;
-    let dt = tz.with_ymd_and_hms(year, month, day, h, m, s).single()?;
-    Some(SystemTime::from(dt.with_timezone(&chrono::Utc)))
+    tz.with_ymd_and_hms(year, month, day, h, m, s).single()
 }
 
 /// The namespace that listing, existence checks and reading all use.
@@ -471,11 +473,15 @@ fn find_joliet_root(image: &IsoImage<SharedSource<'_>>) -> Option<DirectoryRef> 
 }
 
 /// Returns the entry's last modification time. A RRIP TF timestamp is preferred if there is one.
+///
+/// A TF timestamp that is not a date gives way to the one of the directory record. One that a
+/// `SystemTime` cannot hold does not: its long form has a four-digit year, so it can be before
+/// 1601, and the entry then has no date (#3448).
 fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
     if let Some(ref rrip) = entry.rrip
         && let Some(ref ts) = rrip.timestamps
         && let Some(ref mtime) = ts.modify
-        && let Some(t) = naive_to_system_time_with_offset(
+        && let Some(datetime) = datetime_with_offset(
             mtime.year as i32,
             mtime.month as u32,
             mtime.day as u32,
@@ -485,7 +491,7 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
             mtime.gmt_offset,
         )
     {
-        return Some(t);
+        return datetime_to_system_time(&datetime);
     }
     dir_datetime_to_system_time(&entry.header().date_time)
 }
@@ -1420,6 +1426,105 @@ mod tests {
             RRIP_LONG_CONTENT
         );
     }
+
+    /// Where the Rock Ridge fields of the file `name` are in `image`: the offsets of its PX, TF
+    /// and NM entries, which `hadris-iso` writes next to each other in this order.
+    fn rrip_fields(image: &[u8], name: &str) -> (usize, usize, usize) {
+        let mut nm_entry = vec![b'N', b'M', (5 + name.len()) as u8, 1, 0];
+        nm_entry.extend_from_slice(name.as_bytes());
+        let nm = image
+            .windows(nm_entry.len())
+            .position(|w| w == nm_entry)
+            .expect("the file has an NM entry");
+        // PX is 44 bytes; TF is 5 bytes plus 7 per date (modify and access).
+        let (px, tf) = (nm - 19 - 44, nm - 19);
+        assert_eq!(
+            &image[px..px + 4],
+            b"PX\x2c\x01",
+            "PX is not where expected"
+        );
+        assert_eq!(
+            &image[tf..tf + 5],
+            b"TF\x13\x01\x06",
+            "TF is not where expected"
+        );
+        (px, tf, nm)
+    }
+
+    /// Gives the file `name` a modification date in the long form (`YYYYMMDDHHMMSScc` and a GMT
+    /// offset), the only one that can hold a year before 1900. It needs more room than the short
+    /// form, so it takes the place of PX too, and a padding entry fills the rest.
+    fn set_long_rrip_mtime(image: &mut [u8], name: &str, date: &[u8; 16]) {
+        let (px, _, nm) = rrip_fields(image, name);
+        let mut fields = vec![b'T', b'F', 22, 1, 0x82];
+        fields.extend_from_slice(date);
+        fields.push(0);
+        let padding = nm - px - fields.len();
+        fields.extend_from_slice(&[b'P', b'D', padding as u8, 1]);
+        fields.resize(nm - px, 0);
+        image[px..nm].copy_from_slice(&fields);
+    }
+
+    /// The modification time of each file in an ISO with Rock Ridge whose files are `names`,
+    /// after `patch` has rewritten the image.
+    fn rock_ridge_mtimes(
+        names: &[&str],
+        patch: impl FnOnce(&mut [u8]),
+    ) -> Vec<(String, Option<SystemTime>)> {
+        let files = names
+            .iter()
+            .map(|name| IsoFile::File {
+                name: Arc::new(name.to_string()),
+                contents: b"x".to_vec(),
+            })
+            .collect();
+        let mut bytes = build_iso(files, true);
+        patch(&mut bytes);
+        let dir = tempfile::tempdir().unwrap();
+        let iso_path = write_iso(&dir, "dates.iso", &bytes);
+        let mut mtimes: Vec<_> = IsoArchiveProvider
+            .list_directory(&iso_path, Path::new(""), None)
+            .expect("the image is listed")
+            .into_iter()
+            .map(|e| (e.name, e.last_modified))
+            .collect();
+        mtimes.sort();
+        mtimes
+    }
+
+    /// An entry dated before 1601, which a `SystemTime` cannot hold, is listed without a date,
+    /// and the rest of the image is listed as usual (#3448). The conversion used to panic, which
+    /// failed the whole listing. The date of the directory record is not used in its place: the
+    /// image does say when the file was modified.
+    #[test]
+    fn a_rock_ridge_date_before_1601_is_no_date() {
+        let mtimes = rock_ridge_mtimes(&["first.txt", "middle.txt", "old.txt"], |image| {
+            set_long_rrip_mtime(image, "first.txt", b"1601010200000000");
+            set_long_rrip_mtime(image, "old.txt", b"1500010100000000");
+        });
+        // 1601-01-02T00:00:00Z.
+        let first = SystemTime::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(11_644_473_600 - 86_400));
+        assert!(first.is_some());
+        assert_eq!(mtimes.len(), 3, "{mtimes:?}");
+        assert_eq!(mtimes[0], ("first.txt".to_string(), first));
+        assert_eq!(mtimes[1].0, "middle.txt");
+        assert!(mtimes[1].1.is_some(), "an ordinary date is kept");
+        assert_eq!(mtimes[2], ("old.txt".to_string(), None));
+    }
+
+    /// A Rock Ridge date that is no date at all (month 0) still gives way to the date of the
+    /// directory record: only a date that is out of range means "no date" (#3448).
+    #[test]
+    fn an_invalid_rock_ridge_date_still_uses_the_directory_record() {
+        let mtimes = rock_ridge_mtimes(&["unset.txt"], |image| {
+            let (_, tf, _) = rrip_fields(image, "unset.txt");
+            image[tf + 5..tf + 12].fill(0);
+        });
+        assert_eq!(mtimes.len(), 1);
+        assert!(mtimes[0].1.is_some(), "{mtimes:?}");
+    }
+
     // --- The UDF namespace (#1856) ---
     //
     // The fixtures are **real ones kept in the repository** — `Fs=4` (UDF only) and `Fs=5`

@@ -789,6 +789,40 @@ fn list_skips_foreign_names_and_missing_items() {
     assert!(list_entries(fs.as_ref(), &dir.path().join("nothing")).is_empty());
 }
 
+/// A folder whose name has the shape of a set-aside unit but a date before 1601 is the user's: it
+/// is neither listed nor cleaned up, and the real units beside it still are (#3448). Reading its
+/// date used to panic in both.
+#[test]
+fn a_folder_dated_before_1601_is_not_listed_nor_purged() {
+    const ANCIENT: &str = "15000101-000000-abcdef01";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("virtual-trash");
+    let item = || vec![manifest_item(0, "C:\\x\\a.txt", "a.txt", None)];
+    let present: &[(u32, &str, Option<&[u8]>)] = &[(0, "a.txt", Some(b"a"))];
+    let ancient = make_entry(&root, ANCIENT, item(), present);
+    let expired = make_entry(&root, "20000101-000000-00000000", item(), present);
+
+    let listed: Vec<_> = list_entries(local().as_ref(), &root)
+        .into_iter()
+        .map(|e| e.dir)
+        .collect();
+    assert_eq!(listed, vec![expired.clone()]);
+
+    let (_mock, fs) = remote();
+    let (res, _) = run(delete_job(
+        &fs,
+        &["/r/a.txt"],
+        false,
+        Some(policy(&root, 1024)),
+    ));
+    res.expect("setting aside succeeds");
+    assert!(!expired.exists(), "the cleanup did run");
+    assert!(
+        ancient.join("0").join("a.txt").exists(),
+        "the folder is left alone"
+    );
+}
+
 /// A container whose manifest is broken or missing is not discarded but returned as unreadable.
 #[test]
 fn unreadable_manifest_is_listed_not_dropped() {

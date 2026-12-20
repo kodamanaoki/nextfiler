@@ -676,12 +676,15 @@ mod system_time_serde {
         }
     }
 
+    /// An expiry that a `SystemTime` cannot hold (past the year 30828 on Windows) is read as no
+    /// expiry, which counts as expired: the next use refreshes the token. The plain addition
+    /// panics there (#3448).
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SystemTime>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let opt: Option<u64> = Option::deserialize(deserializer)?;
-        Ok(opt.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)))
+        Ok(opt.and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs))))
     }
 }
 
@@ -705,6 +708,34 @@ mod tests {
             assert!(!out.contains("refresh-secret-value"), "{out}");
             assert!(out.contains(REDACTED), "{out}");
             assert!(out.contains("alice@example.com"), "{out}");
+        }
+    }
+
+    /// A stored expiry that a `SystemTime` cannot hold counts as expired, so the next use
+    /// refreshes the token; the rest of the token is still read (#3448). It used to panic.
+    #[test]
+    fn a_stored_expiry_past_the_system_time_limit_counts_as_expired() {
+        let load = |secs: u64| -> AuthToken {
+            serde_json::from_str(&format!(
+                r#"{{"access_token":"a","refresh_token":"r","expires_at":{secs},
+                     "user_display_name":null,"user_email":null}}"#
+            ))
+            .expect("the token is readable")
+        };
+        // The last whole second a `SystemTime` holds on Windows (30828-09-14).
+        const LAST_SECS: u64 = 910_692_730_085;
+        let last = load(LAST_SECS);
+        assert_eq!(
+            last.expires_at,
+            UNIX_EPOCH.checked_add(Duration::from_secs(LAST_SECS))
+        );
+        assert!(!last.is_expired());
+        assert!(!last.needs_refresh());
+        for secs in [LAST_SECS + 1, u64::MAX] {
+            let token = load(secs);
+            assert_eq!(token.expires_at, None, "{secs}");
+            assert!(token.is_expired() && token.needs_refresh(), "{secs}");
+            assert_eq!(token.refresh_token.as_deref(), Some("r"), "{secs}");
         }
     }
 

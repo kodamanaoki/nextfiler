@@ -1201,15 +1201,16 @@ reference of the timestamps the storage format has:
 |------|------|------|
 | **MS-DOS format** (local time with no time zone information) | ZIP / RAR / CAB / LZH (level 0/1) | Use the helpers in `infrastructure::dos_time` and interpret it **as local time** |
 | UTC-based | 7z (Windows FILETIME) / tar and gz (Unix epoch seconds) / LZH (level 2/3) / UDF | Through the checked conversions in `infrastructure::filetime_utils` (`unix_to_system_time`, `datetime_to_system_time`, `ticks_since_1601_to_system_time`); a date they refuse is no date. tar takes the pax `mtime` record before the ustar field |
-| With an offset | ISO 9660 (GMT offset field) | Apply the offset and then convert to `SystemTime` |
+| With an offset | ISO 9660 (GMT offset field) | Apply the offset and then convert with `datetime_to_system_time`. A Rock Ridge date it refuses is no date; one that is not a date at all (month 0) gives way to the date of the directory record |
 | No timestamp | xz / zst / lz4 / bz2 | Get it from `std::fs::metadata` |
 
 If you treat the MS-DOS format as UTC, the display side (`item_model`) reconverts it to `DateTime<Local>`, so it looks advanced by
 the time zone offset (#1154). The DST fold convention is also consolidated in `dos_time`, so do not write the same conversion afresh in a new provider.
 
 Never build the `SystemTime` with `UNIX_EPOCH + Duration` or a `From` conversion (chrono's, or sevenz-rust2's for
-`NtTime`) unless the format itself bounds the year. On Windows a `SystemTime` ends in the year 30828, those panic past
-it, and one such entry used to fail the whole listing (#3415). The Windows `tar.exe` reaches it from an ordinary file
+`NtTime`) unless the format itself bounds the year **at both ends**. On Windows a `SystemTime` runs from 1601 to the year
+30828, those panic outside, and one such entry used to fail the whole listing (#3415). A four-digit year keeps a date
+below the upper end only: the long form of a Rock Ridge date can be before 1601 (#3448). The Windows `tar.exe` reaches it from an ordinary file
 dated 2242 or later: it writes the right date into a pax record and a base-256 value into the ustar field that decodes
 to a far later date.
 

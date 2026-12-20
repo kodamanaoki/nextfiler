@@ -111,7 +111,8 @@ pub fn entry_name(now: SystemTime, nonce: u32) -> String {
 }
 
 /// Reads the deletion time (second precision) from a name of the form that [`entry_name`] makes.
-/// `None` for any other name.
+/// `None` for any other name, and for a date that a `SystemTime` cannot hold: on Windows it begins
+/// in 1601, and chrono's `From` panics before that (#3448).
 pub fn parse_entry_time(name: &str) -> Option<SystemTime> {
     if name.len() != ENTRY_NAME_LEN || !name.is_ascii() {
         return None;
@@ -125,7 +126,13 @@ pub fn parse_entry_time(name: &str) -> Option<SystemTime> {
         return None;
     }
     let naive = NaiveDateTime::parse_from_str(time_part, TIME_FORMAT).ok()?;
-    Some(naive.and_utc().into())
+    let secs = naive.and_utc().timestamp();
+    let from_epoch = std::time::Duration::from_secs(secs.unsigned_abs());
+    if secs >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(from_epoch)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(from_epoch)
+    }
 }
 
 /// Whether an entry is past its retention deadline. True when `now - deletion time >= retention_days
@@ -289,6 +296,29 @@ mod tests {
             "２０２６1018-123456-deadbeef",
         ] {
             assert_eq!(parse_entry_time(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A date that a `SystemTime` cannot hold (before 1601 on Windows) makes a name that is not
+    /// ours; converting it used to panic, and with it the trash listing and the cleanup (#3448).
+    #[test]
+    fn parse_entry_time_rejects_dates_a_system_time_cannot_hold() {
+        for old in [
+            "15000101-000000-abcdef01",
+            "00010101-000000-abcdef01",
+            "16001231-235959-abcdef01",
+        ] {
+            assert_eq!(parse_entry_time(old), None, "{old}");
+            assert!(!is_expired(old, at(T), 7), "{old}");
+        }
+        // The ends that fit are still read.
+        for (name, secs) in [
+            ("16010101-000000-abcdef01", -11_644_473_600i64),
+            ("19691231-235959-abcdef01", -1),
+            ("99991231-235959-abcdef01", 253_402_300_799),
+        ] {
+            let time = parse_entry_time(name).expect(name);
+            assert_eq!(DateTime::<Utc>::from(time).timestamp(), secs, "{name}");
         }
     }
 
