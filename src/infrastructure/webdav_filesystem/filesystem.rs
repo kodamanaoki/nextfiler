@@ -80,12 +80,31 @@ impl WebDavFileSystem {
     /// Gets the metadata of a single item (`PROPFIND Depth: 0`).
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
         let server_path = to_server_path(path);
-        let entries = block_on_async(self.client.propfind(&server_path, 0))??;
-        let entry = entries
+        Ok(to_file_item(&self.stat_entry(&server_path)?, &server_path))
+    }
+
+    fn stat_entry(&self, server_path: &str) -> Result<DavEntry, AppError> {
+        block_on_async(self.client.propfind(server_path, 0))??
             .into_iter()
             .next()
-            .ok_or_else(|| AppError::PathNotFound(format!("{}{}", self.endpoint, server_path)))?;
-        Ok(to_file_item(&entry, &server_path))
+            .ok_or_else(|| AppError::PathNotFound(format!("{}{}", self.endpoint, server_path)))
+    }
+
+    /// Whether the resource is a collection, for a decision that deletes something (#3423). A
+    /// response that does not answer `<resourcetype>` is an error: [`stat`](Self::stat) shows such a
+    /// resource as a file, which is not a confirmed kind.
+    fn confirmed_is_collection(&self, server_path: &str) -> Result<bool, AppError> {
+        let entry = self.stat_entry(server_path)?;
+        if !entry.has_resource_type {
+            return Err(AppError::Io(
+                crate::domain::error::ErrorDetail::with_diagnostic(
+                    "error-detail-server-response-invalid",
+                    format!("PROPFIND without resourcetype: {server_path}"),
+                )
+                .into_io(std::io::ErrorKind::Other),
+            ));
+        }
+        Ok(entry.is_collection)
     }
 
     /// Sends `COPY` / `MOVE` once with `Overwrite: F`, and if the destination already exists
@@ -156,8 +175,8 @@ impl WebDavFileSystem {
         match decide_conflict(conflict, true, &info)? {
             ConflictAction::Skip => Ok(false),
             ConflictAction::Overwrite => {
-                let source_is_dir = self.stat(Path::new(&src_path))?.is_dir();
-                let dest_is_dir = self.stat(Path::new(&target))?.is_dir();
+                let source_is_dir = self.confirmed_is_collection(&src_path)?;
+                let dest_is_dir = self.confirmed_is_collection(&target)?;
                 if source_is_dir || dest_is_dir {
                     conflict.refuse_overwrite(src, name, source_is_dir, dest_is_dir);
                     return Ok(false);
@@ -1260,6 +1279,7 @@ mod tests {
             href: "/dav/docs/".to_string(),
             display_name: Some("docs".to_string()),
             is_collection: true,
+            has_resource_type: true,
             // Even if the server returns a length for a collection, the display is 0.
             content_length: 4096,
             last_modified: None,
@@ -1279,6 +1299,7 @@ mod tests {
             href: "/dav/report.pdf".to_string(),
             display_name: None,
             is_collection: false,
+            has_resource_type: true,
             content_length: 52428,
             last_modified: Some(mtime),
             created: None,
@@ -1300,6 +1321,7 @@ mod tests {
             href: "/dav/report.pdf".to_string(),
             display_name: None,
             is_collection: false,
+            has_resource_type: true,
             content_length: 52428,
             last_modified: Some(mtime),
             created: Some(ctime),
@@ -1321,6 +1343,7 @@ mod tests {
             href: "/dav/a.txt".to_string(),
             display_name: None,
             is_collection: false,
+            has_resource_type: true,
             content_length: 1,
             last_modified: Some(SystemTime::UNIX_EPOCH),
             created: None,
@@ -1336,6 +1359,7 @@ mod tests {
             href: "/dav/a.txt".to_string(),
             display_name: Some("まったく別の名前".to_string()),
             is_collection: false,
+            has_resource_type: true,
             content_length: 1,
             last_modified: None,
             created: None,
@@ -1349,6 +1373,7 @@ mod tests {
             href: "/".to_string(),
             display_name: None,
             is_collection: true,
+            has_resource_type: true,
             content_length: 0,
             last_modified: None,
             created: None,
@@ -1570,12 +1595,22 @@ mod tests {
         use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, UnattendedPolicy};
         let other_kind = FailureDetail::other_kind();
         let unsupported = FailureDetail::of(&AppError::OverwriteUnsupported("x".to_string()));
-        // `None` = the kind of the existing item cannot be read.
-        for (source_is_dir, dest_is_dir, reason) in [
-            (true, Some(false), Some(&other_kind)),
-            (false, Some(true), Some(&other_kind)),
-            (true, Some(true), Some(&unsupported)),
-            (false, None, None),
+        // `None` = the kind of the existing item cannot be read: the lookup fails, or it succeeds
+        // without an answer for `resourcetype`.
+        const NO_TYPE: &str = "<d:multistatus xmlns:d=\"DAV:\"><d:response>\
+             <d:href>/dav/docs/x</d:href><d:propstat><d:prop>\
+             <d:getcontentlength>3</d:getcontentlength></d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        const TYPE_REFUSED: &str = "<d:multistatus xmlns:d=\"DAV:\"><d:response>\
+             <d:href>/dav/docs/x</d:href><d:propstat><d:prop><d:resourcetype/></d:prop>\
+             <d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response></d:multistatus>";
+        for (source_is_dir, dest_is_dir, reason, unreadable) in [
+            (true, Some(false), Some(&other_kind), (0, "")),
+            (false, Some(true), Some(&other_kind), (0, "")),
+            (true, Some(true), Some(&unsupported), (0, "")),
+            (false, None, None, (500, "")),
+            (false, None, None, (207, NO_TYPE)),
+            (false, None, None, (207, TYPE_REFUSED)),
         ] {
             for verb in ["COPY", "MOVE"] {
                 let mut server = mockito::Server::new_async().await;
@@ -1585,7 +1620,8 @@ mod tests {
                     None => {
                         server
                             .mock("PROPFIND", "/dav/docs/x")
-                            .with_status(500)
+                            .with_status(unreadable.0)
+                            .with_body(unreadable.1)
                             .create_async()
                             .await
                     }
@@ -1629,7 +1665,7 @@ mod tests {
                 .await
                 .expect("blocking task should not panic");
 
-                let case = format!("{verb} {source_is_dir} {dest_is_dir:?}");
+                let case = format!("{verb} {source_is_dir} {dest_is_dir:?} {unreadable:?}");
                 overwritten.assert_async().await;
                 next.assert_async().await;
                 assert_eq!(result.is_ok(), reason.is_some(), "{case}: {result:?}");

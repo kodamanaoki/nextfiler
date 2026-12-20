@@ -1062,6 +1062,32 @@ fn resolve_existing_escapes_backslashes_in_the_name() {
     }
 }
 
+/// The lookup for a file leaves folders out in the query itself (#3423). Fails when: only the first
+/// match of the name is asked for, which may be the folder.
+#[test]
+fn resolve_existing_file_asks_for_files_only() {
+    let mut server = Server::new();
+    let m = server
+        .mock("GET", "/files")
+        .match_query(Matcher::UrlEncoded(
+            "q".to_string(),
+            "'PARENT_ID' in parents and name = 'docs' and trashed = false and mimeType != \
+                 'application/vnd.google-apps.folder'"
+                .to_string(),
+        ))
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"HIT","name":"docs","mimeType":"text/plain"}]}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let found = fs
+        .resolve_existing_file(Path::new("PARENT_ID"), "docs")
+        .unwrap();
+    assert_eq!(found, Some(PathBuf::from("HIT")));
+    m.assert();
+}
+
 /// Returns `None` when no item of the same name exists.
 #[test]
 fn test_resolve_existing_not_found() {

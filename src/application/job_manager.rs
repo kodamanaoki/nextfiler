@@ -3645,7 +3645,8 @@ impl CrossFsCtx<'_> {
 /// What is at the destination where [`copy_one_item`] is about to place a folder (#3423).
 ///
 /// A failed lookup is an error, not "nothing there": the kind decides whether the item is carried.
-/// Costs one round trip, and one more if something is there.
+/// A file comes before a folder of the same name. Costs one round trip, and one or two more if
+/// something is there.
 fn folder_spot(
     ctx: &CrossFsCtx,
     dest_dir: &std::path::Path,
@@ -3660,7 +3661,16 @@ fn folder_spot(
             .try_exists(target_path)?
             .then(|| target_path.to_path_buf())
     };
-    existing.map(|path| ctx.dest_fs.get_item(&path)).transpose()
+    let item = existing
+        .map(|path| ctx.dest_fs.get_item(&path))
+        .transpose()?;
+    // Where a file and a folder can share a name, the lookup may have answered with the folder.
+    if item.as_ref().is_some_and(|item| item.is_dir())
+        && let Some(file) = ctx.w_dest_fs.resolve_existing_file(dest_dir, name)?
+    {
+        return ctx.dest_fs.get_item(&file).map(Some);
+    }
+    Ok(item)
 }
 
 /// Builds the comparison material passed to the conflict dialog (#801).

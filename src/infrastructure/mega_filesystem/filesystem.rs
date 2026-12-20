@@ -1648,6 +1648,19 @@ impl WritableFileSystem for MegaFileSystem {
         }
     }
 
+    fn resolve_existing_file(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        let base = normalized(dir)?;
+        let handle = self.with_tree(|tree| {
+            let node = path::resolve(tree, dir)?;
+            Ok(tree
+                .children_named(&node.handle, name, |a, b| a == b)
+                .iter()
+                .find(|n| n.kind == NodeKind::File)
+                .map(|n| n.handle.clone()))
+        })?;
+        Ok(handle.map(|h| child_boundary(&base, &h)))
+    }
+
     fn copy_items(
         &self,
         srcs: &[PathBuf],

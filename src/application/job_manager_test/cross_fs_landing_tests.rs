@@ -368,6 +368,29 @@ fn id_based_destination_keeps_a_file_of_the_folders_name_alone() {
     assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
 }
 
+/// The same when a folder of the name stands beside the file and the lookup answers with the folder
+/// first (Google Drive). Fails when: only the first match is looked at.
+#[test]
+fn id_based_destination_finds_the_file_behind_a_folder_of_the_name() {
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    dest_inner.mark_as_dir(PathBuf::from("ID::folder"));
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(
+        GdMockFs::new(dest_inner.clone())
+            .with_existing("a", "ID::folder")
+            .with_file_behind_folder("a", "ID::file"),
+    );
+
+    let outcomes = copy_outcomes(
+        vec![PathBuf::from("C:\\src\\a")],
+        source_with_empty_folder("C:\\src\\a"),
+        "ROOT",
+        dest_fs,
+        OverwriteChoice::Overwrite,
+    );
+
+    assert_eq!(outcomes[0].kind, ItemOutcomeKind::Failed { wrote: false });
+}
+
 /// [Overwrite]ing an existing file at the top level gives `Landed`.
 ///
 /// The job-wide "overwrote" flag alone does not tell which item landed on a pre-existing one. Fails

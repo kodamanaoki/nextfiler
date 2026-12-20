@@ -27,6 +27,9 @@ pub struct DavEntry {
     pub display_name: Option<String>,
     /// Whether `<resourcetype>` contains `<collection/>` (i.e. a directory).
     pub is_collection: bool,
+    /// Whether the server answered `<resourcetype>` at all, in a 2xx propstat. Without it
+    /// `is_collection` is `false` for want of an answer, not because the resource is a file (#3423).
+    pub has_resource_type: bool,
     /// `<getcontentlength>` (0 for a collection or when not returned).
     pub content_length: u64,
     /// The time parsed from `<getlastmodified>` (RFC 1123 format).
@@ -56,6 +59,7 @@ enum Field {
 struct PendingProps {
     display_name: Option<String>,
     is_collection: bool,
+    has_resource_type: bool,
     content_length: Option<u64>,
     last_modified: Option<SystemTime>,
     created: Option<SystemTime>,
@@ -172,7 +176,12 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                         props = None;
                     }
                     "propstat" => props = Some(PendingProps::new()),
-                    "resourcetype" => in_resourcetype = true,
+                    "resourcetype" => {
+                        in_resourcetype = true;
+                        if let Some(p) = props.as_mut() {
+                            p.has_resource_type = true;
+                        }
+                    }
                     // <collection> is normally an empty element, but some servers send it as a
                     // start tag.
                     "collection" if in_resourcetype => {
@@ -197,6 +206,12 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                     && let Some(p) = props.as_mut()
                 {
                     p.is_collection = true;
+                }
+                // `<resourcetype/>` is how a file is answered.
+                if name == "resourcetype"
+                    && let Some(p) = props.as_mut()
+                {
+                    p.has_resource_type = true;
                 }
             }
             Event::Text(e) => {
@@ -255,6 +270,7 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>, AppError> {
                             if p.is_collection {
                                 en.is_collection = true;
                             }
+                            en.has_resource_type |= p.has_resource_type;
                             if let Some(name) = p.display_name {
                                 en.display_name = Some(name);
                             }

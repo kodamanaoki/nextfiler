@@ -3394,6 +3394,16 @@ pub trait WritableFileSystem: Send + Sync {
         Ok(None)
     }
 
+    /// The **file** named `name` directly under `dir`, on a file system where a file and a folder can
+    /// share a name and [`resolve_existing`](Self::resolve_existing) answers with either of them
+    /// (Google Drive, MEGA). A folder is not placed beside such a file (#3423).
+    ///
+    /// Default `Ok(None)`: the lookup by name already answers with the only item, or with the file
+    /// first (S3).
+    fn resolve_existing_file(&self, _dir: &Path, _name: &str) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
+
     /// Create a new file
     /// Returns the path of the created file
     ///

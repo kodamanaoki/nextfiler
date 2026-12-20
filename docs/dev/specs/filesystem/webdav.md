@@ -638,7 +638,7 @@ Because the job layer does not resolve conflicts on the native path, **the file 
    sent: both items stay, the item is listed with the reason, and the transfer goes on (#3423). The
    server deletes the destination first when it gets `Overwrite: T`, whatever it is (RFC 4918
    §9.8.4 / §9.9.3; measured on wsgidav for `COPY` and `MOVE`). A kind that cannot be read stops the
-   transfer. *Skip* leaves the item (it is not
+   transfer, also when the `207` has no `resourcetype` in a 2xx `propstat`. *Skip* leaves the item (it is not
    reported as copied); *Cancel* stops the job; *Keep both* tries candidate names from
    `resolve_duplicate_name`, each with `Overwrite: F`, at most `KEEP_BOTH_MAX_ATTEMPTS` = 100.
 

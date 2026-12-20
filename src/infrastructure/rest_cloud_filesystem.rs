@@ -581,6 +581,18 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         Ok(None)
     }
 
+    /// See
+    /// [`WritableFileSystem::resolve_existing_file`](crate::domain::file_system::WritableFileSystem::resolve_existing_file).
+    /// Only a service where a file and a folder can share a name overrides it.
+    fn resolve_existing_file(
+        &self,
+        _fs: &RestCloudFileSystem<Self>,
+        _dir: &Path,
+        _name: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
+
     /// Completes the parent information of a `VirtualPath` (the default is pass-through). Box / GD
     /// override it via `fs`.
     fn resolve_virtual_path(
@@ -1981,6 +1993,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
 
     fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
         self.provider.resolve_existing(self, dir, name)
+    }
+
+    fn resolve_existing_file(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        self.provider.resolve_existing_file(self, dir, name)
     }
 
     fn create_file(
