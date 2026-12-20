@@ -660,7 +660,8 @@ pub struct TransferUndoInfo {
     /// [`merged_arrivals`](Self::merged_arrivals)). `Converted` is put in so that a copy carries over
     /// the tags underneath. Whether a move left the source is expressed per item by
     /// [`retained_sources`](Self::retained_sources). It has content only when the source or the
-    /// destination is an ID-based file system.
+    /// destination is an ID-based file system; between path-based file systems the children that
+    /// landed under another name are in [`renamed_below`](Self::renamed_below) instead.
     ///
     /// The key is only the boundary path for the same reason as
     /// [`descended_placements`](Self::descended_placements) — a flat-ID source is unique by ID, and
@@ -785,6 +786,11 @@ pub struct TransferUndoInfo {
     /// only the tags of what is in it. An item that is not here has nothing below it (a server-side
     /// move of MEGA, which replaces only files).
     pub merged_arrivals: Vec<MergedArrival>,
+    /// Key = the source of a top-level item of [`items`](Self::items) that was created anew and
+    /// arrived completely between path-based file systems. Value = only the children that landed
+    /// under another name than at the source, because two items of the transfer met (#3451);
+    /// everything else below arrived under its own name.
+    pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
 }
 
 /// What arrived below one item that landed on an existing one ([`TransferUndoInfo::merged_arrivals`],
@@ -858,6 +864,18 @@ impl<'a> MergedIndex<'a> {
 }
 
 impl TransferUndoInfo {
+    /// The pairs noted below the items of [`items`](Self::items), by the source of the item: all of
+    /// them ([`descendant_items`](Self::descendant_items)) or the renamed ones
+    /// ([`renamed_below`](Self::renamed_below), #3451). An item is in at most one of the two. The
+    /// reader is the record of a copy, whose Redo finds a child by where it landed before.
+    pub fn landings_below(&self) -> std::collections::HashMap<PathBuf, Vec<DescendantLanding>> {
+        let mut all = self.descendant_items.clone();
+        for (src, renamed) in &self.renamed_below {
+            all.entry(src.clone()).or_insert_with(|| renamed.clone());
+        }
+        all
+    }
+
     pub fn merged_index(&self) -> MergedIndex<'_> {
         let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
         for merged in &self.merged_arrivals {
@@ -3495,9 +3513,10 @@ pub struct ItemOutcome {
     /// The source path (on that item's `src_fs`).
     pub src: PathBuf,
     pub kind: ItemOutcomeKind,
-    /// The landing of each item underneath (#2531). Filled only when it was noted while descending
-    /// in a cross-file-system transfer whose source or destination is an ID-based file system.
-    /// Empty for failed, canceled and skipped items.
+    /// The landing of each item underneath (#2531). All pairs when the source or the destination is
+    /// an ID-based file system or the item landed on an existing one; otherwise only the children
+    /// that landed under another name (or below a renamed folder; #3451). Empty for failed,
+    /// canceled and skipped items.
     pub descendants: Vec<DescendantLanding>,
 }
 
@@ -4893,12 +4912,12 @@ fn copy_one_item(
     // Undo record as an undoable item" — a converted item leaves its source, so the Move record
     // becomes one that cannot be undone anyway through `move_source_retained`.
     let landed = stop.landed;
-    let mut descendants = std::mem::take(&mut stop.descendants);
+    let descendants = std::mem::take(&mut stop.descendants);
     let paired = ctx.record_descendants || landed;
-    if !paired && !skipped_descendant {
-        // Only the renamed ones are in it, and a list in the results of a whole item means all.
-        descendants.clear();
-    }
+    // Without pairing, only the children that landed under another name are in the list (#3451).
+    // It is handed over as it is also for a complete arrival: `add_streaming` files it apart from
+    // the full pairs of an ID-based side (`renamed_below`), and `paired` of `CopiedPartial` tells
+    // the reader which of the two a list is.
     let kind = if skipped_descendant {
         ItemOutcomeKind::CopiedPartial {
             dest,
@@ -4951,6 +4970,26 @@ fn landed_dest(
         );
         written.to_path_buf()
     })
+}
+
+/// Whether a cross-file-system transfer notes the landing of every item underneath
+/// (`ItemOutcome::descendants` in full, and so `TransferUndoInfo::descendant_items`), rather than
+/// only the children that landed under another name (`TransferUndoInfo::renamed_below`, #3451).
+///
+/// A destination whose boundary-path segment is the identity (MEGA, #2763) is also noted. A
+/// child's key cannot be built by appending a name to the top's key (the child also gets a new
+/// handle). It is also noted when the source is such a file system (#2764) — the segment of
+/// the source children's keys is a handle, and cannot be swapped for the destination's name
+/// segment by prefix. This is the single source of that decision.
+pub(crate) fn records_descendants(
+    src_fs: &dyn FileSystem,
+    w_dest_fs: &dyn crate::domain::file_system::WritableFileSystem,
+) -> bool {
+    w_dest_fs.requires_create_before_write()
+        || w_dest_fs.reports_landed_identity()
+        || src_fs
+            .as_writable()
+            .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity())
 }
 
 /// Streaming copy between different file systems (or when native transfer is not supported).
@@ -5122,16 +5161,7 @@ fn cross_fs_copy_items_in_batch(
         preserve_dir_timestamps,
         password_source,
         unfinished: std::cell::RefCell::new(Vec::new()),
-        // A destination whose boundary-path segment is the identity (MEGA, #2763) is also noted. A
-        // child's key cannot be built by appending a name to the top's key (the child also gets a new
-        // handle). It is also noted when the source is such a file system (#2764) — the segment of
-        // the source children's keys is a handle, and cannot be swapped for the destination's name
-        // segment by prefix.
-        record_descendants: w_dest_fs.requires_create_before_write()
-            || w_dest_fs.reports_landed_identity()
-            || src_fs
-                .as_writable()
-                .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity()),
+        record_descendants: records_descendants(&*src_fs, w_dest_fs),
         verify_pairs,
     };
 

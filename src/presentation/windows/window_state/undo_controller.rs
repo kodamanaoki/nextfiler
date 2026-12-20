@@ -1888,14 +1888,15 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         return record;
     };
     let actual = actual_index(info);
+    let landed_below = info.landings_below();
     for (src, dest) in &mut items {
         let Some(at) = actual.get(src.as_path()) else {
             continue;
         };
         // The landings of the descendants are also replaced with this time's (#2781). They are
         // replaced even for an item with the same landing — so that the next Redo does not try to
-        // re-point from the old landings.
-        match info.descendant_items.get(src) {
+        // re-point from the old landings. The renamed ones of a path-based end too (#3451).
+        match landed_below.get(src) {
             Some(landed) => {
                 descendant_landings.insert(src.clone(), landed.clone());
             }
@@ -2237,6 +2238,26 @@ fn retargeted_history_tag_changes(
         ..
     } = &entry.record
     {
+        // The names below each item that this transfer carried, which can differ from the record
+        // where the forward move gave a child another name (#3451). The landings of the tops below
+        // then re-point the prefix as before.
+        let tops: Vec<(&Path, &Path)> = items
+            .iter()
+            .map(|(src, dest)| {
+                if undo {
+                    (dest.as_path(), src.as_path())
+                } else {
+                    (src.as_path(), dest.as_path())
+                }
+            })
+            .collect();
+        let carried = tag_follow::carried_names_below(
+            &entry.tag_changes,
+            &tops,
+            info.renamed_below.values().flatten(),
+            !undo,
+            &info.exact_sent_dirs,
+        );
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .zip(item_tag_ranges(entry, items.len()))
@@ -2268,7 +2289,7 @@ fn retargeted_history_tag_changes(
                 &info.exact_sent_dirs,
             ));
         }
-        let changes = tag_follow::retarget_move_landings(&entry.tag_changes, &landings, !undo);
+        let changes = tag_follow::retarget_move_landings(&carried, &landings, !undo);
         if !undo {
             return changes;
         }
@@ -2311,6 +2332,22 @@ fn retargeted_history_tag_changes(
         landings.extend(tag_follow::relanded_copy_descendants(
             descendant_landings,
             &info.descendant_items,
+        ));
+        // The renamed children of a path-based end (#3451), whose lists name only those: a child
+        // that only one of the two runs renamed is on one side only.
+        let tops: Vec<(&Path, &Path, &Path)> = items
+            .iter()
+            .filter(|(src, _)| !info.descendant_items.contains_key(src))
+            .map(|(src, dest)| {
+                let now = actual.get(src.as_path()).copied().unwrap_or(dest);
+                (src.as_path(), dest.as_path(), now.as_path())
+            })
+            .collect();
+        landings.extend(tag_follow::relanded_renamed_copy_descendants(
+            &entry.tag_changes,
+            descendant_landings,
+            &info.renamed_below,
+            &tops,
         ));
         return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
     }
@@ -3484,6 +3521,21 @@ fn partly_arrived_tag_changes(
         let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
         let Some(partial) = info.partly_arrived.iter().find(|p| p.src == *sent) else {
             continue;
+        };
+        // A child that the forward move renamed comes back under that name here too (#3451): its
+        // pair is not in `partial` unless this transfer renamed it again.
+        let carried;
+        let slice = if matches!(entry.record, OperationRecord::Move { .. }) {
+            carried = tag_follow::carried_names_below(
+                slice,
+                &[(sent.as_path(), planned.as_path())],
+                info.renamed_below.values().flatten(),
+                !undo,
+                &info.exact_sent_dirs,
+            );
+            carried.as_slice()
+        } else {
+            slice
         };
         out.extend(tag_follow::partly_arrived_copies(
             slice,
@@ -5205,6 +5257,8 @@ fn build_transfer_record(
         return opaque;
     }
 
+    // Taken before the fields are moved out of `info`.
+    let landed_below = info.landings_below();
     let items = info.items;
     // The source folders removed by the cleanup (#2784). Filled only by a move.
     let removed_dirs = removed_dirs_of(&info.removed_sources);
@@ -5212,8 +5266,8 @@ fn build_transfer_record(
     // setting is at its default.
     let acl_snapshots = info.acl_snapshots;
     // The landings of the descendants (#2781). The material by which the Redo of a copy re-points
-    // the tags under MEGA.
-    let descendant_landings = info.descendant_items;
+    // the tags under MEGA, and finds a child that landed under another name (#3451).
+    let descendant_landings = landed_below;
     // The placement of each item expanded by descent aggregation (#1984) (#2033). Empty for a
     // transfer that does not include descent.
     let descended_placements = info.descended_placements;
@@ -5320,6 +5374,8 @@ fn build_partial_transfer_record(
     if info.items.is_empty() || info.overwrote {
         return None;
     }
+    // Taken before the fields are moved out of `info`.
+    let landed_below = info.landings_below();
     let items = info.items;
     // The source folders removed by the cleanup (#2784). The convention is the same as
     // `build_transfer_record`.
@@ -5330,7 +5386,7 @@ fn build_partial_transfer_record(
     let acl_snapshots = info.acl_snapshots;
     // The landings of the descendants (#2781). The convention is the same as
     // `build_transfer_record`.
-    let descendant_landings = info.descendant_items;
+    let descendant_landings = landed_below;
     // The placement of each item expanded by descent aggregation (#1984) (#2033). The convention
     // is the same as `build_transfer_record`.
     let descended_placements = info.descended_placements;
@@ -7312,6 +7368,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -8239,6 +8296,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -8272,6 +8330,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -8565,6 +8624,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8632,6 +8692,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8746,6 +8807,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8829,6 +8891,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -8889,6 +8952,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -9046,6 +9110,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
 
         // A failure in which no item disappeared is not pushed (there is no real change).
@@ -9135,6 +9200,7 @@ mod tests {
                 arrived_names: Default::default(),
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
+                renamed_below: Default::default(),
             }),
         );
 
@@ -9229,6 +9295,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -9435,6 +9502,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -10690,6 +10758,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -11165,6 +11234,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -11358,22 +11428,31 @@ mod tests {
                 rel_dir: vec!["a.txt".to_string()],
             }],
         )]);
-        let info = || TransferUndoInfo {
-            descendant_items: landed.clone(),
-            ..clean_info()
-        };
-        let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
-        let whole = build_transfer_record(pt(), Some(info()));
-        let partial = build_partial_transfer_record(pt(), Some(info()));
-        for (label, rec) in [("success", Some(whole)), ("failure midway", partial)] {
-            let Some(OperationRecord::Copy {
-                descendant_landings,
-                ..
-            }) = rec
-            else {
-                panic!("{label}: a Copy should be returned");
+        // #3451: the renamed children of a path-based end are kept the same way, so that a Redo that
+        // merges finds `a~1.txt` of the record by its source.
+        for renamed in [false, true] {
+            let info = || {
+                let mut info = clean_info();
+                if renamed {
+                    info.renamed_below = landed.clone();
+                } else {
+                    info.descendant_items = landed.clone();
+                }
+                info
             };
-            assert_eq!(descendant_landings, landed, "{label}");
+            let pt = || pending_cross_fs_copy(local_fs(), trash_restorable_cloud_fs());
+            let whole = build_transfer_record(pt(), Some(info()));
+            let partial = build_partial_transfer_record(pt(), Some(info()));
+            for (label, rec) in [("success", Some(whole)), ("failure midway", partial)] {
+                let Some(OperationRecord::Copy {
+                    descendant_landings,
+                    ..
+                }) = rec
+                else {
+                    panic!("{label}: a Copy should be returned");
+                };
+                assert_eq!(descendant_landings, landed, "{label} renamed={renamed}");
+            }
         }
     }
 
@@ -12113,6 +12192,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -12344,6 +12424,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("records when results exist");
@@ -13486,6 +13567,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -15611,12 +15693,108 @@ mod tests {
             info.descendant_items,
             "the landings under the record become the current landings"
         );
+        // #3451: so do the renamed children of a path-based end.
+        let mut renamed = mega_copy_redo_info();
+        renamed.renamed_below = std::mem::take(&mut renamed.descendant_items);
+        let rebuilt = rebuild_copy_landings(entry.record.clone(), &renamed);
+        assert_eq!(
+            descendant_landings_of(&HistoryEntry::from(rebuilt)),
+            renamed.renamed_below
+        );
         // The entries of items that do not appear in the results remain as they are.
         let untouched = rebuild_copy_landings(entry.record.clone(), &renamed_info(0, true));
         assert_eq!(
             descendant_landings_of(&HistoryEntry::from(untouched)),
             descendant_landings_of(&entry)
         );
+    }
+
+    /// #3451: a copy kept `A.txt` as `A~1.txt` beside `a.txt`. After the Undo, `a.txt` is gone from
+    /// the source, so the Redo writes `A.txt` under its own name; or the other way round, a first copy
+    /// with no rename and a Redo that renames `a.txt` to `a~1.txt`. Only one run has a pair, and the tag
+    /// goes to where the file is, both in what is applied and in the record pushed to the Undo, whose
+    /// pairs are those of this run. A file new at the source whose name differs only in case from the
+    /// tagged one does not take its tag when it is the one renamed. Fails when: a child is matched only
+    /// when both runs have a pair, or a guessed earlier landing is matched with case folded.
+    #[test]
+    fn copy_redo_follows_a_child_that_only_one_run_renamed() {
+        let p = |s: &str| PathBuf::from(s);
+        let copied = |at: &str| TagKeyChange::Copied {
+            to: path_key(Path::new(at)),
+            tags: Vec::new(),
+        };
+        let pair = |from: &str, to: &str| crate::application::job_manager::DescendantLanding {
+            whole: false,
+            src: p(from),
+            dest: p(to),
+            rel_dir: vec!["F".to_string()],
+        };
+        let entry = |pairs: Vec<_>, at: &str| HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Copy {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: p("C:\\dst"),
+                items: vec![(p("C:\\src\\F"), p("C:\\dst\\F"))],
+                placements: ItemPlacements::default(),
+                descendant_landings: if pairs.is_empty() {
+                    HashMap::new()
+                } else {
+                    HashMap::from([(p("C:\\src\\F"), pairs)])
+                },
+                src_names: Default::default(),
+            },
+            tag_changes: vec![copied(at)],
+            tag_spans: Some(vec![1]),
+        };
+        let redone = |pairs: Vec<_>| {
+            let mut info = renamed_info(0, true);
+            info.items = vec![(p("C:\\src\\F"), p("C:\\dst\\F"))];
+            info.item_src_fs = vec![crate::application::job_manager::SourceFs(local_fs())];
+            if !pairs.is_empty() {
+                info.renamed_below = HashMap::from([(p("C:\\src\\F"), pairs)]);
+            }
+            info
+        };
+        let cases = [
+            (
+                entry(
+                    vec![pair("C:\\src\\F\\A.txt", "C:\\dst\\F\\A~1.txt")],
+                    "C:\\dst\\F\\A~1.txt",
+                ),
+                redone(Vec::new()),
+                "C:\\dst\\F\\A.txt",
+            ),
+            (
+                entry(Vec::new(), "C:\\dst\\F\\a.txt"),
+                redone(vec![pair("C:\\src\\F\\a.txt", "C:\\dst\\F\\a~1.txt")]),
+                "C:\\dst\\F\\a~1.txt",
+            ),
+            // An untagged `A.txt` new at the source is the one renamed; the tagged `a.txt` keeps
+            // its name, and its tag stays there (PR#3456 review).
+            (
+                entry(Vec::new(), "C:\\dst\\F\\a.txt"),
+                redone(vec![pair("C:\\src\\F\\A.txt", "C:\\dst\\F\\A~1.txt")]),
+                "C:\\dst\\F\\a.txt",
+            ),
+        ];
+        for (entry, info, want) in cases {
+            assert_eq!(
+                history_tag_changes(&entry, false, Some(&info)),
+                vec![copied(want)],
+                "{want}"
+            );
+            let mut s = UndoState::default();
+            complete_history(
+                &mut s,
+                JobHistoryContext::Redo(entry),
+                true,
+                Some(info.clone()),
+            );
+            let undo = s.undo_stack.last().expect("pushed to the Undo");
+            assert_eq!(undo.tag_changes, vec![copied(want)], "{want}");
+            assert_eq!(descendant_landings_of(undo), info.renamed_below, "{want}");
+        }
     }
 
     /// #2781: In a partial split, the landings under an item follow their own item's side (in both
@@ -15955,6 +16133,95 @@ mod tests {
                 to: path_key(&child),
                 tags: Vec::new(),
             }]
+        );
+    }
+
+    /// #3451: a move into a new folder that ignores case gave `a.txt` and the folder `sub` other
+    /// names, because `A.txt` and `Sub` were there too. The Undo brings them back under those names,
+    /// so the tags go to `a~1.txt` and below `sub~1` at the source, also when the folder itself lands
+    /// as `F (2)`, or when the Undo gives a child yet another name. The Redo after it carries them
+    /// back as they are. Fails when: the tags go to the names of the record, where no file is (or the
+    /// other file of the pair is), or the record pushed to the Redo does not follow.
+    #[test]
+    fn the_undo_and_redo_of_a_move_follow_a_file_renamed_in_a_new_folder() {
+        let p = |s: &str| PathBuf::from(s);
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Move {
+                src_fs: local_fs(),
+                dest_fs: local_fs(),
+                dest_dir: p("C:\\dst"),
+                items: vec![(p("C:\\src\\F"), p("C:\\dst\\F"))],
+                src_parent: p("C:\\src"),
+                placements: ItemPlacements::default(),
+                undo_placements: ItemPlacements::default(),
+                acl_snapshots: Vec::new(),
+                verify: false,
+                src_names: Default::default(),
+                removed_dirs: Vec::new(),
+            },
+            tag_changes: vec![
+                moved_keys("C:\\src\\F\\a.txt", "C:\\dst\\F\\a~1.txt"),
+                moved_keys("C:\\src\\F\\A.txt", "C:\\dst\\F\\A.txt"),
+                moved_keys("C:\\src\\F\\sub\\y.txt", "C:\\dst\\F\\sub~1\\y.txt"),
+                moved_keys("C:\\src\\F\\Sub\\x.txt", "C:\\dst\\F\\Sub\\x.txt"),
+            ],
+            tag_spans: Some(vec![4]),
+        };
+        let undone =
+            |at: &str, renamed: Vec<crate::application::job_manager::DescendantLanding>| {
+                let mut info = renamed_info(0, true);
+                info.items = vec![(p("C:\\dst\\F"), p(at))];
+                if !renamed.is_empty() {
+                    info.renamed_below = HashMap::from([(p("C:\\dst\\F"), renamed)]);
+                }
+                info
+            };
+        let expected = |top: &str, renamed_file: &str| {
+            vec![
+                moved_keys(&format!("{top}\\{renamed_file}"), "C:\\dst\\F\\a~1.txt"),
+                moved_keys(&format!("{top}\\A.txt"), "C:\\dst\\F\\A.txt"),
+                moved_keys(&format!("{top}\\sub~1\\y.txt"), "C:\\dst\\F\\sub~1\\y.txt"),
+                moved_keys(&format!("{top}\\Sub\\x.txt"), "C:\\dst\\F\\Sub\\x.txt"),
+            ]
+        };
+
+        let info = undone("C:\\src\\F", Vec::new());
+        let back = expected("C:\\src\\F", "a~1.txt");
+        assert_eq!(history_tag_changes(&entry, true, Some(&info)), back);
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Undo(entry.clone()),
+            true,
+            Some(info),
+        );
+        let redo = s.redo_stack.last().expect("pushed to the Redo").clone();
+        assert_eq!(redo.tag_changes, back, "the record pushed to the Redo");
+        let mut info = renamed_info(0, true);
+        info.items = vec![(p("C:\\src\\F"), p("C:\\dst\\F"))];
+        assert_eq!(history_tag_changes(&redo, false, Some(&info)), back, "Redo");
+
+        // The folder lands as `F (2)`.
+        let info = undone("C:\\src\\F (2)", Vec::new());
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            expected("C:\\src\\F (2)", "a~1.txt")
+        );
+
+        // The Undo itself gives `a~1.txt` another name.
+        let info = undone(
+            "C:\\src\\F",
+            vec![crate::application::job_manager::DescendantLanding {
+                whole: false,
+                src: p("C:\\dst\\F\\a~1.txt"),
+                dest: p("C:\\src\\F\\a~2.txt"),
+                rel_dir: vec!["F".to_string()],
+            }],
+        );
+        assert_eq!(
+            history_tag_changes(&entry, true, Some(&info)),
+            expected("C:\\src\\F", "a~2.txt")
         );
     }
 
@@ -17884,6 +18151,45 @@ mod tests {
         }
     }
 
+    /// #3451: the forward move kept `b.txt` as `b~1.txt` in a new folder, and its Undo puts back only a
+    /// part (`A.txt` is skipped). `b~1.txt` comes back under that name, so the copy of its tag goes
+    /// there, not to a `b.txt` that is not at the source. Fails when: a folder that arrived in part does
+    /// not take the names that the transfer carried.
+    #[test]
+    fn a_partly_undone_move_tags_a_child_renamed_by_the_forward_move() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        let store = TagManager::new();
+        let red = vec![store.create("red", TagColor::Red).id];
+        let (src, dest) = (move_dir_src(), move_dir_dest());
+        let entry = HistoryEntry {
+            tag_changes: vec![
+                TagKeyChange::Moved {
+                    from: path_key(&src.join("b.txt")),
+                    to: path_key(&dest.join("b~1.txt")),
+                    tags: red.clone(),
+                },
+                TagKeyChange::Moved {
+                    from: path_key(&src.join("A.txt")),
+                    to: path_key(&dest.join("A.txt")),
+                    tags: red.clone(),
+                },
+            ],
+            tag_spans: Some(vec![2]),
+            ..move_dir_entry()
+        };
+        for at in ["b~1.txt", "A.txt"] {
+            store.assign_all(&path_key(&dest.join(at)), &red);
+        }
+        let info = partly_arrived_info(&dest, &src, false, &[], "A.txt");
+        let changes = history_applied_tag_changes(&entry, true, true, Some(&info));
+        tag_follow::revert_all(&store, &changes);
+        assert_eq!(store.assigned_ids(&path_key(&src.join("b~1.txt"))), red);
+        assert!(store.assigned_ids(&path_key(&src.join("b.txt"))).is_empty());
+        assert!(store.assigned_ids(&path_key(&src.join("A.txt"))).is_empty());
+        assert_eq!(store.assigned_ids(&path_key(&dest.join("b~1.txt"))), red);
+    }
+
     /// #3444: the Undo of a move out of Google Drive puts back only a part. What arrived has a new ID,
     /// and the old ID of the skipped file belongs to nothing. The Redo from there merges into an existing
     /// local folder, and the paths of the children have no names. Fails when: the old IDs are kept, or
@@ -18593,6 +18899,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -19018,6 +19325,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -19091,6 +19399,7 @@ mod tests {
                 arrived_names: Default::default(),
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
+                renamed_below: Default::default(),
             }),
         );
         match &rec {
