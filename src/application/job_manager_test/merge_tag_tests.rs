@@ -8,6 +8,7 @@ use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
 use crate::domain::job_ui::{ConflictInfo, JobUiDelegate, OverwriteChoice, UnattendedPolicy};
 use crate::domain::tag::{TagColor, TagId};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::com_scope::ComScope;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::tests::mocks::MockFileSystem;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,8 @@ fn transfer(
     unattended: Option<UnattendedPolicy>,
     store: &TagManager,
 ) -> TransferUndoInfo {
+    // The shell needs COM, which the job manager starts on its worker thread.
+    let _com = ComScope::new();
     let items: Vec<TransferSource> = srcs
         .iter()
         .map(|(path, fs, _)| TransferSource {
