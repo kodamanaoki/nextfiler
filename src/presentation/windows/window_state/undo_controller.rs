@@ -3506,6 +3506,21 @@ fn partly_arrived_tag_changes(
         let Some(partial) = info.partly_arrived.iter().find(|p| p.src == *sent) else {
             continue;
         };
+        // A child that the forward move renamed comes back under that name here too (#3451): its
+        // pair is not in `partial` unless this transfer renamed it again.
+        let carried;
+        let slice = if matches!(entry.record, OperationRecord::Move { .. }) {
+            carried = tag_follow::carried_names_below(
+                slice,
+                &[(sent.as_path(), planned.as_path())],
+                info.renamed_below.values().flatten(),
+                !undo,
+                &info.exact_sent_dirs,
+            );
+            carried.as_slice()
+        } else {
+            slice
+        };
         out.extend(tag_follow::partly_arrived_copies(
             slice,
             partial,
@@ -18030,6 +18045,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #3451: the forward move kept `b.txt` as `b~1.txt` in a new folder, and its Undo puts back only a
+    /// part (`A.txt` is skipped). `b~1.txt` comes back under that name, so the copy of its tag goes
+    /// there, not to a `b.txt` that is not at the source. Fails when: a folder that arrived in part does
+    /// not take the names that the transfer carried.
+    #[test]
+    fn a_partly_undone_move_tags_a_child_renamed_by_the_forward_move() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        let store = TagManager::new();
+        let red = vec![store.create("red", TagColor::Red).id];
+        let (src, dest) = (move_dir_src(), move_dir_dest());
+        let entry = HistoryEntry {
+            tag_changes: vec![
+                TagKeyChange::Moved {
+                    from: path_key(&src.join("b.txt")),
+                    to: path_key(&dest.join("b~1.txt")),
+                    tags: red.clone(),
+                },
+                TagKeyChange::Moved {
+                    from: path_key(&src.join("A.txt")),
+                    to: path_key(&dest.join("A.txt")),
+                    tags: red.clone(),
+                },
+            ],
+            tag_spans: Some(vec![2]),
+            ..move_dir_entry()
+        };
+        for at in ["b~1.txt", "A.txt"] {
+            store.assign_all(&path_key(&dest.join(at)), &red);
+        }
+        let info = partly_arrived_info(&dest, &src, false, &[], "A.txt");
+        let changes = history_applied_tag_changes(&entry, true, true, Some(&info));
+        tag_follow::revert_all(&store, &changes);
+        assert_eq!(store.assigned_ids(&path_key(&src.join("b~1.txt"))), red);
+        assert!(store.assigned_ids(&path_key(&src.join("b.txt"))).is_empty());
+        assert!(store.assigned_ids(&path_key(&src.join("A.txt"))).is_empty());
+        assert_eq!(store.assigned_ids(&path_key(&dest.join("b~1.txt"))), red);
     }
 
     /// #3444: the Undo of a move out of Google Drive puts back only a part. What arrived has a new ID,
