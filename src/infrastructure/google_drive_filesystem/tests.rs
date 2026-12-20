@@ -1088,6 +1088,39 @@ fn resolve_existing_file_asks_for_files_only() {
     m.assert();
 }
 
+/// An empty page that announces another one is not the end (#3423): Drive may send one before the
+/// match. Fails when: the continuation token is not asked for or not followed.
+#[test]
+fn a_lookup_by_name_follows_an_empty_page() {
+    let mut server = Server::new();
+    let first = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*nextPageToken.*pageSize=1$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"nextPageToken":"P 2","files":[]}"#)
+        .expect(2)
+        .create();
+    let second = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*&pageToken=P%202$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"HIT","name":"docs","mimeType":"text/plain"}]}"#)
+        .expect(2)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let dir = Path::new("PARENT_ID");
+    let hit = Some(PathBuf::from("HIT"));
+    assert_eq!(fs.resolve_existing_file(dir, "docs").unwrap(), hit);
+    assert_eq!(fs.resolve_existing(dir, "docs").unwrap(), hit);
+    first.assert();
+    second.assert();
+}
+
 /// Returns `None` when no item of the same name exists.
 #[test]
 fn test_resolve_existing_not_found() {
