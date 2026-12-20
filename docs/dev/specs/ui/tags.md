@@ -828,6 +828,15 @@ assignments of items that disappeared would become remnants of the old key. When
 fails midway, "which ones disappeared" is known from the results of `delete_items_partial`
 (`DeleteOutcome::deleted`), so only the items that did not disappear remain.
 
+**Where a folder merges into an existing one, only what arrived gets the tags** (#3446). The existing
+folder can hold an unrelated file at the place of a file that did not arrive: one that was gone from the
+source, was skipped, or was kept under another name. So the tags follow the pairs of source and landing
+that the job noted (`TransferUndoInfo::merged_arrivals`), not the names. This holds for a copy and a move,
+for the Redo of both and the Undo of a move, and for a transfer that was cancelled midway, where what arrived before the
+cancellation gets its tags (the redo of a copy is the exception: after a cancellation it applies none for
+what merged, #3429). Details are in
+[the record of Undo / Redo](../../architecture/undo_redo.md).
+
 ### Handling per operation
 
 | Operation | Follow | Reason |
