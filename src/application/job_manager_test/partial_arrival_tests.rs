@@ -12,16 +12,17 @@ use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
 use crate::domain::job_ui::{ConflictInfo, JobUiDelegate, OverwriteChoice};
 use crate::domain::tag::{TagColor, TagId};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::tests::mocks::MockFileSystem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Skips `skip.txt`, and keeps the others beside the existing ones.
+/// Skips `skip.txt` in either case, and keeps the others beside the existing ones.
 struct SkipOne;
 
 impl JobUiDelegate for SkipOne {
     fn ask_overwrite(&self, conflict: &ConflictInfo, _multiple: bool) -> OverwriteChoice {
-        if conflict.name == "skip.txt" {
+        if conflict.name.eq_ignore_ascii_case("skip.txt") {
             OverwriteChoice::Skip
         } else {
             OverwriteChoice::KeepBoth
@@ -91,12 +92,10 @@ fn transfer(
     is_move: bool,
     from: &End,
     to: &End,
-    src_fs: Arc<MockFileSystem>,
-    dest_fs: Arc<MockFileSystem>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_fs: Arc<dyn FileSystem>,
     store: &TagManager,
 ) -> (TransferUndoInfo, usize) {
-    let src_fs: Arc<dyn FileSystem> = src_fs;
-    let dest_fs: Arc<dyn FileSystem> = dest_fs;
     let items = vec![TransferSource {
         dest_name: None,
         descend: None,
@@ -247,4 +246,73 @@ fn a_partly_created_folder_gets_the_tags_of_what_arrived() {
         assert_eq!(store.assigned_ids(&to.key(&["F", "new.txt"])), red);
         assert_eq!(store.assigned_ids(&keys[0]), red, "is_move={is_move}");
     }
+}
+
+/// `F` is created at a destination that does not tell names apart by case, and has two pairs that differ
+/// only in case: one of `skip.txt` / `SKIP.txt` is skipped, and one of `a.txt` / `A.txt` is kept under
+/// another name. Whichever file has the tag, it goes to where that file is and nowhere else. Fails when:
+/// the new name is not noted, the other file of the pair is taken for the renamed one, or a folder that
+/// arrived whole gets a list that is not complete.
+#[test]
+fn names_that_meet_in_a_partly_created_folder_keep_their_own_tags() {
+    use crate::domain::file_system::NameEquivalence;
+    let mut moved_tag = [false, false];
+    for is_move in [false, true] {
+        for tagged in ["a.txt", "A.txt", "skip.txt", "SKIP.txt", "new.txt"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (
+                End::sftp("/home/s"),
+                End::local(dir.path().to_str().unwrap()),
+            );
+            let names = ["skip.txt", "SKIP.txt", "a.txt", "A.txt", "new.txt"];
+            let src = source(&from.path.join("F"), &names);
+            src.set_name_equivalence(NameEquivalence::Exact);
+            let (store, red) = store_with(&[from.key(&["F", tagged])]);
+            let disk = Arc::new(LocalFileSystem::new());
+            let (info, _) = transfer(is_move, &from, &to, src, disk, &store);
+
+            let label = format!("is_move={is_move} {tagged}");
+            let partial = &info.partly_arrived[0];
+            assert!(!partial.merged && !partial.paired, "{label}");
+            let [renamed] = partial.descendants.as_slice() else {
+                panic!("{label}: {:?}", partial.descendants);
+            };
+            let is_renamed = renamed.src == from.path.join("F").join(tagged);
+            moved_tag[usize::from(is_renamed)] = true;
+            let name = if is_renamed {
+                renamed.dest.file_name().unwrap().to_str().unwrap()
+            } else {
+                tagged
+            };
+            let is_skipped = info
+                .unarrived
+                .iter()
+                .any(|u| u.path == from.path.join("F").join(tagged));
+            let mut want = vec![from.key(&["F", tagged])];
+            if !is_skipped {
+                want.push(to.key(&["F", name]));
+                assert_eq!(store.assigned_ids(&want[1]), red, "{label}");
+            }
+            want.sort();
+            let mut keys = store.assigned_keys();
+            keys.sort();
+            assert_eq!(keys, want, "{label}");
+        }
+    }
+    assert_eq!(moved_tag, [true, true], "both kinds of file must be seen");
+
+    // With nothing skipped, the results of the whole item keep their form.
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (
+        End::sftp("/home/s"),
+        End::local(dir.path().to_str().unwrap()),
+    );
+    let src = source(&from.path.join("F"), &["a.txt", "A.txt"]);
+    src.set_name_equivalence(NameEquivalence::Exact);
+    let (store, _) = store_with(&[]);
+    let disk = Arc::new(LocalFileSystem::new());
+    let (info, _) = transfer(false, &from, &to, src, disk, &store);
+    assert_eq!(std::fs::read_dir(dir.path().join("F")).unwrap().count(), 3);
+    assert_eq!(info.items.len(), 1);
+    assert!(info.partly_arrived.is_empty() && info.descendant_items.is_empty());
 }

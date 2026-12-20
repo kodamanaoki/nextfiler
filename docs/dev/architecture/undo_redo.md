@@ -734,7 +734,8 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     At a local destination the job reads the names from the disk (`real_landing`): the shell reports the spelling of the source where the user chose to overwrite.
   - A folder that a streaming transfer brought only in part is not in the results, because it cannot be undone and stays in the record for the next try. It is in
     `TransferUndoInfo::partly_arrived` (#3444), and `partly_arrived_tag_changes` copies the tags of what arrived at this completion only: by the pairs where the folder
-    was there before, otherwise by leaving out the rows that did not arrive. The Undo / Redo of a move copies them too, because a move that skipped something keeps
+    was there before, otherwise by leaving out the rows that did not arrive. In a new folder two files of the transfer can still meet (`A.txt` and `a.txt` from SFTP or
+    a ZIP), so a child that landed under another name is noted as a pair there too (`is_renamed`; `paired` is false, and the rest goes by name). The Undo / Redo of a move copies them too, because a move that skipped something keeps
     the whole sending side. A first copy or move does the same in `TagFollowPlan::unrecorded_changes`. A folder in which a file failed is not covered (#3449).
   - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
     that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.

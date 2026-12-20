@@ -491,6 +491,9 @@ pub struct MergedCopy<'a> {
     /// Where the changes have the children of `arrived`, by source. Only a place that the names of the
     /// source do not tell needs it (a name given by a conflict, an ID or a handle on either side).
     pub previous: &'a [crate::application::job_manager::DescendantLanding],
+    /// `arrived` has only what landed under another name (`PartialArrival::paired` is false): a change
+    /// that no pair stands for arrived under its own name.
+    pub only_renamed: bool,
 }
 
 /// The changes of a copied item that landed on an existing one, **only for what arrived**, with the
@@ -502,7 +505,8 @@ pub struct MergedCopy<'a> {
 /// `(source, landing)` of the results stands for it.
 ///
 /// A folder that arrived only in part comes here too, also one that was not there before if its pairs
-/// were noted (`PartialArrival::paired`, #3444).
+/// were noted (`PartialArrival::paired`, #3444). If only the renamed ones were, the caller leaves out
+/// the changes of what did not arrive.
 ///
 /// `exact_dirs` is `TransferUndoInfo::exact_sent_dirs`: in those folders, a change does not take the
 /// pair of an item whose name differs in case.
@@ -594,10 +598,11 @@ pub fn arrived_copies(
                 })
                 .and_then(|spelled| by_names.get(spelled))
         });
-        let Some(child) = child else {
-            continue;
+        let landed = match child {
+            Some(child) => names_of(&child.dest, names.len()),
+            None if item.only_renamed => names.clone(),
+            None => continue,
         };
-        let landed = names_of(&child.dest, names.len());
         let top = names_of(item.actual, 1);
         let same_top = last_names(&key[..at], 1) == top;
         if landed == names && same_top {
@@ -686,15 +691,6 @@ pub fn partly_arrived_copies(
             .filter_map(|(_, new)| as_copy(&new))
             .collect();
     }
-    if !partial.paired {
-        let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
-        let arrived: Vec<TagKeyChange> = changes
-            .iter()
-            .filter_map(as_copy)
-            .filter(|c| !rows.covers_copy(c))
-            .collect();
-        return retarget_copy_landings(&arrived, &[landing]);
-    }
     // A change of a move holds its sending side too, which tells the place of a child whose own path
     // has no names (an ID or a handle). A copy into IDs or handles comes here as well: its changes
     // hold only the arriving side, and `previous` tells the places.
@@ -718,13 +714,18 @@ pub fn partly_arrived_copies(
             });
         }
     }
-    let copies: Vec<TagKeyChange> = changes.iter().filter_map(as_copy).collect();
+    let mut copies: Vec<TagKeyChange> = changes.iter().filter_map(as_copy).collect();
+    if !partial.paired {
+        let rows = UnarrivedRows::landed_under(unarrived, &partial.src, planned);
+        copies.retain(|c| !rows.covers_copy(c));
+    }
     let item = MergedCopy {
         sent: &partial.src,
         planned,
         actual: &partial.dest,
         arrived: &partial.descendants,
         previous: &noted,
+        only_renamed: !partial.paired,
     };
     arrived_copies(&copies, &item, exact_dirs)
 }
@@ -742,7 +743,7 @@ fn last_names(url: &str, count: usize) -> Vec<String> {
 
 /// The last `count` names of a boundary path. One on a server (`/home/F`) has no URL of its own, and
 /// its names are not encoded.
-fn names_of(path: &Path, count: usize) -> Vec<String> {
+pub(crate) fn names_of(path: &Path, count: usize) -> Vec<String> {
     let text = path.to_string_lossy();
     if text.contains("://") {
         return last_names(&boundary_url(path), count);
@@ -1526,6 +1527,7 @@ impl TagFollowPlan {
                     fs: partial.fs.0.as_ref(),
                     descendants: Some(&partial.descendants),
                     only_descendants: partial.merged,
+                    has_renamed: !partial.paired && !partial.descendants.is_empty(),
                 })
                 .collect();
             let partial = self.transfer_changes(store, info, &entries, false);
@@ -1715,6 +1717,9 @@ struct ArrivedItem<'a> {
     /// Whether what is below the item counts as arrived only if it is in `descendants` (#3444). Not
     /// so for an item in `TransferUndoInfo::items`: there the job may have noted nothing.
     only_descendants: bool,
+    /// Whether `descendants` has only what landed under another name (`PartialArrival::paired` is
+    /// false); the rest arrived under its own.
+    has_renamed: bool,
 }
 
 /// The loop shared by [`TagFollowPlan::Transfer`] / [`TagFollowPlan::Duplicate`] that builds the
@@ -1883,9 +1888,9 @@ fn arrived_item_changes<'a>(
                     TagKeyChange::Copied { to: child_to, tags }
                 });
             }
-        } else if entry.only_descendants {
+        } else if entry.only_descendants || entry.has_renamed {
             // The folder was there before, so the place of a file that did not arrive can hold an
-            // unrelated one.
+            // unrelated one; or a file met another one of the transfer and has a new name (#3444).
             let top = VirtualPath::from_string(&to).fs_boundary_path();
             let item = MergedCopy {
                 sent: src,
@@ -1893,6 +1898,7 @@ fn arrived_item_changes<'a>(
                 actual: &top,
                 arrived: entry.descendants.unwrap_or_default(),
                 previous: &[],
+                only_renamed: !entry.only_descendants,
             };
             changes = arrived_copies(&changes, &item, &info.exact_sent_dirs);
         }
@@ -1934,6 +1940,7 @@ fn with_removed_sources(
             fs: fs.0.as_ref(),
             descendants: info.descendant_items.get(src).map(Vec::as_slice),
             only_descendants: false,
+            has_renamed: false,
         })
         .collect();
     let mut removed = removed_source_forgets(store, info, sources).anchored;
@@ -3569,6 +3576,7 @@ mod tests {
                     actual: landing,
                     arrived: &arrived,
                     previous: &[],
+                    only_renamed: false,
                 },
                 &HashSet::new(),
             ),

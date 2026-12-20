@@ -3402,6 +3402,7 @@ fn landed_copy_tag_changes(entry: &HistoryEntry, info: &TransferUndoInfo) -> Vec
                 actual: at,
                 arrived: info.descendant_items.get(sent).map_or(&[], Vec::as_slice),
                 previous: descendant_landings.get(src).map_or(&[], Vec::as_slice),
+                only_renamed: false,
             },
             &info.exact_sent_dirs,
         )
@@ -17506,6 +17507,58 @@ mod tests {
             complete_history(&mut s, redo, true, Some(info));
             assert!(s.undo_stack.is_empty());
             assert_eq!(s.redo_stack[0].tag_changes, entry.tag_changes);
+        }
+    }
+
+    /// #3444: the folder was created anew and only a part of it arrived, and `b.txt` met another item of
+    /// the transfer there, so it has a new name. Only such a child is noted as a pair; the others are
+    /// where their names say, also if the folder itself got another name. Fails when: the pair is not
+    /// read, or the children that have none are dropped.
+    #[test]
+    fn a_child_renamed_in_a_partly_created_folder_keeps_its_tag() {
+        let (entry, _) = copy_dir_entry_with_children();
+        for top in [dest_of(0), dest_of(0).with_file_name("other")] {
+            let mut info =
+                partly_arrived_info(&src_of(0), &top, true, &[("b.txt", "b~1.txt")], "A.txt");
+            info.partly_arrived[0].merged = false;
+            info.partly_arrived[0].paired = false;
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, true, Some(&info)),
+                [
+                    top.clone(),
+                    top.join("b~1.txt"),
+                    top.join("sub").join("c.txt")
+                ]
+                .map(|at| copied_at(&at))
+            );
+        }
+
+        let (src, dest) = (move_dir_src(), move_dir_dest());
+        let entry = HistoryEntry {
+            tag_changes: ["A.txt", "b.txt", "c.txt"]
+                .map(|n| TagKeyChange::Moved {
+                    from: path_key(&src.join(n)),
+                    to: path_key(&dest.join(n)),
+                    tags: Vec::new(),
+                })
+                .into(),
+            tag_spans: Some(vec![3]),
+            ..move_dir_entry()
+        };
+        for undo in [false, true] {
+            let (sent, at) = if undo { (&dest, &src) } else { (&src, &dest) };
+            let mut info = partly_arrived_info(sent, at, true, &[("b.txt", "b~1.txt")], "A.txt");
+            info.partly_arrived[0].merged = false;
+            info.partly_arrived[0].paired = false;
+            let mut want = ["b~1.txt", "c.txt"].map(|n| copied_at(&at.join(n)));
+            if undo {
+                want = want.map(|c| c.revert());
+            }
+            assert_eq!(
+                history_applied_tag_changes(&entry, undo, true, Some(&info)),
+                want,
+                "undo={undo}"
+            );
         }
     }
 
