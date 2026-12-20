@@ -88,6 +88,8 @@ struct TransferUndoAccumulator {
     partly_arrived: Vec<super::PartialArrival>,
     /// Handed to [`TransferUndoInfo::merged_arrivals`] (#3446).
     merged_arrivals: Vec<super::MergedArrival>,
+    /// Handed to [`TransferUndoInfo::renamed_below`] (#3451).
+    renamed_below: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -224,6 +226,7 @@ impl TransferUndoAccumulator {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
@@ -449,7 +452,31 @@ impl TransferUndoAccumulator {
     ///
     /// The case rule of the folders that held the descendants is asked here (#3401): a move has not
     /// deleted its sources yet.
-    fn add_streaming(&mut self, src_fs: &Arc<dyn FileSystem>, outcomes: &[ItemOutcome]) {
+    ///
+    /// **Where the list of a complete item goes** (#3451): the full pairs to `descendant_items`
+    /// when [`records_descendants`](super::records_descendants) says the source or the destination
+    /// is ID-based, and otherwise (only the children that landed under another name) to
+    /// `renamed_below`. A destination that is not writable counts as not recording — the copy
+    /// could not have run into it anyway.
+    fn add_streaming(
+        &mut self,
+        src_fs: &Arc<dyn FileSystem>,
+        dest_fs: &Arc<dyn FileSystem>,
+        outcomes: &[ItemOutcome],
+    ) {
+        let records = dest_fs
+            .as_writable()
+            .is_some_and(|w| super::records_descendants(src_fs.as_ref(), w));
+        self.add_streaming_as(src_fs, records, outcomes);
+    }
+
+    /// [`add_streaming`](Self::add_streaming) with the decision of `records_descendants` given.
+    fn add_streaming_as(
+        &mut self,
+        src_fs: &Arc<dyn FileSystem>,
+        records: bool,
+        outcomes: &[ItemOutcome],
+    ) {
         let mut asked = std::collections::HashSet::new();
         for o in outcomes {
             if let ItemOutcomeKind::Landed { .. } = o.kind {
@@ -480,8 +507,12 @@ impl TransferUndoAccumulator {
                             descendants: o.descendants.clone(),
                         });
                     } else if !o.descendants.is_empty() {
-                        self.descendant_items
-                            .insert(o.src.clone(), o.descendants.clone());
+                        let into = if records {
+                            &mut self.descendant_items
+                        } else {
+                            &mut self.renamed_below
+                        };
+                        into.insert(o.src.clone(), o.descendants.clone());
                     }
                 }
                 // Not in `items`, so that it stays out of every record that can be undone, but the tags
@@ -625,6 +656,7 @@ impl TransferUndoAccumulator {
             arrived_names: self.arrived_names,
             partly_arrived: self.partly_arrived,
             merged_arrivals: self.merged_arrivals,
+            renamed_below: self.renamed_below,
         });
     }
 }
@@ -764,7 +796,7 @@ pub(super) fn undo_accumulation_for_test(
     outcomes: &[ItemOutcome],
 ) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let mut acc = TransferUndoAccumulator::new();
-    acc.add_streaming(src_fs, outcomes);
+    acc.add_streaming_as(src_fs, true, outcomes);
     (acc.items, acc.clean)
 }
 
@@ -775,7 +807,7 @@ pub(super) fn descendant_items_for_test(
     outcomes: &[ItemOutcome],
 ) -> std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>> {
     let mut acc = TransferUndoAccumulator::new();
-    acc.add_streaming(src_fs, outcomes);
+    acc.add_streaming_as(src_fs, true, outcomes);
     acc.descendant_items
 }
 
@@ -788,7 +820,7 @@ pub(super) fn retained_after_marking_for_test(
     retained: &[PathBuf],
 ) -> (Vec<(super::SourceFs, PathBuf)>, bool) {
     let mut acc = TransferUndoAccumulator::new();
-    acc.add_streaming(src_fs, outcomes);
+    acc.add_streaming_as(src_fs, true, outcomes);
     acc.mark_sources_retained(src_fs, retained);
     (acc.retained_sources, acc.move_source_retained)
 }
@@ -1554,6 +1586,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         arrived_names: Default::default(),
         partly_arrived: Vec::new(),
         merged_arrivals: Vec::new(),
+        renamed_below: Default::default(),
     });
 }
 
@@ -1591,6 +1624,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         arrived_names: Default::default(),
         partly_arrived: Vec::new(),
         merged_arrivals: Vec::new(),
+        renamed_below: Default::default(),
     });
 }
 
@@ -1623,6 +1657,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         arrived_names: Default::default(),
         partly_arrived: Vec::new(),
         merged_arrivals: Vec::new(),
+        renamed_below: Default::default(),
     });
 }
 
@@ -2814,6 +2849,7 @@ impl FileJob for CreateLinksJob {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         });
 
         match error {
@@ -2887,6 +2923,7 @@ impl FileJob for RenameJob {
                 arrived_names: Default::default(),
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
+                renamed_below: Default::default(),
             });
         }
         match outcome.error {
@@ -2993,6 +3030,7 @@ impl FileJob for BatchRenameJob {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -3492,6 +3530,7 @@ impl FileJob for DeleteJob {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         });
         result
     }
@@ -3635,6 +3674,7 @@ impl FileJob for UndoLinksJob {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         });
 
         delete_result?;
@@ -3831,6 +3871,7 @@ impl FileJob for RestoreAllItemsJob {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         });
         result
     }
@@ -4229,7 +4270,7 @@ impl FileJob for CopyJob {
                             .map(|s| s as &dyn crate::domain::file_system::ArchivePasswordSource),
                         self.verify.then_some(&verify_cell),
                     );
-                    undo.add_streaming(&src_fs_for_undo, &outcomes);
+                    undo.add_streaming(&src_fs_for_undo, &self.dest_fs, &outcomes);
                     undo.name_streamed_landings(&self.dest_fs, &outcomes);
                     unfinished.extend(&src_fs_for_undo, not_transferred);
                     // Even for a failed group, the pairs written up to that point are pushed before
@@ -5021,7 +5062,7 @@ impl FileJob for MoveJob {
                         self.verify.then_some(&verify_cell),
                     );
 
-                    undo.add_streaming(&src_fs, &outcomes);
+                    undo.add_streaming(&src_fs, &self.dest_fs, &outcomes);
                     undo.name_streamed_landings(&self.dest_fs, &outcomes);
                     unfinished.extend(&src_fs, not_transferred);
 
@@ -5344,6 +5385,7 @@ impl FileJob for DuplicateJob {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -9929,7 +9971,7 @@ mod transfer_undo_accumulator_tests {
             }],
         }];
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(&fs, &outcomes);
+        acc.add_streaming_as(&fs, true, &outcomes);
         acc.name_streamed_landings(&fs, &outcomes);
         assert_eq!(acc.items[0].1, at("d\\BOX"));
         assert_eq!(
@@ -9945,11 +9987,46 @@ mod transfer_undo_accumulator_tests {
             paired: true,
         };
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(&fs, &outcomes);
+        acc.add_streaming_as(&fs, true, &outcomes);
         acc.name_partial_landings(fs.as_ref());
         let partial = &acc.partly_arrived[0];
         assert_eq!(partial.dest, at("d\\BOX"));
         assert_eq!(partial.descendants[0].dest, at("d\\BOX\\SUB\\A.TXT"));
+    }
+
+    /// #3451: the list of a complete item goes to `renamed_below` between path-based ends, where it
+    /// holds only the children that landed under another name, and to `descendant_items` when the
+    /// destination is ID-based, where it holds every pair. Fails when: the two are not told apart, or
+    /// both are filled.
+    #[test]
+    fn add_streaming_keeps_renamed_pairs_apart_from_full_pairs() {
+        let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let path_based: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let id_based: Arc<dyn FileSystem> =
+            Arc::new(MockFileSystem::new(vec![]).with_flat_id_children("C:\\d", vec![]));
+        let outcomes = [ItemOutcome {
+            src: PathBuf::from("C:\\src\\F"),
+            kind: ItemOutcomeKind::Copied {
+                dest: PathBuf::from("C:\\d\\F"),
+            },
+            descendants: vec![super::super::DescendantLanding {
+                whole: false,
+                src: PathBuf::from("C:\\src\\F\\A.txt"),
+                dest: PathBuf::from("C:\\d\\F\\A (2).txt"),
+                rel_dir: vec!["F".to_string()],
+            }],
+        }];
+        let key = PathBuf::from("C:\\src\\F");
+
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(&src_fs, &path_based, &outcomes);
+        assert!(acc.descendant_items.is_empty());
+        assert_eq!(acc.renamed_below[&key], outcomes[0].descendants);
+
+        let mut acc = TransferUndoAccumulator::new();
+        acc.add_streaming(&src_fs, &id_based, &outcomes);
+        assert!(acc.renamed_below.is_empty());
+        assert_eq!(acc.descendant_items[&key], outcomes[0].descendants);
     }
 
     /// #3401: the folders that held the descendants are noted when they tell names apart by case,
@@ -9973,8 +10050,9 @@ mod transfer_undo_accumulator_tests {
             rel_dir: vec!["d".to_string()],
         };
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(
+        acc.add_streaming_as(
             &src_fs,
+            true,
             &[ItemOutcome {
                 src: PathBuf::from("C:\\src\\d"),
                 kind: ItemOutcomeKind::Copied {
@@ -9990,8 +10068,9 @@ mod transfer_undo_accumulator_tests {
 
         // #3444: the same for a folder that arrived only in part.
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(
+        acc.add_streaming_as(
             &src_fs,
+            true,
             &[ItemOutcome {
                 src: PathBuf::from("C:\\src\\d"),
                 kind: ItemOutcomeKind::CopiedPartial {
@@ -10123,7 +10202,7 @@ mod transfer_undo_accumulator_tests {
             ),
         ];
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(&src_fs, &outcomes);
+        acc.add_streaming_as(&src_fs, true, &outcomes);
         assert_eq!(acc.overwritten, vec![PathBuf::from("C:\\src\\a")]);
         assert!(
             !acc.clean,
@@ -10154,8 +10233,9 @@ mod transfer_undo_accumulator_tests {
     fn add_streaming_failed_with_writes_marks_changed_any() {
         let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(
+        acc.add_streaming_as(
             &src_fs,
+            true,
             &[outcome(
                 "C:\\src\\a",
                 ItemOutcomeKind::Failed {
@@ -10178,8 +10258,9 @@ mod transfer_undo_accumulator_tests {
         );
 
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(
+        acc.add_streaming_as(
             &src_fs,
+            true,
             &[outcome("C:\\src\\a", ItemOutcomeKind::NOTHING_ARRIVED)],
         );
         assert!(
@@ -10196,8 +10277,9 @@ mod transfer_undo_accumulator_tests {
     fn add_streaming_without_landing_stays_clean() {
         let src_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\src"]));
         let mut acc = TransferUndoAccumulator::new();
-        acc.add_streaming(
+        acc.add_streaming_as(
             &src_fs,
+            true,
             &[outcome(
                 "C:\\src\\b",
                 ItemOutcomeKind::Copied {

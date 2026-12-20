@@ -379,6 +379,79 @@ fn names_that_meet_in_a_partly_created_folder_keep_their_own_tags() {
     assert!(info.partly_arrived.is_empty() && info.descendant_items.is_empty());
 }
 
+/// `F` is created anew at a destination that does not tell names apart by case, and holds two files
+/// and two subfolders that differ only in case. All of it arrives, and the ones that landed under
+/// another name are noted in `renamed_below` (and not in `descendant_items`, which is for an ID-based
+/// end). Fails when: a complete arrival drops the renamed children, they go to another list, or a
+/// pair that kept its name is noted as renamed.
+#[test]
+fn names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs() {
+    use crate::domain::file_system::NameEquivalence;
+    for is_move in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            End::sftp("/home/s"),
+            End::local(dir.path().to_str().unwrap()),
+        );
+        let root = from.path.join("F");
+        let src = source(&root, &["a.txt", "A.txt"]);
+        // `Sub` next to `sub`, each with a file of its own.
+        let row =
+            |name: &str, at: PathBuf, kind| FileItem::new(name.to_string(), at, kind, 1, None, 0);
+        let upper = root.join("Sub");
+        src.mark_as_dir(upper.clone());
+        let upper_file = upper.join("up.txt");
+        src.set_read_data(upper_file.clone(), b"up".to_vec());
+        src.set_directory_listing(
+            upper.clone(),
+            vec![row("up.txt", upper_file, FileType::File)],
+        );
+        let mut rows = vec![
+            row("sub", root.join("sub"), FileType::Directory),
+            row("Sub", upper, FileType::Directory),
+        ];
+        for name in ["a.txt", "A.txt"] {
+            rows.push(row(name, root.join(name), FileType::File));
+        }
+        src.set_directory_listing(root.clone(), rows);
+        src.set_name_equivalence(NameEquivalence::Exact);
+        let (store, _) = store_with(&[]);
+        let disk = Arc::new(LocalFileSystem::new());
+        let (info, _) = transfer(is_move, &from, &to, src, disk, &store);
+
+        let label = format!("is_move={is_move}");
+        assert_eq!(info.items.len(), 1, "{label}");
+        assert!(info.partly_arrived.is_empty(), "{label}");
+        assert!(info.descendant_items.is_empty(), "{label}");
+        assert!(info.exact_sent_dirs.contains(&root), "{label}");
+        let renamed = &info.renamed_below[&root];
+        assert!(!renamed.is_empty(), "{label}");
+        for child in renamed {
+            assert!(child.dest.exists(), "{label}: {:?}", child.dest);
+            // The names from `F` down differ: its own, or one of the folders above it.
+            let tail = |path: &Path| -> Vec<String> {
+                let names: Vec<_> = path
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect();
+                names[names.len() - (child.rel_dir.len() + 1)..].to_vec()
+            };
+            assert_ne!(tail(&child.src), tail(&child.dest), "{label}: {child:?}");
+        }
+        // One of each pair kept its name, so one file and one folder (or what is below it) are noted.
+        let srcs: Vec<_> = renamed.iter().map(|c| c.src.clone()).collect();
+        let is_file = |c: &&super::super::DescendantLanding| {
+            c.src.extension().is_some_and(|e| e == "txt") && c.rel_dir.len() == 1
+        };
+        assert_eq!(
+            renamed.iter().filter(is_file).count(),
+            1,
+            "{label}: {srcs:?}"
+        );
+        assert!(renamed.len() >= 2, "{label}: {srcs:?}");
+    }
+}
+
 /// Asserts that exactly `want` have tags.
 fn assert_tagged(store: &TagManager, mut want: Vec<String>, label: &str) {
     let mut keys = store.assigned_keys();

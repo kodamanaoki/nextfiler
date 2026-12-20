@@ -2590,6 +2590,7 @@ mod tests {
             arrived_names: Default::default(),
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
+            renamed_below: Default::default(),
         }
     }
 
