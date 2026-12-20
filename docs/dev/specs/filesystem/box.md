@@ -397,8 +397,9 @@ This route does not pass through the shared layer's `cross_fs_copy_items` (= the
   four steps: **(1) transfer under a temporary name → (2) confirm by listing that it was placed → (3) delete the existing id → (4) rename to the target name with `PUT`**.
   **Deletion happens only after the transfer succeeds** (deleting first would turn a failed transfer into the loss of the existing item). This deletion
   goes to the trash and can be restored (#862).
-- **Folder-over-folder overwrite**: `AppError::OverwriteUnsupported` before sending (because it would delete the existing folder
-  together with its contents).
+- **Overwrite with a folder on either side**: nothing is sent for that item, both items stay, it is listed with the reason, and the
+  transfer goes on (#3423). Deleting the existing item would lose a file that merely has the folder's name, or a folder together with
+  its contents.
 - **Keep both**: put `resolve_duplicate_name` (`foo.txt` → `foo~1.txt`) in the `name` of the copy.
 
 See [Steps to add a cloud storage provider](../../development/cloud_storage_providers.md#conflict-resolution-for-copymove-within-the-same-account) for details.

@@ -1092,11 +1092,20 @@ You can also choose it from *Confirmations > Unattended* in the Settings dialog.
   earlier one of the same copy / move stays where it was and is listed. If you are asked about such an
   item itself, your answer is carried out. Within the PC, the confirmation is the one of Windows.
 - **A file and a folder with the same name are both left as they are.** When you carry a folder to a
-  place that has a file of that name, or a file to a place that has a folder of that name, within the
-  PC (copy / move): with `"overwrite"` and `"newer"` nothing is replaced, and the item appears in the
-  list at the end as not carried, with the reason that an item of the other kind is at the
-  destination. `"skip"` skips it, and `"keep-both"` carries it under another name. This also holds
-  inside a folder that is merged. The cloud is handled separately and is not covered here.
+  place that has a file of that name, or a file to a place that has a folder of that name (copy /
+  move): with `"overwrite"` and `"newer"` nothing is replaced, and the item appears in the list at the
+  end as not carried, usually with the reason that an item of the other kind is at the destination.
+  `"skip"` skips it, and `"keep-both"` carries it under another name. This also holds inside a folder
+  that is merged, and for *Overwrite* in the confirmation. With the cloud and connection targets there
+  are these differences:
+  - When the files go through the PC (for example from the PC to the cloud), a folder that meets a
+    file of its name is listed with the reason under every setting, also under `"keep-both"`.
+  - When the service carries the items itself (usually within one account), OneDrive, SharePoint,
+    MEGA, Seafile and S3 stop the whole operation at such an item with `"overwrite"`. Nothing is
+    replaced there either.
+  - On WebDAV, Dropbox, Box, Google Drive and pCloud, a folder that meets a **folder** of its name is
+    also left and listed in that case, because these services would delete the existing folder instead
+    of merging.
 - **Undo (Ctrl+Z) asks regardless of this setting.** If something is in the place being restored to,
   the operation you want to undo had overwritten it, and handling that silently would make the Undo a
   second accident. "Redo (Ctrl+Y)" is a redo of a copy / move, so it follows this setting.

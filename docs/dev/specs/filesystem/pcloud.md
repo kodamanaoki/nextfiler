@@ -228,6 +228,7 @@ Conflicts are **not left to the server; `noover=1` is always attached so that th
 Conflict resolution (overwrite, keep both, skip) is the responsibility of the shared foundation, and the check for an existing item of the same name comes in through two entry points:
 
 - copy/move within the same account — the asynchronous `find_existing` (lists the children and matches the name **case-sensitively**).
+  An overwrite with a folder on either side is refused: both items stay and the item is listed with the reason (#3423).
 - Copying from another FS, numbering a unique name for a new creation (`unique_name::name_exists`), and descending into an existing folder (`ensure_dest_subdir`) —
   the synchronous `resolve_existing`. Its body is a synchronous wrapper of `find_existing`, and it returns the **real id** (`d…` / `f…`) of the item it found.
 

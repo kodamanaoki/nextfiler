@@ -2235,3 +2235,125 @@ fn upload_refused_with_2094_drops_the_session() {
     );
     assert_eq!(losses.load(Ordering::SeqCst), 1);
 }
+
+/// With a folder on either side nothing of the pair is sent, and the next item is carried (#3423).
+/// A request that has no mock fails the transfer, so a temporary name or a deletion shows up as an
+/// error.
+#[test]
+fn an_overwrite_with_a_folder_is_refused_and_the_rest_is_carried() {
+    use crate::domain::file_system::FailureDetail;
+    let other_kind = FailureDetail::other_kind();
+    let unsupported = FailureDetail::of(&AppError::OverwriteUnsupported("x".to_string()));
+    for is_move in [false, true] {
+        for (source, existing, reason) in [
+            ("folder", "file", &other_kind),
+            ("file", "folder", &other_kind),
+            ("folder", "folder", &unsupported),
+        ] {
+            let mut server = Server::new();
+            let is_folder = |kind: &str| kind == "folder";
+            let id = |kind: &str, number: u64| {
+                let prefix = if is_folder(kind) { "d" } else { "f" };
+                format!("{prefix}{number}")
+            };
+            let entry = |kind: &str, number: u64| {
+                format!(
+                    r#"{{"id":"{}","name":"x","isfolder":{},"{kind}id":{number}}}"#,
+                    id(kind, number),
+                    is_folder(kind),
+                )
+            };
+            let _listing = server
+                .mock("GET", listfolder_pattern(0))
+                .with_status(200)
+                .with_body(format!(
+                    r#"{{"result":0,"metadata":{{"id":"d0","name":"/","isfolder":true,"folderid":0,
+                    "contents":[{}]}}}}"#,
+                    entry(existing, 9),
+                ))
+                .create();
+            let _source = server
+                .mock(
+                    "GET",
+                    if is_folder(source) {
+                        listfolder_nofiles_pattern(10)
+                    } else {
+                        stat_pattern(10)
+                    },
+                )
+                .with_status(200)
+                .with_body(format!(
+                    r#"{{"result":0,"metadata":{}}}"#,
+                    entry(source, 10)
+                ))
+                .create();
+            let _next = server
+                .mock("GET", stat_pattern(11))
+                .with_status(200)
+                .with_body(
+                    r#"{"result":0,"metadata":{"id":"f11","name":"ok.txt","isfolder":false,"fileid":11}}"#,
+                )
+                .create();
+            let method = if is_move { "renamefile" } else { "copyfile" };
+            let carried = server
+                .mock(
+                    "GET",
+                    call(method, &["fileid=11", "tofolderid=0", "noover=1"]),
+                )
+                .with_status(200)
+                .with_body(OK)
+                .expect(1)
+                .create();
+
+            let fs = create_test_fs(&[server.url()]);
+            let noop = crate::domain::job_ui::NoopJobUiDelegate;
+            let mut conflict = crate::domain::job_ui::ConflictResolver::with_unattended(
+                &noop,
+                true,
+                crate::domain::job_ui::UnattendedPolicy::Overwrite,
+            );
+            let srcs = [
+                PathBuf::from(format!("pcloud://{}", id(source, 10))),
+                PathBuf::from("pcloud://f11"),
+            ];
+            let names = vec!["x".to_string(), "ok.txt".to_string()];
+            let dest = Path::new("pcloud://d0");
+            if is_move {
+                fs.move_items(
+                    &srcs,
+                    Some(&names),
+                    None,
+                    dest,
+                    None,
+                    &mut conflict,
+                    None,
+                    None,
+                )
+            } else {
+                fs.copy_items(
+                    &srcs,
+                    Some(&names),
+                    None,
+                    dest,
+                    None,
+                    &mut conflict,
+                    None,
+                    None,
+                )
+            }
+            .expect("a refusal does not end the transfer");
+
+            let case = format!("{source} onto {existing}, move={is_move}");
+            carried.assert();
+            let [refused] = conflict.refused() else {
+                panic!("{case}: {:?}", conflict.refused());
+            };
+            assert_eq!(
+                (&refused.src, &refused.detail),
+                (&srcs[0], reason),
+                "{case}"
+            );
+            assert!(!conflict.overwrote(), "{case}");
+        }
+    }
+}

@@ -7229,7 +7229,8 @@ impl SyncApplyJob {
         let mut unexpected =
             ConflictResolver::for_policy(ctx.ui, true, None, self.timestamp_tolerance);
         // Items left out because their name cannot be placed at the destination (#3234), or because
-        // an item of the other kind is there (#3423). The other groups are still carried; the sync then ends as a partial failure naming them.
+        // an overwrite was refused (#3423). The other groups are still carried; the sync then ends as
+        // a partial failure naming them.
         let mut rejected = Vec::new();
         for (dest_dir, overwrite, direction, items) in group_by_dest(&self.plan.copies) {
             let conflict: &mut ConflictResolver = if overwrite {

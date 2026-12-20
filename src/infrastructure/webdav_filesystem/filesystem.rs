@@ -119,9 +119,9 @@ impl WebDavFileSystem {
     /// listed ([`refuse_overwrite`](crate::domain::job_ui::ConflictResolver::refuse_overwrite)). A
     /// kind that cannot be read is an error, so nothing is deleted on a guess.
     ///
-    /// `src` is the item as it was submitted. `attempt` is a closure for resending the same transfer with a different destination and
-    /// `Overwrite` (the arguments are the absolute server path of the destination and the value of
-    /// the `Overwrite` header).
+    /// `src` is the item as it was submitted. `attempt` is a closure for resending the same transfer
+    /// with a different destination and `Overwrite` (the arguments are the absolute server path of the
+    /// destination and the value of the `Overwrite` header).
     ///
     /// "Keep both" (#801) uses the same 412. Instead of searching for a free name with PROPFIND, a
     /// candidate name is sent with `Overwrite: F`, and if a 412 comes back it is read as "that name

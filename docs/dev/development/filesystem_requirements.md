@@ -439,6 +439,9 @@ Declarations and entry points that have defaults and are overridden only by the 
   dropping or renaming the whole top-level item would make the same setting and the same operation a different thing depending on the kind of destination.
   Leaving it to the OS shell may not align the granularity (local's `FOF_RENAMEONCOLLISION` does not
   merge a folder but renames it wholesale; measured), so **do not leave it entirely to the flag, and measure the granularity on a real FS**.
+  **An overwrite must not delete an item of the other kind, or a folder** (#3423). When a folder is on either side and the FS cannot merge,
+  it either calls `ConflictResolver::refuse_overwrite` and goes on (both items stay and the job layer lists the item with the reason), or
+  stops with `AppError::OverwriteUnsupported` before sending. A kind that cannot be read is an error, not "a file".
 - **The deletion that "removes only when empty" is `remove_empty_dir`, and it must always return `Err` if not empty**
   (#2029). It is the primitive for disposing, in depth order, of source folders that were opened after the descent aggregation (#1984) move has finished carrying, and
   the lifting up of subfolder contents (#1439) removes the container with the same primitive. **An implementation that deletes children is forbidden**
