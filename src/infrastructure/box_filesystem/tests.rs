@@ -1688,6 +1688,36 @@ async fn update_modified_time_drops_the_sub_second_part() {
     m.assert_async().await;
 }
 
+/// A date before 1970 is sent as that date, not as 1970-01-01 (#3457). The sub-second part is
+/// dropped toward the past, as for a date after 1970.
+#[tokio::test]
+async fn update_modified_time_sends_a_date_before_1970() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("PUT", "/files/55")
+        .match_body(Matcher::Json(serde_json::json!({
+            "content_modified_at": "1960-01-01T12:00:00Z"
+        })))
+        .with_status(200)
+        .with_body(r#"{"type":"file","id":"55","name":"a.txt"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    // 1960-01-01T12:00:00.250Z.
+    let mtime = SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(315_576_000)
+        + std::time::Duration::from_millis(250);
+    provider
+        .update_modified_time(&http!(client, url), Path::new("box://55"), mtime)
+        .await
+        .expect("a date before 1970 is sent as is");
+
+    m.assert_async().await;
+}
+
 /// The modified time of a folder can also be changed. The kind cannot be told from the id alone,
 /// so after seeing the 404 of `PUT /files/{id}` it falls to `PUT /folders/{id}` (via the same
 /// `update_item` as rename / move).

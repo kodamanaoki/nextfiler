@@ -1300,6 +1300,36 @@ async fn test_update_modified_time_strips_gdrive_scheme() {
     mock.assert_async().await;
 }
 
+/// A date before 1970 is sent as that date, not as 1970-01-01 (#3457). Before the fix the body was
+/// `1970-01-01T00:00:00+00:00`, mockito returned 501 for the unmatched body and this failed.
+#[tokio::test]
+async fn update_modified_time_sends_a_date_before_1970() {
+    let mut server = Server::new_async().await;
+    let mock = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "modifiedTime": "1960-01-01T12:00:00.250+00:00"
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    // 1960-01-01T12:00:00.250Z.
+    let mtime = std::time::SystemTime::UNIX_EPOCH
+        - std::time::Duration::from_secs(315_576_000)
+        + std::time::Duration::from_millis(250);
+    provider
+        .update_modified_time(&http!(client, url), Path::new("gdrive://ABC"), mtime)
+        .await
+        .expect("a date before 1970 is sent as is");
+    mock.assert_async().await;
+}
+
 /// Even with an unknown size × a write amount that is a multiple of `SESSION_CHUNK_SIZE`, the
 /// `308 Resume Incomplete` (= incomplete) for the last chunk is not treated as a success
 /// (prevents a regression of #1553).

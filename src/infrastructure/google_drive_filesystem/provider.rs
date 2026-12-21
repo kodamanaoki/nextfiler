@@ -230,8 +230,9 @@ pub(crate) fn extract_file_id(path: &Path) -> String {
 /// fractional part when the sub-second part is 0, so the spelling of a second-precision value does
 /// not change.
 fn to_drive_time(t: SystemTime) -> Option<String> {
-    let since_epoch = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    chrono::DateTime::from_timestamp(since_epoch.as_secs() as i64, since_epoch.subsec_nanos())
+    // Keep a date before 1970: `unwrap_or_default()` used to send 1970-01-01 for it and
+    // report success (#3457).
+    crate::infrastructure::filetime_utils::system_time_to_utc(t)
         .map(|dt| dt.to_rfc3339())
 }
 
