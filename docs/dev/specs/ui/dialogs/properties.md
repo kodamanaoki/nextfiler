@@ -348,7 +348,8 @@ reports success leaves the user believing the change was made:
 - **Local** … a FILETIME holds every date from 1601-01-01 UTC, so a date before 1970 is written (the conversion used to
   refuse it, and the refused time was dropped: `SetFileTime` changed nothing and the change reported success). The very
   first instant, 1601-01-01 00:00:00.0000000 UTC, is refused: `SetFileTime` reads a FILETIME of 0 as "unchanged".
-- **Google Drive / Box** … a date before 1970 is sent as that date (it used to be sent as 1970-01-01). Whether the
+- **Google Drive / Box** … a date before 1970 is sent as that date (it used to be sent as 1970-01-01), and read back as
+  that date (it used to read as 1970-01-01, which Undo then wrote back as the old value). Whether the
   servers accept it has not been measured with a real account; a refusal by the server is reported as a failure. The
   time in the response is not compared with the one sent, so a server that accepted the request and stored another
   date would still be reported as a success.
