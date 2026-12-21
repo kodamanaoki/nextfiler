@@ -1161,6 +1161,7 @@ dialog-timestamp-mode-absolute = 다음으로 설정
 dialog-timestamp-mode-relative = 다음만큼 이동
 dialog-timestamp-shift-hint = 연:월:일 시:분:초 또는 시간만 시:분:초. 각 그룹에 부호를 따로 지정할 수 있습니다. 예: -0:0:1 -1:0:0 = 1일 1시간 전
 dialog-timestamp-shift-invalid = 이동량을 읽을 수 없습니다. 각 그룹에 :로 구분한 숫자 3개로 연:월:일 시:분:초 형식으로 입력하십시오.
+dialog-timestamp-unrepresentable = 이 날짜와 시간은 설정할 수 없습니다. UTC 1601-01-01 00:00보다 이전이거나, 일광 절약 시간 전환으로 이 시간대에 존재하지 않는 시각입니다.
 dialog-attr-target-multiple = 항목 {$count}개
 dialog-tags-title = 태그 관리
 dialog-tags-label-name = 이름
