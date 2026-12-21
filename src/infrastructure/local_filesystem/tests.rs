@@ -254,6 +254,57 @@ fn test_create_file() {
     assert_eq!(new_file_path.file_name().unwrap(), "new_file.txt");
 }
 
+/// A date before 1970 is written, not dropped (#3457): all three kinds read back as set. Before
+/// the fix each conversion failed, `SetFileTime` got no time to change and still succeeded, so
+/// the file kept its times while the change reported success.
+#[test]
+fn update_timestamps_writes_a_date_before_1970() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = temp_dir.path().join("old.txt");
+    std::fs::write(&file, b"x").unwrap();
+    // 1960-01-01 12:00:00 UTC, and two other dates before 1970 so that each kind is told apart.
+    let modified = SystemTime::UNIX_EPOCH - Duration::from_secs(315_576_000);
+    let created = modified - Duration::from_secs(86_400);
+    let accessed = modified + Duration::from_secs(86_400);
+
+    LocalFileSystem::new()
+        .update_timestamps(&file, Some(created), Some(modified), Some(accessed), None)
+        .expect("a date before 1970 is a FILETIME");
+
+    let meta = std::fs::metadata(&file).unwrap();
+    assert_eq!(meta.modified().unwrap(), modified);
+    assert_eq!(meta.created().unwrap(), created);
+    assert_eq!(meta.accessed().unwrap(), accessed);
+}
+
+/// The first instant of 1601 is refused, and the file keeps its time: `SetFileTime` reads that
+/// FILETIME (0) as "unchanged" and would report success without writing (#3457). The next tick
+/// is written.
+#[test]
+fn update_timestamps_refuses_the_first_instant_of_1601() {
+    use crate::infrastructure::filetime_utils::ticks_since_1601_to_system_time;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = temp_dir.path().join("first.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let fs = LocalFileSystem::new();
+
+    let first = ticks_since_1601_to_system_time(0).unwrap();
+    assert!(
+        fs.update_timestamps(&file, None, Some(first), None, None)
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        before
+    );
+
+    let next = ticks_since_1601_to_system_time(1).unwrap();
+    fs.update_timestamps(&file, None, Some(next), None, None)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), next);
+}
+
 #[test]
 fn test_rename() {
     let _com = ComScope::new();

@@ -85,12 +85,13 @@ pub struct FileListResponse {
 /// The modified time and the creation time go through **the same single function**. If only one of
 /// them were written differently, a mix-up of the spelling would go unnoticed because the shape of
 /// the value is the same (#1748).
+///
+/// A date before 1970 is kept (#3457): it used to become 1970-01-01, so after a 1960 time was set,
+/// Undo of the next change took 1970 as the old value and wrote it over 1960. A date a
+/// `SystemTime` cannot hold (before 1601) is no date.
 fn parse_drive_time(text: Option<&str>) -> Option<SystemTime> {
     let dt = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
-    Some(
-        SystemTime::UNIX_EPOCH
-            + std::time::Duration::new(dt.timestamp().max(0) as u64, dt.timestamp_subsec_nanos()),
-    )
+    crate::infrastructure::filetime_utils::datetime_to_system_time(&dt)
 }
 
 impl DriveFile {

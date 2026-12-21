@@ -2002,9 +2002,27 @@ pub fn update_timestamps(
     // `dot`, and **it rewrites the neighbor's times and returns `Ok`**.
     let path_wide = win32_path::existing_item_wide(&path);
 
-    let created_ft = created.and_then(|t| system_time_to_filetime(t).ok());
-    let modified_ft = modified.and_then(|t| system_time_to_filetime(t).ok());
-    let accessed_ft = accessed.and_then(|t| system_time_to_filetime(t).ok());
+    // A time that does not convert is refused, not dropped: dropping it left that kind unchanged
+    // and `SetFileTime` still succeeded, so the change reported success without doing anything
+    // (#3457). A FILETIME holds every date a `SystemTime` does, so this is a guard.
+    //
+    // The first tick of 1601 is refused too: `SetFileTime` reads a FILETIME of 0 as "leave this
+    // time unchanged", the same silent success.
+    let to_filetime = |t: Option<SystemTime>| {
+        t.map(|t| match system_time_to_filetime(t) {
+            Ok(ft) if ft.dwLowDateTime != 0 || ft.dwHighDateTime != 0 => Ok(ft),
+            // Not `InvalidPath`: its "Invalid path:" prefix reads as a problem with the item, not
+            // the date. The same form as the SFTP range check.
+            _ => Err(AppError::Io(
+                ErrorDetail::key("error-detail-invalid-timestamp")
+                    .into_io(std::io::ErrorKind::InvalidInput),
+            )),
+        })
+        .transpose()
+    };
+    let created_ft = to_filetime(created)?;
+    let modified_ft = to_filetime(modified)?;
+    let accessed_ft = to_filetime(accessed)?;
 
     unsafe {
         let handle = CreateFileW(

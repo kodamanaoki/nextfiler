@@ -1300,6 +1300,55 @@ async fn test_update_modified_time_strips_gdrive_scheme() {
     mock.assert_async().await;
 }
 
+/// A date before 1970 reads back as that date, not 1970-01-01 (#3457): otherwise Undo of the next
+/// change writes 1970 over the stored 1960. One before 1601 is no date rather than a panic.
+#[test]
+fn a_date_before_1970_reads_back_as_that_date() {
+    let file: crate::infrastructure::google_drive_filesystem::models::DriveFile =
+        serde_json::from_str(
+            r#"{"id":"A","name":"old.txt","mimeType":"text/plain","modifiedTime":"1960-01-01T12:00:00.250Z","createdTime":"0001-01-01T00:00:00Z"}"#,
+        )
+        .expect("DriveFile should deserialize");
+    let item = file.to_file_item();
+    assert_eq!(
+        item.last_modified,
+        Some(
+            std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(315_576_000)
+                + std::time::Duration::from_millis(250)
+        )
+    );
+    assert_eq!(item.created, None);
+}
+
+/// A date before 1970 is sent as that date, not as 1970-01-01 (#3457). Before the fix the body was
+/// `1970-01-01T00:00:00+00:00`, mockito returned 501 for the unmatched body and this failed.
+#[tokio::test]
+async fn update_modified_time_sends_a_date_before_1970() {
+    let mut server = Server::new_async().await;
+    let mock = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .match_body(Matcher::Json(serde_json::json!({
+            "modifiedTime": "1960-01-01T12:00:00.250+00:00"
+        })))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    // 1960-01-01T12:00:00.250Z.
+    let mtime = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(315_576_000)
+        + std::time::Duration::from_millis(250);
+    provider
+        .update_modified_time(&http!(client, url), Path::new("gdrive://ABC"), mtime)
+        .await
+        .expect("a date before 1970 is sent as is");
+    mock.assert_async().await;
+}
+
 /// Even with an unknown size × a write amount that is a multiple of `SESSION_CHUNK_SIZE`, the
 /// `308 Resume Incomplete` (= incomplete) for the last chunk is not treated as a success
 /// (prevents a regression of #1553).

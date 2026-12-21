@@ -114,6 +114,12 @@ pub trait ArchiveEditor: Send + Sync {
         plan: &ArchiveEditPlan,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError>;
+
+    /// Whether an entry can carry `modified` as its modification time. A time the format cannot
+    /// hold is refused when it is set, not stored as a different date with success (#3457).
+    fn stores_modified(&self, _modified: std::time::SystemTime) -> bool {
+        true
+    }
 }
 
 /// The trait of a compression format provider.

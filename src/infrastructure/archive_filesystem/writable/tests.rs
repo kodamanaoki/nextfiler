@@ -369,6 +369,78 @@ fn update_timestamps_in_a_batch_amends_the_staged_entry_or_retimes_an_existing_o
     );
 }
 
+/// A ZIP entry holds a DOS date and time, local 1980 to 2107: a time outside is refused when it is
+/// set, in or out of a batch, and the archive is not touched (#3457). Before the fix it was stored
+/// as 1980-01-01 and reported success.
+#[test]
+fn update_timestamps_refuses_a_date_outside_the_dos_range() {
+    use chrono::TimeZone;
+    let local = |y, mo, d, h, mi, s| {
+        std::time::SystemTime::from(
+            chrono::Local
+                .with_ymd_and_hms(y, mo, d, h, mi, s)
+                .single()
+                .unwrap(),
+        )
+    };
+    let f = fixture(&[("a.txt", Some(b"a"))]);
+    let before = std::fs::read(&f.zip).unwrap();
+    let w = writable(&f);
+    for refused in [
+        local(1979, 12, 31, 23, 59, 59),
+        local(1960, 1, 1, 12, 0, 0),
+        local(2108, 1, 1, 0, 0, 0),
+    ] {
+        // A date problem, not "Invalid path:" (the wording the dialog would put in front).
+        let err = w
+            .update_timestamps(Path::new("a.txt"), None, Some(refused), None, None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{err:?}"
+        );
+    }
+    w.begin_write_batch().unwrap();
+    assert!(
+        w.update_timestamps(
+            Path::new("a.txt"),
+            None,
+            Some(local(1975, 1, 1, 0, 0, 0)),
+            None,
+            None
+        )
+        .is_err()
+    );
+    w.commit_write_batch().unwrap();
+    assert_eq!(std::fs::read(&f.zip).unwrap(), before);
+
+    // A file a transfer is adding is not failed for its time: it is stored as before.
+    w.begin_write_batch().unwrap();
+    write_through(w, "n.txt", b"n", true);
+    w.update_timestamps(
+        Path::new("n.txt"),
+        None,
+        Some(local(1975, 1, 1, 0, 0, 0)),
+        None,
+        None,
+    )
+    .unwrap();
+    w.commit_write_batch().unwrap();
+    assert_eq!(
+        w.read_timestamps(Path::new("n.txt")).unwrap().modified,
+        Some(local(1980, 1, 1, 0, 0, 0))
+    );
+
+    // The first instant of the range is written.
+    let first = local(1980, 1, 1, 0, 0, 0);
+    w.update_timestamps(Path::new("a.txt"), None, Some(first), None, None)
+        .unwrap();
+    assert_eq!(
+        w.read_timestamps(Path::new("a.txt")).unwrap().modified,
+        Some(first)
+    );
+}
+
 #[test]
 fn a_failed_commit_discards_the_staged_writes() {
     let f = fixture(&[("a.txt", Some(b"a"))]);

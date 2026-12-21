@@ -145,12 +145,13 @@ pub struct BoxUploadSessionEndpoints {
 /// The modified time and the creation time go through **the same single function**. If only one
 /// of them were written differently, a mix-up of the spelling would go unnoticed because the
 /// shape of the value is the same (#1748).
+///
+/// A date before 1970 is kept (#3457): it used to become 1970-01-01, so after a 1960 time was set,
+/// Undo of the next change took 1970 as the old value and wrote it over 1960. A date a
+/// `SystemTime` cannot hold (before 1601) is no date.
 fn parse_box_time(text: Option<&str>) -> Option<SystemTime> {
     let dt = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
-    Some(
-        SystemTime::UNIX_EPOCH
-            + std::time::Duration::new(dt.timestamp().max(0) as u64, dt.timestamp_subsec_nanos()),
-    )
+    crate::infrastructure::filetime_utils::datetime_to_system_time(&dt)
 }
 
 impl BoxEntry {
@@ -218,6 +219,22 @@ impl BoxEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A date before 1970 reads back as that date, not 1970-01-01 (#3457), and one before 1601
+    /// is no date rather than a panic.
+    #[test]
+    fn a_date_before_1970_is_kept() {
+        let e: BoxEntry = serde_json::from_str(
+            r#"{"type":"file","id":"7","name":"old","content_modified_at":"1960-01-01T12:00:00Z","created_at":"0001-01-01T00:00:00Z"}"#,
+        )
+        .expect("BoxEntry should deserialize");
+        let item = e.to_file_item();
+        assert_eq!(
+            item.last_modified,
+            Some(SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(315_576_000))
+        );
+        assert_eq!(item.created, None);
+    }
 
     fn entry(entry_type: &str) -> BoxEntry {
         serde_json::from_str(&format!(
