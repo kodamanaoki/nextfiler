@@ -1274,6 +1274,7 @@ dialog-timestamp-mode-absolute = Définir à
 dialog-timestamp-mode-relative = Décaler de
 dialog-timestamp-shift-hint = A:M:J H:M:S, ou H:M:S pour l'heure seule. Chaque groupe prend son propre signe. Exemple : -0:0:1 -1:0:0 = 1 jour et 1 heure plus tôt
 dialog-timestamp-shift-invalid = La valeur de décalage n'est pas dans un format lisible. Écrivez A:M:J H:M:S, avec trois nombres séparés par des deux-points dans chaque groupe.
+dialog-timestamp-unrepresentable = Cette date et cette heure ne peuvent pas être définies. Elles sont antérieures au 1601-01-01 00:00 UTC, ou n'existent pas dans ce fuseau horaire à cause d'un changement d'heure d'été.
 dialog-attr-target-multiple = {$count} éléments
 dialog-tags-title = Gérer les étiquettes
 dialog-tags-label-name = Nom

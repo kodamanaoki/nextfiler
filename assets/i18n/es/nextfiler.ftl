@@ -1266,6 +1266,7 @@ dialog-timestamp-mode-absolute = Establecer en
 dialog-timestamp-mode-relative = Ajustar en
 dialog-timestamp-shift-hint = A:M:D H:M:S, o H:M:S solo para la hora. Cada grupo lleva su propio signo. Ejemplo: -0:0:1 -1:0:0 = 1 día y 1 hora antes
 dialog-timestamp-shift-invalid = El valor de ajuste no tiene un formato legible. Escriba A:M:D H:M:S, con tres números separados por : en cada grupo.
+dialog-timestamp-unrepresentable = No se puede establecer esta fecha y hora. Es anterior al 1601-01-01 00:00 UTC, o no existe en esta zona horaria debido a un cambio de horario de verano.
 dialog-attr-target-multiple = {$count} elementos
 dialog-tags-title = Administrar etiquetas
 dialog-tags-label-name = Nombre

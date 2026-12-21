@@ -1126,6 +1126,7 @@ dialog-timestamp-mode-absolute = 设置为
 dialog-timestamp-mode-relative = 平移
 dialog-timestamp-shift-hint = 年:月:日 时:分:秒，仅调整时间时用 时:分:秒。每组各带自己的符号。示例：-0:0:1 -1:0:0 = 提前 1 天 1 小时
 dialog-timestamp-shift-invalid = 平移量的格式无法识别。请按 年:月:日 时:分:秒 书写，每组用 : 分隔三个数字。
+dialog-timestamp-unrepresentable = 无法设置此日期和时间。它早于 UTC 1601-01-01 00:00，或因夏令时切换而在此时区中不存在。
 dialog-attr-target-multiple = {$count} 个项目
 dialog-tags-title = 管理标签
 dialog-tags-label-name = 名称

@@ -1145,6 +1145,7 @@ dialog-timestamp-mode-absolute = 日時を指定
 dialog-timestamp-mode-relative = 日時をずらす
 dialog-timestamp-shift-hint = 年:月:日 時:分:秒（時刻だけなら 時:分:秒）。符号は組ごとに付きます。例: -0:0:1 -1:0:0 ＝ 1 日と 1 時間前
 dialog-timestamp-shift-invalid = ずらす量の書き方が正しくありません。年:月:日 時:分:秒 の形で、各組とも 3 つの数を : で区切って入力してください。
+dialog-timestamp-unrepresentable = この日時は設定できません。UTC で 1601-01-01 0:00 より前か、夏時間の切り替えでこの地域に存在しない時刻です。
 dialog-attr-target-multiple = {$count} 個の項目
 
 # ファイルタグ（#641 / #1317）

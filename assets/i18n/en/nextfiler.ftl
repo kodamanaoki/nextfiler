@@ -1175,6 +1175,7 @@ dialog-timestamp-mode-absolute = Set to
 dialog-timestamp-mode-relative = Shift by
 dialog-timestamp-shift-hint = Y:M:D H:M:S, or H:M:S for time only. Each group takes its own sign. Example: -0:0:1 -1:0:0 = 1 day and 1 hour earlier
 dialog-timestamp-shift-invalid = The shift amount is not in a readable form. Write Y:M:D H:M:S, with three numbers separated by : in each group.
+dialog-timestamp-unrepresentable = This date and time cannot be set. It is earlier than 1601-01-01 00:00 UTC, or it does not exist in this time zone because of a daylight saving time change.
 dialog-attr-target-multiple = {$count} items
 
 # File tags (#641 / #1317)

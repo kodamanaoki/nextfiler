@@ -312,11 +312,26 @@ impl DialogState {
                 if !field_enabled(self.support, idx) || !is_checked(self.chk[idx]) {
                     continue;
                 }
-                let value = self
-                    .dtp
-                    .get(idx)
-                    .and_then(|dtp| dtp.get_system_time())
-                    .map(win32_system_time_to_system_time);
+                let Some(dtp) = self.dtp.get(idx) else {
+                    continue;
+                };
+                let value = match dtp.get_system_time() {
+                    Some(st) => match win32_system_time_to_system_time(st) {
+                        Some(time) => Some(time),
+                        // A date and time that cannot be set is reported without closing, the
+                        // same as an unreadable shift amount (#3453).
+                        None => {
+                            DialogHelper::show_error_message(
+                                window,
+                                &crate::fl!("dialog-timestamp-title"),
+                                &crate::fl!("dialog-timestamp-unrepresentable"),
+                            );
+                            dtp.set_focus();
+                            return None;
+                        }
+                    },
+                    None => None,
+                };
                 match idx {
                     0 => ts.created = value,
                     1 => ts.modified = value,
@@ -659,19 +674,35 @@ fn system_time_to_win32_system_time(st: SystemTime) -> SYSTEMTIME {
     }
 }
 
-fn win32_system_time_to_system_time(st: SYSTEMTIME) -> SystemTime {
-    let dt = Local
-        .with_ymd_and_hms(
-            st.wYear as i32,
-            st.wMonth as u32,
-            st.wDay as u32,
-            st.wHour as u32,
-            st.wMinute as u32,
-            st.wSecond as u32,
-        )
-        .single()
-        .unwrap_or_else(Local::now);
-    dt.into()
+/// The local date and time of a field as a `SystemTime`, or `None` if it cannot be set (#3453).
+fn win32_system_time_to_system_time(st: SYSTEMTIME) -> Option<SystemTime> {
+    local_fields_to_system_time(&Local, st)
+}
+
+/// The body of [`win32_system_time_to_system_time`], with the time zone as a type so tests can
+/// measure a zone ahead of UTC and one with daylight saving time.
+///
+/// `None` for a date and time that cannot be set: one before 1601-01-01 00:00 **UTC** (the field
+/// accepts the year 1601, which in a zone ahead of UTC starts in 1600 UTC, and the plain
+/// conversion panicked there) and a wall-clock time skipped by daylight saving time (it used to
+/// become the current time without a word). A time that occurs twice takes the earlier one, as a
+/// shift does (`timestamp_shift::resolve_local`).
+fn local_fields_to_system_time<Tz: TimeZone>(tz: &Tz, st: SYSTEMTIME) -> Option<SystemTime> {
+    let naive = chrono::NaiveDate::from_ymd_opt(
+        i32::from(st.wYear),
+        u32::from(st.wMonth),
+        u32::from(st.wDay),
+    )?
+    .and_hms_opt(
+        u32::from(st.wHour),
+        u32::from(st.wMinute),
+        u32::from(st.wSecond),
+    )?;
+    let dt = tz.from_local_datetime(&naive).earliest()?;
+    if dt.timestamp() < crate::domain::timestamp_shift::MIN_UNIX_SECONDS {
+        return None;
+    }
+    crate::infrastructure::filetime_utils::datetime_to_system_time(&dt)
 }
 
 #[cfg(test)]
@@ -788,5 +819,121 @@ mod tests {
             .kinds(),
             kinds
         );
+    }
+
+    fn fields(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: y,
+            wMonth: mo,
+            wDay: d,
+            wHour: h,
+            wMinute: mi,
+            wSecond: s,
+            ..Default::default()
+        }
+    }
+
+    /// In a zone ahead of UTC, the first hours of 1601 that the field accepts are still 1600 in
+    /// UTC and cannot be set; the conversion used to panic there (#3453). The epoch itself
+    /// (09:00 in UTC+9) can be set.
+    #[test]
+    fn a_local_time_before_the_filetime_epoch_is_unrepresentable() {
+        let tz = chrono::FixedOffset::east_opt(9 * 3600).expect("UTC+9");
+        assert_eq!(
+            local_fields_to_system_time(&tz, fields(1601, 1, 1, 0, 0, 0)),
+            None
+        );
+        assert_eq!(
+            local_fields_to_system_time(&tz, fields(1601, 1, 1, 8, 59, 59)),
+            None
+        );
+        let epoch = local_fields_to_system_time(&tz, fields(1601, 1, 1, 9, 0, 0))
+            .expect("the FILETIME epoch can be set");
+        let seconds_before_1970 = crate::domain::timestamp_shift::MIN_UNIX_SECONDS.unsigned_abs();
+        assert_eq!(
+            std::time::UNIX_EPOCH.duration_since(epoch).ok(),
+            Some(std::time::Duration::from_secs(seconds_before_1970))
+        );
+    }
+
+    /// A zone with daylight saving time for the test: UTC-5, and UTC-4 from 2026-03-08 07:00 UTC
+    /// (local 02:00 to 03:00 is skipped) to 2026-11-01 06:00 UTC (local 01:00 to 02:00 occurs
+    /// twice).
+    #[derive(Clone, Copy, Debug)]
+    struct DstZone;
+
+    impl DstZone {
+        fn offset(hours: i32) -> chrono::FixedOffset {
+            chrono::FixedOffset::east_opt(hours * 3600).expect("offset")
+        }
+
+        fn at(mo: u32, d: u32, h: u32) -> chrono::NaiveDateTime {
+            chrono::NaiveDate::from_ymd_opt(2026, mo, d)
+                .and_then(|date| date.and_hms_opt(h, 0, 0))
+                .expect("boundary")
+        }
+    }
+
+    impl TimeZone for DstZone {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(_offset: &chrono::FixedOffset) -> Self {
+            DstZone
+        }
+
+        fn offset_from_local_date(
+            &self,
+            _local: &chrono::NaiveDate,
+        ) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            chrono::MappedLocalTime::Single(Self::offset(-5))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<chrono::FixedOffset> {
+            use chrono::LocalResult::{Ambiguous, None, Single};
+            if *local >= Self::at(3, 8, 2) && *local < Self::at(3, 8, 3) {
+                None
+            } else if *local >= Self::at(11, 1, 1) && *local < Self::at(11, 1, 2) {
+                Ambiguous(Self::offset(-4), Self::offset(-5))
+            } else if *local >= Self::at(3, 8, 3) && *local < Self::at(11, 1, 1) {
+                Single(Self::offset(-4))
+            } else {
+                Single(Self::offset(-5))
+            }
+        }
+
+        fn offset_from_utc_date(&self, _utc: &chrono::NaiveDate) -> chrono::FixedOffset {
+            Self::offset(-5)
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> chrono::FixedOffset {
+            if *utc >= Self::at(3, 8, 7) && *utc < Self::at(11, 1, 6) {
+                Self::offset(-4)
+            } else {
+                Self::offset(-5)
+            }
+        }
+    }
+
+    /// A wall-clock time skipped by daylight saving time cannot be set (it used to become the
+    /// current time without a word), and one that occurs twice takes the earlier instant, as a
+    /// shift does (#3453).
+    #[test]
+    fn a_skipped_time_is_unrepresentable_and_a_repeated_one_takes_the_earlier() {
+        assert_eq!(
+            local_fields_to_system_time(&DstZone, fields(2026, 3, 8, 2, 30, 0)),
+            None,
+            "02:30 on the day summer time starts does not exist"
+        );
+
+        let repeated = local_fields_to_system_time(&DstZone, fields(2026, 11, 1, 1, 30, 0))
+            .expect("01:30 on the day summer time ends exists");
+        let earlier = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 1, 5, 30, 0)
+            .single()
+            .expect("05:30 UTC");
+        assert_eq!(repeated, SystemTime::from(earlier));
     }
 }

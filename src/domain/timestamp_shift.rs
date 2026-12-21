@@ -55,10 +55,21 @@ use std::time::SystemTime;
 /// addition to overflow i64.
 pub const MAX_COMPONENT: u32 = 9999;
 
-/// The lower limit of the year (CE) accepted as the result of application.
+/// The earliest instant accepted as the result of application, in seconds from the UNIX epoch:
+/// 1601-01-01 00:00 **UTC**.
 ///
-/// The epoch of the Windows file time (`FILETIME`) is 1601-01-01, and a date and time before this
-/// cannot be written in the first place.
+/// The epoch of the Windows file time (`FILETIME`) is 1601-01-01 UTC, and a date and time before
+/// this cannot be written in the first place; on Windows a `SystemTime` cannot hold it either, and
+/// chrono's conversion panics. The limit is an instant, not a year of the local calendar: in a time
+/// zone ahead of UTC, the first hours of 1601 in local time are still 1600 in UTC (#3453).
+pub const MIN_UNIX_SECONDS: i64 = -11_644_473_600;
+
+/// The lower limit of the year (CE) of the local calendar accepted as the result of application.
+///
+/// The same as the lower limit that the date-time picker (`DateTimeField`) accepts, for the same
+/// reason as [`MAX_YEAR`]. It is checked **together with** [`MIN_UNIX_SECONDS`]: in a time zone
+/// behind UTC, the first hours of 1601 UTC are still 1600 in local time, which could be written
+/// but not shown in the dialog.
 pub const MIN_YEAR: i32 = 1601;
 
 /// The upper limit of the year (CE) accepted as the result of application.
@@ -126,10 +137,10 @@ impl TimestampShift {
         self.months == 0 && self.days == 0 && self.seconds == 0
     }
 
-    /// Shifts `base` by this amount. A result outside the representable range
-    /// ([`MIN_YEAR`]..=[`MAX_YEAR`]) and **a time that does not exist in that region** (the hour
-    /// skipped by daylight saving time) give `None`. For the side where the same time occurs twice,
-    /// the earlier one is taken and passed through ([`resolve_local`]).
+    /// Shifts `base` by this amount. A result outside the representable range (from the later of
+    /// [`MIN_UNIX_SECONDS`] and the local [`MIN_YEAR`] to the end of [`MAX_YEAR`]) and **a time that does not exist in that
+    /// region** (the hour skipped by daylight saving time) give `None`. For the side where the
+    /// same time occurs twice, the earlier one is taken and passed through ([`resolve_local`]).
     ///
     /// The order of application is year/month → day → hours/minutes/seconds. The year and month are
     /// moved first and rounded to the end of the month before the day is added, so "one month and
@@ -148,7 +159,11 @@ impl TimestampShift {
         let dt = add_days(dt, self.days)?;
         let dt = dt.checked_add_signed(TimeDelta::try_seconds(self.seconds)?)?;
 
-        if dt.year() < MIN_YEAR || dt.year() > MAX_YEAR {
+        // The lower limit is checked both as an instant and as a local year: the local year alone
+        // let the first hours of 1601 through in a time zone ahead of UTC, and the conversion in
+        // `apply` panicked (#3453); the instant alone lets local 1600 through behind UTC, which
+        // the picker cannot show.
+        if dt.timestamp() < MIN_UNIX_SECONDS || dt.year() < MIN_YEAR || dt.year() > MAX_YEAR {
             return None;
         }
         Some(dt)
@@ -418,8 +433,77 @@ mod tests {
         assert_eq!(
             back.apply(at(2026, 8, 30, 10, 0, 0)),
             None,
-            "a result below the lower limit ({MIN_YEAR}) must not be returned"
+            "a result below the lower limit (1601 UTC) must not be returned"
         );
+    }
+
+    /// The lower limit is 1601-01-01 00:00 **UTC**, not the year 1601 of the local calendar
+    /// (#3453). In UTC+9, 1601-01-01 08:59 local is still 1600 in UTC and must be refused, while
+    /// 09:00 local is the epoch itself and passes. With the check on the local year, 08:59 passed
+    /// and the conversion to `SystemTime` panicked.
+    #[test]
+    fn a_result_before_the_filetime_epoch_in_utc_is_refused() {
+        let tz = FixedOffset::east_opt(9 * 3600).expect("UTC+9");
+        let base = tz
+            .with_ymd_and_hms(1601, 1, 2, 9, 0, 0)
+            .single()
+            .expect("the base");
+
+        let to_0859 = TimestampShift::parse("-0:0:1 -0:1:0").expect("can be read");
+        assert_eq!(
+            to_0859.apply_at(base),
+            None,
+            "1601-01-01 08:59 in UTC+9 is before the FILETIME epoch"
+        );
+
+        let to_0900 = TimestampShift::parse("-0:0:1 0:0:0").expect("can be read");
+        assert_eq!(
+            to_0900.apply_at(base).map(|dt| dt.timestamp()),
+            Some(MIN_UNIX_SECONDS),
+            "1601-01-01 09:00 in UTC+9 is the FILETIME epoch and is still applied"
+        );
+    }
+
+    /// Behind UTC the local year is the binding limit: in UTC-5, local 1600-12-31 20:00 is
+    /// already 1601 in UTC but cannot be shown in the picker, so it is refused, while local
+    /// 1601-01-01 00:00 passes.
+    #[test]
+    fn a_result_in_the_local_year_1600_is_refused_behind_utc() {
+        let tz = FixedOffset::west_opt(5 * 3600).expect("UTC-5");
+        let base = tz
+            .with_ymd_and_hms(2025, 12, 31, 20, 0, 0)
+            .single()
+            .expect("the base");
+        let back = TimestampShift::parse("-425:0:0 0:0:0").expect("can be read");
+        assert_eq!(back.apply_at(base), None, "local 1600 must be refused");
+
+        let to_1601 = TimestampShift::parse("-425:0:0 4:0:0").expect("can be read");
+        assert_eq!(
+            to_1601
+                .apply_at(base)
+                .map(|dt| (dt.year(), dt.month(), dt.day(), dt.hour())),
+            Some((1601, 1, 1, 0)),
+            "local 1601-01-01 00:00 is still applied"
+        );
+    }
+
+    /// `apply` itself (with the machine's time zone) does not panic for a result at local
+    /// 1601-01-01 00:00 (#3453): the example of the Issue, 2026-01-01 08:00 shifted back by 425
+    /// years. Whether that is before the epoch depends on the machine's offset, so the expected
+    /// value is taken from it. The development machine is UTC+9, where this used to panic.
+    #[test]
+    fn apply_does_not_panic_in_the_first_hours_of_1601() {
+        let shift = TimestampShift::parse("-425:0:0 0:0:0").expect("can be read");
+        let result = shift.apply(at(2026, 1, 1, 8, 0, 0));
+        let local = Local
+            .with_ymd_and_hms(1601, 1, 1, 8, 0, 0)
+            .single()
+            .expect("1601-01-01 08:00 local");
+        if local.timestamp() < MIN_UNIX_SECONDS {
+            assert_eq!(result, None, "before the epoch in UTC, so refused");
+        } else {
+            assert_eq!(result.map(parts), Some((1601, 1, 1, 8, 0, 0)));
+        }
     }
 
     /// Just inside the boundary passes (the range check must not be too broad).
