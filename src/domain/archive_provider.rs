@@ -5,6 +5,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// Asks `provider.exists` for each path in order; once `cancel` is set the rest are
+/// `Err(AppError::OperationCancelled)`. The default of [`ArchiveProvider::exists_each`], shared
+/// with overrides that fall back to it (#3461).
+pub fn exists_one_by_one<P: ArchiveProvider + ?Sized>(
+    provider: &P,
+    archive_path: &Path,
+    entry_paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Vec<Result<bool, AppError>> {
+    entry_paths
+        .iter()
+        .map(|p| {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                Err(AppError::OperationCancelled)
+            } else {
+                provider.exists(archive_path, p, cancel)
+            }
+        })
+        .collect()
+}
+
 /// Information about an entry in a compressed archive.
 ///
 /// Used as the return value of `ArchiveProvider::list_entries` / `list_directory`.
@@ -252,6 +273,19 @@ pub trait ArchiveProvider: Send + Sync {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError>;
+
+    /// Answers the same as [`exists`](Self::exists), for many paths at once. The result has one
+    /// entry per path, in order. The default asks one by one (and answers
+    /// `Err(AppError::OperationCancelled)` for the rest once `cancel` is set); a format whose scan
+    /// is costly overrides it to read the archive once (#3461).
+    fn exists_each(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        exists_one_by_one(self, archive_path, entry_paths, cancel)
+    }
 
     /// Reads the content of the entry at `entry_path` as a byte sequence.
     ///

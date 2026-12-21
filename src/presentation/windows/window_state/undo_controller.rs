@@ -18233,11 +18233,7 @@ mod tests {
         }));
         // Nothing gone: the pairs are this time's results (none here).
         let rebuilt = rebuild_copy_landings(entry.record, &copy_redo_progress(&[0, 1, 2]));
-        assert!(
-            descendant_landings_of(&HistoryEntry::from(rebuilt))
-                .get(&src_of(0))
-                .is_none()
-        );
+        assert!(!descendant_landings_of(&HistoryEntry::from(rebuilt)).contains_key(&src_of(0)));
     }
 
     /// #3461: a child that the first copy kept under another name and that is gone from the source

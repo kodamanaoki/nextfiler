@@ -228,61 +228,40 @@ impl FileSystem for ArchiveFileSystem {
         self.try_exists_impl(path)
     }
 
-    /// Answers many paths from **one** listing of the archive (#3461). Asking `try_exists` for each
-    /// opens and scans the archive every time, which is quadratic for a long list. The answers are
-    /// the same as `try_exists`: staged additions and the root are present, and so is any entry
-    /// or implicit folder of the listing; a path not in the listing is asked on its own. When the
-    /// listing fails, falls back to asking one by one, so each path gets its own failure.
+    /// Answers many paths with one call to the format's `exists_each` (#3461). Asking `try_exists`
+    /// for each opens and scans the archive every time, which is quadratic for a long list; a ZIP
+    /// answers all of them from one scan, by the same rule as `try_exists` (the names a listing
+    /// leaves out, such as `__MACOSX/`, count too). The root and staged additions are present
+    /// without asking the provider, and a failure comes back as the provider's answer for that
+    /// path.
     fn try_exists_each(
         &self,
         paths: &[PathBuf],
         cancel: Option<&AtomicBool>,
     ) -> Vec<Result<bool, AppError>> {
-        let one_by_one = |paths: &[PathBuf]| {
-            let mut out = Vec::with_capacity(paths.len());
-            for p in paths {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                    out.push(Err(AppError::OperationCancelled));
-                } else {
-                    out.push(self.try_exists(p));
-                }
-            }
-            out
-        };
-        if paths.len() <= 1 {
-            return one_by_one(paths);
-        }
-        let Ok(entries) = self.provider.list_entries(&self.archive_path, cancel) else {
-            return one_by_one(paths);
-        };
-        // The entries and every folder above them (the implicit ones too). Compared exactly,
-        // because the check inside an archive is case-sensitive.
-        let mut present = std::collections::HashSet::<String>::new();
-        for entry in &entries {
-            let mut key = writable::normalize(Path::new(&entry.path));
-            while !key.is_empty() && present.insert(key.clone()) {
-                match key.rfind('/') {
-                    Some(i) => key.truncate(i),
-                    None => break,
-                }
+        let mut out: Vec<Option<Result<bool, AppError>>> = Vec::with_capacity(paths.len());
+        let mut asked_at = Vec::new();
+        let mut asked = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            let key = writable::normalize(p);
+            if key.is_empty() || self.is_staged(&key) {
+                out.push(Some(Ok(true)));
+            } else {
+                out.push(None);
+                asked_at.push(i);
+                asked.push(PathBuf::from(key));
             }
         }
-        // A path the listing does not hold is still asked on its own: a format whose listing leaves
-        // entries out (`__MACOSX/` of a ZIP) or spells them otherwise than its lookup must not turn
-        // a present file into a gone one, which would drop its tag. Only the files deleted since
-        // the copy get there, so the scans stay few.
-        paths
-            .iter()
-            .map(|p| {
-                let key = writable::normalize(p);
-                if key.is_empty() || self.is_staged(&key) || present.contains(&key) {
-                    Ok(true)
-                } else if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                    Err(AppError::OperationCancelled)
-                } else {
-                    self.try_exists(p)
-                }
-            })
+        if !asked.is_empty() {
+            let answers = self
+                .provider
+                .exists_each(&self.archive_path, &asked, cancel);
+            for (i, answer) in asked_at.into_iter().zip(answers) {
+                out[i] = Some(answer);
+            }
+        }
+        out.into_iter()
+            .map(|a| a.unwrap_or(Err(AppError::OperationCancelled)))
             .collect()
     }
 
@@ -1896,6 +1875,7 @@ mod tests {
         inner: crate::infrastructure::zip_provider::ZipArchiveProvider,
         listings: std::sync::atomic::AtomicUsize,
         lookups: std::sync::atomic::AtomicUsize,
+        batches: std::sync::atomic::AtomicUsize,
     }
 
     impl ArchiveProvider for CountingZip {
@@ -1924,6 +1904,16 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.exists(a, p, c)
         }
+        fn exists_each(
+            &self,
+            a: &Path,
+            p: &[PathBuf],
+            c: Option<&AtomicBool>,
+        ) -> Vec<Result<bool, AppError>> {
+            self.batches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.exists_each(a, p, c)
+        }
         fn read_entry(
             &self,
             a: &Path,
@@ -1935,11 +1925,12 @@ mod tests {
     }
 
     /// `try_exists_each` answers like `try_exists` for a file, an implicit folder, an explicit
-    /// folder, absent names (one differing only in case), and the root, from a single listing and
-    /// no per-path lookup. Fails when an answer differs from `try_exists`, when a case-only
-    /// difference is taken as present, or when the archive is listed or looked up per path.
+    /// folder, a name a listing leaves out (`__MACOSX/`), absent names (one differing only in
+    /// case), and the root, with one `exists_each` call and no listing or per-path lookup. Fails
+    /// when an answer differs from `try_exists`, when a case-only difference is taken as present,
+    /// when a `__MACOSX/` name is taken as gone, or when the provider is asked per path.
     #[test]
-    fn try_exists_each_matches_try_exists_with_one_listing() {
+    fn try_exists_each_matches_try_exists_in_one_pass() {
         use std::io::Write;
         use zip::write::FileOptions;
 
@@ -1953,12 +1944,15 @@ mod tests {
         zip.write_all(b"x").unwrap();
         zip.start_file("top.txt", options).unwrap();
         zip.write_all(b"x").unwrap();
+        zip.start_file("__MACOSX/x", options).unwrap();
+        zip.write_all(b"x").unwrap();
         zip.finish().unwrap();
 
         let provider = Arc::new(CountingZip {
             inner: Default::default(),
             listings: Default::default(),
             lookups: Default::default(),
+            batches: Default::default(),
         });
         let fs = ArchiveFileSystem::new(zip_path, provider.clone());
         let paths: Vec<PathBuf> = [
@@ -1968,6 +1962,8 @@ mod tests {
             "implicit/deep/file.txt",
             "explicit",
             "explicit/",
+            "__MACOSX/x",
+            "__MACOSX",
             "missing.txt",
             "implicit/deep/missing.txt",
             "TOP.txt",
@@ -1980,7 +1976,8 @@ mod tests {
         .map(PathBuf::from)
         .collect();
         let want = [
-            true, true, true, true, true, true, false, false, false, false, false, false, true,
+            true, true, true, true, true, true, true, true, false, false, false, false, false,
+            false, true,
         ];
 
         let ordering = std::sync::atomic::Ordering::Relaxed;
@@ -1990,25 +1987,21 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(got, want);
-        assert_eq!(provider.listings.load(ordering), 1, "one listing");
-        // Only the six paths the listing does not hold are asked on their own.
-        assert_eq!(
-            provider.lookups.load(ordering),
-            6,
-            "no lookup for a path the listing holds"
-        );
+        assert_eq!(provider.batches.load(ordering), 1, "one batch call");
+        assert_eq!(provider.lookups.load(ordering), 0, "no per-path lookup");
+        assert_eq!(provider.listings.load(ordering), 0, "no listing");
 
         let single: Vec<bool> = paths.iter().map(|p| fs.try_exists(p).unwrap()).collect();
         assert_eq!(single, want, "the same answers as try_exists");
     }
 
-    /// A failing listing falls back to one lookup per path, each with its own result, and the
-    /// result has one entry per path.
-    /// Fails when the failure is turned into an answer for every path, or the length differs.
+    /// The provider's own answers come back in the input order, one per path, with each failure
+    /// kept; the root is present without asking. Fails when a failure is turned into an answer for
+    /// every path, the order shifts around the root, or the length differs.
     #[test]
-    fn try_exists_each_falls_back_when_the_listing_fails() {
-        struct ListFails;
-        impl ArchiveProvider for ListFails {
+    fn try_exists_each_returns_the_provider_answers_in_order() {
+        struct Scripted;
+        impl ArchiveProvider for Scripted {
             fn supported_extensions(&self) -> &[&str] {
                 &["zip"]
             }
@@ -2017,7 +2010,7 @@ mod tests {
                 _: &Path,
                 _: Option<&AtomicBool>,
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
-                Err(AppError::Io(std::io::Error::from_raw_os_error(59)))
+                Ok(vec![])
             }
             fn list_directory(
                 &self,
@@ -2027,8 +2020,20 @@ mod tests {
             ) -> Result<Vec<crate::domain::ArchiveEntry>, AppError> {
                 Ok(vec![])
             }
-            fn exists(&self, _: &Path, p: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
-                Ok(p == Path::new("a.txt"))
+            fn exists(&self, _: &Path, _: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+                unreachable!("the batch is answered by exists_each")
+            }
+            fn exists_each(
+                &self,
+                _: &Path,
+                p: &[PathBuf],
+                _: Option<&AtomicBool>,
+            ) -> Vec<Result<bool, AppError>> {
+                assert_eq!(p, [PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
+                vec![
+                    Ok(false),
+                    Err(AppError::Io(std::io::Error::from_raw_os_error(59))),
+                ]
             }
             fn read_entry(
                 &self,
@@ -2039,13 +2044,16 @@ mod tests {
                 Ok(vec![])
             }
         }
-        let fs = ArchiveFileSystem::new(PathBuf::from("t.zip"), Arc::new(ListFails));
-        let paths = [PathBuf::from("a.txt"), PathBuf::from("b.txt")];
-        let got: Vec<bool> = fs
-            .try_exists_each(&paths, None)
-            .into_iter()
-            .map(|r| r.unwrap())
-            .collect();
-        assert_eq!(got, vec![true, false]);
+        let fs = ArchiveFileSystem::new(PathBuf::from("t.zip"), Arc::new(Scripted));
+        let paths = [
+            PathBuf::from("a.txt"),
+            PathBuf::from(""),
+            PathBuf::from("b.txt"),
+        ];
+        let got = fs.try_exists_each(&paths, None);
+        assert_eq!(got.len(), 3);
+        assert!(matches!(got[0], Ok(false)));
+        assert!(matches!(got[1], Ok(true)));
+        assert!(matches!(&got[2], Err(AppError::Io(e)) if e.raw_os_error() == Some(59)));
     }
 }
