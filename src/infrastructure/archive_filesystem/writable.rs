@@ -548,20 +548,29 @@ impl WritableFileSystem for ArchiveFileSystem {
                 .map(|add| add.modified = Some(modified))
                 .is_some()
         });
-        match amended {
-            Some(true) => return Ok(()),
-            Some(false) => {
-                if !self.exists_key(&key)? {
-                    return Err(AppError::PathNotFound(key));
-                }
-                let pushed = self
-                    .writes
-                    .with_current(|batch| batch.plan.retimes.push((key.clone(), modified)));
-                if pushed.is_some() {
-                    return Ok(());
-                }
+        if amended == Some(true) {
+            return Ok(());
+        }
+        // Refuse a time the format cannot hold for an entry already in the archive, before it is
+        // queued: stored, it would become another date with success (#3457), and refused at
+        // commit it would fail the whole batch. A staged addition above is a transfer into the
+        // archive, which is not failed for a time it cannot copy: the rewrite gives it the
+        // format's fallback date, as it always has.
+        if !self.editor()?.stores_modified(modified) {
+            return Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-invalid-timestamp",
+            )));
+        }
+        if amended.is_some() {
+            if !self.exists_key(&key)? {
+                return Err(AppError::PathNotFound(key));
             }
-            None => {}
+            let pushed = self
+                .writes
+                .with_current(|batch| batch.plan.retimes.push((key.clone(), modified)));
+            if pushed.is_some() {
+                return Ok(());
+            }
         }
         let plan = ArchiveEditPlan {
             retimes: vec![(key, modified)],

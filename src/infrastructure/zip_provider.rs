@@ -426,6 +426,13 @@ impl ArchiveEditor for ZipArchiveProvider {
     ) -> Result<(), AppError> {
         zip_edit::apply(archive_path, self.code_page_for(archive_path), plan, cancel)
     }
+
+    /// The rewrite stores the DOS date and time only (it drops the extended timestamp of the
+    /// entry), which runs from 1980 to 2107 in local time. Outside, the rewrite used to store
+    /// 1980-01-01 and report success (#3457).
+    fn stores_modified(&self, modified: std::time::SystemTime) -> bool {
+        crate::infrastructure::dos_time::system_time_to_dos_local(modified).is_some()
+    }
 }
 
 impl ArchiveProvider for ZipArchiveProvider {
