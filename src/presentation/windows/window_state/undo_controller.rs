@@ -3561,7 +3561,12 @@ fn partly_arrived_tag_changes(
 /// Only what is applied now is narrowed. The record on the stack keeps the changes, so that the next
 /// Redo, which can bring the file, copies its tags.
 fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryEntry {
-    let OperationRecord::Copy { items, .. } = &entry.record else {
+    let OperationRecord::Copy {
+        items,
+        descendant_landings,
+        ..
+    } = &entry.record
+    else {
         return entry.clone();
     };
     if (info.unarrived.is_empty() && info.gone_sources.is_empty()) || entry.tag_changes.is_empty() {
@@ -3569,15 +3574,13 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     }
     // A file that was already gone from the source when the Redo ran leaves no row on any route,
     // and the folder created anew holds nothing of that name (#3461). The job asked the source
-    // for each of them (`redo_probe_sources`), and those certainly absent are matched like rows.
+    // for each of them (`redo_probe_sources`), and those certainly absent are matched like rows,
+    // spelled by the landing the record holds for them.
+    let gone = gone_at_recorded_landings(info, items, descendant_landings);
     let rows: Vec<tag_follow::UnarrivedRows> = items
         .iter()
         .map(|(src, dest)| {
-            tag_follow::UnarrivedRows::landed_under(
-                info.unarrived.iter().chain(&info.gone_sources),
-                src,
-                dest,
-            )
+            tag_follow::UnarrivedRows::landed_under(info.unarrived.iter().chain(&gone), src, dest)
         })
         .collect();
     let (spans_ok, slices) = item_tag_slices(entry, items.len());
@@ -3601,6 +3604,52 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     }
     narrowed.tag_spans = Some(spans);
     narrowed
+}
+
+/// The sources found gone ([`TransferUndoInfo::gone_sources`], #3461), each at or below a child that
+/// the record notes under another name (`descendant_landings`, #3451) rewritten so that
+/// [`tag_follow::UnarrivedRows::landed_under`], which only swaps the item's source for its
+/// destination, arrives at that landing (`src\a.txt` noted at `dest\a~1.txt` becomes
+/// `src\a~1.txt`). The others are kept as they are. This is the reverse of how
+/// [`redo_probe_sources`] turned the landing back into the source.
+fn gone_at_recorded_landings(
+    info: &TransferUndoInfo,
+    items: &[(PathBuf, PathBuf)],
+    descendant_landings: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+) -> Vec<crate::application::job_manager::UnarrivedItem> {
+    info.gone_sources
+        .iter()
+        .map(|gone| {
+            let respelled = items.iter().find_map(|(src, dest)| {
+                descendant_landings
+                    .get(src)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|landing| {
+                        let rest = gone.path.strip_prefix(&landing.src).ok()?;
+                        let below = landing.dest.strip_prefix(dest).ok()?;
+                        // `join("")` would add a separator, so an empty rest is not joined.
+                        let at: PathBuf = src
+                            .join(below)
+                            .components()
+                            .chain(rest.components())
+                            .collect();
+                        Some((landing.src.components().count(), at))
+                    })
+                    .max_by_key(|(depth, _)| *depth)
+                    .map(|(_, path)| path)
+            });
+            match respelled {
+                // The landing is a name of its own, so it is matched as spelled.
+                Some(path) => crate::application::job_manager::UnarrivedItem {
+                    exact_components: vec![true; path.components().count()],
+                    fs: gone.fs.clone(),
+                    path,
+                },
+                None => gone.clone(),
+            }
+        })
+        .collect()
 }
 
 /// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
@@ -4743,9 +4792,6 @@ fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
     }
 }
 
-/// The item list that the Redo of a Copy / Move submits (#2789). The sources with the forward
-/// placement (#1645), and the name in the progress is [`names_at_src`]. Empty for a record that is
-/// not a transfer.
 /// The source paths of the files that the Redo of a copy is to tag below its items (#3461), for
 /// the job to ask before the transfer ([`TransferUndoInfo::gone_sources`]).
 ///
@@ -4779,7 +4825,10 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<PathBuf> {
                 .flatten()
                 .filter_map(|landing| {
                     let rest = at.strip_prefix(&landing.dest).ok()?;
-                    Some((landing.dest.components().count(), landing.src.join(rest)))
+                    // `join("")` would add a separator that the file system reads as a folder.
+                    let source: PathBuf =
+                        landing.src.components().chain(rest.components()).collect();
+                    Some((landing.dest.components().count(), source))
                 })
                 .max_by_key(|(depth, _)| *depth)
                 .map(|(_, source)| source);
@@ -4797,6 +4846,9 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<PathBuf> {
     probes
 }
 
+/// The item list that the Redo of a Copy / Move submits (#2789). The sources with the forward
+/// placement (#1645), and the name in the progress is [`names_at_src`]. Empty for a record that is
+/// not a transfer.
 fn redo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
     match record {
         OperationRecord::Copy {
@@ -18020,14 +18072,77 @@ mod tests {
                 }],
             );
         }
+        let probes = redo_probe_sources(&renamed);
         assert_eq!(
-            redo_probe_sources(&renamed),
+            probes,
             vec![
                 src_of(0).join("A.txt"),
                 src_of(0).join("b.txt"),
                 src_of(0).join("sub\\c.txt"),
                 src_of(0).join("a.txt"),
             ]
+        );
+        // `PathBuf` equality ignores a trailing separator, which the file system does not.
+        assert_eq!(probes[3].as_os_str(), src_of(0).join("a.txt").as_os_str());
+    }
+
+    /// `copy3` whose item 0 is a folder in which `A.txt` and `a.txt` met on the first copy (#3451):
+    /// `a.txt` landed as `a~1.txt`, and the record notes that landing.
+    fn copy_entry_with_a_renamed_child() -> (HistoryEntry, [TagKeyChange; 3]) {
+        let dir = dest_of(0);
+        let changes = [
+            copied_at(&dir),
+            copied_at(&dir.join("A.txt")),
+            copied_at(&dir.join("a~1.txt")),
+        ];
+        let mut entry = copy3(changes.to_vec(), Some(vec![3, 0, 0]));
+        if let OperationRecord::Copy {
+            descendant_landings,
+            ..
+        } = &mut entry.record
+        {
+            descendant_landings.insert(
+                src_of(0),
+                vec![crate::application::job_manager::DescendantLanding {
+                    src: src_of(0).join("a.txt"),
+                    dest: dir.join("a~1.txt"),
+                    rel_dir: Vec::new(),
+                    whole: false,
+                }],
+            );
+        }
+        (entry, changes)
+    }
+
+    /// #3461: a child that the first copy kept under another name and that is gone from the source
+    /// gets no tag at that name, and the other one of the pair keeps its tag; also when the spans
+    /// are lost. Fails when: the gone source is matched by its own name below the item (which names
+    /// `A.txt` where case is folded, and nothing that the record holds otherwise).
+    #[test]
+    fn a_copy_redo_skips_a_gone_child_that_landed_under_another_name() {
+        let (entry, [dir, upper, renamed]) = copy_entry_with_a_renamed_child();
+        let info = with_gone(
+            copy_redo_progress(&[0, 1, 2]),
+            &[(src_of(0).join("a.txt"), false)],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![dir.clone(), upper.clone()]
+        );
+        let mut no_spans = entry.clone();
+        no_spans.tag_spans = None;
+        assert_eq!(
+            without_unarrived_copies(&no_spans, &info).tag_changes,
+            vec![dir.clone(), upper.clone()]
+        );
+        // `A.txt` gone in a folder that tells case apart leaves `a~1.txt` alone.
+        let info = with_gone(
+            copy_redo_progress(&[0, 1, 2]),
+            &[(src_of(0).join("A.txt"), true)],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![dir, renamed]
         );
     }
 

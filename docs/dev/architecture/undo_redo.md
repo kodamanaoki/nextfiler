@@ -746,7 +746,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   - A file deleted from the source since the copy leaves no row, and the created folder holds nothing of its name (#3461). So the redo turns the landing of each
     tagged file below its items back into the source (through `descendant_landings` where it was noted under another name, otherwise by its path below the item;
     `redo_probe_sources`) and hands the list to the job (`JobManager::request_copy_items_probing`). The job asks the source file system before the transfer, on its
-    own thread, and notes those certainly absent in `TransferUndoInfo::gone_sources`, which are taken out like the rows. An unknown answer keeps the tag. A landing
+    own thread, and notes those certainly absent in `TransferUndoInfo::gone_sources`, which are taken out like the rows (one noted under another name is matched at that landing, `gone_at_recorded_landings`). An unknown answer keeps the tag. A landing
     that cannot be turned back (an ID-based key) is not asked about.
   - When a merge is taken apart because a file and a folder collide inside it (#3409), the children that overwrote a file or merged into a folder are handled the same
     way (`landed_children`).
