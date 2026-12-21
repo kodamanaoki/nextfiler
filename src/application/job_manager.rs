@@ -2316,9 +2316,11 @@ impl JobManager {
     }
 
     /// [`request_copy_items`](Self::request_copy_items) that also asks the job to probe sources
-    /// (#3461). A copy the user starts (#3466) and the Redo of a copy use it. Each of `probe_sources` names its owner among
-    /// `items` explicitly ([`SourceProbe::item`]); the job asks that item's file system whether
-    /// the path exists before the transfer, and records the certainly absent ones in
+    /// (#3461). A copy the user starts (#3466) and the Redo of a copy use it, and so must any
+    /// submission whose tags are followed: without the probes, the tag of a file that is in the
+    /// Recycle Bin goes to the destination. Each of `probe_sources` names its owner among `items`
+    /// explicitly ([`SourceProbe::item`]); the job asks that item's file system whether the path
+    /// exists before the transfer, and records the certainly absent ones in
     /// [`TransferUndoInfo::gone_sources`].
     pub fn request_copy_items_probing(
         &self,
@@ -2421,10 +2423,11 @@ impl JobManager {
     }
 
     /// [`request_duplicate_items`](Self::request_duplicate_items) that also asks the job to probe
-    /// sources (#3465). A duplicate the user starts (#3466) and its Redo use it. Each of `probe_sources` names its
-    /// owner among `items` explicitly ([`SourceProbe::item`] is an item's `source`); the job asks
-    /// `fs` whether the path exists before duplicating, and records the certainly absent ones in
-    /// [`TransferUndoInfo::gone_sources`].
+    /// sources (#3465). A duplicate the user starts (#3466) and its Redo use it, for the same
+    /// reason as [`request_copy_items_probing`](Self::request_copy_items_probing). Each of
+    /// `probe_sources` names its owner among `items` explicitly ([`SourceProbe::item`] is an item's
+    /// `source`); the job asks `fs` whether the path exists before duplicating, and records the
+    /// certainly absent ones in [`TransferUndoInfo::gone_sources`].
     pub fn request_duplicate_items_probing(
         &self,
         items: Vec<DuplicateItem>,

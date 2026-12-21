@@ -845,7 +845,9 @@ Recycle Bin keeps its key, so that restoring it brings the tag back, and a file 
 application leaves its key too. When a folder is copied or duplicated, the job asks the source about each
 tagged file below it before the transfer, and the tags of those that are certainly gone are not copied (when
 the answer is unknown, the tag is copied). The keys at the source are not touched. It is not asked where the
-keys go by ID (Google Drive, Box, pCloud, MEGA): there only what arrived is followed in the first place.
+keys go by ID (Google Drive, Box, pCloud, MEGA): there only what arrived is followed in the first place. On a connection or a cloud the question is one
+round trip per tagged file, before the first byte is carried. A tag left out here is not in the history
+either, as for a skipped file: a Redo after the file was restored brings the file without its tag.
 
 In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
