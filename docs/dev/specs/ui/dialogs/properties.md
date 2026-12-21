@@ -237,7 +237,10 @@ chosen with the radio buttons at the top (#1465. [§4.4](#44-relative-shift-cloc
     whose first hours in a time zone ahead of UTC are still 1600 in UTC) or a wall-clock time skipped by daylight saving time.
     A wall-clock time that occurs twice takes the earlier instant, as a relative shift does
 - The initial values are the date-times of the focused item (the modified time is `last_modified`, and the created / accessed times are read with
-  `read_timestamps` only on an FS that supports all three. If they cannot be obtained, the current time)
+  `read_timestamps` only on an FS that supports all three. If they cannot be obtained, the current time).
+  A value whose local year is outside 1601 to 9999 shows the first or last instant the field can show
+  (1601-01-01 00:00:00 / 9999-12-31 23:59:59) as a whole, not just a clamped year (#3462): in a time zone behind UTC the
+  first hours of 1601 UTC are 1600-12-31 locally, and clamping only the year showed 1601-12-31
 - `show(initial, support, font)` returns a `TimestampChangeSpec` as an `Option`. For absolute specification,
   `Absolute` (a `FileTimestamps` that is "`Some` only for the checked kinds"); for relative shift,
   `Relative` (the set of checked kinds, `TimestampKinds`, and the shift amount, `TimestampShift`)
