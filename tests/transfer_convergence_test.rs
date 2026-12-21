@@ -70,11 +70,11 @@ const SRC_DIR: &str = "src";
 /// [`NON_TRANSFER_REQUESTS`] it covers the whole.
 const TRANSFER_REQUESTS: [&str; 6] = [
     "request_copy_items",
-    // The Redo of a copy, which also asks the job about the sources of its tagged files (#3461).
+    // A copy, or its Redo, that also asks the job about the sources of its tagged files (#3461, #3466).
     "request_copy_items_probing",
     "request_move_items",
     "request_duplicate_items",
-    // The Redo of a duplicate, which also asks the job about the sources of its tagged files (#3465).
+    // The same for a duplicate (#3465, #3466).
     "request_duplicate_items_probing",
     "request_sync_apply",
 ];
@@ -228,7 +228,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_confirmed_transfer",
-        "request_copy_items",
+        "request_copy_items_probing",
     ),
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
@@ -243,7 +243,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_duplicate",
-        "request_duplicate_items",
+        "request_duplicate_items_probing",
     ),
     // An exception (folder synchronization #940). Decided to be a permanent exception (#1916). The
     // preview is opened by posting, so the submission is in `open_preview` of the delivery

@@ -3916,35 +3916,60 @@ fn gone_items(gone: Vec<(super::SourceFs, PathBuf)>) -> Vec<super::UnarrivedItem
         .collect()
 }
 
-/// Asks, before a transfer, which of `probes` are certainly absent (#3461, #3465). The file system
-/// asked is that of the item the probe names, found by `owner_fs` (not by path prefix: a flat-ID
-/// source such as Google Drive has children whose path does not start with the parent's); a probe
-/// whose item has no owner is ignored. The paths of one file system are asked in one
-/// `try_exists_each` call. Only `Ok(false)` counts: an error is "unknown" and is left out, so that
-/// a tag is kept rather than dropped. Stops asking when the job is canceled.
+/// Asks, before a transfer, which of `probes` are certainly absent (#3461, #3465, #3466). The file
+/// system asked is that of the item the probe names, looked up in `owners` (not by path prefix: a
+/// flat-ID source such as Google Drive has children whose path does not start with the parent's); a
+/// probe whose item has no owner is ignored. Where the same path is sent from two connections at once,
+/// both are asked, and each answers for its own item. The paths of one file system are asked in one
+/// `try_exists_each` call, each once. Only `Ok(false)` counts: an error is "unknown" and is left out,
+/// so that a tag is kept rather than dropped. Stops asking when the job is canceled.
 fn probe_gone_sources<'a>(
     probes: &[super::SourceProbe],
-    owner_fs: impl Fn(&Path) -> Option<&'a Arc<dyn FileSystem>>,
+    owners: impl Iterator<Item = (&'a Path, &'a Arc<dyn FileSystem>)>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<(super::SourceFs, PathBuf)> {
+    if probes.is_empty() {
+        return Vec::new();
+    }
+    let mut owner_fs = std::collections::HashMap::<&Path, Vec<&Arc<dyn FileSystem>>>::new();
+    for (item, fs) in owners {
+        let known = owner_fs.entry(item).or_default();
+        if !known
+            .iter()
+            .any(|k| crate::domain::file_system::is_same_filesystem(k.as_ref(), fs.as_ref()))
+        {
+            known.push(fs);
+        }
+    }
     // The paths grouped by file system, in first-seen order.
-    let mut groups: Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> = Vec::new();
+    type Group<'p> = (
+        Arc<dyn FileSystem>,
+        Vec<PathBuf>,
+        std::collections::HashSet<&'p Path>,
+    );
+    let mut groups: Vec<Group> = Vec::new();
     for probe in probes {
         if probe.path == probe.item {
             continue;
         }
-        let Some(owner) = owner_fs(&probe.item) else {
-            continue;
-        };
-        match groups.iter_mut().find(|(fs, _)| {
-            crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.as_ref())
-        }) {
-            Some((_, paths)) => paths.push(probe.path.clone()),
-            None => groups.push((owner.clone(), vec![probe.path.clone()])),
+        for owner in owner_fs.get(probe.item.as_path()).into_iter().flatten() {
+            let at = groups
+                .iter()
+                .position(|(fs, ..)| {
+                    crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.as_ref())
+                })
+                .unwrap_or_else(|| {
+                    groups.push(((*owner).clone(), Vec::new(), Default::default()));
+                    groups.len() - 1
+                });
+            let (_, paths, seen) = &mut groups[at];
+            if seen.insert(&probe.path) {
+                paths.push(probe.path.clone());
+            }
         }
     }
     let mut gone = Vec::new();
-    for (fs, paths) in groups {
+    for (fs, paths, _) in groups {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
@@ -4001,12 +4026,9 @@ impl CopyJob {
     ) -> Vec<(super::SourceFs, PathBuf)> {
         probe_gone_sources(
             &self.probe_sources,
-            |item| {
-                self.items
-                    .iter()
-                    .find(|owner| owner.path == item)
-                    .map(|owner| &owner.fs)
-            },
+            self.items
+                .iter()
+                .map(|owner| (owner.path.as_path(), &owner.fs)),
             cancel,
         )
     }
@@ -5362,8 +5384,8 @@ impl FileJob for DuplicateJob {
     /// appearance, so a series with a gap in the middle would be mismatched.
     ///
     /// Before the loop, [`probe_sources`](Self::probe_sources) are asked and the certainly absent
-    /// ones go to [`TransferUndoInfo::gone_sources`] (#3465); the Redo of a duplicate must not tag
-    /// a key that has no file in the folder it created.
+    /// ones go to [`TransferUndoInfo::gone_sources`] (#3465); neither a duplicate (#3466) nor its
+    /// Redo must tag a key that has no file in the folder it created.
     ///
     /// The cancel flag is checked both **between items** (this loop) and **inside an item**
     /// (`ctx.cancellation_token` passed to `duplicate_item`; #2066). With only the check between
@@ -5392,12 +5414,9 @@ impl FileJob for DuplicateJob {
         let total = self.items.len();
         let gone_sources = gone_items(probe_gone_sources(
             &self.probe_sources,
-            |item| {
-                self.items
-                    .iter()
-                    .any(|owner| owner.source == item)
-                    .then_some(&self.fs)
-            },
+            self.items
+                .iter()
+                .map(|owner| (owner.source.as_path(), &self.fs)),
             ctx.cancellation_token,
         ));
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -10863,6 +10882,26 @@ mod copy_probe_owner_tests {
         let gone = job.probe_gone_sources(&cancel);
         let paths: Vec<PathBuf> = gone.into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, vec![PathBuf::from("idgone")]);
+    }
+
+    /// The same path sent from two connections at once is asked on both, and each answers for its own
+    /// item (#3466). Fails when only the first item of that path is asked, or when a repeated probe is
+    /// noted twice.
+    #[test]
+    fn copy_job_probes_the_same_path_on_each_connection() {
+        let has: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["/home/F/a.txt"]));
+        let lacks: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let ask = probe("/home/F", "/home/F/a.txt");
+        let job = job(
+            vec![source("/home/F", &has), source("/home/F", &lacks)],
+            vec![ask.clone(), ask],
+        );
+        let gone = job.probe_gone_sources(&AtomicBool::new(false));
+        assert_eq!(gone.len(), 1);
+        assert!(crate::domain::file_system::is_same_filesystem(
+            gone[0].0.0.as_ref(),
+            lacks.as_ref()
+        ));
     }
 
     /// A job that is already canceled asks nothing.

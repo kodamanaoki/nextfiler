@@ -94,7 +94,7 @@ fn transfer_until(
     let dest = dest.to_path_buf();
     let job: Box<dyn FileJob> = if mode == Mode::Copy {
         Box::new(CopyJob {
-            probe_sources: Vec::new(),
+            probe_sources: plan.source_probes(store),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -283,7 +283,8 @@ fn a_cancelled_merge_tags_what_arrived_before() {
 
 /// `F` with the files `names` on a server.
 fn server(root: &Path, names: &[&str]) -> Arc<dyn FileSystem> {
-    let fs = MockFileSystem::new(vec![]);
+    let mut fs = MockFileSystem::new(vec![]);
+    fs.existing_paths = names.iter().map(|name| root.join(name)).collect();
     fs.mark_as_dir(root.to_path_buf());
     let rows = names
         .iter()
@@ -367,4 +368,80 @@ fn two_servers_with_the_same_path_keep_their_own_pairs() {
             assert_eq!(store.assigned_ids(&landed[0]), red, "{label}");
         }
     }
+}
+
+/// #3466: `F` is copied to a place that has none, after `a.txt` and the folder `box` were taken away
+/// from it (sent to the Recycle Bin, or deleted outside the app); their keys are still in the store.
+/// Only `b.txt` gets a tag at the destination, and the keys at the source all stay, so that a restored
+/// file has its tag again. Fails when: the gone sources are not read, only the row's own key is left
+/// out and not what was below a gone folder, or the keys at the source are touched.
+#[test]
+fn a_copy_tags_nothing_that_is_gone_from_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    std::fs::create_dir_all(at(r"s\F")).unwrap();
+    std::fs::create_dir_all(at("d")).unwrap();
+    std::fs::write(at(r"s\F\b.txt"), "b").unwrap();
+    let keys: Vec<String> = ["a.txt", "b.txt", r"box\in.txt"]
+        .iter()
+        .map(|rel| key(&at(r"s\F").join(rel)))
+        .collect();
+    let (store, red) = store_with(&keys);
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let src: Source = (at(r"s\F"), fs.clone(), key(&at(r"s\F")));
+    transfer(Mode::Copy, &[src], (&at("d"), fs), None, &store);
+
+    for source in &keys {
+        assert_eq!(store.assigned_ids(source), red, "{source}");
+    }
+    assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
+    assert_eq!(store.assigned_keys().len(), keys.len() + 1);
+}
+
+/// #3466: in a folder that tells names apart by case, `a.txt` is gone and `A.txt` is there; the tag of
+/// `A.txt` is copied and that of `a.txt` is not. Fails when: the gone source is matched with case
+/// folded.
+#[test]
+fn a_copy_tells_a_gone_source_from_its_case_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    std::fs::create_dir_all(at(r"s\F")).unwrap();
+    std::fs::create_dir_all(at("d")).unwrap();
+    if !crate::infrastructure::local_filesystem::query::set_case_sensitive(&at(r"s\F"), true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    std::fs::write(at(r"s\F\A.txt"), "A").unwrap();
+    let keys = [key(&at(r"s\F\A.txt")), key(&at(r"s\F\a.txt"))];
+    let (store, red) = store_with(&keys);
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let src: Source = (at(r"s\F"), fs.clone(), key(&at(r"s\F")));
+    transfer(Mode::Copy, &[src], (&at("d"), fs), None, &store);
+
+    assert_eq!(store.assigned_ids(&key(&at(r"d\F\A.txt"))), red);
+    assert!(store.assigned_ids(&key(&at(r"d\F\a.txt"))).is_empty());
+}
+
+/// #3466: when the source cannot tell whether the file is there, its tag is copied as before. Fails
+/// when: an error is taken for "gone".
+#[test]
+fn a_copy_keeps_the_tag_of_a_source_whose_presence_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = PathBuf::from("/home/F");
+    let url = |name: &str| {
+        VirtualPath::from_string(&format!("sftp://host/home/F{name}")).to_canonical_url()
+    };
+    let keys = [url("/unknown.txt"), url("/gone.txt")];
+    let (store, red) = store_with(&keys);
+    let server = MockFileSystem::new(vec![]).presence_unknown(vec!["/home/F/unknown.txt"]);
+    server.mark_as_dir(root.clone());
+    server.set_directory_listing(root.clone(), Vec::new());
+    let server: Arc<dyn FileSystem> = Arc::new(server);
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let src: Source = (root, server, url(""));
+    transfer(Mode::Copy, &[src], (dir.path(), disk), None, &store);
+
+    let there = dir.path().join("F");
+    assert_eq!(store.assigned_ids(&key(&there.join("unknown.txt"))), red);
+    assert!(store.assigned_ids(&key(&there.join("gone.txt"))).is_empty());
 }

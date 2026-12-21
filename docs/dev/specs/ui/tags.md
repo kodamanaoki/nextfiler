@@ -838,7 +838,16 @@ what merged, #3429). A folder that a streaming transfer (between two file system
 cannot copy or move by itself) carries and that stops midway, by a failure or a cancellation, is treated
 the same way, also where it did not merge: the files that were written completely get the tags, the one
 being written does not (#3449). The exception is the same: a cancelled redo of a copy applies none for
-such a folder either, merged or not. In the Redo of a copy that creates the folder anew, a file that has
+such a folder either, merged or not.
+
+**A file that is not at the source gives no tag to the destination** (#3466). Sending a file to the
+Recycle Bin keeps its key, so that restoring it brings the tag back, and a file deleted outside the
+application leaves its key too. When a folder is copied or duplicated, the job asks the source about each
+tagged file below it before the transfer, and the tags of those that are certainly gone are not copied (when
+the answer is unknown, the tag is copied). The keys at the source are not touched. It is not asked where the
+keys go by ID (Google Drive, Box, pCloud, MEGA): there only what arrived is followed in the first place.
+
+In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
 the source about each tagged file before copying, and leaves out those that are certainly gone (when the
 answer is unknown, the tag is kept). The Redo of a duplicate does the same for the item it creates anew

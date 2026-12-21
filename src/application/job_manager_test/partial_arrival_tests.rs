@@ -34,9 +34,13 @@ impl JobUiDelegate for SkipOne {
 
 /// The folder `root` with the files `names` and the subfolder `sub` with `deep.txt`.
 fn source(root: &Path, names: &[&str]) -> Arc<MockFileSystem> {
-    let fs = MockFileSystem::new(vec![]);
+    let mut fs = MockFileSystem::new(vec![]);
     let row = |name: &str, at: PathBuf, kind| FileItem::new(name.to_string(), at, kind, 1, None, 0);
     let sub = root.join("sub");
+    // What a tag can be on; the job asks whether it is there (#3466).
+    fs.existing_paths = names.iter().map(|name| root.join(name)).collect();
+    fs.existing_paths
+        .extend([sub.clone(), sub.join("deep.txt")]);
     fs.mark_as_dir(root.to_path_buf());
     fs.mark_as_dir(sub.clone());
     let mut rows = vec![row("sub", sub.clone(), FileType::Directory)];
@@ -181,7 +185,7 @@ fn run_with(
         })
     } else {
         Box::new(CopyJob {
-            probe_sources: Vec::new(),
+            probe_sources: plan.source_probes(store),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -437,11 +441,15 @@ fn names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs() {
 /// `F` at `root` on a server that tells names apart by case: the files `a.txt` and `A.txt`, and the
 /// folders `sub` (with `deep.txt`) and `Sub` (with `up.txt`).
 fn meeting_source(root: &Path) -> Arc<MockFileSystem> {
-    let src = source(root, &["a.txt", "A.txt"]);
+    let mut src = source(root, &["a.txt", "A.txt"]);
     let row = |name: &str, at: PathBuf, kind| FileItem::new(name.to_string(), at, kind, 1, None, 0);
     let upper = root.join("Sub");
     src.mark_as_dir(upper.clone());
     let upper_file = upper.join("up.txt");
+    let known = &mut Arc::get_mut(&mut src)
+        .expect("not shared yet")
+        .existing_paths;
+    known.extend([upper.clone(), upper_file.clone()]);
     src.set_read_data(upper_file.clone(), b"up".to_vec());
     src.set_directory_listing(
         upper.clone(),
@@ -923,7 +931,11 @@ fn a_folder_that_shares_the_name_of_a_created_one_keeps_its_tag() {
         End::local(dir.path().to_str().unwrap()),
     );
     let root = from.path.join("F");
-    let src = source(&root, &["broken.txt"]);
+    let mut src = source(&root, &["broken.txt"]);
+    let known = &mut Arc::get_mut(&mut src)
+        .expect("not shared yet")
+        .existing_paths;
+    known.extend(["id1", "id2"].map(|id| root.join(id)));
     src.set_read_breaks(root.join("broken.txt"));
     let row = |id: &str, kind| FileItem::new("Sub".to_string(), root.join(id), kind, 1, None, 0);
     let mut rows = vec![FileItem::new(

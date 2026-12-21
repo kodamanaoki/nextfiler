@@ -805,10 +805,10 @@ pub struct TransferUndoInfo {
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
     /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`],
     /// [`DuplicateJob::probe_sources`]) that were certainly absent from their source file system
-    /// before the transfer (#3461, #3465). A source that was gone from the start leaves no row on
-    /// any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag follow-up
-    /// of the Redo of a copy or a duplicate, which must not tag a key that has no file in the
-    /// folder it created. A probe that failed (unknown) is not recorded.
+    /// before the transfer (#3461, #3465, #3466). A source that was gone from the start leaves no
+    /// row on any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag
+    /// follow-up of a copy or a duplicate and of their Redo, which must not tag a key that has no
+    /// file in the folder it created. A probe that failed (unknown) is not recorded.
     pub gone_sources: Vec<UnarrivedItem>,
 }
 
@@ -2316,7 +2316,7 @@ impl JobManager {
     }
 
     /// [`request_copy_items`](Self::request_copy_items) that also asks the job to probe sources
-    /// (#3461). Only the Redo of a copy uses it. Each of `probe_sources` names its owner among
+    /// (#3461). A copy the user starts (#3466) and the Redo of a copy use it. Each of `probe_sources` names its owner among
     /// `items` explicitly ([`SourceProbe::item`]); the job asks that item's file system whether
     /// the path exists before the transfer, and records the certainly absent ones in
     /// [`TransferUndoInfo::gone_sources`].
@@ -2421,7 +2421,7 @@ impl JobManager {
     }
 
     /// [`request_duplicate_items`](Self::request_duplicate_items) that also asks the job to probe
-    /// sources (#3465). Only the Redo of a duplicate uses it. Each of `probe_sources` names its
+    /// sources (#3465). A duplicate the user starts (#3466) and its Redo use it. Each of `probe_sources` names its
     /// owner among `items` explicitly ([`SourceProbe::item`] is an item's `source`); the job asks
     /// `fs` whether the path exists before duplicating, and records the certainly absent ones in
     /// [`TransferUndoInfo::gone_sources`].
