@@ -68,12 +68,14 @@ const SRC_DIR: &str = "src";
 /// Only **what carries an existing real entity to another place the user chose** is listed. What is
 /// listed and what is not is exactly the range the merge-point claim covers, so together with
 /// [`NON_TRANSFER_REQUESTS`] it covers the whole.
-const TRANSFER_REQUESTS: [&str; 5] = [
+const TRANSFER_REQUESTS: [&str; 6] = [
     "request_copy_items",
     // The Redo of a copy, which also asks the job about the sources of its tagged files (#3461).
     "request_copy_items_probing",
     "request_move_items",
     "request_duplicate_items",
+    // The Redo of a duplicate, which also asks the job about the sources of its tagged files (#3465).
+    "request_duplicate_items_probing",
     "request_sync_apply",
 ];
 
@@ -266,7 +268,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/undo_controller.rs",
         "submit_forward",
-        "request_duplicate_items",
+        "request_duplicate_items_probing",
     ),
     (
         "src/presentation/windows/window_state/undo_controller.rs",

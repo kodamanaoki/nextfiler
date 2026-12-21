@@ -841,7 +841,8 @@ being written does not (#3449). The exception is the same: a cancelled redo of a
 such a folder either, merged or not. In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
 the source about each tagged file before copying, and leaves out those that are certainly gone (when the
-answer is unknown, the tag is kept). Details are in
+answer is unknown, the tag is kept). The Redo of a duplicate does the same for the item it creates anew
+(#3465). Details are in
 [the record of Undo / Redo](../../architecture/undo_redo.md).
 
 **A file renamed by "Keep both" inside a new folder keeps its tag** (#3451). Two items of one transfer

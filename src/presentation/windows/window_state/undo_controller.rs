@@ -3666,6 +3666,62 @@ fn gone_at_recorded_landings(
         .collect()
 }
 
+/// The index of the item of a duplicate whose created item is at or above the key `key`, as the
+/// record spells it (components compared exactly; the deepest such item wins). `None` when no
+/// item's created item is a prefix of the key.
+fn duplicate_owner(items: &[DuplicateRecordItem], key: &str) -> Option<usize> {
+    let at = VirtualPath::from_string(key).fs_boundary_path();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| at.starts_with(&i.created))
+        .max_by_key(|(_, i)| i.created.components().count())
+        .map(|(n, _)| n)
+}
+
+/// `entry`, the record of a duplicate, without the tag changes of the files that were already gone
+/// from the source when its Redo ran (`TransferUndoInfo::gone_sources`, #3465). The item created
+/// anew holds nothing of that name, so the tag would go to a key with no file. Each gone source is
+/// carried over to the item's created item (`UnarrivedRows::landed_under`), and matched by the case
+/// rule the job noted for it.
+///
+/// Only what is applied now is narrowed. The record on the stack keeps the changes, so that the
+/// next Redo, after the file is back, copies its tags (as for a copy, [`without_unarrived_copies`]).
+fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryEntry {
+    let OperationRecord::Duplicate { items, .. } = &entry.record else {
+        return entry.clone();
+    };
+    if info.gone_sources.is_empty() || entry.tag_changes.is_empty() {
+        return entry.clone();
+    }
+    let rows: Vec<tag_follow::UnarrivedRows> = items
+        .iter()
+        .map(|i| {
+            tag_follow::UnarrivedRows::landed_under(&info.gone_sources, &i.item.source, &i.created)
+        })
+        .collect();
+    // Each change is matched only against the rows of the item whose created item the record
+    // spells at its head (PR #3470 review): `covers_copy` folds case below the destination, so
+    // `A\F~1\x.txt` gone would otherwise take the tag of `a\F~1\x.txt`, another product of the
+    // same duplicate in a folder that tells case apart. A change under no item as spelled is
+    // matched against every item, as before.
+    let mut narrowed = entry.clone();
+    narrowed.tag_changes.retain(|c| {
+        let owner = match c {
+            TagKeyChange::Copied { to, .. } => duplicate_owner(items, to),
+            _ => None,
+        };
+        match owner {
+            Some(i) => !rows[i].covers_copy(c),
+            None => !rows.iter().any(|r| r.covers_copy(c)),
+        }
+    });
+    // A duplicate does not split its changes by span (`split_duplicate` goes by the created
+    // items), so a count that no longer matches is dropped rather than kept.
+    narrowed.tag_spans = None;
+    narrowed
+}
+
 /// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
 /// range is decided by the same [`split_history_outcome`] as `apply_completion` (if only one did,
 /// the stack and the tags would drift apart), and the part for the items merged into an existing
@@ -3684,6 +3740,11 @@ fn history_applied_tag_changes(
         // here, while it is known which item each change belongs to (#3429).
         Some(info) if !undo && matches!(done.record, OperationRecord::Copy { .. }) => {
             history_tag_changes(&without_unarrived_copies(done, info), undo, undo_info)
+        }
+        // Taken out before the landings are re-pointed, while the keys still spell the record's
+        // created items (#3465).
+        Some(info) if !undo && matches!(done.record, OperationRecord::Duplicate { .. }) => {
+            history_tag_changes(&without_gone_duplicates(done, info), undo, undo_info)
         }
         _ => history_tag_changes(done, undo, undo_info),
     };
@@ -4860,6 +4921,43 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
             Some(SourceProbe {
                 item: src.clone(),
                 path: source,
+            })
+        });
+        if let Some(probe) = probe
+            && seen.insert(probe.clone())
+        {
+            probes.push(probe);
+        }
+    }
+    probes
+}
+
+/// The source paths of the files that the Redo of a duplicate is to tag below its items (#3465),
+/// for the job to ask before duplicating ([`TransferUndoInfo::gone_sources`]); the same reason as
+/// [`redo_probe_sources`] for a copy. The landing (`Copied { to }`) is turned back into the
+/// source by its path below the item's created item. A duplicate notes no landing below an item,
+/// so on a file system whose keys go by identity nothing is asked and the tags are kept; so is the
+/// item itself, which the job looks at.
+fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
+    let OperationRecord::Duplicate { fs, items } = &entry.record else {
+        return Vec::new();
+    };
+    if crate::application::job_manager::keys_go_by_identity(fs.as_ref()) {
+        return Vec::new();
+    }
+    let mut probes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for change in &entry.tag_changes {
+        let TagKeyChange::Copied { to, .. } = change else {
+            continue;
+        };
+        let at = VirtualPath::from_string(to).fs_boundary_path();
+        let probe = duplicate_owner(items, to).and_then(|n| {
+            let i = &items[n];
+            let rest = at.strip_prefix(&i.created).ok()?;
+            (!rest.as_os_str().is_empty()).then(|| SourceProbe {
+                item: i.item.source.clone(),
+                path: i.item.source.join(rest),
             })
         });
         if let Some(probe) = probe
@@ -6739,8 +6837,11 @@ impl UndoController {
             // The already resolved names are used as they are — they are free because the items
             // were sent to the Recycle Bin by Undo, and numbering them again would make the result
             // of Redo have a different name from the original.
-            OperationRecord::Duplicate { fs, items } => jm.request_duplicate_items(
+            OperationRecord::Duplicate { fs, items } => jm.request_duplicate_items_probing(
                 items.iter().map(|i| i.item.clone()).collect(),
+                // The sources of the tagged files below the items, so that those gone since the
+                // duplicate get no tag in the created item (#3465).
+                redo_duplicate_probe_sources(&entry),
                 fs.clone(),
                 hwnd,
                 copy_acl,
@@ -13674,6 +13775,176 @@ mod tests {
             history_tag_changes(&entry, true, Some(&info)),
             entry.tag_changes
         );
+    }
+
+    /// The record of duplicating the folder `C:\dir\F` as `F - Copy`, with the tags of the folder
+    /// itself, `A.txt`, `b.txt` and `sub\c.txt` copied below it (#3465).
+    fn dup_dir_entry() -> HistoryEntry {
+        let item = dup_record_item("C:\\dir\\F", "F - Copy", "C:\\dir\\F - Copy");
+        HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items: vec![item],
+            },
+            tag_changes: ["", "\\A.txt", "\\b.txt", "\\sub\\c.txt"]
+                .iter()
+                .map(|rest| copied_at(Path::new(&format!("C:\\dir\\F - Copy{rest}"))))
+                .collect(),
+            tag_spans: None,
+        }
+    }
+
+    /// #3465 (the reproduction of the Issue): the Redo of a duplicate creates the folder anew, and
+    /// `A.txt` was deleted from the source after the Undo. Only the job's probe tells; its tag must
+    /// not go to a name with no file. The others follow, also where the item landed under another
+    /// name than the record (#2487), and a folder gone below takes the tags of what was in it
+    /// along. Fails when: `gone_sources` is not read for a duplicate, or read after the landing is
+    /// re-pointed.
+    #[test]
+    fn a_duplicate_redo_skips_files_gone_from_the_source() {
+        let entry = dup_dir_entry();
+        let at = |landing: &str, rest: &str| copied_at(Path::new(&format!("{landing}{rest}")));
+        let planned = "C:\\dir\\F - Copy";
+        let redone = |landing: &str, gone: &str| {
+            let info = with_gone(
+                dup_undo_info(&[("C:\\dir\\F", landing)]),
+                &[(PathBuf::from(gone), false)],
+            );
+            history_applied_tag_changes(&entry, false, true, Some(&info))
+        };
+        assert_eq!(
+            redone(planned, "C:\\dir\\F\\A.txt"),
+            vec![
+                at(planned, ""),
+                at(planned, "\\b.txt"),
+                at(planned, "\\sub\\c.txt")
+            ]
+        );
+        let actual = "C:\\dir\\F - Copy.nfdup-1-2";
+        assert_eq!(
+            redone(actual, "C:\\dir\\F\\A.txt"),
+            vec![
+                at(actual, ""),
+                at(actual, "\\b.txt"),
+                at(actual, "\\sub\\c.txt")
+            ]
+        );
+        assert_eq!(
+            redone(planned, "C:\\dir\\F\\sub"),
+            vec![
+                at(planned, ""),
+                at(planned, "\\A.txt"),
+                at(planned, "\\b.txt")
+            ]
+        );
+    }
+
+    /// #3465: where the source folder tells names apart by case, `a.txt` being gone says nothing
+    /// about `A.txt`. Elsewhere it is the same file. Fails when: case is always folded, or never.
+    #[test]
+    fn a_duplicate_redo_reads_a_gone_source_by_the_case_rule_of_its_folder() {
+        let entry = dup_dir_entry();
+        let gone = |exact| {
+            let info = with_gone(
+                dup_undo_info(&[("C:\\dir\\F", "C:\\dir\\F - Copy")]),
+                &[(PathBuf::from("C:\\dir\\F\\a.txt"), exact)],
+            );
+            history_applied_tag_changes(&entry, false, true, Some(&info))
+        };
+        let mut without_a = entry.tag_changes.clone();
+        without_a.remove(1);
+        assert_eq!(gone(false), without_a);
+        assert_eq!(gone(true), entry.tag_changes);
+    }
+
+    /// #3465 (PR #3470 review): in a folder that tells case apart, `A\F` and `a\F` are duplicated
+    /// in one operation, and only `A\F\x.txt` is gone. The tag of `a\F~1\x.txt`, the other
+    /// product, stays: each change is matched only against the rows of its own item. Fails when:
+    /// the rows of every item are matched against every change (the destination is compared with
+    /// case folded).
+    #[test]
+    fn a_duplicate_redo_keeps_the_tag_of_another_product_that_differs_only_in_case() {
+        let upper = dup_record_item("C:\\s\\A\\F", "F~1", "C:\\s\\A\\F~1");
+        let lower = dup_record_item("C:\\s\\a\\F", "F~1", "C:\\s\\a\\F~1");
+        let upper_x = copied_at(Path::new("C:\\s\\A\\F~1\\x.txt"));
+        let lower_x = copied_at(Path::new("C:\\s\\a\\F~1\\x.txt"));
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items: vec![upper, lower],
+            },
+            tag_changes: vec![upper_x, lower_x.clone()],
+            tag_spans: None,
+        };
+        let mut info = dup_undo_info(&[
+            ("C:\\s\\A\\F", "C:\\s\\A\\F~1"),
+            ("C:\\s\\a\\F", "C:\\s\\a\\F~1"),
+        ]);
+        // The job asks the folder of every component: below `C:\s` each tells case apart.
+        let gone = PathBuf::from("C:\\s\\A\\F\\x.txt");
+        info.gone_sources = vec![crate::application::job_manager::UnarrivedItem {
+            fs: crate::application::job_manager::SourceFs(local_fs()),
+            exact_components: vec![true; gone.components().count()],
+            path: gone,
+        }];
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![lower_x]
+        );
+    }
+
+    /// #3465: only what is applied now is narrowed. The record put on the Undo keeps the change, so
+    /// that a later Redo, after the file is back, tags it. Fails when: the record is narrowed too.
+    #[test]
+    fn a_duplicate_redo_without_a_gone_file_keeps_its_change_in_the_record() {
+        let entry = dup_dir_entry();
+        let mut s = UndoState::default();
+        complete_history(
+            &mut s,
+            JobHistoryContext::Redo(entry.clone()),
+            true,
+            Some(with_gone(
+                dup_undo_info(&[("C:\\dir\\F", "C:\\dir\\F - Copy")]),
+                &[(PathBuf::from("C:\\dir\\F\\A.txt"), false)],
+            )),
+        );
+        assert_eq!(s.undo_stack[0].tag_changes, entry.tag_changes);
+    }
+
+    /// #3465: the Redo of a duplicate asks about the sources of the tagged files below its created
+    /// items, by the path below each. Not the items themselves, not a key outside every item, and
+    /// each source once, also in a numbered series (#2677) that duplicates one source twice. On a
+    /// file system whose keys go by identity nothing is asked. Fails when: one of those is asked,
+    /// or a child is turned back by a prefix of the source instead of the created item.
+    #[test]
+    fn the_redo_of_a_duplicate_probes_the_sources_of_the_tagged_files_below_its_items() {
+        let mut entry = dup_dir_entry();
+        let second = dup_record_item("C:\\dir\\F", "F - Copy (2)", "C:\\dir\\F - Copy (2)");
+        entry
+            .tag_changes
+            .push(copied_at(Path::new("C:\\dir\\F - Copy (2)\\b.txt")));
+        entry
+            .tag_changes
+            .push(copied_at(Path::new("C:\\dir\\other.txt")));
+        if let OperationRecord::Duplicate { items, .. } = &mut entry.record {
+            items.push(second);
+        }
+        let below = |rest: &str| SourceProbe {
+            item: PathBuf::from("C:\\dir\\F"),
+            path: PathBuf::from(format!("C:\\dir\\F\\{rest}")),
+        };
+        assert_eq!(
+            redo_duplicate_probe_sources(&entry),
+            vec![below("A.txt"), below("b.txt"), below("sub\\c.txt")]
+        );
+        if let OperationRecord::Duplicate { fs, .. } = &mut entry.record {
+            *fs = Arc::new(
+                MockFileSystem::new(Vec::new()).with_flat_id_children("/IDFOLDER", vec![]),
+            );
+        }
+        assert!(redo_duplicate_probe_sources(&entry).is_empty());
     }
 
     // ─── Links (#1342) ───────────────────────────────────────────────────────

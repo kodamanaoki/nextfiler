@@ -2179,6 +2179,7 @@ fn resource_keys_cover_every_destination() {
             dup_item_to("C:\\b\\x.txt", "x~1.txt", "C:\\b"),
             dup_item_to("C:\\b\\y.txt", "y~1.txt", "C:\\b"),
         ],
+        probe_sources: Vec::new(),
         fs: fs.clone(),
         hwnd: None,
         acl: Default::default(),
@@ -2219,6 +2220,7 @@ fn resource_keys_fall_back_to_all_when_a_later_destination_is_unresolved() {
             dup_item_to("C:\\a\\x.txt", "x~1.txt", "C:\\a"),
             dup_item_to("C:\\unresolved\\y.txt", "y~1.txt", "C:\\unresolved"),
         ],
+        probe_sources: Vec::new(),
         fs,
         hwnd: None,
         acl: Default::default(),
@@ -2228,6 +2230,60 @@ fn resource_keys_fall_back_to_all_when_a_later_destination_is_unresolved() {
         matches!(keys.as_slice(), [ResourceKey::All]),
         "if even one destination cannot be resolved, the whole job must be All: {keys:?}"
     );
+}
+
+/// #3465: a duplicate job asks the probes before duplicating and notes only the paths that are
+/// certainly absent, owner decided by the probe's `item` (an item's `source`). Probes of the item
+/// itself and of an unknown item are not asked; empty probes note nothing.
+/// Fails when the probes are not put into `gone_sources` (empty), when a present path is noted,
+/// when the item itself or an ownerless probe is noted, or when empty probes yield a row.
+#[test]
+fn duplicate_job_notes_probed_sources_that_are_gone() {
+    let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\d\\F\\b.txt"]));
+    let probe = |item: &str, path: &str| crate::application::job_manager::SourceProbe {
+        item: PathBuf::from(item),
+        path: PathBuf::from(path),
+    };
+    let run = |probes: Vec<crate::application::job_manager::SourceProbe>| {
+        let token = std::sync::atomic::AtomicBool::new(false);
+        let record = |_info: ProgressInfo| {};
+        let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &record;
+        let ui = crate::domain::job_ui::NoopJobUiDelegate;
+        let ctx = JobContext {
+            job_id: JobId::from_raw(0),
+            progress,
+            cancellation_token: &token,
+            ui: &ui,
+            archive_password: None,
+            transfer_undo: std::cell::RefCell::new(None),
+            transfer_report: std::cell::RefCell::new(None),
+        };
+        DuplicateJob {
+            items: vec![dup_item_to("C:\\d\\F", "F~1", "C:\\d")],
+            probe_sources: probes,
+            fs: fs.clone(),
+            hwnd: None,
+            acl: Default::default(),
+        }
+        .execute(&ctx)
+        .expect("duplicate");
+        let undo = ctx.transfer_undo.borrow();
+        undo.as_ref()
+            .expect("undo info")
+            .gone_sources
+            .iter()
+            .map(|g| g.path.clone())
+            .collect::<Vec<PathBuf>>()
+    };
+
+    let gone = run(vec![
+        probe("C:\\d\\F", "C:\\d\\F\\a.txt"),
+        probe("C:\\d\\F", "C:\\d\\F\\b.txt"),
+        probe("C:\\d\\F", "C:\\d\\F"),
+        probe("C:\\d\\other", "C:\\d\\other\\x.txt"),
+    ]);
+    assert_eq!(gone, vec![PathBuf::from("C:\\d\\F\\a.txt")]);
+    assert!(run(Vec::new()).is_empty());
 }
 
 #[test]

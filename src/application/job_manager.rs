@@ -481,11 +481,12 @@ impl UnfinishedRows {
     }
 }
 
-/// A source path that a copy job is asked to probe before the transfer (#3461).
+/// A source path that a copy or duplicate job is asked to probe before the transfer (#3461, #3465).
 ///
-/// `item` is the `path` of one of the job's `items`, exactly; `path` is a source path below that
-/// item. For a flat-ID source (Google Drive) `path` does not start with `item`, so the owner is
-/// decided by this field, never by a name prefix.
+/// `item` is, exactly, the `path` of one of a copy job's `items` or the `source` of one of a
+/// duplicate job's; `path` is a source path below that item. For a flat-ID source (Google Drive)
+/// `path` does not start with `item`, so the owner is decided by this field, never by a name
+/// prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceProbe {
     pub item: PathBuf,
@@ -802,11 +803,12 @@ pub struct TransferUndoInfo {
     /// under another name than at the source, because two items of the transfer met (#3451);
     /// everything else below arrived under its own name.
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
-    /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`]) that were certainly
-    /// absent from their source file system before the transfer (#3461). A source that was gone
-    /// from the start leaves no row on any route, so it is not in [`unarrived`](Self::unarrived).
-    /// The reader is the tag follow-up of a copy's Redo, which must not tag a key that has no file
-    /// in the folder it created. A probe that failed (unknown) is not recorded.
+    /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`],
+    /// [`DuplicateJob::probe_sources`]) that were certainly absent from their source file system
+    /// before the transfer (#3461, #3465). A source that was gone from the start leaves no row on
+    /// any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag follow-up
+    /// of the Redo of a copy or a duplicate, which must not tag a key that has no file in the
+    /// folder it created. A probe that failed (unknown) is not recorded.
     pub gone_sources: Vec<UnarrivedItem>,
 }
 
@@ -2415,11 +2417,41 @@ impl JobManager {
         hwnd: Option<WindowHandle>,
         acl: crate::domain::acl::AclAction,
     ) -> Option<JobId> {
+        self.submit_duplicate(items, Vec::new(), fs, hwnd, acl)
+    }
+
+    /// [`request_duplicate_items`](Self::request_duplicate_items) that also asks the job to probe
+    /// sources (#3465). Only the Redo of a duplicate uses it. Each of `probe_sources` names its
+    /// owner among `items` explicitly ([`SourceProbe::item`] is an item's `source`); the job asks
+    /// `fs` whether the path exists before duplicating, and records the certainly absent ones in
+    /// [`TransferUndoInfo::gone_sources`].
+    pub fn request_duplicate_items_probing(
+        &self,
+        items: Vec<DuplicateItem>,
+        probe_sources: Vec<SourceProbe>,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        acl: crate::domain::acl::AclAction,
+    ) -> Option<JobId> {
+        self.submit_duplicate(items, probe_sources, fs, hwnd, acl)
+    }
+
+    /// The submission shared by [`request_duplicate_items`](Self::request_duplicate_items) and
+    /// [`request_duplicate_items_probing`](Self::request_duplicate_items_probing).
+    fn submit_duplicate(
+        &self,
+        items: Vec<DuplicateItem>,
+        probe_sources: Vec<SourceProbe>,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        acl: crate::domain::acl::AclAction,
+    ) -> Option<JobId> {
         if items.is_empty() {
             return None;
         }
         Some(self.submit(Box::new(DuplicateJob {
             items,
+            probe_sources,
             fs,
             hwnd: hwnd.map(|h| h.0),
             acl,
