@@ -36,9 +36,16 @@ fn entry_key(path: &Path) -> String {
 }
 
 /// The keys of every entry of a listing and of every folder above one (the implicit ones too).
+///
+/// An entry spelled with a leading separator (`/F/a.txt` in a TAR) is left out: the format looks
+/// it up as spelled, apart from `F/a.txt`, and trimming it here would answer for the other one
+/// (PR #3464 review). A path it would have answered is asked with `exists` instead.
 fn listed_keys(entries: &[ArchiveEntry]) -> std::collections::HashSet<String> {
     let mut present = std::collections::HashSet::new();
     for entry in entries {
+        if entry.path.starts_with(['/', '\\']) {
+            continue;
+        }
         let mut key = entry_key(Path::new(&entry.path));
         while !key.is_empty() && present.insert(key.clone()) {
             match key.rfind('/') {
@@ -579,7 +586,7 @@ mod tests {
                 compressed_size: 0,
                 last_modified: None,
             };
-            Ok(vec![entry("a/b.txt"), entry("c.txt")])
+            Ok(vec![entry("a/b.txt"), entry("c.txt"), entry("/r/gone.txt")])
         }
         fn list_directory(
             &self,
@@ -610,10 +617,18 @@ mod tests {
     /// the hidden name is answered wrongly, or a failed listing answers without asking.
     #[test]
     fn the_default_exists_each_reads_the_listing_once() {
-        let paths: Vec<PathBuf> = ["a/b.txt", "a", "c.txt", "hidden.txt", "gone.txt", "A/b.txt"]
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
+        let paths: Vec<PathBuf> = [
+            "a/b.txt",
+            "a",
+            "c.txt",
+            "hidden.txt",
+            "gone.txt",
+            "A/b.txt",
+            "r/gone.txt",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
         let provider = SequentialProvider {
             listing: Ok(()),
             listings: Default::default(),
@@ -624,7 +639,7 @@ mod tests {
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(answers, [true, true, true, true, false, false]);
+        assert_eq!(answers, [true, true, true, true, false, false, false]);
         assert_eq!(
             provider.listings.load(std::sync::atomic::Ordering::Relaxed),
             1
@@ -634,7 +649,9 @@ mod tests {
             [
                 PathBuf::from("hidden.txt"),
                 PathBuf::from("gone.txt"),
-                PathBuf::from("A/b.txt")
+                PathBuf::from("A/b.txt"),
+                // Only `/r/gone.txt` is listed, which is another entry.
+                PathBuf::from("r/gone.txt"),
             ]
         );
         let failing = SequentialProvider {
@@ -647,7 +664,7 @@ mod tests {
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(answers, [true, true, true, true, false, false]);
+        assert_eq!(answers, [true, true, true, true, false, false, false]);
         assert_eq!(failing.lookups.lock().unwrap().len(), paths.len());
     }
 
