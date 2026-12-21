@@ -5,6 +5,58 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// Asks `provider.exists` for each path in order; once `cancel` is set the rest are
+/// `Err(AppError::OperationCancelled)`. The default of [`ArchiveProvider::exists_each`], shared
+/// with overrides that fall back to it (#3461).
+pub fn exists_one_by_one<P: ArchiveProvider + ?Sized>(
+    provider: &P,
+    archive_path: &Path,
+    entry_paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Vec<Result<bool, AppError>> {
+    entry_paths
+        .iter()
+        .map(|p| {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                Err(AppError::OperationCancelled)
+            } else {
+                provider.exists(archive_path, p, cancel)
+            }
+        })
+        .collect()
+}
+
+/// The key of an entry path as the default [`ArchiveProvider::exists_each`] compares it: `/` as
+/// the separator, without the slashes at either end.
+fn entry_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string()
+}
+
+/// The keys of every entry of a listing and of every folder above one (the implicit ones too).
+///
+/// An entry spelled with a leading separator (`/F/a.txt` in a TAR) is left out: the format looks
+/// it up as spelled, apart from `F/a.txt`, and trimming it here would answer for the other one
+/// (PR #3464 review). A path it would have answered is asked with `exists` instead.
+fn listed_keys(entries: &[ArchiveEntry]) -> std::collections::HashSet<String> {
+    let mut present = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.path.starts_with(['/', '\\']) {
+            continue;
+        }
+        let mut key = entry_key(Path::new(&entry.path));
+        while !key.is_empty() && present.insert(key.clone()) {
+            match key.rfind('/') {
+                Some(i) => key.truncate(i),
+                None => break,
+            }
+        }
+    }
+    present
+}
+
 /// Information about an entry in a compressed archive.
 ///
 /// Used as the return value of `ArchiveProvider::list_entries` / `list_directory`.
@@ -253,6 +305,44 @@ pub trait ArchiveProvider: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError>;
 
+    /// Answers the same as [`exists`](Self::exists), for many paths at once. The result has one
+    /// entry per path, in order (#3461).
+    ///
+    /// The default reads [`list_entries`](Self::list_entries) once and answers a path it holds
+    /// (an entry or a folder above one) as present, so that a sequential format (a `.tar.gz` that
+    /// is decompressed from the start for each lookup) is not read once per path. A path the
+    /// listing does not hold is still asked with [`exists`](Self::exists): a listing can leave
+    /// entries out or spell them otherwise, and that must not turn a present file into a gone one.
+    /// When the listing fails, every path is asked on its own and keeps its own failure. A format
+    /// that can answer the misses from the same scan (ZIP) overrides it.
+    fn exists_each(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        if entry_paths.len() <= 1 {
+            return exists_one_by_one(self, archive_path, entry_paths, cancel);
+        }
+        let Ok(entries) = self.list_entries(archive_path, cancel) else {
+            return exists_one_by_one(self, archive_path, entry_paths, cancel);
+        };
+        let present = listed_keys(&entries);
+        entry_paths
+            .iter()
+            .map(|p| {
+                let key = entry_key(p);
+                if key.is_empty() || present.contains(&key) {
+                    Ok(true)
+                } else if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    Err(AppError::OperationCancelled)
+                } else {
+                    self.exists(archive_path, p, cancel)
+                }
+            })
+            .collect()
+    }
+
     /// Reads the content of the entry at `entry_path` as a byte sequence.
     ///
     /// It is used both for the file viewer display and for the temporary extraction of a nested
@@ -465,6 +555,117 @@ mod tests {
         ) -> Result<Vec<u8>, AppError> {
             unimplemented!()
         }
+    }
+
+    /// A sequential format: a listing that holds `a/b.txt` and `c.txt`, and a lookup that also
+    /// finds `hidden.txt`, which the listing leaves out. Counts how it was asked.
+    struct SequentialProvider {
+        listing: Result<(), ()>,
+        listings: std::sync::atomic::AtomicUsize,
+        lookups: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl ArchiveProvider for SequentialProvider {
+        fn supported_extensions(&self) -> &[&str] {
+            &["tgz"]
+        }
+        fn list_entries(
+            &self,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<ArchiveEntry>, AppError> {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.listing
+                .map_err(|_| AppError::Unknown("listing failed".into()))?;
+            let entry = |path: &str| ArchiveEntry {
+                name: path.to_string(),
+                path: path.to_string(),
+                is_dir: false,
+                size: 0,
+                compressed_size: 0,
+                last_modified: None,
+            };
+            Ok(vec![entry("a/b.txt"), entry("c.txt"), entry("/r/gone.txt")])
+        }
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<ArchiveEntry>, AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, _: &Path, p: &Path, _: Option<&AtomicBool>) -> Result<bool, AppError> {
+            self.lookups.lock().unwrap().push(p.to_path_buf());
+            Ok(["a/b.txt", "a", "c.txt", "hidden.txt"].contains(&entry_key(p).as_str()))
+        }
+        fn read_entry(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: Option<&AtomicBool>,
+        ) -> Result<Vec<u8>, AppError> {
+            unimplemented!()
+        }
+    }
+
+    /// #3461 (PR #3464 review): the default `exists_each` reads the listing once and asks `exists`
+    /// only for what the listing does not hold, so a `.tar.gz` is not decompressed once per present
+    /// path; the answers are those of `exists`, also for a name the listing leaves out. When the
+    /// listing fails, each path is asked. Fails when: every path is looked up, the implicit folder or
+    /// the hidden name is answered wrongly, or a failed listing answers without asking.
+    #[test]
+    fn the_default_exists_each_reads_the_listing_once() {
+        let paths: Vec<PathBuf> = [
+            "a/b.txt",
+            "a",
+            "c.txt",
+            "hidden.txt",
+            "gone.txt",
+            "A/b.txt",
+            "r/gone.txt",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let provider = SequentialProvider {
+            listing: Ok(()),
+            listings: Default::default(),
+            lookups: Default::default(),
+        };
+        let answers: Vec<bool> = provider
+            .exists_each(Path::new("x.tgz"), &paths, None)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers, [true, true, true, true, false, false, false]);
+        assert_eq!(
+            provider.listings.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            *provider.lookups.lock().unwrap(),
+            [
+                PathBuf::from("hidden.txt"),
+                PathBuf::from("gone.txt"),
+                PathBuf::from("A/b.txt"),
+                // Only `/r/gone.txt` is listed, which is another entry.
+                PathBuf::from("r/gone.txt"),
+            ]
+        );
+        let failing = SequentialProvider {
+            listing: Err(()),
+            listings: Default::default(),
+            lookups: Default::default(),
+        };
+        let answers: Vec<bool> = failing
+            .exists_each(Path::new("x.tgz"), &paths, None)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(answers, [true, true, true, true, false, false, false]);
+        assert_eq!(failing.lookups.lock().unwrap().len(), paths.len());
     }
 
     #[test]

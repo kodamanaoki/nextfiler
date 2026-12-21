@@ -320,6 +320,7 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
         } else {
             run_job_capture(
                 CopyJob {
+                    probe_sources: Vec::new(),
                     acl: Default::default(),
                     preserve_dir_timestamps: false,
                     unattended: None,
@@ -385,6 +386,7 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
         (p_stream.clone(), String::new(), fs_b.clone()),
     ]);
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -450,6 +452,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
 
     let items = srcs(vec![(p1, String::new(), fs_b), (p2, String::new(), fs_c)]);
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -947,6 +950,7 @@ fn copy_partial_failure_carries_completed_items() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -1568,6 +1572,7 @@ fn transfer_outcome_carries_the_source_fs_of_each_item() {
         (p.clone(), "a.txt".into(), fs_b.clone()),
     ]);
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -1853,6 +1858,7 @@ fn not_verified_srcs(sent: Option<Vec<PathBuf>>, srcs_in: &[&str]) -> Vec<PathBu
         transfer_report: std::cell::RefCell::new(None),
     };
     let res = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -1939,6 +1945,7 @@ fn verify_rows_carry_the_fs_of_their_group() {
         transfer_report: std::cell::RefCell::new(None),
     };
     let res = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

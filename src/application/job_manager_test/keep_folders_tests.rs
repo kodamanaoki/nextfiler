@@ -284,6 +284,7 @@ fn copy_places_items_under_their_own_location() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -324,6 +325,7 @@ fn copy_places_items_without_a_location_directly_under_the_destination() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -460,6 +462,7 @@ fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
     let fs = Arc::new(MockFileSystem::new(vec![]).capture_transfer_dests());
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -518,6 +521,7 @@ fn a_transfer_across_two_filesystems_stays_irreversible() {
     let mut items = srcs(&[("C:\\proj\\x.rs", "src\\a")], &one_dyn);
     items.extend(srcs(&[("C:\\other\\y.rs", "src\\a")], &other_dyn));
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -545,6 +549,7 @@ fn transfer_without_rel_dirs_is_unchanged() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

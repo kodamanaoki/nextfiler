@@ -434,6 +434,7 @@ fn run_copy_with_report(
     Option<crate::application::job_manager::TransferReport>,
 ) {
     let job = CopyJob {
+        probe_sources: Vec::new(),
         items,
         dest,
         dest_fs,

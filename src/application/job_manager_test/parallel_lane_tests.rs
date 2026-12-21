@@ -343,6 +343,7 @@ fn copy_job_of(fs: &Arc<dyn crate::domain::FileSystem>, items: &[&str], dest: &s
     use crate::domain::file_system::TransferSource;
     use std::path::PathBuf;
     CopyJob {
+        probe_sources: Vec::new(),
         items: TransferSource::all_from(items.iter().map(PathBuf::from).collect(), vec![], fs),
         dest: PathBuf::from(dest),
         dest_fs: fs.clone(),
@@ -549,6 +550,7 @@ fn an_unresolved_location_makes_the_whole_transfer_conflict_with_everything() {
     });
     let dest_fs: Arc<dyn crate::domain::FileSystem> = Arc::new(UnresolvedFs);
     let job = CopyJob {
+        probe_sources: Vec::new(),
         items: TransferSource::all_from(vec![PathBuf::from(r"C:\src\a.txt")], vec![], &src_fs),
         dest: PathBuf::from(r"X:\dest"),
         dest_fs,

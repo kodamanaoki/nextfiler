@@ -94,6 +94,7 @@ fn transfer_until(
     let dest = dest.to_path_buf();
     let job: Box<dyn FileJob> = if mode == Mode::Copy {
         Box::new(CopyJob {
+            probe_sources: Vec::new(),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,

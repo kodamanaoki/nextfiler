@@ -1,7 +1,7 @@
 use crate::application::archive_encoding::ArchiveEncoding;
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{
-    ArchiveEditPlan, ArchiveEditor, ArchiveEntry, ArchiveProvider, read_prefix,
+    ArchiveEditPlan, ArchiveEditor, ArchiveEntry, ArchiveProvider, exists_one_by_one, read_prefix,
 };
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::archive_entry_name::spells_dot_segments;
@@ -11,9 +11,9 @@ use crate::infrastructure::local_filesystem::archive_source::{
 };
 use crate::infrastructure::zip_edit;
 use crate::infrastructure::zip_utils;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use zip::read::ZipArchive;
@@ -193,6 +193,44 @@ fn exists_in<R: Read + Seek>(
     }
 
     Ok(false)
+}
+
+/// The names of every entry (normalized as `exists_in` compares them) and the `"dir/"` form of
+/// every folder above them, for answering many paths from one scan (#3461).
+fn names_and_folders_of<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    failure: &SourceFailure,
+    code_page: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<(HashSet<String>, HashSet<String>), AppError> {
+    let mut names = HashSet::new();
+    let mut folders = HashSet::new();
+    for i in 0..archive.len() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
+        match archive.by_index_raw(i) {
+            Ok(file) => {
+                let name = zip_utils::normalize_path(&zip_utils::decode_entry_name(
+                    file.name_raw(),
+                    zip_utils::has_utf8_flag(file.flags().as_u16()),
+                    code_page,
+                ));
+                // Every proper ancestor, so a path under any of them answers like `exists_in`'s
+                // `starts_with(dir_path)`. The scan of a deep name stops at a known folder.
+                let mut end = name.len();
+                while let Some(i) = name[..end].rfind('/') {
+                    if i == 0 || !folders.insert(name[..=i].to_string()) {
+                        break;
+                    }
+                    end = i;
+                }
+                names.insert(name);
+            }
+            Err(_) => skip_or_io(failure)?,
+        }
+    }
+    Ok((names, folders))
 }
 
 pub struct ZipArchiveProvider {
@@ -628,6 +666,63 @@ impl ArchiveProvider for ZipArchiveProvider {
         let (mut archive, failure) = open_archive(archive_path, cancel)?;
         let code_page = self.code_page_for(archive_path);
         exists_in(&mut archive, &failure, code_page, &path_str)
+    }
+
+    /// Answers every path from **one** scan of the archive, with the same rule as `exists` (the
+    /// names the listing leaves out, such as `__MACOSX/`, count too). Asking `exists` for each
+    /// would scan the archive once per path (#3461).
+    fn exists_each(
+        &self,
+        archive_path: &Path,
+        entry_paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        if entry_paths.len() <= 1 {
+            return exists_one_by_one(self, archive_path, entry_paths, cancel);
+        }
+        let keys: Vec<String> = entry_paths
+            .iter()
+            .map(|p| zip_utils::normalize_path(&p.to_string_lossy()))
+            .collect();
+        // The root answers "present" without opening the archive, as in `exists`.
+        if keys.iter().all(|k| k.is_empty()) {
+            return keys.iter().map(|_| Ok(true)).collect();
+        }
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if cancelled() {
+            return keys
+                .iter()
+                .map(|_| Err(AppError::OperationCancelled))
+                .collect();
+        }
+        let scanned = open_archive(archive_path, cancel).and_then(|(mut archive, failure)| {
+            let code_page = self.code_page_for(archive_path);
+            names_and_folders_of(&mut archive, &failure, code_page, cancel)
+        });
+        let (names, folders) = match scanned {
+            Ok(sets) => sets,
+            Err(AppError::OperationCancelled) => {
+                return keys
+                    .iter()
+                    .map(|_| Err(AppError::OperationCancelled))
+                    .collect();
+            }
+            // `AppError` is not `Clone`, so each path asks on its own and gets its own failure.
+            Err(_) => return exists_one_by_one(self, archive_path, entry_paths, cancel),
+        };
+        keys.iter()
+            .map(|k| {
+                if k.is_empty() {
+                    return Ok(true);
+                }
+                let dir_path = if k.ends_with('/') {
+                    k.clone()
+                } else {
+                    format!("{k}/")
+                };
+                Ok(names.contains(k) || names.contains(&dir_path) || folders.contains(&dir_path))
+            })
+            .collect()
     }
 
     fn read_entry(
@@ -1862,6 +1957,88 @@ mod tests {
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
             "it should come back as Io, not ArchiveError: {err:?}"
+        );
+    }
+
+    /// `exists_each` answers like `exists` for each path of a mixed list: a file, an implicit and
+    /// an explicit folder, a trailing `/`, a `./a/b` spelling, a Shift-JIS name without the UTF-8
+    /// flag, names that are absent (one differing only in case) and the root. Fails when any
+    /// answer differs from `exists`, or when the result is not one per path.
+    #[test]
+    fn exists_each_matches_exists_for_every_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("each.zip");
+        let mut sjis_dir = SJIS_HYOU.to_vec();
+        sjis_dir.extend_from_slice(b"/in.txt");
+        make_zip_with_raw_entry_names(
+            &archive_path,
+            &[
+                (b"top.txt", b"x"),
+                (b"explicit/", b""),
+                (b"implicit/deep/file.txt", b"x"),
+                (b"./dot/inner.txt", b"x"),
+                (SJIS_NIHONGO_TXT, b"x"),
+                (&sjis_dir, b"x"),
+                (b"__MACOSX/x", b"x"),
+            ],
+        );
+        let provider = ZipArchiveProvider::with_code_page(932);
+        let paths: Vec<PathBuf> = [
+            "top.txt",
+            "explicit",
+            "explicit/",
+            "implicit",
+            "implicit/",
+            "implicit/deep",
+            "implicit/deep/file.txt",
+            "dot/inner.txt",
+            "./dot/inner.txt",
+            "dot",
+            "./dot",
+            "日本語.txt",
+            "表",
+            "表/in.txt",
+            "__MACOSX/x",
+            "__MACOSX",
+            "missing.txt",
+            "implicit/dee",
+            "TOP.txt",
+            "Implicit/deep",
+            "",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
+        let got = provider.exists_each(&archive_path, &paths, None);
+        assert_eq!(got.len(), paths.len());
+        for (p, g) in paths.iter().zip(got) {
+            let want = provider.exists(&archive_path, p, None).unwrap();
+            assert_eq!(g.unwrap(), want, "{p:?}");
+        }
+        // Guard against a vacuous pass: the list holds both answers.
+        let answers: Vec<bool> = paths
+            .iter()
+            .map(|p| provider.exists(&archive_path, p, None).unwrap())
+            .collect();
+        assert!(answers.contains(&true) && answers.contains(&false));
+        assert!(answers[11], "the Shift-JIS name is present");
+    }
+
+    /// A set cancel token gives every path `OperationCancelled` without an answer.
+    /// Fails when a path is answered although the scan was canceled.
+    #[test]
+    fn exists_each_reports_cancellation_for_every_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("c.zip");
+        make_zip_with_raw_entry_names(&archive_path, &[(b"a.txt", b"x"), (b"b.txt", b"x")]);
+        let cancel = AtomicBool::new(true);
+        let paths = [PathBuf::from("a.txt"), PathBuf::from("b.txt")];
+        let got = ZipArchiveProvider::default().exists_each(&archive_path, &paths, Some(&cancel));
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter()
+                .all(|r| matches!(r, Err(AppError::OperationCancelled)))
         );
     }
 

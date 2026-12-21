@@ -224,6 +224,11 @@ impl ArchiveFileSystem {
 // ─── Reads called from the FileSystem side that look at the write state ──────
 
 impl ArchiveFileSystem {
+    /// Whether `key` is an addition staged by the calling thread's write batch (#3461).
+    pub(super) fn is_staged(&self, key: &str) -> bool {
+        self.writes.staged(key).is_some()
+    }
+
     pub(super) fn try_exists_impl(&self, path: &Path) -> Result<bool, AppError> {
         self.exists_key(&normalize(path))
     }

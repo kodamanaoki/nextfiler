@@ -353,6 +353,7 @@ fn copy_places_every_item_flat_under_the_destination() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -425,6 +426,7 @@ fn items_without_a_location_keep_their_slot_in_the_name_list() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -501,6 +503,7 @@ fn a_cross_fs_copy_renames_only_the_top_level_item() {
             .with_flattened_name(rel("src\\b").as_ref(), "x.txt", SEP),
     ];
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -581,6 +584,7 @@ fn a_skipped_child_records_the_folded_container_as_its_place() {
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
 
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -626,6 +630,7 @@ fn the_undo_material_points_at_the_folded_destination() {
     });
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

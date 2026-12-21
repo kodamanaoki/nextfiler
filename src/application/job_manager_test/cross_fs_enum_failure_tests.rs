@@ -752,6 +752,7 @@ fn two_group_items(src1: &Arc<MockFileSystem>, src2: &Arc<MockFileSystem>) -> Ve
 fn copy_job(items: Vec<TransferSource>, dest: &Arc<MockFileSystem>) -> CopyJob {
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     CopyJob {
+        probe_sources: Vec::new(),
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs,

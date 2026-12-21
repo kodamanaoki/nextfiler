@@ -169,6 +169,7 @@ fn run_copy(
         transfer_report: std::cell::RefCell::new(None),
     };
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

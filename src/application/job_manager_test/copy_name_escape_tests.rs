@@ -376,6 +376,7 @@ fn run_narrowed_copy(
 ) -> Vec<UnfinishedItem> {
     let name = src.rsplit('/').next().unwrap_or(src).to_string();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

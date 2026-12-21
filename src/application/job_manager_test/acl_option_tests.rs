@@ -297,6 +297,7 @@ fn run_with(
         .execute(&ctx)
     } else {
         CopyJob {
+            probe_sources: Vec::new(),
             items,
             dest,
             dest_fs: fs.clone(),

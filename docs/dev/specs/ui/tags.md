@@ -838,7 +838,10 @@ what merged, #3429). A folder that a streaming transfer (between two file system
 cannot copy or move by itself) carries and that stops midway, by a failure or a cancellation, is treated
 the same way, also where it did not merge: the files that were written completely get the tags, the one
 being written does not (#3449). The exception is the same: a cancelled redo of a copy applies none for
-such a folder either, merged or not. Details are in
+such a folder either, merged or not. In the Redo of a copy that creates the folder anew, a file that has
+been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
+the source about each tagged file before copying, and leaves out those that are certainly gone (when the
+answer is unknown, the tag is kept). Details are in
 [the record of Undo / Redo](../../architecture/undo_redo.md).
 
 **A file renamed by "Keep both" inside a new folder keeps its tag** (#3451). Two items of one transfer

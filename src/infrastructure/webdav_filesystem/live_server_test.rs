@@ -1216,9 +1216,10 @@ fn live_items_of_one_job_do_not_overwrite_each_other() {
                     transfer_report: Default::default(),
                 };
                 macro_rules! run {
-                    ($job:ident) => {
+                    ($job:ident { $($extra:tt)* }) => {
                         $job {
                             items,
+                            $($extra)*
                             dest: PathBuf::from(&dest),
                             dest_fs: fs.clone(),
                             hwnd: None,
@@ -1232,9 +1233,11 @@ fn live_items_of_one_job_do_not_overwrite_each_other() {
                     };
                 }
                 let result = if is_move {
-                    run!(MoveJob)
+                    run!(MoveJob {})
                 } else {
-                    run!(CopyJob)
+                    run!(CopyJob {
+                        probe_sources: Vec::new(),
+                    })
                 };
                 let label = format!("upload={upload} move={is_move} {unattended:?}");
                 let report = ctx.transfer_report.take().expect("a report");
