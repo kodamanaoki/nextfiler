@@ -3666,6 +3666,19 @@ fn gone_at_recorded_landings(
         .collect()
 }
 
+/// The index of the item of a duplicate whose created item is at or above the key `key`, as the
+/// record spells it (components compared exactly; the deepest such item wins). `None` when no
+/// item's created item is a prefix of the key.
+fn duplicate_owner(items: &[DuplicateRecordItem], key: &str) -> Option<usize> {
+    let at = VirtualPath::from_string(key).fs_boundary_path();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| at.starts_with(&i.created))
+        .max_by_key(|(_, i)| i.created.components().count())
+        .map(|(n, _)| n)
+}
+
 /// `entry`, the record of a duplicate, without the tag changes of the files that were already gone
 /// from the source when its Redo ran (`TransferUndoInfo::gone_sources`, #3465). The item created
 /// anew holds nothing of that name, so the tag would go to a key with no file. Each gone source is
@@ -3687,10 +3700,22 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
             tag_follow::UnarrivedRows::landed_under(&info.gone_sources, &i.item.source, &i.created)
         })
         .collect();
+    // Each change is matched only against the rows of the item whose created item the record
+    // spells at its head (PR #3470 review): `covers_copy` folds case below the destination, so
+    // `A\F~1\x.txt` gone would otherwise take the tag of `a\F~1\x.txt`, another product of the
+    // same duplicate in a folder that tells case apart. A change under no item as spelled is
+    // matched against every item, as before.
     let mut narrowed = entry.clone();
-    narrowed
-        .tag_changes
-        .retain(|c| !rows.iter().any(|r| r.covers_copy(c)));
+    narrowed.tag_changes.retain(|c| {
+        let owner = match c {
+            TagKeyChange::Copied { to, .. } => duplicate_owner(items, to),
+            _ => None,
+        };
+        match owner {
+            Some(i) => !rows[i].covers_copy(c),
+            None => !rows.iter().any(|r| r.covers_copy(c)),
+        }
+    });
     // A duplicate does not split its changes by span (`split_duplicate` goes by the created
     // items), so a count that no longer matches is dropped rather than kept.
     narrowed.tag_spans = None;
@@ -4927,7 +4952,8 @@ fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
             continue;
         };
         let at = VirtualPath::from_string(to).fs_boundary_path();
-        let probe = items.iter().find_map(|i| {
+        let probe = duplicate_owner(items, to).and_then(|n| {
+            let i = &items[n];
             let rest = at.strip_prefix(&i.created).ok()?;
             (!rest.as_os_str().is_empty()).then(|| SourceProbe {
                 item: i.item.source.clone(),
@@ -13830,6 +13856,43 @@ mod tests {
         without_a.remove(1);
         assert_eq!(gone(false), without_a);
         assert_eq!(gone(true), entry.tag_changes);
+    }
+
+    /// #3465 (PR #3470 review): in a folder that tells case apart, `A\F` and `a\F` are duplicated
+    /// in one operation, and only `A\F\x.txt` is gone. The tag of `a\F~1\x.txt`, the other
+    /// product, stays: each change is matched only against the rows of its own item. Fails when:
+    /// the rows of every item are matched against every change (the destination is compared with
+    /// case folded).
+    #[test]
+    fn a_duplicate_redo_keeps_the_tag_of_another_product_that_differs_only_in_case() {
+        let upper = dup_record_item("C:\\s\\A\\F", "F~1", "C:\\s\\A\\F~1");
+        let lower = dup_record_item("C:\\s\\a\\F", "F~1", "C:\\s\\a\\F~1");
+        let upper_x = copied_at(Path::new("C:\\s\\A\\F~1\\x.txt"));
+        let lower_x = copied_at(Path::new("C:\\s\\a\\F~1\\x.txt"));
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items: vec![upper, lower],
+            },
+            tag_changes: vec![upper_x, lower_x.clone()],
+            tag_spans: None,
+        };
+        let mut info = dup_undo_info(&[
+            ("C:\\s\\A\\F", "C:\\s\\A\\F~1"),
+            ("C:\\s\\a\\F", "C:\\s\\a\\F~1"),
+        ]);
+        // The job asks the folder of every component: below `C:\s` each tells case apart.
+        let gone = PathBuf::from("C:\\s\\A\\F\\x.txt");
+        info.gone_sources = vec![crate::application::job_manager::UnarrivedItem {
+            fs: crate::application::job_manager::SourceFs(local_fs()),
+            exact_components: vec![true; gone.components().count()],
+            path: gone,
+        }];
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![lower_x]
+        );
     }
 
     /// #3465: only what is applied now is narrowed. The record put on the Undo keeps the change, so

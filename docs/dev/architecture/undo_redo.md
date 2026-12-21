@@ -700,7 +700,8 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     as the redo of a copy, #3461). So the redo turns each tagged key below a planned product back into the source by its path below that product
     (`redo_duplicate_probe_sources`) and hands the list to the job (`JobManager::request_duplicate_items_probing`), which asks the file system before duplicating and
     notes those certainly absent in `TransferUndoInfo::gone_sources`. `without_gone_duplicates` takes their changes out of what is applied now, before the re-pointing
-    above (the keys still spell the planned product), matching each by the case rule of its folder (`UnarrivedRows::landed_under`). The record put on the Undo keeps
+    above (the keys still spell the planned product), matching each by the case rule of its folder (`UnarrivedRows::landed_under`) and only against the item whose
+    product the key spells at its head (`duplicate_owner`): `A\F~1` and `a\F~1` can be two products of one duplicate. The record put on the Undo keeps
     them for a later redo. A file system whose keys go by identity is not asked, and an unknown answer keeps the tag.
   - A partial failure of the Redo of a copy is split for the same reason (`split_copy`. #2513). The "done" judgment is the left side of the results
     (the source `src` handed to the redo; it comes back as the path that was handed in). However, an item whose landing differs from the destination in the record
