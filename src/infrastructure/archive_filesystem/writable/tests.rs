@@ -391,9 +391,13 @@ fn update_timestamps_refuses_a_date_outside_the_dos_range() {
         local(1960, 1, 1, 12, 0, 0),
         local(2108, 1, 1, 0, 0, 0),
     ] {
+        // A date problem, not "Invalid path:" (the wording the dialog would put in front).
+        let err = w
+            .update_timestamps(Path::new("a.txt"), None, Some(refused), None, None)
+            .unwrap_err();
         assert!(
-            w.update_timestamps(Path::new("a.txt"), None, Some(refused), None, None)
-                .is_err()
+            matches!(&err, AppError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{err:?}"
         );
     }
     w.begin_write_batch().unwrap();

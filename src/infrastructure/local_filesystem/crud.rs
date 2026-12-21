@@ -2011,9 +2011,12 @@ pub fn update_timestamps(
     let to_filetime = |t: Option<SystemTime>| {
         t.map(|t| match system_time_to_filetime(t) {
             Ok(ft) if ft.dwLowDateTime != 0 || ft.dwHighDateTime != 0 => Ok(ft),
-            _ => Err(AppError::InvalidPath(ErrorDetail::key(
-                "error-detail-invalid-timestamp",
-            ))),
+            // Not `InvalidPath`: its "Invalid path:" prefix reads as a problem with the item, not
+            // the date. The same form as the SFTP range check.
+            _ => Err(AppError::Io(
+                ErrorDetail::key("error-detail-invalid-timestamp")
+                    .into_io(std::io::ErrorKind::InvalidInput),
+            )),
         })
         .transpose()
     };

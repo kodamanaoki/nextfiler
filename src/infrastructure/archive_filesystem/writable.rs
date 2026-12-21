@@ -560,9 +560,10 @@ impl WritableFileSystem for ArchiveFileSystem {
         // archive, which is not failed for a time it cannot copy: the rewrite gives it the
         // format's fallback date, as it always has.
         if !self.editor()?.stores_modified(modified) {
-            return Err(AppError::InvalidPath(ErrorDetail::key(
-                "error-detail-invalid-timestamp",
-            )));
+            return Err(AppError::Io(
+                ErrorDetail::key("error-detail-invalid-timestamp")
+                    .into_io(std::io::ErrorKind::InvalidInput),
+            ));
         }
         if amended.is_some() {
             let pushed = self
