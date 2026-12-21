@@ -1896,13 +1896,27 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         // The landings of the descendants are also replaced with this time's (#2781). They are
         // replaced even for an item with the same landing — so that the next Redo does not try to
         // re-point from the old landings. The renamed ones of a path-based end too (#3451).
-        match landed_below.get(src) {
-            Some(landed) => {
-                descendant_landings.insert(src.clone(), landed.clone());
-            }
-            None => {
-                descendant_landings.remove(src);
-            }
+        // A child that was gone from the source this time keeps its noted pair (#3461, PR #3464
+        // review): its change stays in the record for a later Redo, and only this pair turns the
+        // landing back into the source to ask about (an ID below a flat-ID folder, a renamed
+        // name). Without it a second Redo while the file is still gone would tag it again.
+        let kept: Vec<crate::application::job_manager::DescendantLanding> = descendant_landings
+            .get(src)
+            .into_iter()
+            .flatten()
+            .filter(|landing| info.gone_sources.iter().any(|g| g.path == landing.src))
+            .cloned()
+            .collect();
+        let mut landed = landed_below.get(src).cloned().unwrap_or_default();
+        let kept: Vec<_> = kept
+            .into_iter()
+            .filter(|k| !landed.iter().any(|l| l.src == k.src))
+            .collect();
+        landed.extend(kept);
+        if landed.is_empty() {
+            descendant_landings.remove(src);
+        } else {
+            descendant_landings.insert(src.clone(), landed);
         }
         if crate::infrastructure::path_identity::same_path(at, dest) {
             continue;
@@ -18189,6 +18203,41 @@ mod tests {
             );
         }
         (entry, changes)
+    }
+
+    /// #3461 (PR #3464 review): a Redo that found a renamed child gone keeps its noted pair in the
+    /// record it puts on the Undo, so that the next Redo, with the file still gone, asks about it
+    /// again; a pair of a child that arrived is replaced by this time's results as before. Fails
+    /// when: the pairs are replaced by the arrivals only.
+    #[test]
+    fn a_copy_redo_keeps_the_noted_pair_of_a_gone_child_for_the_next_redo() {
+        let (entry, _) = copy_entry_with_a_renamed_child();
+        let info = with_gone(
+            copy_redo_progress(&[0, 1, 2]),
+            &[(src_of(0).join("a.txt"), false)],
+        );
+        let rebuilt = HistoryEntry {
+            tag_changes: entry.tag_changes.clone(),
+            tag_spans: entry.tag_spans.clone(),
+            ..HistoryEntry::from(rebuild_copy_landings(entry.record.clone(), &info))
+        };
+        assert_eq!(
+            descendant_landings_of(&rebuilt)
+                .get(&src_of(0))
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(redo_probe_sources(&rebuilt).contains(&SourceProbe {
+            item: src_of(0),
+            path: src_of(0).join("a.txt"),
+        }));
+        // Nothing gone: the pairs are this time's results (none here).
+        let rebuilt = rebuild_copy_landings(entry.record, &copy_redo_progress(&[0, 1, 2]));
+        assert!(
+            descendant_landings_of(&HistoryEntry::from(rebuilt))
+                .get(&src_of(0))
+                .is_none()
+        );
     }
 
     /// #3461: a child that the first copy kept under another name and that is gone from the source
