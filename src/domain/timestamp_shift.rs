@@ -64,6 +64,14 @@ pub const MAX_COMPONENT: u32 = 9999;
 /// zone ahead of UTC, the first hours of 1601 in local time are still 1600 in UTC (#3453).
 pub const MIN_UNIX_SECONDS: i64 = -11_644_473_600;
 
+/// The lower limit of the year (CE) of the local calendar accepted as the result of application.
+///
+/// The same as the lower limit that the date-time picker (`DateTimeField`) accepts, for the same
+/// reason as [`MAX_YEAR`]. It is checked **together with** [`MIN_UNIX_SECONDS`]: in a time zone
+/// behind UTC, the first hours of 1601 UTC are still 1600 in local time, which could be written
+/// but not shown in the dialog.
+pub const MIN_YEAR: i32 = 1601;
+
 /// The upper limit of the year (CE) accepted as the result of application.
 ///
 /// The same as the upper limit that the date-time picker (`DateTimeField`) accepts. Even if a result
@@ -129,8 +137,8 @@ impl TimestampShift {
         self.months == 0 && self.days == 0 && self.seconds == 0
     }
 
-    /// Shifts `base` by this amount. A result outside the representable range (from
-    /// [`MIN_UNIX_SECONDS`] to the end of [`MAX_YEAR`]) and **a time that does not exist in that
+    /// Shifts `base` by this amount. A result outside the representable range (from the later of
+    /// [`MIN_UNIX_SECONDS`] and the local [`MIN_YEAR`] to the end of [`MAX_YEAR`]) and **a time that does not exist in that
     /// region** (the hour skipped by daylight saving time) give `None`. For the side where the
     /// same time occurs twice, the earlier one is taken and passed through ([`resolve_local`]).
     ///
@@ -151,9 +159,11 @@ impl TimestampShift {
         let dt = add_days(dt, self.days)?;
         let dt = dt.checked_add_signed(TimeDelta::try_seconds(self.seconds)?)?;
 
-        // The lower limit is checked as an instant: checking the local year let the first hours of
-        // 1601 through in a time zone ahead of UTC, and the conversion in `apply` panicked (#3453).
-        if dt.timestamp() < MIN_UNIX_SECONDS || dt.year() > MAX_YEAR {
+        // The lower limit is checked both as an instant and as a local year: the local year alone
+        // let the first hours of 1601 through in a time zone ahead of UTC, and the conversion in
+        // `apply` panicked (#3453); the instant alone lets local 1600 through behind UTC, which
+        // the picker cannot show.
+        if dt.timestamp() < MIN_UNIX_SECONDS || dt.year() < MIN_YEAR || dt.year() > MAX_YEAR {
             return None;
         }
         Some(dt)
@@ -451,6 +461,29 @@ mod tests {
             to_0900.apply_at(base).map(|dt| dt.timestamp()),
             Some(MIN_UNIX_SECONDS),
             "1601-01-01 09:00 in UTC+9 is the FILETIME epoch and is still applied"
+        );
+    }
+
+    /// Behind UTC the local year is the binding limit: in UTC-5, local 1600-12-31 20:00 is
+    /// already 1601 in UTC but cannot be shown in the picker, so it is refused, while local
+    /// 1601-01-01 00:00 passes.
+    #[test]
+    fn a_result_in_the_local_year_1600_is_refused_behind_utc() {
+        let tz = FixedOffset::west_opt(5 * 3600).expect("UTC-5");
+        let base = tz
+            .with_ymd_and_hms(2025, 12, 31, 20, 0, 0)
+            .single()
+            .expect("the base");
+        let back = TimestampShift::parse("-425:0:0 0:0:0").expect("can be read");
+        assert_eq!(back.apply_at(base), None, "local 1600 must be refused");
+
+        let to_1601 = TimestampShift::parse("-425:0:0 4:0:0").expect("can be read");
+        assert_eq!(
+            to_1601
+                .apply_at(base)
+                .map(|dt| (dt.year(), dt.month(), dt.day(), dt.hour())),
+            Some((1601, 1, 1, 0)),
+            "local 1601-01-01 00:00 is still applied"
         );
     }
 

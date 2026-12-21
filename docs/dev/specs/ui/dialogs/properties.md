@@ -381,8 +381,9 @@ two conditions for removal, and both are judged by "even one of the kinds to be 
 
 - There is no old date-time. Except for an FS that implements `read_timestamps` (local, ZIP archive), `FileItem.last_modified` is
   the only supplier, and it is empty for an item for which Google Drive does not return `modifiedTime`
-- The result of the shift is outside the representable range (from 1601-01-01 00:00 **UTC** to the end of the year 9999; the lower limit
-  is an instant, so in a time zone ahead of UTC the first hours of the local 1601 are outside too, #3453). Even if it could be written, it could not be displayed or edited in the date-time picker, and
+- The result of the shift is outside the representable range (from 1601-01-01 00:00 **UTC** and the local year 1601, whichever is
+  later, to the end of the year 9999; in a time zone ahead of UTC the first hours of the local 1601 are outside, and behind UTC the
+  last hours of the local 1600 are, #3453). Even if it could be written, it could not be displayed or edited in the date-time picker, and
   it could not be touched until it is undone
 
 Dropping **per item** rather than per kind is to avoid silently leaving a half-done
