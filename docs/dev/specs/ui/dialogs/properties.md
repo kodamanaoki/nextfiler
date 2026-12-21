@@ -232,6 +232,10 @@ chosen with the radio buttons at the top (#1465. [§4.4](#44-relative-shift-cloc
   - Moving the year or month rounds the day to the end of the month (3/31 → 4/30, 2/29 in a leap year → 2/28)
   - Only the checked rows are applied. The input field is enabled only while checked (a relative shift does not
     specify the date-time itself, so while the mode is "Shift by", a row is **disabled even when checked**)
+  - A date-time that cannot be set is refused when OK is pressed: a message is shown, the focus moves to that field, and
+    **the dialog is not closed** (#3453). It is either earlier than 1601-01-01 00:00 UTC (the field accepts the year 1601,
+    whose first hours in a time zone ahead of UTC are still 1600 in UTC) or a wall-clock time skipped by daylight saving time.
+    A wall-clock time that occurs twice takes the earlier instant, as a relative shift does
 - The initial values are the date-times of the focused item (the modified time is `last_modified`, and the created / accessed times are read with
   `read_timestamps` only on an FS that supports all three. If they cannot be obtained, the current time)
 - `show(initial, support, font)` returns a `TimestampChangeSpec` as an `Option`. For absolute specification,
@@ -377,7 +381,8 @@ two conditions for removal, and both are judged by "even one of the kinds to be 
 
 - There is no old date-time. Except for an FS that implements `read_timestamps` (local, ZIP archive), `FileItem.last_modified` is
   the only supplier, and it is empty for an item for which Google Drive does not return `modifiedTime`
-- The result of the shift is outside the representable range (years 1601 to 9999). Even if it could be written, it could not be displayed or edited in the date-time picker, and
+- The result of the shift is outside the representable range (from 1601-01-01 00:00 **UTC** to the end of the year 9999; the lower limit
+  is an instant, so in a time zone ahead of UTC the first hours of the local 1601 are outside too, #3453). Even if it could be written, it could not be displayed or edited in the date-time picker, and
   it could not be touched until it is undone
 
 Dropping **per item** rather than per kind is to avoid silently leaving a half-done

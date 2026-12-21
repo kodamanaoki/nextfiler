@@ -849,8 +849,7 @@ mod tests {
         );
         let epoch = local_fields_to_system_time(&tz, fields(1601, 1, 1, 9, 0, 0))
             .expect("the FILETIME epoch can be set");
-        let seconds_before_1970 =
-            crate::domain::timestamp_shift::MIN_UNIX_SECONDS.unsigned_abs();
+        let seconds_before_1970 = crate::domain::timestamp_shift::MIN_UNIX_SECONDS.unsigned_abs();
         assert_eq!(
             std::time::UNIX_EPOCH.duration_since(epoch).ok(),
             Some(std::time::Duration::from_secs(seconds_before_1970))

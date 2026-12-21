@@ -130,9 +130,9 @@ impl TimestampShift {
     }
 
     /// Shifts `base` by this amount. A result outside the representable range (from
-    /// [`MIN_UNIX_SECONDS`] to the end of [`MAX_YEAR`]) and **a time that does not exist in that region** (the hour
-    /// skipped by daylight saving time) give `None`. For the side where the same time occurs twice,
-    /// the earlier one is taken and passed through ([`resolve_local`]).
+    /// [`MIN_UNIX_SECONDS`] to the end of [`MAX_YEAR`]) and **a time that does not exist in that
+    /// region** (the hour skipped by daylight saving time) give `None`. For the side where the
+    /// same time occurs twice, the earlier one is taken and passed through ([`resolve_local`]).
     ///
     /// The order of application is year/month → day → hours/minutes/seconds. The year and month are
     /// moved first and rounded to the end of the month before the day is added, so "one month and
