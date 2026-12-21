@@ -256,15 +256,7 @@ impl TransferUndoAccumulator {
     /// Takes in the probed sources that were certainly absent before the transfer (#3461), with
     /// the case rule of every folder on each path, asked here like [`note_unarrived`](Self::note_unarrived).
     fn note_gone_sources(&mut self, gone: Vec<(super::SourceFs, PathBuf)>) {
-        let mut rules = FolderRules::default();
-        self.gone_sources = gone
-            .into_iter()
-            .map(|(fs, path)| super::UnarrivedItem {
-                exact_components: rules.exact_components(&fs.0, &path),
-                fs,
-                path,
-            })
-            .collect();
+        self.gone_sources = gone_items(gone);
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -3910,6 +3902,62 @@ impl FileJob for RestoreAllItemsJob {
     }
 }
 
+/// Turns the probed-absent sources into [`UnarrivedItem`](super::UnarrivedItem)s, with the case
+/// rule of every folder on each path, asked here like
+/// [`note_unarrived`](TransferUndoAccumulator::note_unarrived) (#3461, #3465).
+fn gone_items(gone: Vec<(super::SourceFs, PathBuf)>) -> Vec<super::UnarrivedItem> {
+    let mut rules = FolderRules::default();
+    gone.into_iter()
+        .map(|(fs, path)| super::UnarrivedItem {
+            exact_components: rules.exact_components(&fs.0, &path),
+            fs,
+            path,
+        })
+        .collect()
+}
+
+/// Asks, before a transfer, which of `probes` are certainly absent (#3461, #3465). The file system
+/// asked is that of the item the probe names, found by `owner_fs` (not by path prefix: a flat-ID
+/// source such as Google Drive has children whose path does not start with the parent's); a probe
+/// whose item has no owner is ignored. The paths of one file system are asked in one
+/// `try_exists_each` call. Only `Ok(false)` counts: an error is "unknown" and is left out, so that
+/// a tag is kept rather than dropped. Stops asking when the job is canceled.
+fn probe_gone_sources<'a>(
+    probes: &[super::SourceProbe],
+    owner_fs: impl Fn(&Path) -> Option<&'a Arc<dyn FileSystem>>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<(super::SourceFs, PathBuf)> {
+    // The paths grouped by file system, in first-seen order.
+    let mut groups: Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> = Vec::new();
+    for probe in probes {
+        if probe.path == probe.item {
+            continue;
+        }
+        let Some(owner) = owner_fs(&probe.item) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(fs, _)| {
+            crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.as_ref())
+        }) {
+            Some((_, paths)) => paths.push(probe.path.clone()),
+            None => groups.push((owner.clone(), vec![probe.path.clone()])),
+        }
+    }
+    let mut gone = Vec::new();
+    for (fs, paths) in groups {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let answers = fs.try_exists_each(&paths, Some(cancel));
+        for (path, answer) in paths.into_iter().zip(answers) {
+            if matches!(answer, Ok(false)) {
+                gone.push((super::SourceFs(fs.clone()), path));
+            }
+        }
+    }
+    gone
+}
+
 pub struct CopyJob {
     /// The copy targets. Each item holds `(path, display name, source FS)`, and a selection that
     /// spans several FSs is supported too.
@@ -3951,35 +3999,16 @@ impl CopyJob {
         &self,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Vec<(super::SourceFs, PathBuf)> {
-        // The paths grouped by file system, in first-seen order.
-        let mut groups: Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> = Vec::new();
-        for probe in &self.probe_sources {
-            if probe.path == probe.item {
-                continue;
-            }
-            let Some(owner) = self.items.iter().find(|item| item.path == probe.item) else {
-                continue;
-            };
-            match groups.iter_mut().find(|(fs, _)| {
-                crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.fs.as_ref())
-            }) {
-                Some((_, paths)) => paths.push(probe.path.clone()),
-                None => groups.push((owner.fs.clone(), vec![probe.path.clone()])),
-            }
-        }
-        let mut gone = Vec::new();
-        for (fs, paths) in groups {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let answers = fs.try_exists_each(&paths, Some(cancel));
-            for (path, answer) in paths.into_iter().zip(answers) {
-                if matches!(answer, Ok(false)) {
-                    gone.push((super::SourceFs(fs.clone()), path));
-                }
-            }
-        }
-        gone
+        probe_gone_sources(
+            &self.probe_sources,
+            |item| {
+                self.items
+                    .iter()
+                    .find(|owner| owner.path == item)
+                    .map(|owner| &owner.fs)
+            },
+            cancel,
+        )
     }
 }
 
@@ -5267,6 +5296,10 @@ pub struct DuplicateJob {
     /// from **the same setting as copy** (`copy_acl`) — the duplicate is also a "newly created
     /// object", and the inheritance block comes off in the same way.
     pub acl: crate::domain::acl::AclAction,
+    /// Source paths that the job asks about before duplicating (#3465). Those that are certainly
+    /// absent go to [`TransferUndoInfo::gone_sources`]. A probe whose `item` is none of the
+    /// items' `source` is ignored; empty = no query.
+    pub probe_sources: Vec<super::SourceProbe>,
 }
 
 impl FileJob for DuplicateJob {
@@ -5328,6 +5361,10 @@ impl FileJob for DuplicateJob {
     /// source's item sequence" — the Undo side matches the results against the items in order of
     /// appearance, so a series with a gap in the middle would be mismatched.
     ///
+    /// Before the loop, [`probe_sources`](Self::probe_sources) are asked and the certainly absent
+    /// ones go to [`TransferUndoInfo::gone_sources`] (#3465); the Redo of a duplicate must not tag
+    /// a key that has no file in the folder it created.
+    ///
     /// The cancel flag is checked both **between items** (this loop) and **inside an item**
     /// (`ctx.cancellation_token` passed to `duplicate_item`; #2066). With only the check between
     /// items, "Cancel Job" would never take effect, because the user usually selects just
@@ -5353,6 +5390,16 @@ impl FileJob for DuplicateJob {
             return Err(unsupported_write_err());
         };
         let total = self.items.len();
+        let gone_sources = gone_items(probe_gone_sources(
+            &self.probe_sources,
+            |item| {
+                self.items
+                    .iter()
+                    .any(|owner| owner.source == item)
+                    .then_some(&self.fs)
+            },
+            ctx.cancellation_token,
+        ));
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let mut first_error: Option<AppError> = None;
@@ -5464,7 +5511,7 @@ impl FileJob for DuplicateJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
-            gone_sources: Vec::new(),
+            gone_sources,
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

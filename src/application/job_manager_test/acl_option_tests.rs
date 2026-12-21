@@ -433,6 +433,7 @@ fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
                 "C:\\dir",
             )),
         }],
+        probe_sources: Vec::new(),
         fs,
         hwnd: None,
         acl: AclAction::PreserveFromSource,
