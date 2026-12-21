@@ -2299,7 +2299,7 @@ impl JobManager {
         hwnd: Option<WindowHandle>,
         behavior: TransferBehavior,
     ) -> Option<JobId> {
-        self.request_copy_items_probing(items, Vec::new(), dst, dest_fs, hwnd, behavior)
+        self.submit_copy(items, Vec::new(), dst, dest_fs, hwnd, behavior)
     }
 
     /// [`request_copy_items`](Self::request_copy_items) that also asks the job to probe sources
@@ -2308,6 +2308,20 @@ impl JobManager {
     /// it exists before the transfer, and records the certainly absent ones in
     /// [`TransferUndoInfo::gone_sources`].
     pub fn request_copy_items_probing(
+        &self,
+        items: Vec<TransferSource>,
+        probe_sources: Vec<PathBuf>,
+        dst: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        behavior: TransferBehavior,
+    ) -> Option<JobId> {
+        self.submit_copy(items, probe_sources, dst, dest_fs, hwnd, behavior)
+    }
+
+    /// The submission shared by [`request_copy_items`](Self::request_copy_items) and
+    /// [`request_copy_items_probing`](Self::request_copy_items_probing).
+    fn submit_copy(
         &self,
         items: Vec<TransferSource>,
         probe_sources: Vec<PathBuf>,
