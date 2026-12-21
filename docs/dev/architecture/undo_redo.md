@@ -743,6 +743,11 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     of a copy applies no tags of `partly_arrived` at all, as for what merged (#3429).
   - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
     that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.
+  - A file deleted from the source since the copy leaves no row, and the created folder holds nothing of its name (#3461). So the redo turns the landing of each
+    tagged file below its items back into the source (through `descendant_landings` where it was noted under another name, otherwise by its path below the item;
+    `redo_probe_sources`) and hands the list to the job (`JobManager::request_copy_items_probing`). The job asks the source file system before the transfer, on its
+    own thread, and notes those certainly absent in `TransferUndoInfo::gone_sources`, which are taken out like the rows. An unknown answer keeps the tag. A landing
+    that cannot be turned back (an ID-based key) is not asked about.
   - When a merge is taken apart because a file and a folder collide inside it (#3409), the children that overwrote a file or merged into a folder are handled the same
     way (`landed_children`).
   - After a cancellation nothing is applied for what a redo of a copy merged (`JobEnd` tells a cancellation from a failure).
