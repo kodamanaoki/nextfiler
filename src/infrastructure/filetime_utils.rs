@@ -10,26 +10,38 @@ const TICKS_PER_SECOND: u64 = 10_000_000;
 
 #[derive(Debug)]
 pub enum FileTimeError {
-    BeforeEpoch,
+    /// Before 1601-01-01 UTC, the start of a FILETIME.
+    Before1601,
 }
 
 impl std::fmt::Display for FileTimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FileTimeError::BeforeEpoch => write!(f, "SystemTime is before UNIX_EPOCH"),
+            FileTimeError::Before1601 => write!(f, "SystemTime is before 1601-01-01 UTC"),
         }
     }
 }
 
 impl std::error::Error for FileTimeError {}
 
-/// Converts a SystemTime to a Windows FILETIME
+/// Converts a SystemTime to a Windows FILETIME.
+///
+/// A FILETIME counts from 1601, so a date before 1970 is a date here (#3457): refusing it made
+/// the local `update_timestamps` leave the time unchanged and report success. Only a time before
+/// 1601 fails, which a Windows `SystemTime` cannot hold anyway.
 pub fn system_time_to_filetime(time: SystemTime) -> Result<FILETIME, FileTimeError> {
-    let duration = time
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| FileTimeError::BeforeEpoch)?;
     // Divide before narrowing: the nanoseconds of a date after 2554 do not fit in a `u64`.
-    let intervals = (duration.as_nanos() / 100) as u64 + UNIX_EPOCH_TICKS;
+    let intervals = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => (after.as_nanos() / 100) as u64 + UNIX_EPOCH_TICKS,
+        Err(e) => {
+            // A Windows `SystemTime` is whole ticks, so this division is exact.
+            let before = e.duration().as_nanos() / 100;
+            u64::try_from(before)
+                .ok()
+                .and_then(|b| UNIX_EPOCH_TICKS.checked_sub(b))
+                .ok_or(FileTimeError::Before1601)?
+        }
+    };
     Ok(FILETIME {
         dwLowDateTime: (intervals & 0xFFFFFFFF) as u32,
         dwHighDateTime: (intervals >> 32) as u32,
@@ -78,6 +90,24 @@ pub fn datetime_to_system_time<Tz: chrono::TimeZone>(
     datetime: &chrono::DateTime<Tz>,
 ) -> Option<SystemTime> {
     unix_to_system_time(datetime.timestamp(), datetime.timestamp_subsec_nanos())
+}
+
+/// The UTC date and time of a `SystemTime`, keeping a date before 1970 (#3457), or `None` if
+/// chrono cannot hold it.
+///
+/// A plain `duration_since(UNIX_EPOCH).unwrap_or_default()` turns every date before 1970 into
+/// 1970-01-01, which Google Drive and Box then stored as the new time while reporting success.
+pub fn system_time_to_utc(time: SystemTime) -> Option<chrono::DateTime<chrono::Utc>> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => chrono::DateTime::from_timestamp(
+            i64::try_from(after.as_secs()).ok()?,
+            after.subsec_nanos(),
+        ),
+        Err(e) => {
+            let before = chrono::TimeDelta::from_std(e.duration()).ok()?;
+            chrono::DateTime::UNIX_EPOCH.checked_sub_signed(before)
+        }
+    }
 }
 
 /// Converts 100ns ticks from 1601-01-01 to a `SystemTime`, keeping a date before 1970, or
@@ -191,6 +221,42 @@ mod tests {
         let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
         // 116444736000000000 + 10,000,000 (1 second in 100ns units)
         assert_eq!(ticks, 116444736000000000 + 10_000_000);
+    }
+
+    /// A date before 1970 is a FILETIME too, from 1601 on, and round-trips with the 1601 ticks
+    /// (#3457). Refusing it left a local file's time unchanged while reporting success.
+    #[test]
+    fn system_time_to_filetime_keeps_dates_before_1970() {
+        let first = ticks_since_1601_to_system_time(0).expect("1601 fits");
+        assert_eq!(system_time_to_filetime(first).unwrap(), filetime(0));
+        // 1960-01-01 00:00:00.0000005 UTC.
+        let year_1960 = UNIX_EPOCH_TICKS - 315_619_200 * TICKS_PER_SECOND + 5;
+        let time = ticks_since_1601_to_system_time(year_1960).expect("1960 fits");
+        assert_eq!(system_time_to_filetime(time).unwrap(), filetime(year_1960));
+        // 100ns before the epoch is the tick before it, not the epoch.
+        let just_before = UNIX_EPOCH - Duration::from_nanos(100);
+        assert_eq!(
+            system_time_to_filetime(just_before).unwrap(),
+            filetime(UNIX_EPOCH_TICKS - 1)
+        );
+    }
+
+    /// The UTC date of a time before 1970 keeps its sign (#3457): the cloud writers used to send
+    /// 1970-01-01 for it.
+    #[test]
+    fn system_time_to_utc_keeps_dates_before_1970() {
+        use chrono::TimeZone;
+        let year_1960 = chrono::Utc.with_ymd_and_hms(1960, 1, 1, 12, 0, 0).unwrap();
+        let time = datetime_to_system_time(&year_1960).unwrap() + Duration::from_millis(250);
+        assert_eq!(
+            system_time_to_utc(time),
+            Some(year_1960 + chrono::TimeDelta::milliseconds(250))
+        );
+        let after = chrono::Utc.with_ymd_and_hms(2001, 2, 3, 4, 5, 6).unwrap();
+        assert_eq!(
+            system_time_to_utc(datetime_to_system_time(&after).unwrap()),
+            Some(after)
+        );
     }
 
     #[test]

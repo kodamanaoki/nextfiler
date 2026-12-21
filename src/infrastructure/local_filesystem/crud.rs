@@ -2002,9 +2002,20 @@ pub fn update_timestamps(
     // `dot`, and **it rewrites the neighbor's times and returns `Ok`**.
     let path_wide = win32_path::existing_item_wide(&path);
 
-    let created_ft = created.and_then(|t| system_time_to_filetime(t).ok());
-    let modified_ft = modified.and_then(|t| system_time_to_filetime(t).ok());
-    let accessed_ft = accessed.and_then(|t| system_time_to_filetime(t).ok());
+    // A time that does not convert is refused, not dropped: dropping it left that kind unchanged
+    // and `SetFileTime` still succeeded, so the change reported success without doing anything
+    // (#3457). A FILETIME holds every date a `SystemTime` does, so this is a guard.
+    let to_filetime = |t: Option<SystemTime>| {
+        t.map(|t| {
+            system_time_to_filetime(t).map_err(|_| {
+                AppError::InvalidPath(ErrorDetail::key("error-detail-invalid-timestamp"))
+            })
+        })
+        .transpose()
+    };
+    let created_ft = to_filetime(created)?;
+    let modified_ft = to_filetime(modified)?;
+    let accessed_ft = to_filetime(accessed)?;
 
     unsafe {
         let handle = CreateFileW(
