@@ -8,7 +8,7 @@ use crate::domain::{
     },
     virtual_path::{NETWORK_SHELL_PARSING_NAME, SearchQuery, is_recycle_bin_root_parsing_name},
 };
-use crate::infrastructure::filetime_utils::filetime_to_system_time;
+use crate::infrastructure::item_metadata::date as property_date;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -20,12 +20,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantToFileTime;
 use windows::Win32::System::SystemServices::{
     SFGAO_COMPRESSED, SFGAO_ENCRYPTED, SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_HIDDEN,
     SFGAO_SYSTEM,
 };
-use windows::Win32::System::Variant::PSTF_UTC;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFObject, IEnumShellItems, IShellFolder, IShellFolder2, IShellItem,
@@ -533,13 +531,9 @@ unsafe fn read_item_properties(item: &IShellItem) -> ShellItemProperties {
             .and_then(|v| u64::try_from(&v).ok())
             .unwrap_or(0);
 
-        let last_modified = value(&PKEY_DateModified)
-            .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
-            .and_then(filetime_to_system_time);
+        let last_modified = value(&PKEY_DateModified).and_then(|v| property_date(&v));
 
-        let created = value(&PKEY_DateCreated)
-            .and_then(|v| PropVariantToFileTime(&v, PSTF_UTC).ok())
-            .and_then(filetime_to_system_time);
+        let created = value(&PKEY_DateCreated).and_then(|v| property_date(&v));
 
         let real_attributes = value(&PKEY_FileAttributes).and_then(|v| u32::try_from(&v).ok());
 
