@@ -313,7 +313,7 @@ The capability query of `WritableFileSystem` controls which fields of the dialog
 | pCloud | `ModifiedOnly` (modified time only) | `copyfile` onto itself (`fileid` / `tofolderid=<parent>` / `toname=<its own name>` / `mtime`. `noover` is not added. The created time from `stat` is passed again as `ctime` to keep the created time. The fileid does not change. #2534, [pCloud specification](../../filesystem/pcloud.md)) |
 | SFTP | `ModifiedOnly` (modified time only) | `SSH_FXP_SETSTAT` (#1828) |
 | FTP / FTPS | `ModifiedOnly` (modified time only) | `MFMT` (#1828. It is an **optional extension**, so see below) |
-| inside a ZIP archive | `ModifiedOnly` (modified time only) | Rewrites the modified time of the archive's entry (the DOS date-time; the extended timestamp field is dropped) (`archive_filesystem/writable.rs`, #1477. Only a ZIP that is a physical archive is writable) |
+| inside a ZIP archive | `ModifiedOnly` (modified time only) | Rewrites the modified time of the archive's entry (the DOS date-time; the extended timestamp and NTFS times fields are dropped) (`archive_filesystem/writable.rs`, #1477. Only a ZIP that is a physical archive is writable) |
 | OneDrive / SharePoint / Dropbox / WebDAV / S3 / Seafile / MEGA / WPD | `None` (not supported) | All date-time fields of the dialog are disabled |
 
 **On the document side, this table is the only list that sets FS names against declarations** (#1862). Other sections and other
@@ -346,11 +346,14 @@ The common `ConnectionFileSystem` passes it straight through). This is because t
 reports success leaves the user believing the change was made:
 
 - **Local** … a FILETIME holds every date from 1601-01-01 UTC, so a date before 1970 is written (the conversion used to
-  refuse it, and the refused time was dropped: `SetFileTime` changed nothing and the change reported success).
+  refuse it, and the refused time was dropped: `SetFileTime` changed nothing and the change reported success). The very
+  first instant, 1601-01-01 00:00:00.0000000 UTC, is refused: `SetFileTime` reads a FILETIME of 0 as "unchanged".
 - **Google Drive / Box** … a date before 1970 is sent as that date (it used to be sent as 1970-01-01). Whether the
-  servers accept it has not been measured with a real account; a refusal by the server is reported as a failure.
+  servers accept it has not been measured with a real account; a refusal by the server is reported as a failure. The
+  time in the response is not compared with the one sent, so a server that accepted the request and stored another
+  date would still be reported as a success.
 - **pCloud** … a date before 1970 is refused before sending (its `mtime` is counted in seconds from 1970).
-- **Inside a ZIP archive** … the rewrite stores only the DOS date-time (it drops the extended timestamp field), which
+- **Inside a ZIP archive** … the rewrite stores only the DOS date-time (it drops the extended timestamp and NTFS times fields), which
   runs from 1980 to 2107 in local time. A time outside is refused for an entry already in the archive (it used to be
   stored as 1980-01-01). A file a transfer is adding is not failed for its time and keeps the fallback date, as before.
 

@@ -2005,11 +2005,15 @@ pub fn update_timestamps(
     // A time that does not convert is refused, not dropped: dropping it left that kind unchanged
     // and `SetFileTime` still succeeded, so the change reported success without doing anything
     // (#3457). A FILETIME holds every date a `SystemTime` does, so this is a guard.
+    //
+    // The first tick of 1601 is refused too: `SetFileTime` reads a FILETIME of 0 as "leave this
+    // time unchanged", the same silent success.
     let to_filetime = |t: Option<SystemTime>| {
-        t.map(|t| {
-            system_time_to_filetime(t).map_err(|_| {
-                AppError::InvalidPath(ErrorDetail::key("error-detail-invalid-timestamp"))
-            })
+        t.map(|t| match system_time_to_filetime(t) {
+            Ok(ft) if ft.dwLowDateTime != 0 || ft.dwHighDateTime != 0 => Ok(ft),
+            _ => Err(AppError::InvalidPath(ErrorDetail::key(
+                "error-detail-invalid-timestamp",
+            ))),
         })
         .transpose()
     };

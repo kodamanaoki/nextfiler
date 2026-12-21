@@ -277,6 +277,34 @@ fn update_timestamps_writes_a_date_before_1970() {
     assert_eq!(meta.accessed().unwrap(), accessed);
 }
 
+/// The first instant of 1601 is refused, and the file keeps its time: `SetFileTime` reads that
+/// FILETIME (0) as "unchanged" and would report success without writing (#3457). The next tick
+/// is written.
+#[test]
+fn update_timestamps_refuses_the_first_instant_of_1601() {
+    use crate::infrastructure::filetime_utils::ticks_since_1601_to_system_time;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = temp_dir.path().join("first.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let fs = LocalFileSystem::new();
+
+    let first = ticks_since_1601_to_system_time(0).unwrap();
+    assert!(
+        fs.update_timestamps(&file, None, Some(first), None, None)
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        before
+    );
+
+    let next = ticks_since_1601_to_system_time(1).unwrap();
+    fs.update_timestamps(&file, None, Some(next), None, None)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), next);
+}
+
 #[test]
 fn test_rename() {
     let _com = ComScope::new();
