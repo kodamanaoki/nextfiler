@@ -136,18 +136,21 @@ pub struct DateTimeParts {
 
 impl Default for DateTimeParts {
     fn default() -> Self {
-        Self {
-            year: MIN_YEAR,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        }
+        Self::FIRST
     }
 }
 
 impl DateTimeParts {
+    /// The first instant the field can show.
+    const FIRST: Self = Self {
+        year: MIN_YEAR,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
+
     /// The last instant the field can show.
     const LAST: Self = Self {
         year: MAX_YEAR,
@@ -167,7 +170,7 @@ impl DateTimeParts {
     /// later, which OK then wrote (#3462).
     pub fn from_system_time(st: SYSTEMTIME) -> Self {
         if st.wYear < MIN_YEAR {
-            return Self::default();
+            return Self::FIRST;
         }
         if st.wYear > MAX_YEAR {
             return Self::LAST;
@@ -736,6 +739,23 @@ mod tests {
             DateTimeParts::from_system_time(system_time(30000, 6, 15, 12, 0, 0)),
             parts(9999, 12, 31, 23, 59, 59)
         );
+    }
+
+    /// The first and last years themselves are inside the range and keep their month, day and
+    /// time; only a year outside it moves the whole value.
+    #[test]
+    fn the_boundary_years_are_not_clamped() {
+        for (y, mo, d, h, mi, s) in [
+            (1601, 6, 15, 12, 34, 56),
+            (1601, 1, 1, 0, 0, 0),
+            (9999, 6, 15, 12, 34, 56),
+            (9999, 12, 31, 23, 59, 59),
+        ] {
+            assert_eq!(
+                DateTimeParts::from_system_time(system_time(y, mo, d, h, mi, s)),
+                parts(y, mo, d, h, mi, s)
+            );
+        }
     }
 
     #[test]
