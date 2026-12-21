@@ -249,6 +249,7 @@ pub(super) fn copy_into_virtual(
         })
         .collect();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         items: sources,
         dest: entry.clone(),
         dest_fs: policy.local_fs.clone(),
@@ -596,6 +597,7 @@ impl FileJob for RestoreVirtualTrashJob {
                 })
                 .collect();
             let job = CopyJob {
+                probe_sources: Vec::new(),
                 items: sources,
                 dest: parent,
                 dest_fs: self.fs.clone(),

@@ -79,6 +79,7 @@ fn copy_job(
     fresh: PathBuf,
 ) -> CopyJob {
     CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -295,6 +296,7 @@ fn verify_job(verify: bool, on_disk: &[u8]) -> (CopyJob, Arc<MockFileSystem>) {
     dest.set_read_data(PathBuf::from("C:\\dest\\a.txt"), on_disk.to_vec());
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let job = CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,

@@ -179,6 +179,7 @@ fn run_with(
         })
     } else {
         Box::new(CopyJob {
+            probe_sources: Vec::new(),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -952,4 +953,101 @@ fn a_folder_that_shares_the_name_of_a_created_one_keeps_its_tag() {
         assert_eq!(store.assigned_ids(&to.key(&["F", "Sub"])), red, "{tagged}");
         std::fs::remove_dir_all(dir.path().join("F")).unwrap();
     }
+}
+
+/// Copies the folder `src_root/F` to `dest` with `probe_sources` and returns the results.
+fn probing_copy(src_root: &Path, dest: &Path, probes: Vec<PathBuf>) -> TransferUndoInfo {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let folder = src_root.join("F");
+    let job = CopyJob {
+        verify: false,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: TransferSource::all_from(vec![folder], vec!["F".to_string()], &disk),
+        probe_sources: probes,
+        dest: dest.to_path_buf(),
+        dest_fs: disk,
+        hwnd: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = |_: ProgressInfo| {};
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &SkipOne,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).expect("the copy succeeds");
+    ctx.transfer_undo.borrow().clone().expect("the results")
+}
+
+/// Probed sources that were absent before the transfer are noted in `gone_sources`, and only those.
+/// Fails when: an existing probed source is noted, a missing one is not, or the copy itself changes.
+#[test]
+fn copy_job_notes_probed_sources_that_are_gone() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let f = src.path().join("F");
+    std::fs::create_dir(&f).unwrap();
+    std::fs::write(f.join("a.txt"), b"a").unwrap();
+    std::fs::write(f.join("b.txt"), b"b").unwrap();
+    let probes = vec![f.join("a.txt"), f.join("b.txt"), f.join("gone.txt")];
+    let info = probing_copy(src.path(), dst.path(), probes);
+    let gone: Vec<PathBuf> = info.gone_sources.iter().map(|g| g.path.clone()).collect();
+    assert_eq!(gone, vec![f.join("gone.txt")]);
+    assert!(dst.path().join("F").join("a.txt").exists());
+    assert!(dst.path().join("F").join("b.txt").exists());
+    assert_eq!(info.items.len(), 1);
+}
+
+/// A probe under no item is not asked, and neither is the item itself.
+/// Fails when: a path outside the items, or the item's own path, is noted.
+#[test]
+fn copy_job_ignores_probes_outside_its_items() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let f = src.path().join("F");
+    std::fs::create_dir(&f).unwrap();
+    std::fs::write(f.join("a.txt"), b"a").unwrap();
+    let probes = vec![
+        src.path().join("other").join("x.txt"),
+        src.path().join("Fx").join("y.txt"),
+        f.clone(),
+    ];
+    let info = probing_copy(src.path(), dst.path(), probes);
+    assert!(info.gone_sources.is_empty());
+    let dst2 = tempfile::tempdir().unwrap();
+    let none = probing_copy(src.path(), dst2.path(), Vec::new());
+    assert!(none.gone_sources.is_empty());
+}
+
+/// In a really case-sensitive folder holding only `A.txt`, a probe of `a.txt` is gone, and the
+/// path carries the exact-case flags for the folders above it.
+/// Fails when: `a.txt` is taken as present because of `A.txt`, or the case rule is not noted.
+#[test]
+fn copy_job_notes_a_probed_source_that_differs_only_in_case() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let f = src.path().join("F");
+    std::fs::create_dir(&f).unwrap();
+    if !crate::infrastructure::local_filesystem::query::set_case_sensitive(&f, true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    std::fs::write(f.join("A.txt"), b"a").unwrap();
+    let info = probing_copy(
+        src.path(),
+        dst.path(),
+        vec![f.join("a.txt"), f.join("A.txt")],
+    );
+    assert_eq!(info.gone_sources.len(), 1);
+    let gone = &info.gone_sources[0];
+    assert_eq!(gone.path, f.join("a.txt"));
+    assert!(gone.exact_components.last().copied().unwrap_or(false));
 }

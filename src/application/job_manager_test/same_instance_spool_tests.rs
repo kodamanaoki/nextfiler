@@ -58,6 +58,7 @@ fn run_copy_job(src_fs: Arc<dyn FileSystem>, dest_fs: Arc<dyn FileSystem>) -> Re
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let ctx = job_ctx(&progress, &cancel, &ui);
     CopyJob {
+        probe_sources: Vec::new(),
         acl: Default::default(),
         preserve_dir_timestamps: false,
         unattended: None,
@@ -123,6 +124,7 @@ fn run_job_from(
         .execute(&ctx)
     } else {
         CopyJob {
+            probe_sources: Vec::new(),
             acl: Default::default(),
             preserve_dir_timestamps: false,
             unattended: None,

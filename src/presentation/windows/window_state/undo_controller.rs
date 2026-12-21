@@ -7369,6 +7369,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -8297,6 +8298,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -8331,6 +8333,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -8625,6 +8628,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8693,6 +8697,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8808,6 +8813,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
 
         assert!(s.apply_completion(id, false, Some(info), Vec::new()));
@@ -8892,6 +8898,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(fresh), Vec::new());
@@ -8953,6 +8960,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
 
         s.apply_completion(id, true, Some(info), Vec::new());
@@ -9111,6 +9119,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
 
         // A failure in which no item disappeared is not pushed (there is no real change).
@@ -9201,6 +9210,7 @@ mod tests {
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
                 renamed_below: Default::default(),
+                gone_sources: Vec::new(),
             }),
         );
 
@@ -9296,6 +9306,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -9503,6 +9514,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -10759,6 +10771,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -11235,6 +11248,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -12193,6 +12207,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -12425,6 +12440,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         };
         let record =
             build_duplicate_record(pending, Some(undo_info)).expect("records when results exist");
@@ -13568,6 +13584,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -18900,6 +18917,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -19326,6 +19344,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -19400,6 +19419,7 @@ mod tests {
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
                 renamed_below: Default::default(),
+                gone_sources: Vec::new(),
             }),
         );
         match &rec {

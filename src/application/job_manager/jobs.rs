@@ -90,6 +90,8 @@ struct TransferUndoAccumulator {
     merged_arrivals: Vec<super::MergedArrival>,
     /// Handed to [`TransferUndoInfo::renamed_below`] (#3451).
     renamed_below: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
+    /// Handed to [`TransferUndoInfo::gone_sources`] (#3461).
+    gone_sources: Vec<super::UnarrivedItem>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -227,6 +229,7 @@ impl TransferUndoAccumulator {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -242,6 +245,20 @@ impl TransferUndoAccumulator {
             .unarrived()
             .into_iter()
             .chain(std::mem::take(&mut self.missing))
+            .map(|(fs, path)| super::UnarrivedItem {
+                exact_components: rules.exact_components(&fs.0, &path),
+                fs,
+                path,
+            })
+            .collect();
+    }
+
+    /// Takes in the probed sources that were certainly absent before the transfer (#3461), with
+    /// the case rule of every folder on each path, asked here like [`note_unarrived`](Self::note_unarrived).
+    fn note_gone_sources(&mut self, gone: Vec<(super::SourceFs, PathBuf)>) {
+        let mut rules = FolderRules::default();
+        self.gone_sources = gone
+            .into_iter()
             .map(|(fs, path)| super::UnarrivedItem {
                 exact_components: rules.exact_components(&fs.0, &path),
                 fs,
@@ -657,6 +674,7 @@ impl TransferUndoAccumulator {
             partly_arrived: self.partly_arrived,
             merged_arrivals: self.merged_arrivals,
             renamed_below: self.renamed_below,
+            gone_sources: self.gone_sources,
         });
     }
 }
@@ -1587,6 +1605,7 @@ fn write_applied_subset(ctx: &JobContext, applied: Vec<PathBuf>, clean: bool) {
         partly_arrived: Vec::new(),
         merged_arrivals: Vec::new(),
         renamed_below: Default::default(),
+        gone_sources: Vec::new(),
     });
 }
 
@@ -1625,6 +1644,7 @@ fn write_created_item(ctx: &JobContext, parent: &std::path::Path, created: PathB
         partly_arrived: Vec::new(),
         merged_arrivals: Vec::new(),
         renamed_below: Default::default(),
+        gone_sources: Vec::new(),
     });
 }
 
@@ -1658,6 +1678,7 @@ fn write_created_items(ctx: &JobContext, items: Vec<(PathBuf, PathBuf)>, clean: 
         partly_arrived: Vec::new(),
         merged_arrivals: Vec::new(),
         renamed_below: Default::default(),
+        gone_sources: Vec::new(),
     });
 }
 
@@ -2850,6 +2871,7 @@ impl FileJob for CreateLinksJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         });
 
         match error {
@@ -2924,6 +2946,7 @@ impl FileJob for RenameJob {
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
                 renamed_below: Default::default(),
+                gone_sources: Vec::new(),
             });
         }
         match outcome.error {
@@ -3031,6 +3054,7 @@ impl FileJob for BatchRenameJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -3531,6 +3555,7 @@ impl FileJob for DeleteJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         });
         result
     }
@@ -3675,6 +3700,7 @@ impl FileJob for UndoLinksJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         });
 
         delete_result?;
@@ -3872,6 +3898,7 @@ impl FileJob for RestoreAllItemsJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         });
         result
     }
@@ -3887,6 +3914,10 @@ pub struct CopyJob {
     /// The copy targets. Each item holds `(path, display name, source FS)`, and a selection that
     /// spans several FSs is supported too.
     pub items: Vec<TransferSource>,
+    /// Source paths below the items that the job asks about before the transfer (#3461). Those
+    /// that are certainly absent go to [`TransferUndoInfo::gone_sources`]. A path under no item is
+    /// ignored; empty = no query.
+    pub probe_sources: Vec<PathBuf>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -3907,6 +3938,34 @@ pub struct CopyJob {
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
     /// Whether to re-read and compare the source and destination after copying (#1387).
     pub verify: bool,
+}
+
+impl CopyJob {
+    /// Asks, before the transfer, which of [`probe_sources`](Self::probe_sources) are certainly
+    /// absent (#3461). The file system asked is that of the deepest item above the path. Only
+    /// `Ok(false)` counts: an error is "unknown" and is left out, so that a tag is kept rather than
+    /// dropped. Stops asking when the job is canceled.
+    fn probe_gone_sources(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Vec<(super::SourceFs, PathBuf)> {
+        let mut gone = Vec::new();
+        for p in &self.probe_sources {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let owner = self
+                .items
+                .iter()
+                .filter(|item| p.starts_with(&item.path) && *p != item.path)
+                .max_by_key(|item| item.path.components().count());
+            let Some(owner) = owner else { continue };
+            if matches!(owner.fs.try_exists(p), Ok(false)) {
+                gone.push((super::SourceFs(owner.fs.clone()), p.clone()));
+            }
+        }
+        gone
+    }
 }
 
 impl FileJob for CopyJob {
@@ -3995,6 +4054,10 @@ impl FileJob for CopyJob {
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         undo.note_settled(&settled);
+        let gone = self.probe_gone_sources(ctx.cancellation_token);
+        if !gone.is_empty() {
+            undo.note_gone_sources(gone);
+        }
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -5386,6 +5449,7 @@ impl FileJob for DuplicateJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -10371,6 +10435,7 @@ mod unattended_descend_undo_tests {
         let (src, dest) = layout(&tmp);
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
         let info = run(&CopyJob {
+            probe_sources: Vec::new(),
             acl: Default::default(),
             preserve_dir_timestamps: false,
             unattended: Some(UnattendedPolicy::Skip),

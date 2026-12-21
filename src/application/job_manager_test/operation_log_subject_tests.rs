@@ -42,6 +42,7 @@ fn sources(fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
 
 fn copy_job(fs: &Arc<dyn FileSystem>) -> CopyJob {
     CopyJob {
+        probe_sources: Vec::new(),
         items: sources(fs),
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs.clone(),

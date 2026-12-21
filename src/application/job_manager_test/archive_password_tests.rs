@@ -121,6 +121,7 @@ fn run_copy(
     archive_password: Option<&ArchivePassword>,
 ) -> Result<(), AppError> {
     let job = CopyJob {
+        probe_sources: Vec::new(),
         items: TransferSource::all_from(
             vec![PathBuf::from("C:\\archive\\a.txt")],
             vec!["a.txt".to_string()],

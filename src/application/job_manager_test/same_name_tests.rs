@@ -472,6 +472,7 @@ impl Fixture {
             .execute(&ctx)
         } else {
             CopyJob {
+                probe_sources: Vec::new(),
                 items,
                 dest,
                 dest_fs,

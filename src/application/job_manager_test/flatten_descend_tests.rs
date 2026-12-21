@@ -141,6 +141,7 @@ fn put_dir_with(mock: &MockFileSystem, dir: &str, children: &[(&str, bool, u32)]
 
 fn copy_job(items: Vec<TransferSource>, dest_fs: &Arc<dyn FileSystem>) -> CopyJob {
     CopyJob {
+        probe_sources: Vec::new(),
         items,
         dest: PathBuf::from("D:\\out"),
         dest_fs: dest_fs.clone(),

@@ -19785,6 +19785,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 
@@ -20259,6 +20260,7 @@ mod tests {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
+            gone_sources: Vec::new(),
         }
     }
 

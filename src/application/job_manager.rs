@@ -791,6 +791,12 @@ pub struct TransferUndoInfo {
     /// under another name than at the source, because two items of the transfer met (#3451);
     /// everything else below arrived under its own name.
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
+    /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`]) that were certainly
+    /// absent from their source file system before the transfer (#3461). A source that was gone
+    /// from the start leaves no row on any route, so it is not in [`unarrived`](Self::unarrived).
+    /// The reader is the tag follow-up of a copy's Redo, which must not tag a key that has no file
+    /// in the folder it created. A probe that failed (unknown) is not recorded.
+    pub gone_sources: Vec<UnarrivedItem>,
 }
 
 /// What arrived below one item that landed on an existing one ([`TransferUndoInfo::merged_arrivals`],
@@ -2293,6 +2299,23 @@ impl JobManager {
         hwnd: Option<WindowHandle>,
         behavior: TransferBehavior,
     ) -> Option<JobId> {
+        self.request_copy_items_probing(items, Vec::new(), dst, dest_fs, hwnd, behavior)
+    }
+
+    /// [`request_copy_items`](Self::request_copy_items) that also asks the job to probe sources
+    /// (#3461). Only the Redo of a copy uses it. Each of `probe_sources` is a source path below one
+    /// of `items` (it starts with that item's `path`); the job asks that item's file system whether
+    /// it exists before the transfer, and records the certainly absent ones in
+    /// [`TransferUndoInfo::gone_sources`].
+    pub fn request_copy_items_probing(
+        &self,
+        items: Vec<TransferSource>,
+        probe_sources: Vec<PathBuf>,
+        dst: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        behavior: TransferBehavior,
+    ) -> Option<JobId> {
         if items.is_empty() {
             return None;
         }
@@ -2305,6 +2328,7 @@ impl JobManager {
         } = behavior;
         Some(self.submit(Box::new(CopyJob {
             items,
+            probe_sources,
             dest: dst,
             dest_fs,
             hwnd: hwnd.map(|h| h.0),

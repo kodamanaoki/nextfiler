@@ -678,6 +678,7 @@ fn run_unattended_transfer_timed(
         })
     } else {
         Box::new(CopyJob {
+            probe_sources: Vec::new(),
             items,
             dest,
             dest_fs,
@@ -854,6 +855,7 @@ fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
             })
         } else {
             Box::new(CopyJob {
+                probe_sources: Vec::new(),
                 items,
                 dest,
                 dest_fs,
