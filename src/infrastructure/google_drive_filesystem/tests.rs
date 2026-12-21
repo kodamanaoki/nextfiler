@@ -1320,8 +1320,7 @@ async fn update_modified_time_sends_a_date_before_1970() {
     let client = client();
     let provider = GoogleDriveProvider::create();
     // 1960-01-01T12:00:00.250Z.
-    let mtime = std::time::SystemTime::UNIX_EPOCH
-        - std::time::Duration::from_secs(315_576_000)
+    let mtime = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(315_576_000)
         + std::time::Duration::from_millis(250);
     provider
         .update_modified_time(&http!(client, url), Path::new("gdrive://ABC"), mtime)

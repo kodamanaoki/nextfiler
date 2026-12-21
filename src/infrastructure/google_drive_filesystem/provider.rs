@@ -232,8 +232,7 @@ pub(crate) fn extract_file_id(path: &Path) -> String {
 fn to_drive_time(t: SystemTime) -> Option<String> {
     // Keep a date before 1970: `unwrap_or_default()` used to send 1970-01-01 for it and
     // report success (#3457).
-    crate::infrastructure::filetime_utils::system_time_to_utc(t)
-        .map(|dt| dt.to_rfc3339())
+    crate::infrastructure::filetime_utils::system_time_to_utc(t).map(|dt| dt.to_rfc3339())
 }
 
 /// Escapes a string literal to be embedded in the `q` of Google Drive.
