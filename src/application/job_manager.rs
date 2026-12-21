@@ -481,6 +481,17 @@ impl UnfinishedRows {
     }
 }
 
+/// A source path that a copy job is asked to probe before the transfer (#3461).
+///
+/// `item` is the `path` of one of the job's `items`, exactly; `path` is a source path below that
+/// item. For a flat-ID source (Google Drive) `path` does not start with `item`, so the owner is
+/// decided by this field, never by a name prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourceProbe {
+    pub item: PathBuf,
+    pub path: PathBuf,
+}
+
 /// The source file system of one result (#2073). `Arc<dyn FileSystem>` has no `Debug`, so, like
 /// `TransferSource`, it is represented by its pointer (so that a grouping check can trace which
 /// file system it was).
@@ -2303,14 +2314,14 @@ impl JobManager {
     }
 
     /// [`request_copy_items`](Self::request_copy_items) that also asks the job to probe sources
-    /// (#3461). Only the Redo of a copy uses it. Each of `probe_sources` is a source path below one
-    /// of `items` (it starts with that item's `path`); the job asks that item's file system whether
-    /// it exists before the transfer, and records the certainly absent ones in
+    /// (#3461). Only the Redo of a copy uses it. Each of `probe_sources` names its owner among
+    /// `items` explicitly ([`SourceProbe::item`]); the job asks that item's file system whether
+    /// the path exists before the transfer, and records the certainly absent ones in
     /// [`TransferUndoInfo::gone_sources`].
     pub fn request_copy_items_probing(
         &self,
         items: Vec<TransferSource>,
-        probe_sources: Vec<PathBuf>,
+        probe_sources: Vec<SourceProbe>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
@@ -2324,7 +2335,7 @@ impl JobManager {
     fn submit_copy(
         &self,
         items: Vec<TransferSource>,
-        probe_sources: Vec<PathBuf>,
+        probe_sources: Vec<SourceProbe>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
@@ -5025,9 +5036,16 @@ pub(crate) fn records_descendants(
 ) -> bool {
     w_dest_fs.requires_create_before_write()
         || w_dest_fs.reports_landed_identity()
-        || src_fs
-            .as_writable()
-            .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity())
+        || keys_go_by_identity(src_fs)
+}
+
+/// Whether the keys below an item of `fs` are identities (a flat ID, a MEGA handle) rather than
+/// names below the item's path, so that a child's path cannot be built from the item's path and
+/// the child's name (#2531 / #2764; the source side of [`records_descendants`], also read by the
+/// Redo of a copy, #3461).
+pub(crate) fn keys_go_by_identity(fs: &dyn FileSystem) -> bool {
+    fs.as_writable()
+        .is_some_and(|w| w.requires_create_before_write() || w.reports_landed_identity())
 }
 
 /// Streaming copy between different file systems (or when native transfer is not supported).

@@ -18,7 +18,7 @@ use super::OpLabel;
 use super::WindowState;
 use crate::application::batch_rename::BatchRenameUndo;
 use crate::application::job_manager::file_op;
-use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
+use crate::application::job_manager::{JobId, JobManager, SourceProbe, TransferUndoInfo};
 use crate::application::tag_follow::{self, TagFollowPlan, TagKeyChange};
 use crate::domain::FileSystem;
 use crate::domain::file_system::{
@@ -4802,8 +4802,9 @@ fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
 /// (`descendant_landings`: a name changed on the way, #3451) or else by its path below the item's
 /// destination. A key that is neither (an ID-based landing) is not asked about and keeps its tag;
 /// so is the item itself, which the pre-submission check and the job look at.
-fn redo_probe_sources(entry: &HistoryEntry) -> Vec<PathBuf> {
+fn redo_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
     let OperationRecord::Copy {
+        src_fs,
         items,
         descendant_landings,
         ..
@@ -4811,6 +4812,9 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<PathBuf> {
     else {
         return Vec::new();
     };
+    // Below a flat ID or a handle, a child is not its item's path plus a name: only the landings
+    // the record notes can be turned back (#3461, PR #3464 review).
+    let by_identity = crate::application::job_manager::keys_go_by_identity(src_fs.as_ref());
     let mut probes = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for change in &entry.tag_changes {
@@ -4818,13 +4822,16 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<PathBuf> {
             continue;
         };
         let at = VirtualPath::from_string(to).fs_boundary_path();
-        let source = items.iter().find_map(|(src, dest)| {
+        let probe = items.iter().find_map(|(src, dest)| {
             let noted = descendant_landings
                 .get(src)
                 .into_iter()
                 .flatten()
                 .filter_map(|landing| {
                     let rest = at.strip_prefix(&landing.dest).ok()?;
+                    if by_identity && !rest.as_os_str().is_empty() {
+                        return None;
+                    }
                     // `join("")` would add a separator that the file system reads as a folder.
                     let source: PathBuf =
                         landing.src.components().chain(rest.components()).collect();
@@ -4832,15 +4839,19 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<PathBuf> {
                 })
                 .max_by_key(|(depth, _)| *depth)
                 .map(|(_, source)| source);
-            noted.or_else(|| {
+            let source = noted.or_else(|| {
                 let rest = at.strip_prefix(dest).ok()?;
-                (!rest.as_os_str().is_empty()).then(|| src.join(rest))
+                (!by_identity && !rest.as_os_str().is_empty()).then(|| src.join(rest))
+            })?;
+            Some(SourceProbe {
+                item: src.clone(),
+                path: source,
             })
         });
-        if let Some(source) = source
-            && seen.insert(source.clone())
+        if let Some(probe) = probe
+            && seen.insert(probe.clone())
         {
-            probes.push(source);
+            probes.push(probe);
         }
     }
     probes
@@ -18043,13 +18054,17 @@ mod tests {
     /// asked, or a renamed landing is turned back by its name.
     #[test]
     fn the_redo_of_a_copy_probes_the_sources_of_the_tagged_files_below_its_items() {
+        let below_0 = |path: PathBuf| SourceProbe {
+            item: src_of(0),
+            path,
+        };
         let (entry, _) = copy_dir_entry_with_children();
         assert_eq!(
             redo_probe_sources(&entry),
             vec![
-                src_of(0).join("A.txt"),
-                src_of(0).join("b.txt"),
-                src_of(0).join("sub\\c.txt"),
+                below_0(src_of(0).join("A.txt")),
+                below_0(src_of(0).join("b.txt")),
+                below_0(src_of(0).join("sub\\c.txt")),
             ]
         );
         let mut changes = entry.tag_changes.clone();
@@ -18076,14 +18091,76 @@ mod tests {
         assert_eq!(
             probes,
             vec![
-                src_of(0).join("A.txt"),
-                src_of(0).join("b.txt"),
-                src_of(0).join("sub\\c.txt"),
-                src_of(0).join("a.txt"),
+                below_0(src_of(0).join("A.txt")),
+                below_0(src_of(0).join("b.txt")),
+                below_0(src_of(0).join("sub\\c.txt")),
+                below_0(src_of(0).join("a.txt")),
             ]
         );
         // `PathBuf` equality ignores a trailing separator, which the file system does not.
-        assert_eq!(probes[3].as_os_str(), src_of(0).join("a.txt").as_os_str());
+        assert_eq!(
+            probes[3].path.as_os_str(),
+            src_of(0).join("a.txt").as_os_str()
+        );
+    }
+
+    /// #3461 (PR #3464 review): out of a flat-ID source (Google Drive), a child is an ID of its own
+    /// and does not start with its folder's. It is asked about with the item it belongs to, and only
+    /// through a landing the record notes: a key that is only below the item's destination, or below
+    /// a noted folder, has no source path to build. Fails when: the item is not carried, or a path is
+    /// built from names below an ID.
+    #[test]
+    fn the_redo_of_a_copy_from_flat_ids_probes_only_the_noted_landings() {
+        let folder = PathBuf::from("/IDFOLDER");
+        let landing = dest_of(0);
+        let mut entry = copy3(
+            vec![
+                copied_at(&landing),
+                copied_at(&landing.join("a.txt")),
+                copied_at(&landing.join("sub\\c.txt")),
+                copied_at(&landing.join("other.txt")),
+            ],
+            Some(vec![4, 0, 0]),
+        );
+        if let OperationRecord::Copy {
+            src_fs,
+            items,
+            descendant_landings,
+            ..
+        } = &mut entry.record
+        {
+            *src_fs = Arc::new(
+                MockFileSystem::new(Vec::new()).with_flat_id_children("/IDFOLDER", vec![]),
+            );
+            items[0].0 = folder.clone();
+            descendant_landings.insert(
+                folder.clone(),
+                vec![
+                    dl("/IDFILEA", &landing.join("a.txt").to_string_lossy()),
+                    dl("/IDSUB", &landing.join("sub").to_string_lossy()),
+                ],
+            );
+        }
+        assert_eq!(
+            redo_probe_sources(&entry),
+            vec![SourceProbe {
+                item: folder.clone(),
+                path: PathBuf::from("/IDFILEA"),
+            }]
+        );
+        // When the job finds that ID gone, its tag goes nowhere; the rest follow.
+        let mut info = copy_redo_progress(&[1, 2]);
+        info.items.insert(0, (folder, landing.clone()));
+        let applied = |gone: &[(PathBuf, bool)]| {
+            history_applied_tag_changes(&entry, false, true, Some(&with_gone(info.clone(), gone)))
+        };
+        let all = applied(&[]);
+        let without_a = applied(&[(PathBuf::from("/IDFILEA"), false)]);
+        // The second change is the recorded `a.txt` (the landing is re-pointed by the results).
+        let mut expected = all.clone();
+        expected.remove(1);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert_eq!(without_a, expected);
     }
 
     /// `copy3` whose item 0 is a folder in which `A.txt` and `a.txt` met on the first copy (#3451):

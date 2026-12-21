@@ -5,7 +5,9 @@
 //! sources. The job and tag following are run together here, because the fault was between the two:
 //! each was right about its own part, and the landing was dropped on the way.
 
-use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferSource, TransferUndoInfo};
+use super::super::{
+    CopyJob, FileJob, JobContext, MoveJob, SourceProbe, TransferSource, TransferUndoInfo,
+};
 use crate::application::tag_follow::{TagFollowPlan, TagSourceKeys, apply_all};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
@@ -955,8 +957,16 @@ fn a_folder_that_shares_the_name_of_a_created_one_keeps_its_tag() {
     }
 }
 
+/// A probe of `path` owned by the item `item`.
+fn of_item(item: &Path, path: PathBuf) -> SourceProbe {
+    SourceProbe {
+        item: item.to_path_buf(),
+        path,
+    }
+}
+
 /// Copies the folder `src_root/F` to `dest` with `probe_sources` and returns the results.
-fn probing_copy(src_root: &Path, dest: &Path, probes: Vec<PathBuf>) -> TransferUndoInfo {
+fn probing_copy(src_root: &Path, dest: &Path, probes: Vec<SourceProbe>) -> TransferUndoInfo {
     let _com = crate::infrastructure::com_scope::ComScope::new();
     let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let folder = src_root.join("F");
@@ -997,7 +1007,9 @@ fn copy_job_notes_probed_sources_that_are_gone() {
     std::fs::create_dir(&f).unwrap();
     std::fs::write(f.join("a.txt"), b"a").unwrap();
     std::fs::write(f.join("b.txt"), b"b").unwrap();
-    let probes = vec![f.join("a.txt"), f.join("b.txt"), f.join("gone.txt")];
+    let probes = ["a.txt", "b.txt", "gone.txt"]
+        .map(|n| of_item(&f, f.join(n)))
+        .to_vec();
     let info = probing_copy(src.path(), dst.path(), probes);
     let gone: Vec<PathBuf> = info.gone_sources.iter().map(|g| g.path.clone()).collect();
     assert_eq!(gone, vec![f.join("gone.txt")]);
@@ -1016,9 +1028,17 @@ fn copy_job_ignores_probes_outside_its_items() {
     std::fs::create_dir(&f).unwrap();
     std::fs::write(f.join("a.txt"), b"a").unwrap();
     let probes = vec![
-        src.path().join("other").join("x.txt"),
-        src.path().join("Fx").join("y.txt"),
-        f.clone(),
+        // Names an item that is not in the job.
+        SourceProbe {
+            item: src.path().join("other"),
+            path: src.path().join("other").join("x.txt"),
+        },
+        SourceProbe {
+            item: src.path().join("Fx"),
+            path: src.path().join("Fx").join("y.txt"),
+        },
+        // The item itself.
+        of_item(&f, f.clone()),
     ];
     let info = probing_copy(src.path(), dst.path(), probes);
     assert!(info.gone_sources.is_empty());
@@ -1044,7 +1064,7 @@ fn copy_job_notes_a_probed_source_that_differs_only_in_case() {
     let info = probing_copy(
         src.path(),
         dst.path(),
-        vec![f.join("a.txt"), f.join("A.txt")],
+        vec![of_item(&f, f.join("a.txt")), of_item(&f, f.join("A.txt"))],
     );
     assert_eq!(info.gone_sources.len(), 1);
     let gone = &info.gone_sources[0];

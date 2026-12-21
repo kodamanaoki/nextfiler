@@ -3914,10 +3914,10 @@ pub struct CopyJob {
     /// The copy targets. Each item holds `(path, display name, source FS)`, and a selection that
     /// spans several FSs is supported too.
     pub items: Vec<TransferSource>,
-    /// Source paths below the items that the job asks about before the transfer (#3461). Those
-    /// that are certainly absent go to [`TransferUndoInfo::gone_sources`]. A path under no item is
-    /// ignored; empty = no query.
-    pub probe_sources: Vec<PathBuf>,
+    /// Source paths that the job asks about before the transfer (#3461). Those that are certainly
+    /// absent go to [`TransferUndoInfo::gone_sources`]. A probe whose `item` is none of `items`
+    /// is ignored; empty = no query.
+    pub probe_sources: Vec<super::SourceProbe>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -3942,26 +3942,41 @@ pub struct CopyJob {
 
 impl CopyJob {
     /// Asks, before the transfer, which of [`probe_sources`](Self::probe_sources) are certainly
-    /// absent (#3461). The file system asked is that of the deepest item above the path. Only
-    /// `Ok(false)` counts: an error is "unknown" and is left out, so that a tag is kept rather than
-    /// dropped. Stops asking when the job is canceled.
+    /// absent (#3461). The file system asked is that of the item the probe names (not found by
+    /// path prefix: a flat-ID source such as Google Drive has children whose path does not start
+    /// with the parent's). The paths of one file system are asked in one `try_exists_each` call.
+    /// Only `Ok(false)` counts: an error is "unknown" and is left out, so that a tag is kept
+    /// rather than dropped. Stops asking when the job is canceled.
     fn probe_gone_sources(
         &self,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Vec<(super::SourceFs, PathBuf)> {
+        // The paths grouped by file system, in first-seen order.
+        let mut groups: Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> = Vec::new();
+        for probe in &self.probe_sources {
+            if probe.path == probe.item {
+                continue;
+            }
+            let Some(owner) = self.items.iter().find(|item| item.path == probe.item) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(fs, _)| {
+                crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.fs.as_ref())
+            }) {
+                Some((_, paths)) => paths.push(probe.path.clone()),
+                None => groups.push((owner.fs.clone(), vec![probe.path.clone()])),
+            }
+        }
         let mut gone = Vec::new();
-        for p in &self.probe_sources {
+        for (fs, paths) in groups {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let owner = self
-                .items
-                .iter()
-                .filter(|item| p.starts_with(&item.path) && *p != item.path)
-                .max_by_key(|item| item.path.components().count());
-            let Some(owner) = owner else { continue };
-            if matches!(owner.fs.try_exists(p), Ok(false)) {
-                gone.push((super::SourceFs(owner.fs.clone()), p.clone()));
+            let answers = fs.try_exists_each(&paths, Some(cancel));
+            for (path, answer) in paths.into_iter().zip(answers) {
+                if matches!(answer, Ok(false)) {
+                    gone.push((super::SourceFs(fs.clone()), path));
+                }
             }
         }
         gone
@@ -10736,5 +10751,83 @@ mod role_resolve_job_tests {
             resolver.seen.load(Ordering::Relaxed),
             &token as *const AtomicBool as usize
         );
+    }
+}
+
+/// #3461: the probe of a copy job names its owner item explicitly, so a flat-ID source (Google
+/// Drive: the child's path does not start with the folder's) is asked too.
+#[cfg(test)]
+mod copy_probe_owner_tests {
+    use super::*;
+    use crate::tests::mocks::MockFileSystem;
+
+    fn source(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
+        TransferSource {
+            dest_name: None,
+            descend: None,
+            subtree: None,
+            name: "F".into(),
+            path: PathBuf::from(path),
+            fs: fs.clone(),
+            rel_dir: Vec::new(),
+        }
+    }
+
+    fn job(items: Vec<TransferSource>, probes: Vec<super::super::SourceProbe>) -> CopyJob {
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        CopyJob {
+            probe_sources: probes,
+            acl: Default::default(),
+            preserve_dir_timestamps: false,
+            unattended: None,
+            timestamp_tolerance: Default::default(),
+            items,
+            dest: PathBuf::from("dest"),
+            dest_fs,
+            hwnd: None,
+            verify: false,
+        }
+    }
+
+    fn probe(item: &str, path: &str) -> super::super::SourceProbe {
+        super::super::SourceProbe {
+            item: PathBuf::from(item),
+            path: PathBuf::from(path),
+        }
+    }
+
+    /// A child whose path does not start with its item's is asked through the item's file system,
+    /// and noted when it is absent. Fails when the owner is found by path prefix again (the child
+    /// is then never asked and `gone` stays empty), or when a present child is noted.
+    #[test]
+    fn copy_job_probes_a_flat_id_child_by_its_item() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["idpresent"]));
+        let job = job(
+            vec![source("idfolder", &fs)],
+            vec![
+                probe("idfolder", "idpresent"),
+                probe("idfolder", "idgone"),
+                // Names an item that is not in the job, and the item itself.
+                probe("idother", "idgone2"),
+                probe("idfolder", "idfolder"),
+            ],
+        );
+        let cancel = AtomicBool::new(false);
+        let gone = job.probe_gone_sources(&cancel);
+        let paths: Vec<PathBuf> = gone.into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, vec![PathBuf::from("idgone")]);
+    }
+
+    /// A job that is already canceled asks nothing.
+    /// Fails when the cancellation is not looked at before asking.
+    #[test]
+    fn copy_job_probe_stops_when_canceled() {
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let job = job(
+            vec![source("idfolder", &fs)],
+            vec![probe("idfolder", "idgone")],
+        );
+        let cancel = AtomicBool::new(true);
+        assert!(job.probe_gone_sources(&cancel).is_empty());
     }
 }

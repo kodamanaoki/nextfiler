@@ -1176,6 +1176,27 @@ pub trait FileSystem: Send + Sync {
         Ok(self.exists(path))
     }
 
+    /// Asks [`try_exists`](Self::try_exists) about many paths at once (#3461). The result has
+    /// exactly one entry per path, in the same order. The default asks one by one and fills the
+    /// rest with `Err(AppError::OperationCancelled)` once `cancel` is set; a file system whose
+    /// single lookup is expensive (an archive: every lookup scans it) overrides this to answer
+    /// all of them from one pass.
+    fn try_exists_each(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                out.push(Err(AppError::OperationCancelled));
+            } else {
+                out.push(self.try_exists(p));
+            }
+        }
+        out
+    }
+
     /// Whether the order returned by `list_directory` should be displayed as is (#656).
     ///
     /// The default is `false` (the display-order sort is applied). Only a synthetic listing with a
@@ -5181,6 +5202,26 @@ mod tests {
         assert_eq!(
             format_lock_holders(&holders),
             "proc1 (PID 1), proc2 (PID 2), proc3 (PID 3), proc4 (PID 4), proc5 (PID 5), …"
+        );
+    }
+
+    /// The default `try_exists_each` keeps one answer per path and fills the rest with
+    /// `OperationCancelled` once canceled. Fails when the length differs from `paths`, or when
+    /// the paths after the cancellation are still asked.
+    #[test]
+    fn try_exists_each_default_answers_every_path_and_honors_cancel() {
+        let fs = crate::tests::mocks::MockFileSystem::new(vec!["a"]);
+        let paths = [PathBuf::from("a"), PathBuf::from("b")];
+        let free = AtomicBool::new(false);
+        let got = fs.try_exists_each(&paths, Some(&free));
+        assert!(matches!(got.as_slice(), [Ok(true), Ok(false)]));
+
+        let canceled = AtomicBool::new(true);
+        let got = fs.try_exists_each(&paths, Some(&canceled));
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter()
+                .all(|r| matches!(r, Err(AppError::OperationCancelled)))
         );
     }
 }
