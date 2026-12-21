@@ -696,6 +696,12 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     A change that belongs to no item is put on the rest side. After sorting,
     `history_tag_changes` re-points the copies of the items that landed differently to the keys of the actual landing (the same reason as
     rebuilding the record). If the sorting were done with the keys after re-pointing, the copies of items that landed differently would fall to the rest side.
+  - A file deleted from the source since the duplicate is not in the item that the redo creates anew, and its tag would go to a key with no file (#3465; the same hole
+    as the redo of a copy, #3461). So the redo turns each tagged key below a planned product back into the source by its path below that product
+    (`redo_duplicate_probe_sources`) and hands the list to the job (`JobManager::request_duplicate_items_probing`), which asks the file system before duplicating and
+    notes those certainly absent in `TransferUndoInfo::gone_sources`. `without_gone_duplicates` takes their changes out of what is applied now, before the re-pointing
+    above (the keys still spell the planned product), matching each by the case rule of its folder (`UnarrivedRows::landed_under`). The record put on the Undo keeps
+    them for a later redo. A file system whose keys go by identity is not asked, and an unknown answer keeps the tag.
   - A partial failure of the Redo of a copy is split for the same reason (`split_copy`. #2513). The "done" judgment is the left side of the results
     (the source `src` handed to the redo; it comes back as the path that was handed in). However, an item whose landing differs from the destination in the record
     (a collision-avoiding alternative name) is not made done and stays on the Redo side. The Copy record is not yet rebuilt from the results (#2514), so
