@@ -148,11 +148,32 @@ impl Default for DateTimeParts {
 }
 
 impl DateTimeParts {
+    /// The last instant the field can show.
+    const LAST: Self = Self {
+        year: MAX_YEAR,
+        month: 12,
+        day: 31,
+        hour: 23,
+        minute: 59,
+        second: 59,
+    };
+
     /// Takes the value in from a `SYSTEMTIME`. Even a broken value is rounded to a valid
     /// combination.
+    ///
+    /// A year outside the range clamps the **whole** value to the first or last instant the field
+    /// can show, not just the year: in a time zone behind UTC the first hours of 1601 UTC are
+    /// 1600-12-31 in local time, and clamping only the year showed 1601-12-31, almost a year
+    /// later, which OK then wrote (#3462).
     pub fn from_system_time(st: SYSTEMTIME) -> Self {
+        if st.wYear < MIN_YEAR {
+            return Self::default();
+        }
+        if st.wYear > MAX_YEAR {
+            return Self::LAST;
+        }
         let mut parts = Self {
-            year: st.wYear.clamp(MIN_YEAR, MAX_YEAR),
+            year: st.wYear,
             month: st.wMonth.clamp(1, 12),
             day: st.wDay.max(1),
             hour: st.wHour.min(23),
@@ -683,6 +704,38 @@ mod tests {
         let p = DateTimeParts::from_system_time(st);
         assert_eq!((p.month, p.day), (2, 28));
         assert_eq!(p.hour, 23);
+    }
+
+    fn system_time(y: u16, mo: u16, d: u16, h: u16, mi: u16, s: u16) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: y,
+            wMonth: mo,
+            wDay: d,
+            wHour: h,
+            wMinute: mi,
+            wSecond: s,
+            wDayOfWeek: 0,
+            wMilliseconds: 0,
+        }
+    }
+
+    /// The last hours of 1600 in local time (the first hours of 1601 UTC in a zone behind UTC)
+    /// show the first instant of 1601, not 1601-12-31 (#3462).
+    #[test]
+    fn a_year_before_the_range_clamps_the_whole_value_to_the_first_instant() {
+        assert_eq!(
+            DateTimeParts::from_system_time(system_time(1600, 12, 31, 19, 0, 0)),
+            parts(1601, 1, 1, 0, 0, 0)
+        );
+    }
+
+    /// A year after the range shows the last instant of 9999, not the same month and day of 9999.
+    #[test]
+    fn a_year_after_the_range_clamps_the_whole_value_to_the_last_instant() {
+        assert_eq!(
+            DateTimeParts::from_system_time(system_time(30000, 6, 15, 12, 0, 0)),
+            parts(9999, 12, 31, 23, 59, 59)
+        );
     }
 
     #[test]

@@ -661,7 +661,13 @@ impl TimestampDialog {
 }
 
 fn system_time_to_win32_system_time(st: SystemTime) -> SYSTEMTIME {
-    let dt = chrono::DateTime::<Local>::from(st);
+    system_time_to_local_fields(&Local, st)
+}
+
+/// The body of [`system_time_to_win32_system_time`], with the time zone as a type so tests can
+/// measure a zone behind UTC, where the first hours of 1601 UTC are still 1600 locally (#3462).
+fn system_time_to_local_fields<Tz: TimeZone>(tz: &Tz, st: SystemTime) -> SYSTEMTIME {
+    let dt = chrono::DateTime::<chrono::Utc>::from(st).with_timezone(tz);
     SYSTEMTIME {
         wYear: dt.year() as u16,
         wMonth: dt.month() as u16,
@@ -853,6 +859,42 @@ mod tests {
         assert_eq!(
             std::time::UNIX_EPOCH.duration_since(epoch).ok(),
             Some(std::time::Duration::from_secs(seconds_before_1970))
+        );
+    }
+
+    /// In a zone behind UTC, a time just after the FILETIME epoch is 1600-12-31 locally. The
+    /// field shows the first instant it can (1601-01-01 00:00:00), not 1601-12-31 as clamping
+    /// only the year did, so OK writes a time off by the zone's offset at most (#3462).
+    #[test]
+    fn a_time_at_the_start_of_1601_utc_behind_utc_shows_the_first_instant() {
+        use crate::presentation::components::date_time_field::model::DateTimeParts;
+
+        let tz = chrono::FixedOffset::west_opt(5 * 3600).expect("UTC-5");
+        let original = crate::infrastructure::filetime_utils::ticks_since_1601_to_system_time(1)
+            .expect("one tick after the epoch");
+
+        let local = system_time_to_local_fields(&tz, original);
+        assert_eq!(
+            (local.wYear, local.wMonth, local.wDay, local.wHour),
+            (1600, 12, 31, 19),
+            "the precondition: the time is still 1600 locally"
+        );
+
+        let shown = DateTimeParts::from_system_time(local).to_system_time();
+        assert_eq!(
+            (shown.wYear, shown.wMonth, shown.wDay),
+            (1601, 1, 1),
+            "the first day the field can show"
+        );
+        assert_eq!((shown.wHour, shown.wMinute, shown.wSecond), (0, 0, 0));
+
+        let written = local_fields_to_system_time(&tz, shown).expect("can be set");
+        let gap = written
+            .duration_since(original)
+            .expect("the clamp moves the time later");
+        assert!(
+            gap <= std::time::Duration::from_secs(5 * 3600),
+            "off by no more than the zone offset: {gap:?}"
         );
     }
 

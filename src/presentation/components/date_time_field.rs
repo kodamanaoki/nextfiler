@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-mod model;
+pub(crate) mod model;
 mod renderer;
 mod state;
 
