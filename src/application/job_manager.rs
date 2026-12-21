@@ -808,7 +808,9 @@ pub struct TransferUndoInfo {
     /// before the transfer (#3461, #3465, #3466). A source that was gone from the start leaves no
     /// row on any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag
     /// follow-up of a copy or a duplicate and of their Redo, which must not tag a key that has no
-    /// file in the folder it created. A probe that failed (unknown) is not recorded.
+    /// file in the folder it created. A probe that failed (unknown) is not recorded, and neither is
+    /// a source that is there again after the transfer: it was restored meanwhile and can have been
+    /// carried.
     pub gone_sources: Vec<UnarrivedItem>,
 }
 

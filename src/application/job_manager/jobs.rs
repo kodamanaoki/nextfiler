@@ -253,7 +253,7 @@ impl TransferUndoAccumulator {
             .collect();
     }
 
-    /// Takes in the probed sources that were certainly absent before the transfer (#3461), with
+    /// Takes in the probed sources that were certainly absent (#3461, [`still_gone`]), with
     /// the case rule of every folder on each path, asked here like [`note_unarrived`](Self::note_unarrived).
     fn note_gone_sources(&mut self, gone: Vec<(super::SourceFs, PathBuf)>) {
         self.gone_sources = gone_items(gone);
@@ -3983,6 +3983,30 @@ fn probe_gone_sources<'a>(
     gone
 }
 
+/// `gone` ([`probe_gone_sources`]) without the sources that are there now, asked after the transfer
+/// (PR #3472 review). A file restored from the Recycle Bin while the job ran can have been carried, and
+/// no route tells for sure, so its tag is kept. Only `Ok(true)` takes a source out: what was certainly
+/// absent before stays so when the answer is an error, as after a cancellation.
+fn still_gone(
+    gone: Vec<(super::SourceFs, PathBuf)>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<(super::SourceFs, PathBuf)> {
+    let mut left = Vec::with_capacity(gone.len());
+    // Those of one file system are next to each other.
+    for group in gone.chunk_by(|(a, _), (b, _)| {
+        crate::domain::file_system::is_same_filesystem(a.0.as_ref(), b.0.as_ref())
+    }) {
+        let paths: Vec<PathBuf> = group.iter().map(|(_, path)| path.clone()).collect();
+        let answers = group[0].0.0.try_exists_each(&paths, Some(cancel));
+        for (source, answer) in group.iter().zip(answers) {
+            if !matches!(answer, Ok(true)) {
+                left.push(source.clone());
+            }
+        }
+    }
+    left
+}
+
 pub struct CopyJob {
     /// The copy targets. Each item holds `(path, display name, source FS)`, and a selection that
     /// spans several FSs is supported too.
@@ -4121,9 +4145,6 @@ impl FileJob for CopyJob {
         undo.note_descended(placements);
         undo.note_settled(&settled);
         let gone = self.probe_gone_sources(ctx.cancellation_token);
-        if !gone.is_empty() {
-            undo.note_gone_sources(gone);
-        }
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -4438,6 +4459,7 @@ impl FileJob for CopyJob {
         }
 
         undo.note_unarrived(&unfinished);
+        undo.note_gone_sources(still_gone(gone, ctx.cancellation_token));
         undo.name_partial_landings(self.dest_fs.as_ref());
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
@@ -5412,13 +5434,13 @@ impl FileJob for DuplicateJob {
             return Err(unsupported_write_err());
         };
         let total = self.items.len();
-        let gone_sources = gone_items(probe_gone_sources(
+        let gone = probe_gone_sources(
             &self.probe_sources,
             self.items
                 .iter()
                 .map(|owner| (owner.source.as_path(), &self.fs)),
             ctx.cancellation_token,
-        ));
+        );
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let mut first_error: Option<AppError> = None;
@@ -5530,7 +5552,7 @@ impl FileJob for DuplicateJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
-            gone_sources,
+            gone_sources: gone_items(still_gone(gone, ctx.cancellation_token)),
         });
         if cancelled {
             return Err(AppError::OperationCancelled);

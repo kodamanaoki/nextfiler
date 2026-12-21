@@ -1,7 +1,10 @@
 //! The tags of a folder that merged into an existing one (#3446): they go to what arrived, under the
 //! name it arrived with, and not to a file that was there before. The results come from real jobs.
 
-use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferSource, TransferUndoInfo};
+use super::super::{
+    CopyJob, DuplicateItem, DuplicateJob, FileJob, JobContext, MoveJob, TransferSource,
+    TransferUndoInfo,
+};
 use crate::application::tag_follow::{TagFollowPlan, TagSourceKeys, apply_all};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
@@ -444,4 +447,115 @@ fn a_copy_keeps_the_tag_of_a_source_whose_presence_is_unknown() {
     let there = dir.path().join("F");
     assert_eq!(store.assigned_ids(&key(&there.join("unknown.txt"))), red);
     assert!(store.assigned_ids(&key(&there.join("gone.txt"))).is_empty());
+}
+
+/// Fixtures of a source restored midway: `s\G` with a file, and `s\F` with `b.txt`, but without the
+/// tagged `back.txt` and `gone.txt`. Returns the store and the tag.
+fn restored_midway(root: &Path) -> (TagManager, Vec<TagId>) {
+    for dir in [r"s\G", r"s\F", "d"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join(r"s\G\g.txt"), "g").unwrap();
+    std::fs::write(root.join(r"s\F\b.txt"), "b").unwrap();
+    let keys = ["b.txt", "back.txt", "gone.txt"].map(|n| key(&root.join(r"s\F").join(n)));
+    store_with(&keys)
+}
+
+/// PR #3472 review: `back.txt` is not there when the copy starts, and is restored while the item before
+/// its folder is carried. It arrives, so it gets its tag; `gone.txt` stays away and gets none. Fails
+/// when: what was gone before the transfer is not asked about again.
+#[test]
+fn a_copy_tags_a_file_restored_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    let (store, red) = restored_midway(dir.path());
+    // Two instances, so that the items are carried one after the other.
+    let srcs: Vec<Source> = [r"s\G", r"s\F"]
+        .map(|rel| {
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+            (at(rel), fs, key(&at(rel)))
+        })
+        .into();
+    let restore = || {
+        if at(r"d\G").exists() {
+            std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+        }
+        false
+    };
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
+
+    assert!(
+        at(r"d\F\back.txt").exists(),
+        "restored before its folder was listed"
+    );
+    assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
+    assert_eq!(store.assigned_ids(&key(&at(r"d\F\back.txt"))), red);
+    assert!(store.assigned_ids(&key(&at(r"d\F\gone.txt"))).is_empty());
+}
+
+/// The same for a duplicate of `G` and `F` in one job: `back.txt` is restored when the turn of `F`
+/// comes. Fails when: what was gone before is not asked about again.
+#[test]
+fn a_duplicate_tags_a_file_restored_while_it_runs() {
+    let _com = ComScope::new();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    let (store, red) = restored_midway(dir.path());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let here = VirtualPath::from_string(at("s").to_str().unwrap());
+    let items: Vec<DuplicateItem> = ["G", "F"]
+        .map(|name| DuplicateItem {
+            source: at("s").join(name),
+            display_name: name.to_string(),
+            new_name: format!("{name}~1"),
+            dest_dir: here.clone(),
+        })
+        .into();
+    let plan = TagFollowPlan::Duplicate {
+        sources: TagSourceKeys::single_fs(
+            fs.clone(),
+            items
+                .iter()
+                .map(|i| (i.source.clone(), key(&i.source)))
+                .collect(),
+        ),
+        dest_dirs: items
+            .iter()
+            .map(|i| (i.source.clone(), here.clone()))
+            .collect(),
+    };
+    let job = DuplicateJob {
+        items,
+        probe_sources: plan.source_probes(&store),
+        fs,
+        hwnd: None,
+        acl: Default::default(),
+    };
+    let cancel = AtomicBool::new(false);
+    let progress = |info: ProgressInfo| {
+        if info.current_item_name == "F" {
+            std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+        }
+    };
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &KeepBoth,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).expect("the duplicate succeeds");
+    let info = ctx.transfer_undo.borrow().clone().expect("the results");
+    apply_all(
+        &store,
+        &plan.resolve_with_spans(&store, true, Some(&info)).0,
+    );
+
+    assert!(at(r"s\F~1\back.txt").exists());
+    assert_eq!(store.assigned_ids(&key(&at(r"s\F~1\b.txt"))), red);
+    assert_eq!(store.assigned_ids(&key(&at(r"s\F~1\back.txt"))), red);
+    assert!(store.assigned_ids(&key(&at(r"s\F~1\gone.txt"))).is_empty());
 }
