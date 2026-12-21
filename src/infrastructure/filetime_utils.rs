@@ -50,19 +50,18 @@ pub fn system_time_to_filetime(time: SystemTime) -> Result<FILETIME, FileTimeErr
 
 /// Converts a Windows FILETIME to a SystemTime.
 ///
-/// `None` if there is no date: 0 (unset), a time before the UNIX epoch, and a value that a
-/// `SystemTime` cannot hold. The last one really arrives: Everything returns all bits set as the
-/// creation time of an item that has just disappeared (#3407).
+/// A date from 1601 on is kept, including one before 1970 (#3460): the list used to show an empty
+/// Modified / Created column for it while Explorer and the timestamp dialog showed the date.
+///
+/// `None` if there is no date: 0 (unset; FAT stores it for a missing creation time) and a value
+/// that a `SystemTime` cannot hold. The latter really arrives: Everything returns all bits set as
+/// the creation time of an item that has just disappeared (#3407).
 pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     if ticks == 0 {
         return None;
     }
-    let unix_ticks = ticks.checked_sub(UNIX_EPOCH_TICKS)?;
-    UNIX_EPOCH.checked_add(Duration::new(
-        unix_ticks / TICKS_PER_SECOND,
-        (unix_ticks % TICKS_PER_SECOND) as u32 * 100,
-    ))
+    ticks_since_1601_to_system_time(ticks)
 }
 
 /// Converts a time in seconds from the UNIX epoch (negative before it) plus nanoseconds to a
@@ -111,9 +110,8 @@ pub fn system_time_to_utc(time: SystemTime) -> Option<chrono::DateTime<chrono::U
 }
 
 /// Converts 100ns ticks from 1601-01-01 to a `SystemTime`, keeping a date before 1970, or
-/// `None` if a `SystemTime` cannot hold it (#3415). Unlike [`filetime_to_system_time`], 0 and
-/// dates before 1970 are dates here: the 7z listing has always shown them, and whether a date is
-/// present at all is a separate flag there.
+/// `None` if a `SystemTime` cannot hold it (#3415). Unlike [`filetime_to_system_time`], 0 is a
+/// date here: whether a 7z entry has a date at all is a separate flag.
 pub fn ticks_since_1601_to_system_time(ticks: u64) -> Option<SystemTime> {
     const SECONDS_1601_TO_1970: i64 = (UNIX_EPOCH_TICKS / TICKS_PER_SECOND) as i64;
     let secs = i64::try_from(ticks / TICKS_PER_SECOND).ok()? - SECONDS_1601_TO_1970;
@@ -266,6 +264,26 @@ mod tests {
             dwHighDateTime: 0,
         };
         assert_eq!(filetime_to_system_time(ft), None);
+    }
+
+    /// A FILETIME before 1970 is a date (#3460), from the first tick after 0 on, and round-trips
+    /// with the writer. 0 stays "unset".
+    #[test]
+    fn filetime_before_1970_is_a_date() {
+        // 1960-01-01 00:00:00.0000005 UTC.
+        let year_1960 = UNIX_EPOCH_TICKS - 315_619_200 * TICKS_PER_SECOND + 5;
+        for ticks in [1, year_1960, UNIX_EPOCH_TICKS - 1] {
+            let time = filetime_to_system_time(filetime(ticks)).expect("a date");
+            assert!(time < UNIX_EPOCH, "{ticks}");
+            assert_eq!(system_time_to_filetime(time).unwrap(), filetime(ticks));
+        }
+        assert_eq!(
+            filetime_to_system_time(filetime(year_1960)),
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(315_619_200))
+                .map(|t| t + Duration::from_nanos(500))
+        );
+        assert_eq!(filetime_to_system_time(filetime(0)), None);
     }
 
     /// All bits set is what Everything returns for an unknown date (#3407). The first value past

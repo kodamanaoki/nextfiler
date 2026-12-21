@@ -519,18 +519,13 @@ fn to_remote_path(path: &Path) -> String {
 /// Builds the date-time argument of `MFMT` (`YYYYMMDDHHMMSS`, **UTC**) (#1828).
 ///
 /// The time representation of RFC 3659 is fixed to GMT, and sending local time makes the server
-/// write a shifted value. Sub-second parts cannot be represented, so they are truncated (the
-/// granularity of `MFMT` is seconds).
+/// write a shifted value. Sub-second parts cannot be represented, so they are truncated toward the
+/// earlier second (the granularity of `MFMT` is seconds), before 1970 too: flipping the sign of
+/// a truncated distance to the epoch sent 1969-12-31 23:59:59.5 as the next second (#3460, where
+/// a copy started to carry such a time here).
 fn to_mfmt_timestamp(mtime: std::time::SystemTime) -> Result<String, AppError> {
-    let secs = match mtime.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).ok(),
-        // Before 1970. The difference an `Err` carries is "the length up to the epoch", so flip the
-        // sign.
-        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
-    };
-    let stamp = secs
-        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-        .ok_or_else(|| {
+    let stamp =
+        crate::infrastructure::filetime_utils::system_time_to_utc(mtime).ok_or_else(|| {
             AppError::Io(
                 ErrorDetail::key("error-detail-timestamp-out-of-range")
                     .into_io(std::io::ErrorKind::InvalidInput),
@@ -679,6 +674,11 @@ mod tests {
     fn test_to_mfmt_timestamp_handles_pre_epoch() {
         let t = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
         assert_eq!(to_mfmt_timestamp(t).unwrap(), "19691231235959");
+        // A fraction before the epoch stays in its own second, not the next one (#3460).
+        let t = std::time::UNIX_EPOCH - std::time::Duration::from_millis(500);
+        assert_eq!(to_mfmt_timestamp(t).unwrap(), "19691231235959");
+        let t = std::time::UNIX_EPOCH - std::time::Duration::from_millis(1_500);
+        assert_eq!(to_mfmt_timestamp(t).unwrap(), "19691231235958");
     }
 
     /// A 500 / 502 / 504 from a server that does not support it is [`AppError::Unsupported`]

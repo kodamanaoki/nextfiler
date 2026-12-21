@@ -45,7 +45,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantGetElementCount, PropVariantGetStringElem, PropVariantToFileTime,
 };
-use windows::Win32::System::Variant::PSTF_UTC;
+use windows::Win32::System::Variant::{PSTF_UTC, VT_DATE};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     GETPROPERTYSTOREFLAGS, GPS_DEFAULT, GPS_FASTPROPERTIESONLY, IPropertyStore,
     PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
@@ -146,8 +146,21 @@ fn number(value: &PROPVARIANT) -> Option<u32> {
     u32::try_from(value).ok()
 }
 
-fn date(value: &PROPVARIANT) -> Option<SystemTime> {
+/// The date of a property value, `None` if it has none. Shared with the shell listing (#3460).
+///
+/// A `VT_DATE` of 0.0 is the OLE zero date (1899-12-30), which a source without a value may report
+/// (as a WPD device does), so it is no date. It used to fall out with every date before 1970; now
+/// that those are dates, it is refused on its own. A `VT_FILETIME` has 0 for that, which
+/// [`filetime_to_system_time`] refuses.
+pub(crate) fn date(value: &PROPVARIANT) -> Option<SystemTime> {
     if value.is_empty() {
+        return None;
+    }
+    // SAFETY: the type tag is readable on every PROPVARIANT, and `date` is the arm a `VT_DATE`
+    //         selects (a plain f64).
+    if unsafe {
+        value.Anonymous.Anonymous.vt == VT_DATE && value.Anonymous.Anonymous.Anonymous.date == 0.0
+    } {
         return None;
     }
     // SAFETY: `value` is a valid PROPVARIANT.
@@ -620,6 +633,43 @@ mod tests {
         );
         assert_eq!(date_of(0), None);
         assert_eq!(date_of(u64::MAX), None);
+    }
+
+    /// A date before 1970 is a date (#3460), and the OLE zero date of a `VT_DATE` stays no date;
+    /// a `VT_DATE` one day later is a date.
+    #[test]
+    fn a_date_before_1970_is_kept_but_the_ole_zero_date_is_not() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Com::StructuredStorage::InitPropVariantFromFileTime;
+        // 1960-01-01 00:00:00 UTC.
+        let year_1960 = 116_444_736_000_000_000u64 - 315_619_200 * 10_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: year_1960 as u32,
+            dwHighDateTime: (year_1960 >> 32) as u32,
+        };
+        // SAFETY: `ft` is valid for the call.
+        let value = unsafe { InitPropVariantFromFileTime(&ft) }.unwrap();
+        assert_eq!(
+            date(&value),
+            SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(315_619_200))
+        );
+
+        let ole_date = |days: f64| {
+            let mut value = PROPVARIANT::default();
+            // SAFETY: sets the tag of a zeroed PROPVARIANT and the `date` arm that `VT_DATE`
+            //         selects (a plain f64); no owned payload is involved.
+            unsafe {
+                (*value.Anonymous.Anonymous).vt = VT_DATE;
+                (*value.Anonymous.Anonymous).Anonymous.date = days;
+            }
+            value
+        };
+        assert_eq!(date(&ole_date(0.0)), None);
+        // 1899-12-31 00:00:00 UTC: 25568 days before 1970-01-01.
+        assert_eq!(
+            date(&ole_date(1.0)),
+            SystemTime::UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(25_568 * 86_400))
+        );
     }
 
     /// Only a file another program has open for writing is in use; a broken one has no value. The

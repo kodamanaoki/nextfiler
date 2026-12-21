@@ -277,6 +277,30 @@ fn update_timestamps_writes_a_date_before_1970() {
     assert_eq!(meta.accessed().unwrap(), accessed);
 }
 
+/// A file dated before 1970 keeps its modified and created times in the listing and in
+/// `get_item` (#3460). Both used to be `None`, which the list showed as empty columns.
+#[test]
+fn listing_keeps_a_date_before_1970() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let file = temp_dir.path().join("old.txt");
+    std::fs::write(&file, b"x").unwrap();
+    // 1960-01-01 12:00:00 UTC, and a created time one day earlier so the two are told apart.
+    let modified = SystemTime::UNIX_EPOCH - Duration::from_secs(315_576_000);
+    let created = modified - Duration::from_secs(86_400);
+    let fs = LocalFileSystem::new();
+    fs.update_timestamps(&file, Some(created), Some(modified), None, None)
+        .unwrap();
+
+    let items = crate::domain::file_system::collect_directory(&fs, temp_dir.path()).unwrap();
+    let listed = items.iter().find(|i| i.name == "old.txt").expect("listed");
+    assert_eq!(listed.last_modified, Some(modified));
+    assert_eq!(listed.created, Some(created));
+
+    let item = fs.get_item(&file).unwrap();
+    assert_eq!(item.last_modified, Some(modified));
+    assert_eq!(item.created, Some(created));
+}
+
 /// The first instant of 1601 is refused, and the file keeps its time: `SetFileTime` reads that
 /// FILETIME (0) as "unchanged" and would report success without writing (#3457). The next tick
 /// is written.
