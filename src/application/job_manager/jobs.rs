@@ -4039,8 +4039,8 @@ struct Product<'a> {
 /// tell, and where they do not name what arrived, the product itself is asked.
 ///
 /// A product that nothing else was carried to has only what came from the source, under its names. It
-/// is asked by the names below it; where the folder of the source tells names apart by case, the name
-/// there must be spelled the same, or it is another file. Only `Ok(true)` counts: what was absent
+/// is asked by the names below it; where the folder of the source tells names apart by case, the listing
+/// of the product must spell the name the same, or it is another file. Only `Ok(true)` counts: what was absent
 /// before the transfer stays gone when the answer is an error, as after a cancellation.
 fn gone_after_transfer(
     gone: Vec<super::UnarrivedItem>,
@@ -4113,23 +4113,34 @@ fn gone_after_transfer(
         }
     }
     let answers = dest_fs.try_exists_each(&paths, Some(cancel));
-    let mut names = HashMap::new();
+    // The names in each folder that was looked at; empty if it could not be read.
+    let mut names = HashMap::<PathBuf, HashSet<String>>::new();
+    // Whether the destination itself spells `path` so. The file system that is asked for `BACK.txt` can
+    // find `back.txt`, and not every one gives back the name on the disk for a path, but a listing does.
+    let mut is_spelled = |path: &Path| {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        names
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                crate::domain::file_system::collect_directory(dest_fs, dir)
+                    .map(|items| items.into_iter().map(|item| item.name).collect())
+                    .unwrap_or_default()
+            })
+            .contains(name.to_string_lossy().as_ref())
+    };
     for (((number, at, depth), path), answer) in asked.into_iter().zip(paths).zip(answers) {
-        let (source, product) = (&mut out[number], &products[at]);
-        let exact = &source.item.exact_components;
+        let source = &mut out[number];
         // The last `depth` names, those below the landing, from the last one up.
-        let exact_below = exact.iter().rev().take(depth);
+        let exact_below = source.item.exact_components.iter().rev().take(depth);
         let is_it = matches!(answer, Ok(true))
-            && (!exact_below.clone().any(|exact| *exact) || {
-                let real = real_landing(dest_fs, product.dest, path.clone(), &mut names);
-                real.iter()
-                    .rev()
-                    .zip(path.iter().rev())
-                    .zip(exact_below)
-                    .all(|((real, asked), exact)| !exact || real == asked)
-            });
+            && path
+                .ancestors()
+                .zip(exact_below)
+                .all(|(at, exact)| !exact || is_spelled(at));
         if is_it {
-            source.arrived_in.push(product.dest.to_path_buf());
+            source.arrived_in.push(products[at].dest.to_path_buf());
         }
     }
     out
@@ -11132,6 +11143,54 @@ mod copy_probe_owner_tests {
         assert_eq!(arrived("/s/F/whole/in.txt"), at(&["/d/merged"]));
         assert_eq!(arrived("/s/F/noted.txt"), at(&["/d/merged"]));
         assert_eq!(arrived("/s/F/none.txt"), at(&[]));
+    }
+
+    /// A destination that ignores case and is not the local disk (Dropbox) finds `back.txt` for
+    /// `BACK.txt`; where the source tells the two apart, only the name in its listing counts (PR #3472
+    /// review), also for a folder above, and a listing that fails confirms nothing. Where the source
+    /// ignores case, the answer is enough. Fails when: the name asked for is taken for the one there,
+    /// or an exact folder above is not looked at.
+    #[test]
+    fn a_gone_source_is_told_from_the_case_twin_that_a_server_finds() {
+        let from: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let to = MockFileSystem::new(vec![
+            "/d/F/BACK.txt",
+            "/d/F/back.txt",
+            "/d/F/BOX/in.txt",
+            "/d/F/unread/x.txt",
+        ]);
+        let row = |dir: &str, name: &str| {
+            let at = crate::domain::fs_boundary_path::join_child(Path::new(dir), name);
+            FileItem::new(name.to_string(), at, FileType::File, 1, None, 0)
+        };
+        let listed = |dir: &str, names: &[&str]| {
+            let rows = names.iter().map(|name| row(dir, name)).collect();
+            to.set_directory_listing(PathBuf::from(dir), rows);
+        };
+        listed("/d/F", &["back.txt", "box", "unread"]);
+        listed("/d/F/BOX", &["in.txt"]);
+        let products = [Product {
+            fs: from.as_ref(),
+            src: Path::new("/s/F"),
+            dest: Path::new("/d/F"),
+            noted: &[],
+            all_noted: false,
+        }];
+        let arrived = |path: &str, exact: bool| {
+            let path = PathBuf::from(path);
+            let gone = vec![super::super::UnarrivedItem {
+                fs: super::super::SourceFs(from.clone()),
+                exact_components: vec![exact; path.components().count()],
+                path,
+            }];
+            let found = gone_after_transfer(gone, &products, &to, &AtomicBool::new(false));
+            !found[0].arrived_in.is_empty()
+        };
+        assert!(!arrived("/s/F/BACK.txt", true));
+        assert!(arrived("/s/F/back.txt", true));
+        assert!(!arrived("/s/F/BOX/in.txt", true));
+        assert!(!arrived("/s/F/unread/x.txt", true));
+        assert!(arrived("/s/F/BACK.txt", false));
     }
 
     /// A job that is already canceled asks nothing.

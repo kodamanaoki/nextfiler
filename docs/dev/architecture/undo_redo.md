@@ -759,7 +759,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
       tell. After the transfer, in the redo and in a first copy or duplicate, `gone_after_transfer` looks for each gone source in each item of the results and notes
       those that hold it (`GoneSource::arrived_in`); the readers leave out a tag only for an item that does not. The pairs that the job noted decide. Where they do
       not name everything (a folder created anew between path-based file systems), the destination is asked for the name below the item, and where the folder of the
-      source tells names apart by case, the spelling there must be the same, or it is the file of a twin. It is not asked below an item that landed on an existing one,
+      source tells names apart by case, the listing there must spell the name the same (a server can find `back.txt` for `BACK.txt`), or it is the file of a twin. It is not asked below an item that landed on an existing one,
       where an unrelated file can have the name. An error counts as "not there".
     - A first copy or duplicate asks in the same way (#3466): `TagFollowPlan::source_probes` lists the tagged keys below the items from the keys of the plan, and
       `arrived_item_changes` treats `gone_sources` like the rows. The key is on the sending side there, so nothing has to be turned back. The changes left out are not in
