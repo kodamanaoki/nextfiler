@@ -33,6 +33,7 @@ use crate::domain::file_system::{
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::transfer_utils::check_cancellation;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -742,10 +743,14 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     }
 
     /// Collects all pages into one listing and applies the provider's formatting.
-    async fn list_all(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    async fn list_all(
+        &self,
+        path: &Path,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<FileItem>, AppError> {
         let token = self.get_token()?;
         let http = self.http(&token);
-        self.list_all_on(&http, path, None).await
+        self.list_all_on(&http, path, cancellation_token).await
     }
 
     /// The body of [`list_all`](Self::list_all). The version that **enumerates with an
@@ -1746,10 +1751,15 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let items = block_on_async(self.list_all(path))??;
-        sink.push_batch(items);
+        // Before the access token, whose refresh is a request too, and again whatever the outcome: a
+        // canceled listing hands nothing on, and its failure (the timeout of a server that stopped
+        // answering, for example) is not an error to show (#3474).
+        check_cancellation(cancel)?;
+        let listed = block_on_async(self.list_all(path, cancel));
+        check_cancellation(cancel)?;
+        sink.push_batch(listed??);
         Ok(())
     }
 
