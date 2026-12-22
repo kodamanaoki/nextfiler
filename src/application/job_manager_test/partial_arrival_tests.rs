@@ -1143,3 +1143,75 @@ fn move_job_notes_probed_sources_that_are_gone_before_it_carries_them() {
     assert!(gone.arrived_in.is_empty());
     assert_eq!(gone.item.exact_components.last(), Some(&exact));
 }
+
+/// PR #3473 review: `back.txt` is restored before its folder `F` is moved whole, and the job is canceled
+/// after that, with `H` still to come. The file is at the destination, so it is noted as arrived. Fails
+/// when: the destination is not asked after a cancellation.
+#[test]
+fn a_canceled_move_job_notes_a_restored_source_that_it_carried_before() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    std::fs::create_dir(at("d")).unwrap();
+    let names = ["G", "F", "H"];
+    for name in names {
+        std::fs::create_dir(at(name)).unwrap();
+        std::fs::write(at(name).join("x.txt"), "x").unwrap();
+    }
+    // An instance for each item, so that they are carried one after the other.
+    let items = names
+        .iter()
+        .flat_map(|name| {
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+            TransferSource::all_from(vec![at(name)], vec![name.to_string()], &fs)
+        })
+        .collect();
+    let job = MoveJob {
+        verify: false,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        probe_sources: ["back.txt", "gone.txt"]
+            .map(|n| of_item(&at("F"), at("F").join(n)))
+            .to_vec(),
+        dest: at("d"),
+        dest_fs: Arc::new(LocalFileSystem::new()),
+        hwnd: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let progress = |_: ProgressInfo| {
+        if !at("F").exists() {
+            cancel.store(true, Ordering::SeqCst);
+        } else if at("d/G").exists() && !at("d/F").exists() {
+            std::fs::write(at("F/back.txt"), "back").unwrap();
+        }
+    };
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &SkipOne,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let _ = job.execute(&ctx);
+    assert!(cancel.load(Ordering::SeqCst), "canceled");
+    assert!(at("d/F/back.txt").exists(), "restored and carried");
+    let info = ctx.transfer_undo.borrow().clone().expect("the results");
+    let arrived: Vec<_> = info
+        .gone_sources
+        .iter()
+        .map(|g| (g.item.path.clone(), !g.arrived_in.is_empty()))
+        .collect();
+    assert_eq!(
+        arrived,
+        [
+            (at("F").join("back.txt"), true),
+            (at("F").join("gone.txt"), false)
+        ]
+    );
+}

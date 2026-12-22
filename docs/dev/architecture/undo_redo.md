@@ -780,7 +780,10 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   (`move_probe_sources`, `JobManager::request_move_items_probing`) and notes those certainly absent in `TransferUndoInfo::gone_sources`. A `Moved` change holds the key of the
   sending side, so nothing is turned back, and an ID is asked about too, with the item whose span holds it. The case rules of the folders are asked before the transfer, because a move takes the folders away.
   - `without_gone_moves` takes the changes out at the start of `history_applied_tag_changes`, so that it holds for every part (carried whole, merged, opened, arrived in part), and
-    counts the spans again. The record put on the other stack is split as always (`split_move`), not narrowed: an item that it holds keeps these changes, so that the next step
+    counts the spans again.
+  - After a cancellation, a local destination is still asked whether a file restored in time arrived (`note_gone_sources`): its folder was moved away with it. A server is not asked
+    any more, so there the tag of such a file stays at the old key.
+  - The record put on the other stack is split as always (`split_move`), not narrowed: an item that it holds keeps these changes, so that the next step
     takes the tag along if the file is back.
 - **A child that a transfer renamed inside a new folder** (#3451). Between path-based file systems the job notes only the children that landed under another name
   (`TransferUndoInfo::renamed_below`; all the pairs go to `descendant_items` only where one end is ID-based, `job_manager::records_descendants`). A first copy or move

@@ -5459,7 +5459,16 @@ impl FileJob for MoveJob {
 
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
-        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token);
+        // A file restored in time has left the sending side with its folder, also if a later item was
+        // canceled, and its tag would stay at a key without a file (PR #3473 review). So a local
+        // destination is asked all the same; it is one lookup for each file that was gone. No further
+        // round trip is made to a server after a cancellation.
+        let not_canceled = std::sync::atomic::AtomicBool::new(false);
+        let cancel = match self.dest_fs.as_shell_actionable() {
+            Some(_) => &not_canceled,
+            None => ctx.cancellation_token,
+        };
+        undo.note_gone_sources(gone, self.dest_fs.as_ref(), cancel);
         undo.finish(&conflict, ctx);
         // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
         // drops the record if there was even one overwrite, but the list must be shown precisely
