@@ -89,7 +89,7 @@ const TRANSFER_REQUESTS: [&str; 7] = [
 /// into one of the two** — with only 4 hard-coded spellings, the check of the submission points
 /// would silently pass a new transfer-type job when it sprouts (and then the claim of this check,
 /// "it turns red when a fourth one sprouts", would be a lie).
-const NON_TRANSFER_REQUESTS: [&str; 55] = [
+const NON_TRANSFER_REQUESTS: [&str; 57] = [
     // Only read or resolve, and create nothing.
     "request_cancel",
     "request_list_directory",
