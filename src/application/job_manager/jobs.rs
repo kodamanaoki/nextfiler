@@ -260,6 +260,7 @@ impl TransferUndoAccumulator {
         gone: Vec<super::UnarrivedItem>,
         dest_fs: &dyn FileSystem,
         cancel: &std::sync::atomic::AtomicBool,
+        asked_after_cancel: impl Fn(&std::path::Path) -> bool,
     ) {
         if gone.is_empty() {
             return;
@@ -293,7 +294,8 @@ impl TransferUndoAccumulator {
             noted: &partial.descendants,
             all_noted: partial.merged || partial.paired,
         }));
-        self.gone_sources = gone_after_transfer(gone, &products, dest_fs, cancel);
+        self.gone_sources =
+            gone_after_transfer(gone, &products, dest_fs, cancel, asked_after_cancel);
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -4041,12 +4043,14 @@ struct Product<'a> {
 /// A product that nothing else was carried to has only what came from the source, under its names. It
 /// is asked by the names below it; where the folder of the source tells names apart by case, the listing
 /// of the product must spell the name the same, or it is another file. Only `Ok(true)` counts: what was absent
-/// before the transfer stays gone when the answer is an error, as after a cancellation.
+/// before the transfer stays gone when the answer is an error, as after a cancellation. A path for which
+/// `asked_after_cancel` holds is asked about also then.
 fn gone_after_transfer(
     gone: Vec<super::UnarrivedItem>,
     products: &[Product<'_>],
     dest_fs: &dyn FileSystem,
     cancel: &std::sync::atomic::AtomicBool,
+    asked_after_cancel: impl Fn(&Path) -> bool,
 ) -> Vec<super::GoneSource> {
     use std::collections::{HashMap, HashSet};
     if gone.is_empty() {
@@ -4112,12 +4116,16 @@ fn gone_after_transfer(
             }
         }
     }
-    let answers = dest_fs.try_exists_each(&paths, Some(cancel));
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let (regardless, until_canceled): (Vec<_>, Vec<_>) = asked
+        .into_iter()
+        .zip(paths)
+        .partition(|(_, path)| asked_after_cancel(path));
     // The names in each folder that was looked at; empty if it could not be read.
     let mut names = HashMap::<PathBuf, HashSet<String>>::new();
     // Whether the destination itself spells `path` so. The file system that is asked for `BACK.txt` can
     // find `back.txt`, and not every one gives back the name on the disk for a path, but a listing does.
-    let mut is_spelled = |path: &Path| {
+    let mut is_spelled = |path: &Path, cancel: &std::sync::atomic::AtomicBool| {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
         };
@@ -4136,17 +4144,21 @@ fn gone_after_transfer(
             })
             .contains(name.to_string_lossy().as_ref())
     };
-    for (((number, at, depth), path), answer) in asked.into_iter().zip(paths).zip(answers) {
-        let source = &mut out[number];
-        // The last `depth` names, those below the landing, from the last one up.
-        let exact_below = source.item.exact_components.iter().rev().take(depth);
-        let is_it = matches!(answer, Ok(true))
-            && path
-                .ancestors()
-                .zip(exact_below)
-                .all(|(at, exact)| !exact || is_spelled(at));
-        if is_it {
-            source.arrived_in.push(products[at].dest.to_path_buf());
+    for (group, cancel) in [(regardless, &never), (until_canceled, cancel)] {
+        let (asked, paths): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+        let answers = dest_fs.try_exists_each(&paths, Some(cancel));
+        for (((number, at, depth), path), answer) in asked.into_iter().zip(&paths).zip(answers) {
+            let source = &mut out[number];
+            // The last `depth` names, those below the landing, from the last one up.
+            let exact_below = source.item.exact_components.iter().rev().take(depth);
+            let is_it = matches!(answer, Ok(true))
+                && path
+                    .ancestors()
+                    .zip(exact_below)
+                    .all(|(at, exact)| !exact || is_spelled(at, cancel));
+            if is_it {
+                source.arrived_in.push(products[at].dest.to_path_buf());
+            }
         }
     }
     out
@@ -4605,7 +4617,9 @@ impl FileJob for CopyJob {
 
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
-        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token);
+        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token, |_| {
+            false
+        });
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
         // carried. Even if the transfer failed midway, the files that could be written are
@@ -5460,21 +5474,24 @@ impl FileJob for MoveJob {
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
         // A file restored in time has left the sending side with its folder, also if a later item was
-        // canceled, and its tag would stay at a key without a file (PR #3473 review). So a destination on
-        // a local disk is asked all the same; it is one lookup for each file that was gone. Nothing
+        // canceled, and its tag would stay at a key without a file (PR #3473 review). So a place on a
+        // local disk is asked about all the same; it is one lookup for each file that was gone. Nothing
         // across the network is asked after a cancellation, also not a share (by its UNC path, a mapped
-        // drive or a link): one lookup on a stalled one can hold the cancellation for a long time. Nor
-        // is a shell location (`::{GUID}`, no absolute path), which does not tell where it leads.
-        let not_canceled = std::sync::atomic::AtomicBool::new(false);
-        let on_local_disk = self.dest_fs.as_shell_actionable().is_some()
-            && self.dest.is_absolute()
-            && crate::infrastructure::local_filesystem::query::stays_on_local_volumes(&self.dest);
-        let cancel = if on_local_disk {
-            &not_canceled
-        } else {
-            ctx.cancellation_token
+        // drive or a link): one lookup on a stalled one can hold the cancellation for a long time. Each
+        // path is judged, not `dest`, since a folder below it can be a link too. A shell location
+        // (`::{GUID}`, no absolute path) does not tell where it leads, so it is not asked either.
+        let by_path = self.dest_fs.as_shell_actionable().is_some();
+        let on_local_disk = |path: &std::path::Path| {
+            by_path
+                && path.is_absolute()
+                && crate::infrastructure::local_filesystem::query::stays_on_local_volumes(path)
         };
-        undo.note_gone_sources(gone, self.dest_fs.as_ref(), cancel);
+        undo.note_gone_sources(
+            gone,
+            self.dest_fs.as_ref(),
+            ctx.cancellation_token,
+            on_local_disk,
+        );
         undo.finish(&conflict, ctx);
         // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
         // drops the record if there was even one overwrite, but the list must be shown precisely
@@ -5710,6 +5727,7 @@ impl FileJob for DuplicateJob {
             &products,
             self.fs.as_ref(),
             ctx.cancellation_token,
+            |_| false,
         );
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
@@ -11165,7 +11183,8 @@ mod copy_probe_owner_tests {
                 super::super::SourceFs(from.clone()),
                 PathBuf::from(path),
             )]);
-            let found = gone_after_transfer(gone, &products, &to, &AtomicBool::new(false));
+            let found =
+                gone_after_transfer(gone, &products, &to, &AtomicBool::new(false), |_| false);
             assert_eq!(found.len(), 1);
             let mut at = found[0].arrived_in.clone();
             at.sort();
@@ -11217,7 +11236,8 @@ mod copy_probe_owner_tests {
                 exact_components: vec![exact; path.components().count()],
                 path,
             }];
-            let found = gone_after_transfer(gone, &products, &to, &AtomicBool::new(false));
+            let found =
+                gone_after_transfer(gone, &products, &to, &AtomicBool::new(false), |_| false);
             !found[0].arrived_in.is_empty()
         };
         assert!(!arrived("/s/F/BACK.txt", true));
@@ -11287,7 +11307,7 @@ mod copy_probe_owner_tests {
             exact_components: vec![true; path.components().count()],
             path,
         }];
-        let found = gone_after_transfer(gone, &products, &to, &to.cancel);
+        let found = gone_after_transfer(gone, &products, &to, &to.cancel, |_| false);
         assert_eq!(
             *to.listed.lock().unwrap(),
             vec![(PathBuf::from("/d/F~1"), true)]

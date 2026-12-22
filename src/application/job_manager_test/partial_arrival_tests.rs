@@ -1151,41 +1151,49 @@ fn move_job_notes_probed_sources_that_are_gone_before_it_carries_them() {
 fn a_canceled_move_job_notes_a_restored_source_that_it_carried_before() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("d");
-    assert_eq!(arrived_in_a_canceled_move(dir.path(), &dest), [true, false]);
+    assert_eq!(
+        arrived_in_a_canceled_move(dir.path(), &dest, &[]),
+        [true, false]
+    );
 }
 
-/// PR #3473 review: the same move to a share, which is also served by `LocalFileSystem`, and to a local
-/// folder that is a link to the share. A lookup on a stalled share would hold the cancellation, so
-/// nothing is noted as arrived. Fails when: a share is asked after a cancellation, by its own path or
-/// through a link.
+/// PR #3473 review: the same move to a share, which is also served by `LocalFileSystem`, to a local folder
+/// that is a link to the share, and to a recorded place below a local folder that is such a link. A lookup
+/// on a stalled share would hold the cancellation, so nothing is noted as arrived. Fails when: a share
+/// is asked after a cancellation, or only the destination is judged and not the place below it.
 #[test]
 fn a_canceled_move_job_does_not_ask_a_share() {
-    for through_a_link in [false, true] {
+    for (link, dest, placed_in) in [
+        (None, None, None),
+        (Some("link"), Some("link"), None),
+        (Some("base/archive"), Some("base"), Some("archive")),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let Some(share) = super::merge_tag_tests::over_the_share(dir.path()) else {
             return;
         };
-        let mut dest = share.join("d");
-        if through_a_link {
-            let link = dir.path().join("link");
-            if let Err(e) = std::os::windows::fs::symlink_dir(&dest, &link) {
-                eprintln!("skipped: a symbolic link cannot be created: {e}");
-                return;
-            }
-            dest = link;
+        let share = share.join("d");
+        std::fs::create_dir(dir.path().join("base")).unwrap();
+        if let Some(link) = link
+            && let Err(e) = std::os::windows::fs::symlink_dir(&share, dir.path().join(link))
+        {
+            eprintln!("skipped: a symbolic link cannot be created: {e}");
+            return;
         }
+        let dest = dest.map_or(share, |rel| dir.path().join(rel));
+        let placed_in: Vec<String> = placed_in.into_iter().map(str::to_string).collect();
         assert_eq!(
-            arrived_in_a_canceled_move(dir.path(), &dest),
+            arrived_in_a_canceled_move(dir.path(), &dest, &placed_in),
             [false, false],
-            "through a link: {through_a_link}"
+            "link: {link:?}"
         );
     }
 }
 
-/// Moves `G`, `F` and `H` of `root` to `dest`, which is its folder `d`. `F\back.txt` is restored before
+/// Moves `G`, `F` and `H` of `root` to `placed_in` below `dest`, which is its folder `d`. `F\back.txt` is restored before
 /// `F` is carried, and the job is canceled once `F` has left. Whether `back.txt` and `gone.txt` are
 /// noted as arrived.
-fn arrived_in_a_canceled_move(root: &Path, dest: &Path) -> Vec<bool> {
+fn arrived_in_a_canceled_move(root: &Path, dest: &Path, placed_in: &[String]) -> Vec<bool> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let _com = crate::infrastructure::com_scope::ComScope::new();
     let at = |rel: &str| root.join(rel);
@@ -1201,6 +1209,8 @@ fn arrived_in_a_canceled_move(root: &Path, dest: &Path) -> Vec<bool> {
         .flat_map(|name| {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
             TransferSource::all_from(vec![at(name)], vec![name.to_string()], &fs)
+                .into_iter()
+                .map(|source| source.with_rel_segments(placed_in.to_vec()))
         })
         .collect();
     let job = MoveJob {
