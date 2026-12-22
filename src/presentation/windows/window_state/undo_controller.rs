@@ -3746,6 +3746,51 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
     narrowed
 }
 
+/// `entry`, the record of a move, without the tag changes of the files that were already gone from
+/// the sending side when its Undo / Redo ran (`TransferUndoInfo::gone_sources`, #3467). Such a file
+/// leaves no row, and its key is to stay where restoring it from the Recycle Bin brings it back.
+/// `None` for another record, or if nothing was gone.
+///
+/// A change of a move holds its sending side, so it is matched there (the record's `from`, or `to`
+/// for an Undo). Each item is sent to one place only, so a source that arrived with any of them, as
+/// it was restored in time, follows.
+///
+/// Only what is applied now is narrowed. An item that stays in a record ([`split_move`]) keeps these
+/// changes there, so that a later step, after the file is back, takes its tags along (as for a copy,
+/// [`without_unarrived_copies`]).
+fn without_gone_moves(
+    entry: &HistoryEntry,
+    undo: bool,
+    info: &TransferUndoInfo,
+) -> Option<HistoryEntry> {
+    let OperationRecord::Move { items, .. } = &entry.record else {
+        return None;
+    };
+    let gone = tag_follow::UnarrivedRows::new(
+        info.gone_sources
+            .iter()
+            .filter(|gone| gone.arrived_in.is_empty())
+            .map(|gone| &gone.item),
+    );
+    if gone.is_empty() {
+        return None;
+    }
+    let (spans_ok, slices) = item_tag_slices(entry, items.len());
+    let kept: Vec<Vec<TagKeyChange>> = if spans_ok {
+        slices
+            .into_iter()
+            .map(|slice| gone.drop_changes(slice.to_vec(), undo))
+            .collect()
+    } else {
+        vec![gone.drop_changes(entry.tag_changes.clone(), undo)]
+    };
+    Some(HistoryEntry {
+        tag_spans: spans_ok.then(|| kept.iter().map(Vec::len).collect()),
+        tag_changes: kept.concat(),
+        ..entry.clone()
+    })
+}
+
 /// The changes applied to the tag store on the completion of an Undo / Redo (`follow_tags`). The
 /// range is decided by the same [`split_history_outcome`] as `apply_completion` (if only one did,
 /// the stack and the tags would drift apart), and the part for the items merged into an existing
@@ -3759,6 +3804,9 @@ fn history_applied_tag_changes(
     undo_info: Option<&TransferUndoInfo>,
 ) -> Vec<TagKeyChange> {
     let end = end.into();
+    // Taken out before anything else, so that no part below carries them (#3467).
+    let narrowed = undo_info.and_then(|info| without_gone_moves(entry, undo, info));
+    let entry = narrowed.as_ref().unwrap_or(entry);
     let done_changes = |done: &HistoryEntry| match undo_info {
         // The change of a copy has no key of the sending side, so what did not arrive is taken out
         // here, while it is known which item each change belongs to (#3429).
@@ -4988,6 +5036,54 @@ fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
             && seen.insert(probe.clone())
         {
             probes.push(probe);
+        }
+    }
+    probes
+}
+
+/// The paths on the sending side of the files whose tags the Undo / Redo of a move is to carry below
+/// its items (#3467), for the job to ask before the transfer ([`TransferUndoInfo::gone_sources`]);
+/// the same reason as [`redo_probe_sources`] for a copy. A change of a move holds the key of the
+/// sending side, so nothing has to be turned back, and a key that is an ID of its own is asked about
+/// too. The item itself is not: the pre-submission check and the job look at it.
+///
+/// Below an ID the path does not tell the item, so the owner is the one whose changes hold the key.
+/// If the spans are lost, it is the item above the key, or else any: the owner only tells the file
+/// system, which is one for the whole record.
+fn move_probe_sources(entry: &HistoryEntry, undo: bool) -> Vec<SourceProbe> {
+    let OperationRecord::Move { items, .. } = &entry.record else {
+        return Vec::new();
+    };
+    let sent: Vec<&PathBuf> = items
+        .iter()
+        .map(|(src, dest)| if undo { dest } else { src })
+        .collect();
+    let tops: std::collections::HashSet<&Path> = sent.iter().map(|top| top.as_path()).collect();
+    let ranges = item_tag_ranges(entry, items.len());
+    let mut owners = sent
+        .iter()
+        .zip(ranges)
+        .flat_map(|(top, range)| range.unwrap_or(0..0).map(move |_| *top));
+    let mut probes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for change in &entry.tag_changes {
+        let owner = owners.next();
+        let TagKeyChange::Moved { from, to, .. } = change else {
+            continue;
+        };
+        let key = if undo { to } else { from };
+        let path = VirtualPath::from_string(key).fs_boundary_path();
+        let owner = owner
+            .or_else(|| sent.iter().copied().find(|top| path.starts_with(top)))
+            .or_else(|| sent.first().copied());
+        let Some(owner) = owner else {
+            continue;
+        };
+        if !tops.contains(path.as_path()) && seen.insert(path.clone()) {
+            probes.push(SourceProbe {
+                item: owner.clone(),
+                path,
+            });
         }
     }
     probes
@@ -6702,8 +6798,11 @@ impl UndoController {
                 // were read again here, the Undo of a user who changed the setting after the
                 // forward transfer would rewrite the permissions to a different state as a side
                 // effect of reverting.
-                jm.request_move_items(
+                jm.request_move_items_probing(
                     undo_transfer_sources(record),
+                    // The tagged files below the items, so that the key of one gone since the move
+                    // stays where it is (#3467).
+                    move_probe_sources(&entry, true),
                     src_parent.clone(),
                     src_fs.clone(),
                     hwnd,
@@ -6951,8 +7050,10 @@ impl UndoController {
                 dest_dir,
                 verify,
                 ..
-            } => jm.request_move_items(
+            } => jm.request_move_items_probing(
                 redo_transfer_sources(record),
+                // The same as the Undo of a Move (#3467).
+                move_probe_sources(&entry, false),
                 dest_dir.clone(),
                 dest_fs.clone(),
                 hwnd,
@@ -19080,6 +19181,222 @@ mod tests {
             history_applied_tag_changes(&entry, false, true, Some(&info)),
             vec![copied_at(&dest), copied_at(&dest.join("b.txt"))]
         );
+    }
+
+    /// #3467 (the reproduction of the Issue): `A.txt` was sent to the Recycle Bin after the move or its
+    /// Undo, and the folder is carried without it. Its tag stays at the key it would be restored to, and
+    /// none goes to the other side, whatever way the folder arrived: created anew, merged, or in part. A
+    /// folder gone below keeps the tags of what was in it. Fails when: `gone_sources` is not read, is read
+    /// on the arriving side, or is not read for one of the ways.
+    #[test]
+    fn move_undo_and_redo_leave_the_tag_of_a_gone_file_where_it_is() {
+        use crate::application::tag_manager::TagManager;
+        use crate::domain::tag::TagColor;
+        let names = ["", "A.txt", "b.txt", "sub\\c.txt"];
+        let at = |top: &Path, rel: &str| match rel {
+            "" => top.to_path_buf(),
+            rel => top.join(rel),
+        };
+        for undo in [false, true] {
+            let (src, dest) = (move_dir_src(), move_dir_dest());
+            let (sent, arrival) = if undo { (&dest, &src) } else { (&src, &dest) };
+            let carried = vec![(sent.clone(), arrival.clone())];
+            let whole = move_info(carried.clone(), Vec::new());
+            let merged = move_info(carried, vec![sent.clone()]);
+            // Another file was skipped, so the folder arrived only in part.
+            let partly = partly_arrived_info(sent, arrival, false, &[], "other.txt");
+            for (way, info, stays) in [
+                ("whole", whole, false),
+                ("merged", merged, false),
+                ("partly", partly, true),
+            ] {
+                for (gone, left) in [("A.txt", "A.txt"), ("sub", "sub\\c.txt")] {
+                    let store = TagManager::new();
+                    let red = vec![store.create("red", TagColor::Red).id];
+                    let entry = HistoryEntry {
+                        tag_changes: names
+                            .iter()
+                            .map(|n| TagKeyChange::Moved {
+                                from: path_key(&at(&src, n)),
+                                to: path_key(&at(&dest, n)),
+                                tags: red.clone(),
+                            })
+                            .collect(),
+                        tag_spans: Some(vec![names.len()]),
+                        ..move_dir_entry()
+                    };
+                    for n in names {
+                        store.assign_all(&path_key(&at(sent, n)), &red);
+                    }
+                    let info = with_gone(info.clone(), &[(sent.join(gone), false)]);
+                    let changes = history_applied_tag_changes(&entry, undo, true, Some(&info));
+                    if undo {
+                        tag_follow::revert_all(&store, &changes);
+                    } else {
+                        tag_follow::apply_all(&store, &changes);
+                    }
+                    for n in names {
+                        let label = format!("undo={undo} {way} gone={gone} {n}");
+                        let tagged =
+                            |top: &Path| !store.assigned_ids(&path_key(&at(top, n))).is_empty();
+                        assert_eq!(tagged(sent), n == left || stays, "sent, {label}");
+                        assert_eq!(tagged(arrival), n != left, "arrival, {label}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #3467: with several items, the changes of the others follow in the right items, also when only some
+    /// of them were carried. If the spans are lost, the gone file is still left out. Fails when: the spans
+    /// are not counted again after the narrowing.
+    #[test]
+    fn a_partial_move_redo_with_a_gone_file_keeps_the_items_apart() {
+        let below = |i: usize, name: &str| {
+            let (from, to) = (src_of(i).join(name), dest_of(i).join(name));
+            moved_keys(from.to_str().unwrap(), to.to_str().unwrap())
+        };
+        let changes = vec![
+            below(0, "a"),
+            below(0, "gone"),
+            below(1, "b"),
+            below(2, "c"),
+        ];
+        let gone = [(src_of(0).join("gone"), false)];
+        let applied = |spans: Option<Vec<usize>>, done: &[usize]| {
+            let entry = move3(changes.clone(), spans);
+            let info = with_gone(move_progress(false, done, &[]), &gone);
+            history_applied_tag_changes(&entry, false, done.len() == 3, Some(&info))
+        };
+        let spans = Some(vec![2, 1, 1]);
+        assert_eq!(
+            applied(spans.clone(), &[0, 1]),
+            [below(0, "a"), below(1, "b")]
+        );
+        let all = [below(0, "a"), below(1, "b"), below(2, "c")];
+        assert_eq!(applied(spans, &[0, 1, 2]), all);
+        assert_eq!(applied(None, &[0, 1, 2]), all);
+    }
+
+    /// #3467: a file restored in time to be carried takes its tag along. Where the sending folder tells
+    /// names apart by case, `a.txt` being gone says nothing about `A.txt`. Fails when: `arrived_in` is not
+    /// read, or case is always folded.
+    #[test]
+    fn a_move_redo_carries_the_tag_of_a_restored_file_and_of_a_case_twin() {
+        let (entry, [dir, a, b, c]) = move_dir_entry_with_children();
+        let carried = move_info(vec![(move_dir_src(), move_dir_dest())], Vec::new());
+        let applied =
+            |info: &TransferUndoInfo| history_applied_tag_changes(&entry, false, true, Some(info));
+        let all = [dir.clone(), a, b.clone(), c.clone()];
+
+        let mut info = with_gone(carried.clone(), &[(move_dir_src().join("a.txt"), false)]);
+        assert_eq!(applied(&info), [dir, b, c]);
+        info.gone_sources[0].arrived_in = vec![move_dir_dest()];
+        assert_eq!(applied(&info), all);
+        assert_eq!(
+            applied(&with_gone(carried, &[(move_dir_src().join("a.txt"), true)])),
+            all
+        );
+    }
+
+    /// #3467: the same where the Redo opened the folder and carried its children one by one, and where the
+    /// keys of the sending side are IDs, which say nothing of the folder. Fails when: the change of the
+    /// gone file is applied on one of those ways.
+    #[test]
+    fn a_move_redo_leaves_a_gone_file_of_an_opened_folder_and_one_known_by_its_id() {
+        let (entry, [_, _, b, c]) = move_dir_entry_with_children();
+        let opened = move_redo_descended_info(&["b.txt", "sub"]);
+        let applied = |entry: &HistoryEntry, info: &TransferUndoInfo| {
+            history_applied_tag_changes(entry, false, true, Some(info))
+        };
+        assert_eq!(applied(&entry, &opened), [b.clone(), c]);
+        let gone = [(move_dir_src().join("sub\\c.txt"), false)];
+        assert_eq!(applied(&entry, &with_gone(opened, &gone)), [b]);
+
+        let id = |id: &str| crate::domain::virtual_path::VirtualPath::from_string(id);
+        let changes = ["gdrive://kept", "gdrive://gone"].map(|key| TagKeyChange::Moved {
+            from: id(key).to_canonical_url(),
+            to: path_key(&move_dir_dest().join(&key[9..])),
+            tags: Vec::new(),
+        });
+        let mut entry = HistoryEntry {
+            tag_changes: changes.to_vec(),
+            tag_spans: Some(vec![2]),
+            ..move_dir_entry()
+        };
+        let OperationRecord::Move { items, .. } = &mut entry.record else {
+            panic!("a Move");
+        };
+        items[0].0 = id("gdrive://top").fs_boundary_path();
+        let info = move_info(items.clone(), Vec::new());
+        assert_eq!(applied(&entry, &info), changes);
+        let gone = [(id("gdrive://gone").fs_boundary_path(), false)];
+        assert_eq!(applied(&entry, &with_gone(info, &gone)), changes[..1]);
+    }
+
+    /// #3467: only what is applied now is narrowed. The record put on the other stack keeps the change, so
+    /// that the next step, after the file is back, takes its tag along. Fails when: the record is narrowed.
+    #[test]
+    fn a_move_without_a_gone_file_keeps_its_change_in_the_record() {
+        let (entry, _) = move_dir_entry_with_children();
+        for undo in [false, true] {
+            let (sent, arrival) = match undo {
+                false => (move_dir_src(), move_dir_dest()),
+                true => (move_dir_dest(), move_dir_src()),
+            };
+            let info = with_gone(
+                move_info(vec![(sent.clone(), arrival)], Vec::new()),
+                &[(sent.join("A.txt"), false)],
+            );
+            let context = match undo {
+                false => JobHistoryContext::Redo(entry.clone()),
+                true => JobHistoryContext::Undo(entry.clone()),
+            };
+            let mut s = UndoState::default();
+            complete_history(&mut s, context, true, Some(info));
+            let stack = if undo { &s.redo_stack } else { &s.undo_stack };
+            assert_eq!(stack[0].tag_changes, entry.tag_changes, "undo={undo}");
+        }
+    }
+
+    /// #3467: the Undo and the Redo of a move ask about the tagged files below their items on the side that
+    /// is sent, each with the item it belongs to, and not about the items themselves. An ID says nothing of
+    /// its item, so the spans tell it; without them the item above the key is taken, or else any. Fails
+    /// when: the other side is asked, an item is, or an ID is left out.
+    #[test]
+    fn the_undo_and_redo_of_a_move_probe_the_tagged_files_below_their_items() {
+        let probe = |item: &Path, path: PathBuf| SourceProbe {
+            item: item.to_path_buf(),
+            path,
+        };
+        let (entry, _) = move_dir_entry_with_children();
+        for (undo, top) in [(false, move_dir_src()), (true, move_dir_dest())] {
+            let below = ["A.txt", "b.txt", "sub\\c.txt"].map(|n| probe(&top, top.join(n)));
+            assert_eq!(move_probe_sources(&entry, undo), below, "undo={undo}");
+        }
+
+        let mut changes: Vec<_> = (0..3).map(moved_item).collect();
+        changes.insert(
+            2,
+            TagKeyChange::Moved {
+                from: crate::domain::virtual_path::VirtualPath::from_string("gdrive://child")
+                    .to_canonical_url(),
+                to: path_key(&dest_of(1).join("x")),
+                tags: Vec::new(),
+            },
+        );
+        let mut entry = move3(changes, Some(vec![1, 2, 1]));
+        let id = |entry: &HistoryEntry| match move_probe_sources(entry, false).as_slice() {
+            [only] => only.clone(),
+            other => panic!("one probe: {other:?}"),
+        };
+        assert_eq!(id(&entry).item, src_of(1));
+        assert!(id(&entry).path.to_string_lossy().contains("child"));
+        let undo = [probe(&dest_of(1), dest_of(1).join("x"))];
+        assert_eq!(move_probe_sources(&entry, true), undo);
+        entry.tag_spans = None;
+        assert_eq!(id(&entry).item, src_of(0));
+        assert_eq!(move_probe_sources(&entry, true), undo);
     }
 
     /// #3444: a folder that arrives in MEGA only in part, by the Redo of a copy and by the Undo of a

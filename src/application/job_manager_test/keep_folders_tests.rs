@@ -373,6 +373,7 @@ fn move_places_items_under_their_own_location() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
@@ -417,6 +418,7 @@ fn move_reports_ensured_dirs() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,

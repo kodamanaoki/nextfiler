@@ -173,6 +173,7 @@ fn run_with(
     let dest = to.path.clone();
     let job: Box<dyn FileJob> = if is_move {
         Box::new(MoveJob {
+            probe_sources: Vec::new(),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -1086,4 +1087,175 @@ fn copy_job_notes_a_probed_source_that_differs_only_in_case() {
     let gone = &info.gone_sources[0].item;
     assert_eq!(gone.path, f.join("a.txt"));
     assert!(gone.exact_components.last().copied().unwrap_or(false));
+}
+
+/// Moves the folder `src_root/F` to `dest` with `probe_sources` and returns the results.
+fn probing_move(src_root: &Path, dest: &Path, probes: Vec<SourceProbe>) -> TransferUndoInfo {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let job = MoveJob {
+        verify: false,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: TransferSource::all_from(vec![src_root.join("F")], vec!["F".to_string()], &disk),
+        probe_sources: probes,
+        dest: dest.to_path_buf(),
+        dest_fs: disk,
+        hwnd: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = |_: ProgressInfo| {};
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &SkipOne,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).expect("the move succeeds");
+    ctx.transfer_undo.borrow().clone().expect("the results")
+}
+
+/// A move asks before it carries anything (#3467): afterwards every source is gone. So is the folder,
+/// whose rule about case has to be known by then. Fails when: the question comes after the move, a
+/// present file is noted, or the rule is asked too late.
+#[test]
+fn move_job_notes_probed_sources_that_are_gone_before_it_carries_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, dest) = (dir.path().join("F"), dir.path().join("d"));
+    std::fs::create_dir(&f).unwrap();
+    std::fs::create_dir(&dest).unwrap();
+    let exact = crate::infrastructure::local_filesystem::query::set_case_sensitive(&f, true);
+    std::fs::write(f.join("A.txt"), b"a").unwrap();
+    let probes = ["A.txt", "gone.txt"]
+        .map(|n| of_item(&f, f.join(n)))
+        .to_vec();
+    let info = probing_move(dir.path(), &dest, probes);
+    assert!(!f.exists() && dest.join("F").join("A.txt").exists());
+    let [gone] = info.gone_sources.as_slice() else {
+        panic!("one source is gone: {:?}", info.gone_sources);
+    };
+    assert_eq!(gone.item.path, f.join("gone.txt"));
+    assert!(gone.arrived_in.is_empty());
+    assert_eq!(gone.item.exact_components.last(), Some(&exact));
+}
+
+/// PR #3473 review: `back.txt` is restored before its folder `F` is moved whole, and the job is canceled
+/// after that, with `H` still to come. The file is at the destination, so it is noted as arrived. Fails
+/// when: a local destination is not asked after a cancellation.
+#[test]
+fn a_canceled_move_job_notes_a_restored_source_that_it_carried_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("d");
+    assert_eq!(
+        arrived_in_a_canceled_move(dir.path(), &dest, &[]),
+        [true, false]
+    );
+}
+
+/// PR #3473 review: the same move to a share, which is also served by `LocalFileSystem`, to a local folder
+/// that is a link to the share, and to a recorded place below a local folder that is such a link. A lookup
+/// on a stalled share would hold the cancellation, so nothing is noted as arrived. Fails when: a share
+/// is asked after a cancellation, or only the destination is judged and not the place below it.
+#[test]
+fn a_canceled_move_job_does_not_ask_a_share() {
+    for (link, dest, placed_in) in [
+        (None, None, None),
+        (Some("link"), Some("link"), None),
+        (Some("base/archive"), Some("base"), Some("archive")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(share) = super::merge_tag_tests::over_the_share(dir.path()) else {
+            return;
+        };
+        let share = share.join("d");
+        std::fs::create_dir(dir.path().join("base")).unwrap();
+        if let Some(link) = link
+            && let Err(e) = std::os::windows::fs::symlink_dir(&share, dir.path().join(link))
+        {
+            eprintln!("skipped: a symbolic link cannot be created: {e}");
+            return;
+        }
+        let dest = dest.map_or(share, |rel| dir.path().join(rel));
+        let placed_in: Vec<String> = placed_in.into_iter().map(str::to_string).collect();
+        assert_eq!(
+            arrived_in_a_canceled_move(dir.path(), &dest, &placed_in),
+            [false, false],
+            "link: {link:?}"
+        );
+    }
+}
+
+/// Moves `G`, `F` and `H` of `root` to `placed_in` below `dest`, which is its folder `d`. `F\back.txt` is restored before
+/// `F` is carried, and the job is canceled once `F` has left. Whether `back.txt` and `gone.txt` are
+/// noted as arrived.
+fn arrived_in_a_canceled_move(root: &Path, dest: &Path, placed_in: &[String]) -> Vec<bool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let at = |rel: &str| root.join(rel);
+    std::fs::create_dir(at("d")).unwrap();
+    let names = ["G", "F", "H"];
+    for name in names {
+        std::fs::create_dir(at(name)).unwrap();
+        std::fs::write(at(name).join("x.txt"), "x").unwrap();
+    }
+    // An instance for each item, so that they are carried one after the other.
+    let items = names
+        .iter()
+        .flat_map(|name| {
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+            TransferSource::all_from(vec![at(name)], vec![name.to_string()], &fs)
+                .into_iter()
+                .map(|source| source.with_rel_segments(placed_in.to_vec()))
+        })
+        .collect();
+    let job = MoveJob {
+        verify: false,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items,
+        probe_sources: ["back.txt", "gone.txt"]
+            .map(|n| of_item(&at("F"), at("F").join(n)))
+            .to_vec(),
+        dest: dest.to_path_buf(),
+        dest_fs: Arc::new(LocalFileSystem::new()),
+        hwnd: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let progress = |_: ProgressInfo| {
+        if !at("F").exists() {
+            cancel.store(true, Ordering::SeqCst);
+        } else if at("d/G").exists() && !at("d/F").exists() {
+            std::fs::write(at("F/back.txt"), "back").unwrap();
+        }
+    };
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &SkipOne,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    let _ = job.execute(&ctx);
+    assert!(cancel.load(Ordering::SeqCst), "canceled");
+    assert!(at("d/F/back.txt").exists(), "restored and carried");
+    let info = ctx.transfer_undo.borrow().clone().expect("the results");
+    let paths: Vec<_> = info
+        .gone_sources
+        .iter()
+        .map(|g| g.item.path.clone())
+        .collect();
+    assert_eq!(paths, ["back.txt", "gone.txt"].map(|n| at("F").join(n)));
+    info.gone_sources
+        .iter()
+        .map(|g| !g.arrived_in.is_empty())
+        .collect()
 }

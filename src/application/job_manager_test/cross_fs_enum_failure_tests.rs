@@ -314,6 +314,7 @@ fn move_job(src: &Arc<MockFileSystem>, dest: &Arc<MockFileSystem>) -> MoveJob {
         })
         .collect();
     MoveJob {
+        probe_sources: Vec::new(),
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
@@ -859,6 +860,7 @@ fn move_job_lists_later_groups_and_keeps_their_sources() {
     let dest = dest();
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: two_group_items(&src1, &src2),
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
@@ -1078,6 +1080,7 @@ fn unfinished_rows_carry_their_group_fs_move() {
     let dest = dest();
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: same_path_two_fs_items(&src1, &src2),
         dest: PathBuf::from("C:\\dest"),
         dest_fs,

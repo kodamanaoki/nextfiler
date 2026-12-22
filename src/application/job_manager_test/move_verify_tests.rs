@@ -89,6 +89,7 @@ fn move_job(src: &Arc<MockFileSystem>, dest: &Arc<MockFileSystem>, verify: bool)
         })
         .collect();
     MoveJob {
+        probe_sources: Vec::new(),
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs,
@@ -376,6 +377,7 @@ fn native_move_job(fs: &Arc<MockFileSystem>, verify: bool) -> MoveJob {
         })
         .collect();
     MoveJob {
+        probe_sources: Vec::new(),
         items,
         dest: PathBuf::from("C:\\dest"),
         dest_fs: fs_dyn,
@@ -580,6 +582,7 @@ fn streaming_move_verifies_and_deletes_per_group() {
     };
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: vec![
             source("C:\\s1\\a.txt", "a.txt", &src1),
             source("C:\\s2\\b.txt", "b.txt", &src2),
@@ -622,6 +625,7 @@ fn a_failed_move_that_merged_empty_folders_counts_as_a_change() {
             paths.extend([at(r"x\box"), at(r"y\box")]);
         }
         let job = MoveJob {
+            probe_sources: Vec::new(),
             items: TransferSource::all_from(paths, Vec::new(), &fs),
             dest: at("d"),
             dest_fs: fs,

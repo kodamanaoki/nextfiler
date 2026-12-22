@@ -146,6 +146,7 @@ fn overwriting_does_not_suppress_the_report() {
 fn a_move_reports_its_skipped_items_too() {
     let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         verify: false,
         acl: Default::default(),
         preserve_dir_timestamps: false,
@@ -173,6 +174,7 @@ fn both_jobs_hand_the_skipped_items_to_tag_following() {
     let move_job =
         |src_fs: &Arc<dyn FileSystem>, dest_fs, dup: PathBuf, fresh| -> Box<dyn FileJob> {
             Box::new(MoveJob {
+                probe_sources: Vec::new(),
                 verify: false,
                 acl: Default::default(),
                 preserve_dir_timestamps: false,

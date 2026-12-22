@@ -237,6 +237,7 @@ fn move_from_zip_to_local_deletes_the_entries_from_the_archive() {
     let src_fs: Arc<dyn FileSystem> = archive_fs(&zip);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: ["a.txt", "b.txt"]
             .iter()
             .map(|n| TransferSource {
@@ -289,6 +290,7 @@ fn run_move(
     dest_fs: Arc<dyn FileSystem>,
 ) -> Result<(), AppError> {
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: items
             .into_iter()
             .map(|(path, fs)| TransferSource {

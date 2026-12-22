@@ -263,6 +263,7 @@ fn move_keeps_the_source_when_a_child_name_is_rejected() {
     let src = hostile_remote();
     let src_fs: Arc<dyn FileSystem> = src.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: vec![TransferSource {
             dest_name: None,
             descend: None,

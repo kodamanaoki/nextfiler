@@ -110,6 +110,7 @@ fn transfer_until(
         })
     } else {
         Box::new(MoveJob {
+            probe_sources: Vec::new(),
             verify: mode == Mode::VerifiedMove,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -149,7 +150,7 @@ fn transfer_until(
 
 /// `path` over `\\localhost\C$\…`, which the shell treats as another volume. `None` where the
 /// administrative share cannot be reached.
-fn over_the_share(path: &Path) -> Option<PathBuf> {
+pub(super) fn over_the_share(path: &Path) -> Option<PathBuf> {
     let (drive, rest) = path.to_str()?.split_once(":\\")?;
     let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
     if !share.is_dir() {
