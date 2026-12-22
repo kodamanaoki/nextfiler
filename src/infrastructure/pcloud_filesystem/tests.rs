@@ -2384,3 +2384,22 @@ fn a_failed_download_does_not_put_the_signed_link_in_the_error() {
     assert!(!text.contains(&host), "{text}");
     assert!(text.contains("connection closed"), "{text}");
 }
+
+/// serde quotes the value it rejects, which in this answer can be the link itself (#3486).
+#[test]
+fn an_unexpected_link_answer_does_not_put_its_value_in_the_error() {
+    let mut server = Server::new();
+    let _link = server
+        .mock("GET", Matcher::Regex(r"^/getfilelink".to_string()))
+        .with_status(200)
+        .with_body(r#"{"result":0,"hosts":"https://example.invalid/not-a-real-signature"}"#)
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let Err(error) = fs.open_read(Path::new("pcloud://f22")) else {
+        panic!("an answer of another shape should fail the download");
+    };
+    let text = error.to_string();
+    assert!(!text.contains("example.invalid"), "{text}");
+    assert!(text.contains("unexpected data"), "{text}");
+}

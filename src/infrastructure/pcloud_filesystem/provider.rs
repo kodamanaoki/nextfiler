@@ -9,7 +9,7 @@ use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence, Tim
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
-use crate::infrastructure::http_client::error_text;
+use crate::infrastructure::http_client::{error_text, json_error_text};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -446,7 +446,7 @@ impl PCloudProvider {
         serde_json::from_value(value).map_err(|e| {
             AppError::PCloudError(ErrorDetail::with_diagnostic(
                 "error-detail-server-response-invalid",
-                format!("{method}: JSON parse error: {e}"),
+                format!("{method}: JSON parse error: {}", json_error_text(&e)),
             ))
         })
     }

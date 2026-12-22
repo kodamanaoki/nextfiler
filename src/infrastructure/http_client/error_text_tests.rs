@@ -132,3 +132,26 @@ async fn the_catalog_key_of_our_own_body_stream_is_left_out() {
     assert!(!text.contains("error-detail"), "{text}");
     assert_clean(&error, "error sending request");
 }
+
+/// serde quotes the value it rejects, and a value of a response can be a transfer link itself.
+#[tokio::test]
+async fn a_json_value_of_the_wrong_type_is_not_quoted() {
+    #[derive(Debug, serde::Deserialize)]
+    struct Monitor {
+        #[serde(rename = "status")]
+        _status: Option<u64>,
+    }
+    let link = format!("https://example.invalid/m?{SECRET}");
+    for body in [format!("\"{link}\""), format!("{{\"status\":\"{link}\"}}")] {
+        let response = send(Reply::After {
+            delay: Duration::ZERO,
+            status: 200,
+            body,
+        })
+        .await
+        .unwrap();
+        let error = response.json::<Monitor>().await.unwrap_err();
+        assert!(!error_text(&error).contains("example.invalid"), "{error:?}");
+        assert_clean(&error, "unexpected data at line 1 column");
+    }
+}

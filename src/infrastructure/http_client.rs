@@ -294,6 +294,8 @@ fn has_local_socket_shortage(err: Option<&(dyn std::error::Error + 'static)>) ->
 /// `reqwest::Error` with a URL of its own (a redirect that is not followed), so the URL is cut from
 /// every link of the chain rather than only from the first (`Error::without_url`).
 ///
+/// A JSON error goes through [`json_error_text`].
+///
 /// The chain ends at an error of our own request-body streams ([`IoDetail`]): its text is a catalog
 /// key, which must not be shown.
 pub(crate) fn error_text(error: &reqwest::Error) -> String {
@@ -310,12 +312,30 @@ pub(crate) fn error_text(error: &reqwest::Error) -> String {
         if !text.is_empty() {
             text.push_str(": ");
         }
-        let part = e.to_string();
-        // reqwest writes the URL last.
-        text.push_str(part.split(" for url (").next().unwrap_or_default());
+        match e.downcast_ref::<serde_json::Error>() {
+            Some(json) => text.push_str(&json_error_text(json)),
+            None => {
+                let part = e.to_string();
+                // reqwest writes the URL last.
+                text.push_str(part.split(" for url (").next().unwrap_or_default());
+            }
+        }
         current = e.source();
     }
     text
+}
+
+/// The text of a JSON error of a response, **without the value it rejects** (#3486): serde quotes a
+/// value of an unexpected type, and a value of a response can be a link that needs no sign-in. Such
+/// an error is named by its position, if it has one (`serde_json::from_value` gives none).
+pub(crate) fn json_error_text(error: &serde_json::Error) -> String {
+    if !error.is_data() {
+        return error.to_string();
+    }
+    match error.line() {
+        0 => "unexpected data".to_string(),
+        line => format!("unexpected data at line {line} column {}", error.column()),
+    }
 }
 
 #[cfg(test)]
