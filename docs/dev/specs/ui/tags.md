@@ -863,7 +863,8 @@ In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
 the source about each tagged file before copying, and leaves out those that are certainly gone (when the
 answer is unknown, the tag is kept). The Redo of a duplicate does the same for the item it creates anew
-(#3465). Details are in
+(#3465). A Redo to MEGA does not ask: it tags only the files that the job noted as arrived (#3468). In
+either case, a file that is back at the source for a later Redo gets its tag again. Details are in
 [the record of Undo / Redo](../../architecture/undo_redo.md).
 
 The Undo and the Redo of a move ask in the same way about the side they send (#3467). The tag of a file that

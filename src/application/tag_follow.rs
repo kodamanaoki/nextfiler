@@ -544,6 +544,78 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
+/// The changes of a copy whose Redo landed the items at `tops` and what arrived below them at `below`
+/// ([`retarget_copy_landings`]), where `left` are the recorded landings of what did **not** arrive
+/// this time (#3468).
+///
+/// Such a child has no landing now, so its key only goes along with its item: the landings below are
+/// those of others. The caller moves its recorded pair in the same way, so that the two still agree in
+/// the next Redo, which can bring the child.
+pub fn retarget_redone_copy(
+    changes: &[TagKeyChange],
+    tops: Vec<MoveLanding>,
+    below: Vec<MoveLanding>,
+    left: &[&Path],
+) -> Vec<TagKeyChange> {
+    if left.is_empty() {
+        return retarget_copy_landings(changes, &[tops, below].concat());
+    }
+    let with_item = retarget_copy_landings(changes, &tops);
+    let arrived = retarget_copy_landings(changes, &[tops, below].concat());
+    let keys: Vec<Option<(PathBuf, &String)>> = changes
+        .iter()
+        .map(|c| LandingSide::Copied.key(c))
+        .map(|key| key.map(|k| (VirtualPath::from_string(k).fs_boundary_path(), k)))
+        .collect();
+    // As spelled first. Case is folded only for a landing that no change spells: `a~1.txt` and
+    // `A~1.txt` can be two items (#3401).
+    let exact: HashSet<&Path> = left.iter().copied().collect();
+    let spelled: HashSet<&Path> = keys.iter().flatten().map(|(at, _)| at.as_path()).collect();
+    let folded: HashSet<String> = left
+        .iter()
+        .filter(|at| !spelled.contains(**at))
+        .map(|at| location_match_key(&boundary_url(at)))
+        .collect();
+    let is_left = |key: &Option<(PathBuf, &String)>| {
+        key.as_ref().is_some_and(|(at, key)| {
+            exact.contains(at.as_path())
+                || (!folded.is_empty() && folded.contains(&location_match_key(key)))
+        })
+    };
+    keys.iter()
+        .zip(with_item.into_iter().zip(arrived))
+        .map(|(key, (with_item, arrived))| if is_left(key) { with_item } else { arrived })
+        .collect()
+}
+
+/// `changes` of one copied item, only for the item itself (at `planned`) and what arrived below it:
+/// the children of `previous`, the landings that the changes describe, whose source is in `arrived`
+/// (#3468). For a destination where every arrival below is noted, so that a missing pair means that the
+/// child did not arrive.
+pub fn copies_of_noted_arrivals(
+    changes: &[TagKeyChange],
+    planned: &Path,
+    previous: &[crate::application::job_manager::DescendantLanding],
+    arrived: &[crate::application::job_manager::DescendantLanding],
+) -> Vec<TagKeyChange> {
+    let arrived: HashSet<&Path> = arrived.iter().map(|c| c.src.as_path()).collect();
+    let places: HashSet<&Path> = previous
+        .iter()
+        .filter(|c| arrived.contains(c.src.as_path()))
+        .map(|c| c.dest.as_path())
+        .chain([planned])
+        .collect();
+    changes
+        .iter()
+        .filter(|c| {
+            LandingSide::Copied.key(c).is_none_or(|key| {
+                places.contains(VirtualPath::from_string(key).fs_boundary_path().as_path())
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// One carried item whose descendants are known from pairs, for [`arrived_copies`] and
 /// [`landed_moves`].
 pub struct CarriedItem<'a> {
@@ -2968,6 +3040,45 @@ mod tests {
             ),
             rel_dirs: HashMap::new(),
             dest_fs: Some(SourceFs(dest_fs.clone())),
+        }
+    }
+
+    /// #3468: a copy to a flat-ID cloud follows no tag, so its record has none for a Redo to put on a
+    /// file that is gone. MEGA is the only destination that goes by identity and follows. Fails when: a
+    /// flat-ID destination begins to follow; its Redo has to be looked at then.
+    #[test]
+    fn a_copy_to_a_flat_id_cloud_records_no_tag() {
+        let top = url(r"C:\work\dir");
+        let child = url(r"C:\work\dir\a.txt");
+        let (store, _, _) = store_with(&[&top, &child]);
+        for (dir, top_id, child_id, followed) in [
+            (
+                "gdrive://root:Drive/parent:P",
+                "gdrive://newtop",
+                "gdrive://newfile",
+                0,
+            ),
+            ("box://0:Box/11:P", "box://22", "box://33", 0),
+            ("pcloud://0:pCloud/d11:P", "pcloud://d22", "pcloud://f33", 0),
+            (
+                MEGA_DEST,
+                "/DIRB0002/NEWDIR01",
+                "/DIRB0002/NEWDIR01/NEWFIL01",
+                2,
+            ),
+        ] {
+            let (src_fs, dest_fs) = (mock_fs(), mock_fs());
+            let mut plan = into_mega(&src_fs, &dest_fs, false, r"C:\work\dir", &top);
+            if let TagFollowPlan::Transfer { dest_dir, .. } = &mut plan {
+                *dest_dir = VirtualPath::from_string(dir);
+            }
+            let mut info = transfer_info(&src_fs, r"C:\work\dir", top_id);
+            info.descendant_items = HashMap::from([(
+                PathBuf::from(r"C:\work\dir"),
+                vec![descendant(r"C:\work\dir\a.txt", child_id, &["dir"])],
+            )]);
+            let changes = plan.resolve(&store, true, Some(&info));
+            assert_eq!(changes.len(), followed, "{dir}: {changes:?}");
         }
     }
 

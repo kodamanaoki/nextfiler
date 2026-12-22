@@ -1896,27 +1896,22 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         // The landings of the descendants are also replaced with this time's (#2781). They are
         // replaced even for an item with the same landing — so that the next Redo does not try to
         // re-point from the old landings. The renamed ones of a path-based end too (#3451).
-        // A child that was gone from the source this time keeps its noted pair (#3461, PR #3464
-        // review): its change stays in the record for a later Redo, and only this pair turns the
-        // landing back into the source to ask about (an ID below a flat-ID folder, a renamed
-        // name). Without it a second Redo while the file is still gone would tag it again.
-        let kept: Vec<crate::application::job_manager::DescendantLanding> = descendant_landings
-            .get(src)
-            .into_iter()
-            .flatten()
-            .filter(|landing| {
-                info.gone_sources
-                    .iter()
-                    .any(|g| g.item.path == landing.src && g.is_missing_in(at))
-            })
-            .cloned()
-            .collect();
+        // A child that did not arrive this time keeps its noted pair (#3461, PR #3464 review): its
+        // change stays in the record for a later Redo, and only this pair ties that key to the
+        // source (an ID or a handle, a renamed name). The key goes along with the item
+        // (`retarget_redone_copy`), so the pair does too (#3468).
         let mut landed = landed_below.get(src).cloned().unwrap_or_default();
-        let kept: Vec<_> = kept
+        let left: Vec<_> = descendant_landings
+            .get(src)
+            .map(|previous| pairs_left(previous, &landed, info, dest_fs.as_ref(), at))
+            .unwrap_or_default()
             .into_iter()
-            .filter(|k| !landed.iter().any(|l| l.src == k.src))
+            .map(|pair| crate::application::job_manager::DescendantLanding {
+                dest: moved_with_item(&pair.dest, dest, at),
+                ..pair.clone()
+            })
             .collect();
-        landed.extend(kept);
+        landed.extend(left);
         if landed.is_empty() {
             descendant_landings.remove(src);
         } else {
@@ -1939,6 +1934,60 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         descendant_landings,
         src_names,
     }
+}
+
+/// Those of `previous`, the noted pairs below an item of a copy, whose child did not arrive in the Redo
+/// that landed the item at `at` with the pairs `landed` below it (#3468).
+///
+/// Where the keys of the destination `dest_fs` go by identity, every arrival is noted, so all without a
+/// pair now. Elsewhere a child without one normally arrived under its own name, so only those that the
+/// job found gone from the source.
+fn pairs_left<'a>(
+    previous: &'a [crate::application::job_manager::DescendantLanding],
+    landed: &[crate::application::job_manager::DescendantLanding],
+    info: &TransferUndoInfo,
+    dest_fs: &dyn FileSystem,
+    at: &Path,
+) -> Vec<&'a crate::application::job_manager::DescendantLanding> {
+    let by_identity = crate::application::job_manager::keys_go_by_identity(dest_fs);
+    if !by_identity && info.gone_sources.is_empty() {
+        return Vec::new();
+    }
+    let landed: std::collections::HashSet<&Path> = landed.iter().map(|l| l.src.as_path()).collect();
+    let gone: std::collections::HashSet<&Path> = info
+        .gone_sources
+        .iter()
+        .filter(|g| g.is_missing_in(at))
+        .map(|g| g.item.path.as_path())
+        .collect();
+    previous
+        .iter()
+        .filter(|pair| {
+            let src = pair.src.as_path();
+            !landed.contains(src) && (by_identity || gone.contains(src))
+        })
+        .collect()
+}
+
+/// `path`, a place below the item landed at `planned`, below its landing `at` instead. As it is where
+/// the item landed at the same place, or `path` is not below it (a flat ID).
+fn moved_with_item(path: &Path, planned: &Path, at: &Path) -> PathBuf {
+    use crate::infrastructure::path_identity::same_path;
+    // Rebuilt from the components, so that `/` of a cloud and `\` compare as the same separator.
+    let depth = planned.components().count();
+    let top: PathBuf = path.components().take(depth).collect();
+    if same_path(at, planned) || !same_path(&top, &planned.components().collect::<PathBuf>()) {
+        return path.to_path_buf();
+    }
+    path.components()
+        .skip(depth)
+        .fold(at.to_path_buf(), |at, name| match at.is_absolute() {
+            true => at.join(name),
+            false => crate::domain::fs_boundary_path::join_child(
+                &at,
+                &name.as_os_str().to_string_lossy(),
+            ),
+        })
 }
 
 /// Rebuilds a record whose Undo (revert) succeeded, using the results of the revert (#2353). It
@@ -2334,6 +2383,8 @@ fn retargeted_history_tag_changes(
     // at `dest`. A revert (sending the destination to the Recycle Bin) creates no landing.
     if !undo
         && let OperationRecord::Copy {
+            src_fs,
+            dest_fs,
             items,
             descendant_landings,
             ..
@@ -2347,27 +2398,42 @@ fn retargeted_history_tag_changes(
         // Descendants recreated in MEGA (#2781). `Copied` has no key for the departure side, so
         // the previous landing noted by the record and this time's landing are matched by the
         // child's source to make a landing per child.
-        landings.extend(tag_follow::relanded_copy_descendants(
-            descendant_landings,
-            &info.descendant_items,
-        ));
+        let mut below =
+            tag_follow::relanded_copy_descendants(descendant_landings, &info.descendant_items);
         // The renamed children of a path-based end (#3451), whose lists name only those: a child
-        // that only one of the two runs renamed is on one side only.
+        // that only one of the two runs renamed is on one side only. Where the pairs name every
+        // child, one on one side only is one that did not arrive.
+        let all_noted = [src_fs, dest_fs]
+            .iter()
+            .any(|fs| crate::application::job_manager::keys_go_by_identity(fs.as_ref()));
         let tops: Vec<(&Path, &Path, &Path)> = items
             .iter()
-            .filter(|(src, _)| !info.descendant_items.contains_key(src))
+            .filter(|(src, _)| !all_noted && !info.descendant_items.contains_key(src))
             .map(|(src, dest)| {
                 let now = actual.get(src.as_path()).copied().unwrap_or(dest);
                 (src.as_path(), dest.as_path(), now.as_path())
             })
             .collect();
-        landings.extend(tag_follow::relanded_renamed_copy_descendants(
+        below.extend(tag_follow::relanded_renamed_copy_descendants(
             &entry.tag_changes,
             descendant_landings,
             &info.renamed_below,
             &tops,
         ));
-        return tag_follow::retarget_copy_landings(&entry.tag_changes, &landings);
+        // The children that did not arrive this time (#3468), as `rebuild_copy_landings` keeps them.
+        let landed_below = info.landings_below();
+        let left: Vec<&Path> = items
+            .iter()
+            .filter_map(|(src, _)| {
+                let at = actual.get(src.as_path())?;
+                let landed = landed_below.get(src).map_or(&[][..], Vec::as_slice);
+                let previous = descendant_landings.get(src)?;
+                Some(pairs_left(previous, landed, info, dest_fs.as_ref(), at))
+            })
+            .flatten()
+            .map(|pair| pair.dest.as_path())
+            .collect();
+        return tag_follow::retarget_redone_copy(&entry.tag_changes, landings, below, &left);
     }
     let landing = |from: &Path, depart_name: &str, planned: &str| {
         let actual = actual
@@ -3576,10 +3642,15 @@ fn partly_arrived_tag_changes(
 /// the destination (`TransferUndoInfo::unarrived`, #3429). The place of such a file can hold an
 /// unrelated file of the same name, or nothing.
 ///
+/// Where the keys of the destination go by identity (MEGA), every arrival below an item is noted, and the
+/// key of what did not arrive is a handle that no row spells. So a change is kept only for a noted arrival
+/// there, whatever kept the others from arriving (#3468).
+///
 /// Only what is applied now is narrowed. The record on the stack keeps the changes, so that the next
 /// Redo, which can bring the file, copies its tags.
 fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> HistoryEntry {
     let OperationRecord::Copy {
+        dest_fs,
         items,
         descendant_landings,
         ..
@@ -3587,6 +3658,9 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     else {
         return entry.clone();
     };
+    if crate::application::job_manager::keys_go_by_identity(dest_fs.as_ref()) {
+        return only_noted_arrivals(entry, items, descendant_landings, info);
+    }
     if (info.unarrived.is_empty() && info.gone_sources.is_empty()) || entry.tag_changes.is_empty() {
         return entry.clone();
     }
@@ -3625,6 +3699,43 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     }
     narrowed.tag_spans = Some(spans);
     narrowed
+}
+
+/// `entry`, the record of a copy to a destination whose keys go by identity, with the tag changes of its
+/// `items` and of what arrived below them only ([`tag_follow::copies_of_noted_arrivals`], #3468).
+fn only_noted_arrivals(
+    entry: &HistoryEntry,
+    items: &[(PathBuf, PathBuf)],
+    descendant_landings: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
+    info: &TransferUndoInfo,
+) -> HistoryEntry {
+    let (spans_ok, slices) = item_tag_slices(entry, items.len());
+    let kept = |changes: &[TagKeyChange], (src, dest): &(PathBuf, PathBuf)| {
+        tag_follow::copies_of_noted_arrivals(
+            changes,
+            dest,
+            descendant_landings.get(src).map_or(&[], Vec::as_slice),
+            info.descendant_items.get(src).map_or(&[], Vec::as_slice),
+        )
+    };
+    let kept: Vec<Vec<TagKeyChange>> = if spans_ok {
+        slices
+            .iter()
+            .zip(items)
+            .map(|(slice, item)| kept(slice, item))
+            .collect()
+    } else {
+        // It is not known which item a change belongs to, but a handle is below one item only.
+        items
+            .iter()
+            .map(|item| kept(&entry.tag_changes, item))
+            .collect()
+    };
+    HistoryEntry {
+        tag_spans: spans_ok.then(|| kept.iter().map(Vec::len).collect()),
+        tag_changes: kept.concat(),
+        ..entry.clone()
+    }
 }
 
 /// Those of `gone` (one for each of [`TransferUndoInfo::gone_sources`], in the same order) that the item
@@ -4949,9 +5060,13 @@ fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
 /// (`descendant_landings`: a name changed on the way, #3451) or else by its path below the item's
 /// destination. A key that is neither (an ID-based landing) is not asked about and keeps its tag;
 /// so is the item itself, which the pre-submission check and the job look at.
+///
+/// Nothing is asked where the keys of the destination go by identity: every arrival below an item is
+/// noted there, and only those are tagged ([`without_unarrived_copies`], #3468).
 fn redo_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
     let OperationRecord::Copy {
         src_fs,
+        dest_fs,
         items,
         descendant_landings,
         ..
@@ -4959,6 +5074,9 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
     else {
         return Vec::new();
     };
+    if crate::application::job_manager::keys_go_by_identity(dest_fs.as_ref()) {
+        return Vec::new();
+    }
     // Below a flat ID or a handle, a child is not its item's path plus a name: only the landings
     // the record notes can be turned back (#3461, PR #3464 review).
     let by_identity = crate::application::job_manager::keys_go_by_identity(src_fs.as_ref());
@@ -16197,7 +16315,9 @@ mod tests {
             meta: EntryMeta::default(),
             record: OperationRecord::Copy {
                 src_fs: local_fs(),
-                dest_fs: local_fs(),
+                dest_fs: Arc::new(
+                    MockFileSystem::new(Vec::new()).with_flat_id_children("/DIRA0001", vec![]),
+                ),
                 dest_dir: PathBuf::from("/DIRA0001"),
                 items: vec![(
                     PathBuf::from("C:\\src\\Sub"),
@@ -16297,6 +16417,198 @@ mod tests {
             descendant_landings_of(&HistoryEntry::from(untouched)),
             descendant_landings_of(&entry)
         );
+    }
+
+    /// Runs the Redo of `entry` with the results `info`: what is applied to the tag store, and the
+    /// entry put on the Undo, which the next Redo starts from.
+    fn redone(entry: HistoryEntry, info: TransferUndoInfo) -> (Vec<String>, HistoryEntry) {
+        let applied = history_applied_tag_changes(&entry, false, true, Some(&info))
+            .into_iter()
+            .map(|c| match c {
+                TagKeyChange::Copied { to, .. } => to,
+                other => panic!("a copy: {other:?}"),
+            })
+            .collect();
+        let mut s = UndoState::default();
+        complete_history(&mut s, JobHistoryContext::Redo(entry), true, Some(info));
+        (applied, s.undo_stack.pop().expect("put on the Undo"))
+    }
+
+    /// `mega_copy_entry` with a tagged file in an untagged subfolder too.
+    fn mega_copy_entry_with_a_subfolder() -> HistoryEntry {
+        let mut entry = mega_copy_entry();
+        let OperationRecord::Copy {
+            descendant_landings,
+            ..
+        } = &mut entry.record
+        else {
+            panic!("a copy");
+        };
+        descendant_landings
+            .get_mut(Path::new("C:\\src\\Sub"))
+            .expect("the pairs")
+            .extend([
+                dl("C:\\src\\Sub\\In", "/DIRA0001/OLDTOP01/OLDDIR01"),
+                dl(
+                    "C:\\src\\Sub\\In\\b.txt",
+                    "/DIRA0001/OLDTOP01/OLDDIR01/OLDFIL02",
+                ),
+            ]);
+        entry.tag_changes.push(TagKeyChange::Copied {
+            to: mega_url("/DIRA0001/OLDTOP01/OLDDIR01/OLDFIL02"),
+            tags: Vec::new(),
+        });
+        entry.tag_spans = Some(vec![3]);
+        entry
+    }
+
+    fn mega_url(path: &str) -> String {
+        crate::domain::virtual_path::VirtualPath::from_string(&format!(
+            "mega://me@example.com{path}"
+        ))
+        .to_canonical_url()
+    }
+
+    /// The results of a Redo of `mega_copy_entry_with_a_subfolder`, with the arrivals below the item.
+    fn mega_redo_info(top: &str, arrived: &[(&str, &str)]) -> TransferUndoInfo {
+        let sub = PathBuf::from("C:\\src\\Sub");
+        let mut info = renamed_info(0, true);
+        info.items = vec![(sub.clone(), PathBuf::from(top))];
+        info.item_src_fs = vec![crate::application::job_manager::SourceFs(local_fs())];
+        if !arrived.is_empty() {
+            let pairs = arrived
+                .iter()
+                .map(|(src, dest)| dl(&sub.join(src).to_string_lossy(), dest));
+            info.descendant_items = HashMap::from([(sub.clone(), pairs.collect())]);
+        }
+        info
+    }
+
+    /// #3468: a file that did not arrive in the Redo of a copy to MEGA gets no tag, although nothing says
+    /// that it is gone (the job asks nothing there, or got no answer); also when the spans are lost. What
+    /// arrived does. Fails when: a change is kept that no noted arrival stands for.
+    #[test]
+    fn a_copy_redo_into_mega_tags_only_what_is_noted_as_arrived() {
+        let entry = mega_copy_entry_with_a_subfolder();
+        assert_eq!(redo_probe_sources(&entry), vec![]);
+        let mut no_spans = entry.clone();
+        no_spans.tag_spans = None;
+        for entry in [entry, no_spans] {
+            let top = "/DIRA0001/NEWTOP01";
+            let info = mega_redo_info(top, &[]);
+            assert_eq!(redone(entry.clone(), info).0, [mega_url(top)]);
+            let sub = "/DIRA0001/NEWTOP01/NEWDIR01";
+            let file = "/DIRA0001/NEWTOP01/NEWDIR01/NEWFIL02";
+            let info = mega_redo_info(top, &[("In", sub), ("In\\b.txt", file)]);
+            assert_eq!(redone(entry, info).0, [mega_url(top), mega_url(file)]);
+        }
+    }
+
+    /// #3468: the files stay away for several Redos of a copy to MEGA, each of which gives new handles, and
+    /// then come back: their tags follow then, and not before. Fails when: the kept pair stays at the old
+    /// handles, or goes another way than the key in the record.
+    #[test]
+    fn a_copy_redo_into_mega_tags_a_file_that_came_back_after_several_redos() {
+        let back = [
+            ("a.txt", "/DIRA0001/NEWTOP09/NEWFIL01"),
+            ("In", "/DIRA0001/NEWTOP09/NEWDIR09"),
+            ("In\\b.txt", "/DIRA0001/NEWTOP09/NEWDIR09/NEWFIL02"),
+        ];
+        for away in 1..=3 {
+            let mut entry = mega_copy_entry_with_a_subfolder();
+            for n in 1..=away {
+                let top = format!("/DIRA0001/NEWTOP0{n}");
+                // The subfolder arrives in one run and is gone in the next.
+                let sub = format!("{top}/NEWDIR0{n}");
+                let arrived: &[_] = if n % 2 == 1 {
+                    &[("In", sub.as_str())]
+                } else {
+                    &[]
+                };
+                let (applied, next) = redone(entry, mega_redo_info(&top, arrived));
+                assert_eq!(applied, [mega_url(&top)], "{n} of {away}");
+                entry = next;
+            }
+            let (applied, _) = redone(entry, mega_redo_info("/DIRA0001/NEWTOP09", &back));
+            let want = [
+                mega_url("/DIRA0001/NEWTOP09"),
+                mega_url(back[0].1),
+                mega_url(back[2].1),
+            ];
+            assert_eq!(applied, want, "back after {away}");
+        }
+    }
+
+    /// #3468: between path-based ends, `a.txt` was kept as `a~1.txt` beside `A.txt`. It is gone for one or
+    /// more Redos and then comes back, with the folder at the same name or at another one, also in a folder
+    /// that was renamed itself. Its tag is on it then, and nowhere before. Fails when: the pair stays below
+    /// the old folder, or the gone file is taken to have landed under its own name.
+    #[test]
+    fn a_copy_redo_tags_a_renamed_file_that_came_back() {
+        let key = |p: &str| path_key(Path::new(p));
+        for (tops, away) in [
+            (["D:\\dst\\Sub"; 3], 1),
+            (["D:\\dst\\Sub"; 3], 2),
+            (["D:\\dst\\Sub (2)"; 3], 1),
+            (["D:\\dst\\Sub (2)", "D:\\dst\\Sub", "D:\\dst\\Sub (3)"], 2),
+        ] {
+            let pairs = |top: &str| {
+                vec![
+                    dl("C:\\src\\Sub\\a.txt", &format!("{top}\\a~1.txt")),
+                    dl("C:\\src\\Sub\\box", &format!("{top}\\box~1")),
+                    dl("C:\\src\\Sub\\box\\x.txt", &format!("{top}\\box~1\\x.txt")),
+                ]
+            };
+            let sub = PathBuf::from("C:\\src\\Sub");
+            let mut entry = mega_copy_entry();
+            let OperationRecord::Copy {
+                dest_fs,
+                dest_dir,
+                items,
+                descendant_landings,
+                ..
+            } = &mut entry.record
+            else {
+                panic!("a copy");
+            };
+            *dest_fs = local_fs();
+            *dest_dir = PathBuf::from("D:\\dst");
+            items[0].1 = PathBuf::from("D:\\dst\\Sub");
+            *descendant_landings = HashMap::from([(sub.clone(), pairs("D:\\dst\\Sub"))]);
+            entry.tag_changes = ["", "\\A.txt", "\\a~1.txt", "\\box~1\\x.txt"]
+                .map(|below| copied_at(Path::new(&format!("D:\\dst\\Sub{below}"))))
+                .to_vec();
+            entry.tag_spans = Some(vec![4]);
+            let probed = |entry: &HistoryEntry| -> Vec<PathBuf> {
+                let probes = redo_probe_sources(entry);
+                probes.into_iter().map(|p| p.path).collect()
+            };
+            let asked = ["A.txt", "a.txt", "box\\x.txt"].map(|name| sub.join(name));
+            let result = |top: &str| {
+                let mut info = renamed_info(0, true);
+                info.items = vec![(sub.clone(), PathBuf::from(top))];
+                info.item_src_fs = vec![crate::application::job_manager::SourceFs(local_fs())];
+                info
+            };
+            for top in &tops[..away] {
+                assert_eq!(probed(&entry), asked, "{tops:?}");
+                let gone = [(asked[1].clone(), true), (asked[2].clone(), true)];
+                let (applied, next) = redone(entry, with_gone(result(top), &gone));
+                assert_eq!(
+                    applied,
+                    [key(top), key(&format!("{top}\\A.txt"))],
+                    "{tops:?}"
+                );
+                entry = next;
+            }
+            assert_eq!(probed(&entry), asked, "{tops:?}");
+            let top = tops[away];
+            let mut info = result(top);
+            info.renamed_below = HashMap::from([(sub.clone(), pairs(top))]);
+            let want = ["", "\\A.txt", "\\a~1.txt", "\\box~1\\x.txt"]
+                .map(|below| key(&format!("{top}{below}")));
+            assert_eq!(redone(entry, info).0, want, "{tops:?} {away}");
+        }
     }
 
     /// #3451: a copy kept `A.txt` as `A~1.txt` beside `a.txt`. After the Undo, `a.txt` is gone from
