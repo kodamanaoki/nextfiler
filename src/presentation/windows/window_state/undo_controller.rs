@@ -16586,7 +16586,7 @@ mod tests {
         };
         // No answer, then certainly gone, then back.
         let (_, entry) = redone(entry, result("D:\\dst\\Sub (2)"));
-        assert_eq!(redo_probe_sources(&entry), [probe.clone()]);
+        assert_eq!(redo_probe_sources(&entry), std::slice::from_ref(&probe));
         let top = "D:\\dst\\Sub (3)";
         let info = with_gone(result(top), &[(probe.path.clone(), false)]);
         let (applied, entry) = redone(entry, info);
