@@ -387,6 +387,40 @@ fn names_that_meet_in_a_partly_created_folder_keep_their_own_tags() {
     assert!(info.partly_arrived.is_empty() && info.descendant_items.is_empty());
 }
 
+/// #3475: one job reports both a skipped file and one gone from the source, for a folder created anew that
+/// arrived only in part. The gone one has no row, and the others are not taken for gone. Fails when: the
+/// probe is not noted for such a folder, or the skipped file is missing from the rows.
+#[test]
+fn a_partly_created_folder_notes_a_gone_source_beside_the_skipped_one() {
+    use crate::domain::file_system::NameEquivalence;
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (
+        End::sftp("/home/s"),
+        End::local(dir.path().to_str().unwrap()),
+    );
+    let root = from.path.join("F");
+    let src = source(&root, &["skip.txt", "SKIP.txt", "a.txt"]);
+    src.set_name_equivalence(NameEquivalence::Exact);
+    let tagged = ["skip.txt", "SKIP.txt", "a.txt", "gone.txt"];
+    let (store, _) = store_with(&tagged.map(|name| from.key(&["F", name])));
+    let disk = Arc::new(LocalFileSystem::new());
+    let (info, _) = transfer(false, &from, &to, src, disk, &store);
+
+    let [partial] = info.partly_arrived.as_slice() else {
+        panic!("the folder arrived in part: {:?}", info.partly_arrived);
+    };
+    assert!(!partial.merged && !partial.paired);
+    let [gone] = info.gone_sources.as_slice() else {
+        panic!("one source is gone: {:?}", info.gone_sources);
+    };
+    assert_eq!(gone.item.path, root.join("gone.txt"));
+    assert!(gone.is_missing_in(&partial.dest));
+    let [skipped] = info.unarrived.as_slice() else {
+        panic!("one file was skipped: {:?}", info.unarrived);
+    };
+    assert!(skipped.path == root.join("skip.txt") || skipped.path == root.join("SKIP.txt"));
+}
+
 /// `F` is created anew at a destination that does not tell names apart by case, and holds two files
 /// and two subfolders that differ only in case. All of it arrives, and the ones that landed under
 /// another name are noted in `renamed_below` (and not in `descendant_items`, which is for an ID-based

@@ -699,7 +699,7 @@ pub struct CarriedItem<'a> {
     pub previous: &'a [crate::application::job_manager::DescendantLanding],
     /// `arrived` has only what landed under another name (`PartialArrival::paired` is false), or
     /// nothing, because the item was carried in one piece (`MergedArrival::whole`): a change that no
-    /// pair stands for arrived under its own name.
+    /// pair stands for arrived under its own name, also if `previous` has another one for it.
     pub only_renamed: bool,
 }
 
@@ -845,7 +845,7 @@ fn arrived_changes(
                 landed.extend_from_slice(&names[names.len() - up..]);
                 landed
             }
-            _ if item.only_renamed => names.clone(),
+            _ if item.only_renamed => own_names_below(item.previous, &names),
             _ => continue,
         };
         let top = names_of(item.actual, 1);
@@ -871,6 +871,28 @@ fn arrived_changes(
         }
     }
     out
+}
+
+/// `names`, the place of a change below its item, with the names of the source for a child that
+/// `previous` notes there under another name (#3475): without a pair this time, it arrived under its own.
+fn own_names_below(
+    previous: &[crate::application::job_manager::DescendantLanding],
+    names: &[String],
+) -> Vec<String> {
+    let nearest = previous
+        .iter()
+        .filter(|c| !c.rel_dir.is_empty())
+        .filter(|c| names.starts_with(&names_of(&c.dest, c.rel_dir.len())))
+        .max_by_key(|c| c.rel_dir.len());
+    match nearest {
+        Some(child) => {
+            let depth = child.rel_dir.len();
+            let mut own = names_of(&child.src, depth);
+            own.extend_from_slice(&names[depth..]);
+            own
+        }
+        None => names.to_vec(),
+    }
 }
 
 /// The pairs of what arrived, looked up by the key of the sending side.
@@ -921,14 +943,15 @@ impl<'a> SentPairs<'a> {
 /// move keeps the whole sending side then.
 ///
 /// `changes` are those of the item, `planned` is the landing they describe, `previous` is what the
-/// record of a copy noted below it, and `landing_is_to` is false for an Undo.
-pub fn partly_arrived_copies(
+/// record of a copy noted below it, and `landing_is_to` is false for an Undo. `unarrived` are the rows
+/// that did not arrive, spelled so that [`UnarrivedRows::landed_under`] finds the places of the changes.
+pub fn partly_arrived_copies<'a>(
     changes: &[TagKeyChange],
     partial: &crate::application::job_manager::PartialArrival,
     planned: &Path,
     previous: &[crate::application::job_manager::DescendantLanding],
     landing_is_to: bool,
-    unarrived: &[crate::application::job_manager::UnarrivedItem],
+    unarrived: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
     exact_dirs: &HashSet<PathBuf>,
 ) -> Vec<TagKeyChange> {
     let side = if landing_is_to {
