@@ -2109,12 +2109,25 @@ fn arrived_item_changes<'a>(
     dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
 ) -> Vec<Vec<TagKeyChange>> {
     // The rows that did not arrive, per source file system (normally one). A source that was gone
-    // before the transfer leaves no row, so the ones the job found by asking are added (#3466).
+    // before the transfer leaves no row, so the ones the job found by asking are added (#3466). One
+    // that was restored in time for some of the items is looked at for each item.
+    let (restored, gone): (Vec<_>, Vec<_>) = info
+        .gone_sources
+        .iter()
+        .partition(|gone| !gone.arrived_in.is_empty());
+    let restored: Vec<_> = restored
+        .into_iter()
+        .map(|gone| (gone, UnarrivedRows::new([&gone.item])))
+        .collect();
     let mut unarrived: Vec<(
         &dyn FileSystem,
         Vec<&crate::application::job_manager::UnarrivedItem>,
     )> = Vec::new();
-    for item in info.unarrived.iter().chain(&info.gone_sources) {
+    for item in info
+        .unarrived
+        .iter()
+        .chain(gone.into_iter().map(|gone| &gone.item))
+    {
         match unarrived
             .iter_mut()
             .find(|(f, _)| is_same_filesystem(*f, item.fs.0.as_ref()))
@@ -2184,12 +2197,28 @@ fn arrived_item_changes<'a>(
             // merged into an existing one is reported as one carried item even when the user
             // skipped some of its files, and moving or copying their tags would put them on the
             // unrelated file of the same name at the destination.
-            match unarrived.iter().find(|(f, _)| is_same_filesystem(*f, fs)) {
-                None => subtree_changes(store, keys, &from, &to, item_is_move),
-                Some((_, skipped)) => {
+            let mut skipped: Vec<&UnarrivedRows> = unarrived
+                .iter()
+                .filter(|(f, _)| is_same_filesystem(*f, fs))
+                .map(|(_, rows)| rows)
+                .collect();
+            skipped.extend(
+                restored
+                    .iter()
+                    .filter(|(gone, _)| {
+                        gone.is_missing_in(dest) && is_same_filesystem(gone.item.fs.0.as_ref(), fs)
+                    })
+                    .map(|(_, row)| row),
+            );
+            match skipped.is_empty() {
+                true => subtree_changes(store, keys, &from, &to, item_is_move),
+                false => {
                     let kept: Vec<String> = keys
                         .iter()
-                        .filter(|key| is_key_at_or_under(key, &from) && !skipped.covers(key))
+                        .filter(|key| {
+                            is_key_at_or_under(key, &from)
+                                && !skipped.iter().any(|rows| rows.covers(key))
+                        })
                         .cloned()
                         .collect();
                     subtree_changes(store, &kept, &from, &to, item_is_move)

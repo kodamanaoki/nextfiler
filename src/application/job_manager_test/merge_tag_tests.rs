@@ -461,16 +461,62 @@ fn restored_midway(root: &Path) -> (TagManager, Vec<TagId>) {
     store_with(&keys)
 }
 
-/// PR #3472 review: `back.txt` is not there when the copy starts, and is restored while the item before
-/// its folder is carried. It arrives, so it gets its tag; `gone.txt` stays away and gets none. Fails
-/// when: what was gone before the transfer is not asked about again.
+/// PR #3472 review: `back.txt` is not there when the copy starts, and is restored between its two items.
+/// If its folder comes second it arrives, so it gets its tag; if the folder was already carried, there is
+/// no such file at the destination, and no tag. `gone.txt` stays away and gets none. Fails when: the
+/// destination is not looked at after the transfer, or the source is asked instead.
 #[test]
-fn a_copy_tags_a_file_restored_while_it_runs() {
+fn a_copy_tags_a_file_restored_while_it_runs_only_if_it_arrived() {
+    for (order, arrives) in [([r"s\G", r"s\F"], true), ([r"s\F", r"s\G"], false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |rel: &str| dir.path().join(rel);
+        let (store, red) = restored_midway(dir.path());
+        // Two instances, so that the items are carried one after the other.
+        let srcs: Vec<Source> = order
+            .map(|rel| {
+                let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+                (at(rel), fs, key(&at(rel)))
+            })
+            .into();
+        let first = at("d").join(at(order[0]).file_name().unwrap());
+        let second = at("d").join(at(order[1]).file_name().unwrap());
+        // For the folder that comes first, wait until the next one has begun.
+        let restore = || {
+            if if arrives { &first } else { &second }.exists() {
+                std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+            }
+            false
+        };
+        let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
+
+        assert!(at(r"s\F\back.txt").exists(), "restored, {order:?}");
+        assert_eq!(at(r"d\F\back.txt").exists(), arrives, "{order:?}");
+        assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
+        let tags = store.assigned_ids(&key(&at(r"d\F\back.txt")));
+        assert_eq!(tags, if arrives { red } else { Vec::new() }, "{order:?}");
+        assert!(store.assigned_ids(&key(&at(r"d\F\gone.txt"))).is_empty());
+    }
+}
+
+/// The same where the folder of the source tells names apart by case: `BACK.txt` is restored after `F`
+/// was carried with its twin `back.txt`. The destination, which ignores case, has a file for either
+/// name, but it is the twin's. Fails when: the spelling at the destination is not compared.
+#[test]
+fn a_copy_does_not_take_a_case_twin_for_a_restored_file() {
     let dir = tempfile::tempdir().unwrap();
     let at = |rel: &str| dir.path().join(rel);
-    let (store, red) = restored_midway(dir.path());
-    // Two instances, so that the items are carried one after the other.
-    let srcs: Vec<Source> = [r"s\G", r"s\F"]
+    for made in [r"s\F", r"s\G", "d"] {
+        std::fs::create_dir_all(at(made)).unwrap();
+    }
+    if !crate::infrastructure::local_filesystem::query::set_case_sensitive(&at(r"s\F"), true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    std::fs::write(at(r"s\F\back.txt"), "twin").unwrap();
+    std::fs::write(at(r"s\G\g.txt"), "g").unwrap();
+    let (store, _) = store_with(&[key(&at(r"s\F\BACK.txt"))]);
+    let srcs: Vec<Source> = [r"s\F", r"s\G"]
         .map(|rel| {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
             (at(rel), fs, key(&at(rel)))
@@ -478,37 +524,33 @@ fn a_copy_tags_a_file_restored_while_it_runs() {
         .into();
     let restore = || {
         if at(r"d\G").exists() {
-            std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+            std::fs::write(at(r"s\F\BACK.txt"), "back").unwrap();
         }
         false
     };
     let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
 
-    assert!(
-        at(r"d\F\back.txt").exists(),
-        "restored before its folder was listed"
-    );
-    assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
-    assert_eq!(store.assigned_ids(&key(&at(r"d\F\back.txt"))), red);
-    assert!(store.assigned_ids(&key(&at(r"d\F\gone.txt"))).is_empty());
+    assert_eq!(std::fs::read_dir(at(r"s\F")).unwrap().count(), 2);
+    assert!(at(r"d\F\BACK.txt").exists(), "the twin answers to the name");
+    assert_eq!(store.assigned_keys(), vec![key(&at(r"s\F\BACK.txt"))]);
 }
 
-/// The same for a duplicate of `G` and `F` in one job: `back.txt` is restored when the turn of `F`
-/// comes. Fails when: what was gone before is not asked about again.
+/// The same for a numbered duplicate: `back.txt` is restored when the turn of `F~2` comes, so `F~2` has
+/// it and `F~1` does not. Fails when: one answer is taken for both, or the source is asked instead.
 #[test]
-fn a_duplicate_tags_a_file_restored_while_it_runs() {
+fn a_duplicate_tags_a_file_restored_while_it_runs_only_where_it_arrived() {
     let _com = ComScope::new();
     let dir = tempfile::tempdir().unwrap();
     let at = |rel: &str| dir.path().join(rel);
     let (store, red) = restored_midway(dir.path());
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let here = VirtualPath::from_string(at("s").to_str().unwrap());
-    let items: Vec<DuplicateItem> = ["G", "F"]
+    let items: Vec<DuplicateItem> = ["F~1", "F~2"]
         .map(|name| DuplicateItem {
-            source: at("s").join(name),
+            source: at(r"s\F"),
             display_name: name.to_string(),
-            new_name: format!("{name}~1"),
+            new_name: name.to_string(),
             dest_dir: here.clone(),
         })
         .into();
@@ -534,7 +576,7 @@ fn a_duplicate_tags_a_file_restored_while_it_runs() {
     };
     let cancel = AtomicBool::new(false);
     let progress = |info: ProgressInfo| {
-        if info.current_item_name == "F" {
+        if info.current_item_name == "F~2" {
             std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
         }
     };
@@ -554,8 +596,13 @@ fn a_duplicate_tags_a_file_restored_while_it_runs() {
         &plan.resolve_with_spans(&store, true, Some(&info)).0,
     );
 
-    assert!(at(r"s\F~1\back.txt").exists());
-    assert_eq!(store.assigned_ids(&key(&at(r"s\F~1\b.txt"))), red);
-    assert_eq!(store.assigned_ids(&key(&at(r"s\F~1\back.txt"))), red);
-    assert!(store.assigned_ids(&key(&at(r"s\F~1\gone.txt"))).is_empty());
+    assert!(!at(r"s\F~1\back.txt").exists());
+    assert!(at(r"s\F~2\back.txt").exists());
+    let tags = |rel: &str| store.assigned_ids(&key(&at(rel)));
+    for product in ["F~1", "F~2"] {
+        assert_eq!(tags(&format!(r"s\{product}\b.txt")), red);
+        assert!(tags(&format!(r"s\{product}\gone.txt")).is_empty());
+    }
+    assert!(tags(r"s\F~1\back.txt").is_empty());
+    assert_eq!(tags(r"s\F~2\back.txt"), red);
 }

@@ -1023,7 +1023,11 @@ fn copy_job_notes_probed_sources_that_are_gone() {
         .map(|n| of_item(&f, f.join(n)))
         .to_vec();
     let info = probing_copy(src.path(), dst.path(), probes);
-    let gone: Vec<PathBuf> = info.gone_sources.iter().map(|g| g.path.clone()).collect();
+    let gone: Vec<PathBuf> = info
+        .gone_sources
+        .iter()
+        .map(|g| g.item.path.clone())
+        .collect();
     assert_eq!(gone, vec![f.join("gone.txt")]);
     assert!(dst.path().join("F").join("a.txt").exists());
     assert!(dst.path().join("F").join("b.txt").exists());
@@ -1079,7 +1083,7 @@ fn copy_job_notes_a_probed_source_that_differs_only_in_case() {
         vec![of_item(&f, f.join("a.txt")), of_item(&f, f.join("A.txt"))],
     );
     assert_eq!(info.gone_sources.len(), 1);
-    let gone = &info.gone_sources[0];
+    let gone = &info.gone_sources[0].item;
     assert_eq!(gone.path, f.join("a.txt"));
     assert!(gone.exact_components.last().copied().unwrap_or(false));
 }

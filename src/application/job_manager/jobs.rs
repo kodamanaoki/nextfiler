@@ -91,7 +91,7 @@ struct TransferUndoAccumulator {
     /// Handed to [`TransferUndoInfo::renamed_below`] (#3451).
     renamed_below: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
     /// Handed to [`TransferUndoInfo::gone_sources`] (#3461).
-    gone_sources: Vec<super::UnarrivedItem>,
+    gone_sources: Vec<super::GoneSource>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -253,10 +253,48 @@ impl TransferUndoAccumulator {
             .collect();
     }
 
-    /// Takes in the probed sources that were certainly absent (#3461, [`still_gone`]), with
-    /// the case rule of every folder on each path, asked here like [`note_unarrived`](Self::note_unarrived).
-    fn note_gone_sources(&mut self, gone: Vec<(super::SourceFs, PathBuf)>) {
-        self.gone_sources = gone_items(gone);
+    /// Takes in the probed sources that were certainly absent (#3461), with the case rule of every
+    /// folder on each path, asked here like [`note_unarrived`](Self::note_unarrived), and with the items
+    /// that hold them all the same ([`gone_after_transfer`]). After the results have their final names.
+    fn note_gone_sources(
+        &mut self,
+        gone: Vec<(super::SourceFs, PathBuf)>,
+        dest_fs: &dyn FileSystem,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        let by_identity = |fs: &dyn FileSystem| {
+            dest_fs
+                .as_writable()
+                .is_some_and(|w| super::records_descendants(fs, w))
+        };
+        let merged_index = super::MergedIndex::new(&self.merged_arrivals);
+        let mut products = Vec::with_capacity(self.items.len() + self.partly_arrived.len());
+        for ((src, dest), fs) in self.items.iter().zip(&self.item_src_fs) {
+            let fs = fs.0.as_ref();
+            let merged = merged_index.of(fs, src);
+            let noted = merged
+                .map(|m| &m.descendants)
+                .or_else(|| self.descendant_items.get(src))
+                .or_else(|| self.renamed_below.get(src));
+            products.push(Product {
+                fs,
+                src,
+                dest,
+                noted: noted.map_or(&[], Vec::as_slice),
+                all_noted: merged.is_some_and(|m| !m.whole) || by_identity(fs),
+            });
+        }
+        products.extend(self.partly_arrived.iter().map(|partial| Product {
+            fs: partial.fs.0.as_ref(),
+            src: &partial.src,
+            dest: &partial.dest,
+            noted: &partial.descendants,
+            all_noted: partial.merged || partial.paired,
+        }));
+        self.gone_sources = gone_after_transfer(gone_items(gone), &products, dest_fs, cancel);
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -3983,28 +4021,118 @@ fn probe_gone_sources<'a>(
     gone
 }
 
-/// `gone` ([`probe_gone_sources`]) without the sources that are there now, asked after the transfer
-/// (PR #3472 review). A file restored from the Recycle Bin while the job ran can have been carried, and
-/// no route tells for sure, so its tag is kept. Only `Ok(true)` takes a source out: what was certainly
-/// absent before stays so when the answer is an error, as after a cancellation.
-fn still_gone(
-    gone: Vec<(super::SourceFs, PathBuf)>,
+/// One item of the results, as [`gone_after_transfer`] looks below it.
+struct Product<'a> {
+    fs: &'a dyn FileSystem,
+    src: &'a Path,
+    dest: &'a Path,
+    /// What the job noted below it.
+    noted: &'a [super::DescendantLanding],
+    /// Whether everything that arrived below it is in `noted`: it landed on an existing item, where
+    /// the place of a file can hold an unrelated one, or its names are IDs.
+    all_noted: bool,
+}
+
+/// `gone` (the answers of [`probe_gone_sources`]), each with the products that hold it all the same: a
+/// file restored from the Recycle Bin while the job ran is carried if its folder had not been yet, and
+/// is not if it had (PR #3472 review). So the source is not asked again; the pairs that the job noted
+/// tell, and where they do not name what arrived, the product itself is asked.
+///
+/// A product that nothing else was carried to has only what came from the source, under its names. It
+/// is asked by the names below it; where the folder of the source tells names apart by case, the name
+/// there must be spelled the same, or it is another file. Only `Ok(true)` counts: what was absent
+/// before the transfer stays gone when the answer is an error, as after a cancellation.
+fn gone_after_transfer(
+    gone: Vec<super::UnarrivedItem>,
+    products: &[Product<'_>],
+    dest_fs: &dyn FileSystem,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Vec<(super::SourceFs, PathBuf)> {
-    let mut left = Vec::with_capacity(gone.len());
-    // Those of one file system are next to each other.
-    for group in gone.chunk_by(|(a, _), (b, _)| {
-        crate::domain::file_system::is_same_filesystem(a.0.as_ref(), b.0.as_ref())
-    }) {
-        let paths: Vec<PathBuf> = group.iter().map(|(_, path)| path.clone()).collect();
-        let answers = group[0].0.0.try_exists_each(&paths, Some(cancel));
-        for (source, answer) in group.iter().zip(answers) {
-            if !matches!(answer, Ok(true)) {
-                left.push(source.clone());
+) -> Vec<super::GoneSource> {
+    use std::collections::{HashMap, HashSet};
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let mut by_src = HashMap::<&Path, Vec<usize>>::new();
+    let mut noted = HashMap::<&Path, Vec<(usize, &super::DescendantLanding)>>::new();
+    let mut carried_to = HashMap::<&Path, usize>::new();
+    for (at, product) in products.iter().enumerate() {
+        by_src.entry(product.src).or_default().push(at);
+        *carried_to.entry(product.dest).or_default() += 1;
+        for landing in product.noted {
+            noted.entry(&landing.src).or_default().push((at, landing));
+        }
+    }
+    let mut out: Vec<super::GoneSource> = gone
+        .into_iter()
+        .map(|item| super::GoneSource {
+            item,
+            arrived_in: Vec::new(),
+        })
+        .collect();
+    // `(number of the source, number of the product, number of names below the known landing)`, and
+    // the path to ask about.
+    let mut asked: Vec<(usize, usize, usize)> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for (number, source) in out.iter_mut().enumerate() {
+        let from = |at: usize| {
+            crate::domain::file_system::is_same_filesystem(
+                products[at].fs,
+                source.item.fs.0.as_ref(),
+            )
+        };
+        // The nearest known landing at or above the source decides, for each product.
+        let mut settled = HashSet::new();
+        for (depth, above) in source.item.path.ancestors().enumerate() {
+            let mut ask = |at: usize, landing: &Path| {
+                if carried_to[products[at].dest] > 1 {
+                    return;
+                }
+                let Ok(rest) = source.item.path.strip_prefix(above) else {
+                    return;
+                };
+                asked.push((number, at, depth));
+                paths.push(rest.iter().fold(landing.to_path_buf(), |dir, name| {
+                    crate::domain::fs_boundary_path::join_child(&dir, &name.to_string_lossy())
+                }));
+            };
+            for (at, landing) in noted.get(above).into_iter().flatten() {
+                if !from(*at) || !settled.insert(*at) {
+                    continue;
+                }
+                if depth == 0 {
+                    source.arrived_in.push(products[*at].dest.to_path_buf());
+                } else if landing.whole || !products[*at].all_noted {
+                    ask(*at, &landing.dest);
+                }
+            }
+            for at in by_src.get(above).into_iter().flatten() {
+                if from(*at) && settled.insert(*at) && depth > 0 && !products[*at].all_noted {
+                    ask(*at, products[*at].dest);
+                }
             }
         }
     }
-    left
+    let answers = dest_fs.try_exists_each(&paths, Some(cancel));
+    let mut names = HashMap::new();
+    for (((number, at, depth), path), answer) in asked.into_iter().zip(paths).zip(answers) {
+        let (source, product) = (&mut out[number], &products[at]);
+        let exact = &source.item.exact_components;
+        // The last `depth` names, those below the landing, from the last one up.
+        let exact_below = exact.iter().rev().take(depth);
+        let is_it = matches!(answer, Ok(true))
+            && (!exact_below.clone().any(|exact| *exact) || {
+                let real = real_landing(dest_fs, product.dest, path.clone(), &mut names);
+                real.iter()
+                    .rev()
+                    .zip(path.iter().rev())
+                    .zip(exact_below)
+                    .all(|((real, asked), exact)| !exact || real == asked)
+            });
+        if is_it {
+            source.arrived_in.push(product.dest.to_path_buf());
+        }
+    }
+    out
 }
 
 pub struct CopyJob {
@@ -4459,8 +4587,8 @@ impl FileJob for CopyJob {
         }
 
         undo.note_unarrived(&unfinished);
-        undo.note_gone_sources(still_gone(gone, ctx.cancellation_token));
         undo.name_partial_landings(self.dest_fs.as_ref());
+        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token);
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
         // carried. Even if the transfer failed midway, the files that could be written are
@@ -5524,6 +5652,22 @@ impl FileJob for DuplicateJob {
             })
             .collect();
         let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &[], &self.acl);
+        let products: Vec<Product> = created
+            .iter()
+            .map(|(src, dest)| Product {
+                fs: self.fs.as_ref(),
+                src,
+                dest,
+                noted: &[],
+                all_noted: false,
+            })
+            .collect();
+        let gone_sources = gone_after_transfer(
+            gone_items(gone),
+            &products,
+            self.fs.as_ref(),
+            ctx.cancellation_token,
+        );
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
@@ -5552,7 +5696,7 @@ impl FileJob for DuplicateJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
-            gone_sources: gone_items(still_gone(gone, ctx.cancellation_token)),
+            gone_sources,
         });
         if cancelled {
             return Err(AppError::OperationCancelled);
@@ -10924,6 +11068,70 @@ mod copy_probe_owner_tests {
             gone[0].0.0.as_ref(),
             lacks.as_ref()
         ));
+    }
+
+    /// Which products hold a source that was gone before the transfer (PR #3472 review): a noted pair
+    /// answers for itself; below a folder carried in one piece, or a renamed one of a new folder, the
+    /// destination is asked at that landing; below an item whose pairs are all noted, nothing else is.
+    /// An error, and a destination that two items share, count as "not there". Fails when: one of
+    /// these is asked at the source's name, is not asked, or is taken for arrived.
+    #[test]
+    fn a_gone_source_is_looked_up_in_each_product() {
+        let from: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let to = MockFileSystem::new(vec![
+            "/d/new/x.txt",
+            "/d/new/sub~1/in.txt",
+            "/d/merged/x.txt",
+            "/d/merged/whole/in.txt",
+            "/d/merged/sub/in.txt",
+            "/d/shared/x.txt",
+        ])
+        .presence_unknown(vec!["/d/unknown/x.txt"]);
+        let landing = |src: &str, dest: &str, whole| super::super::DescendantLanding {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            rel_dir: Vec::new(),
+            whole,
+        };
+        let renamed = [landing("/s/F/sub", "/d/new/sub~1", false)];
+        let below = [
+            landing("/s/F/noted.txt", "/d/merged/noted~1.txt", false),
+            landing("/s/F/whole", "/d/merged/whole", true),
+            landing("/s/F/sub", "/d/merged/sub", false),
+        ];
+        let src = Path::new("/s/F");
+        let fs = from.as_ref();
+        let product = |dest, noted, all_noted| Product {
+            fs,
+            src,
+            dest: Path::new(dest),
+            noted,
+            all_noted,
+        };
+        let products = [
+            product("/d/new", &renamed[..], false),
+            product("/d/merged", &below[..], true),
+            product("/d/unknown", &[], false),
+            product("/d/shared", &[], false),
+            product("/d/shared", &[], false),
+        ];
+        let arrived = |path: &str| {
+            let gone = gone_items(vec![(
+                super::super::SourceFs(from.clone()),
+                PathBuf::from(path),
+            )]);
+            let found = gone_after_transfer(gone, &products, &to, &AtomicBool::new(false));
+            assert_eq!(found.len(), 1);
+            let mut at = found[0].arrived_in.clone();
+            at.sort();
+            at
+        };
+        let at = |dests: &[&str]| dests.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(arrived("/s/F/x.txt"), at(&["/d/new"]));
+        assert_eq!(arrived("/s/F/sub/in.txt"), at(&["/d/new"]));
+        assert_eq!(arrived("/s/F/whole/in.txt"), at(&["/d/merged"]));
+        assert_eq!(arrived("/s/F/noted.txt"), at(&["/d/merged"]));
+        assert_eq!(arrived("/s/F/none.txt"), at(&[]));
     }
 
     /// A job that is already canceled asks nothing.

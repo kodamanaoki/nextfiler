@@ -1904,7 +1904,11 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
             .get(src)
             .into_iter()
             .flatten()
-            .filter(|landing| info.gone_sources.iter().any(|g| g.path == landing.src))
+            .filter(|landing| {
+                info.gone_sources
+                    .iter()
+                    .any(|g| g.item.path == landing.src && g.is_missing_in(at))
+            })
             .cloned()
             .collect();
         let mut landed = landed_below.get(src).cloned().unwrap_or_default();
@@ -3591,10 +3595,13 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     // for each of them (`redo_probe_sources`), and those certainly absent are matched like rows,
     // spelled by the landing the record holds for them.
     let gone = gone_at_recorded_landings(info, items, descendant_landings);
+    let actual = actual_index(info);
     let rows: Vec<tag_follow::UnarrivedRows> = items
         .iter()
         .map(|(src, dest)| {
-            tag_follow::UnarrivedRows::landed_under(info.unarrived.iter().chain(&gone), src, dest)
+            // One restored in time for this item arrived with it (PR #3472 review).
+            let gone = missing_in(info, &gone, actual.get(src.as_path()).copied());
+            tag_follow::UnarrivedRows::landed_under(info.unarrived.iter().chain(gone), src, dest)
         })
         .collect();
     let (spans_ok, slices) = item_tag_slices(entry, items.len());
@@ -3620,6 +3627,19 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     narrowed
 }
 
+/// Those of `gone` (one for each of [`TransferUndoInfo::gone_sources`], in the same order) that the item
+/// of the results that landed at `dest` does not hold; all of them for an item that has no result.
+fn missing_in<'a>(
+    info: &'a TransferUndoInfo,
+    gone: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
+    dest: Option<&'a PathBuf>,
+) -> impl Iterator<Item = &'a crate::application::job_manager::UnarrivedItem> {
+    gone.into_iter()
+        .zip(&info.gone_sources)
+        .filter(move |(_, source)| dest.is_none_or(|dest| source.is_missing_in(dest)))
+        .map(|(item, _)| item)
+}
+
 /// The sources found gone ([`TransferUndoInfo::gone_sources`], #3461), each at or below a child that
 /// the record notes under another name (`descendant_landings`, #3451) rewritten so that
 /// [`tag_follow::UnarrivedRows::landed_under`], which only swaps the item's source for its
@@ -3633,6 +3653,7 @@ fn gone_at_recorded_landings(
 ) -> Vec<crate::application::job_manager::UnarrivedItem> {
     info.gone_sources
         .iter()
+        .map(|gone| &gone.item)
         .map(|gone| {
             let respelled = items.iter().find_map(|(src, dest)| {
                 descendant_landings
@@ -3694,10 +3715,13 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
     if info.gone_sources.is_empty() || entry.tag_changes.is_empty() {
         return entry.clone();
     }
+    let actual = duplicate_actuals(items.iter().map(|i| &i.item), &info.items);
     let rows: Vec<tag_follow::UnarrivedRows> = items
         .iter()
-        .map(|i| {
-            tag_follow::UnarrivedRows::landed_under(&info.gone_sources, &i.item.source, &i.created)
+        .zip(actual)
+        .map(|(i, at)| {
+            let gone = missing_in(info, info.gone_sources.iter().map(|g| &g.item), at);
+            tag_follow::UnarrivedRows::landed_under(gone, &i.item.source, &i.created)
         })
         .collect();
     // Each change is matched only against the rows of the item whose created item the record
@@ -13884,14 +13908,51 @@ mod tests {
         ]);
         // The job asks the folder of every component: below `C:\s` each tells case apart.
         let gone = PathBuf::from("C:\\s\\A\\F\\x.txt");
-        info.gone_sources = vec![crate::application::job_manager::UnarrivedItem {
-            fs: crate::application::job_manager::SourceFs(local_fs()),
-            exact_components: vec![true; gone.components().count()],
-            path: gone,
+        info.gone_sources = vec![crate::application::job_manager::GoneSource {
+            item: crate::application::job_manager::UnarrivedItem {
+                fs: crate::application::job_manager::SourceFs(local_fs()),
+                exact_components: vec![true; gone.components().count()],
+                path: gone,
+            },
+            arrived_in: Vec::new(),
         }];
         assert_eq!(
             history_applied_tag_changes(&entry, false, true, Some(&info)),
             vec![lower_x]
+        );
+    }
+
+    /// PR #3472 review: a file restored while the Redo of a numbered duplicate ran is in the second
+    /// product only, so only that one gets the tag. Fails when: `arrived_in` is not read, or is matched
+    /// with the wrong product.
+    #[test]
+    fn a_duplicate_redo_tags_a_restored_file_only_where_it_arrived() {
+        let first = dup_record_item("C:\\dir\\F", "F~1", "C:\\dir\\F~1");
+        let second = dup_record_item("C:\\dir\\F", "F~2", "C:\\dir\\F~2");
+        let in_second = copied_at(Path::new("C:\\dir\\F~2\\x.txt"));
+        let entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            record: OperationRecord::Duplicate {
+                fs: local_with(vec![]),
+                items: vec![first, second],
+            },
+            tag_changes: vec![
+                copied_at(Path::new("C:\\dir\\F~1\\x.txt")),
+                in_second.clone(),
+            ],
+            tag_spans: None,
+        };
+        let mut info = with_gone(
+            dup_undo_info(&[
+                ("C:\\dir\\F", "C:\\dir\\F~1"),
+                ("C:\\dir\\F", "C:\\dir\\F~2"),
+            ]),
+            &[(PathBuf::from("C:\\dir\\F\\x.txt"), false)],
+        );
+        info.gone_sources[0].arrived_in = vec![PathBuf::from("C:\\dir\\F~2")];
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            vec![in_second]
         );
     }
 
@@ -18249,10 +18310,13 @@ mod tests {
                 if let Some(last) = exact_components.last_mut() {
                     *last = *exact;
                 }
-                crate::application::job_manager::UnarrivedItem {
-                    fs: crate::application::job_manager::SourceFs(local_fs()),
-                    path: p.clone(),
-                    exact_components,
+                crate::application::job_manager::GoneSource {
+                    item: crate::application::job_manager::UnarrivedItem {
+                        fs: crate::application::job_manager::SourceFs(local_fs()),
+                        path: p.clone(),
+                        exact_components,
+                    },
+                    arrived_in: Vec::new(),
                 }
             })
             .collect();
@@ -18294,6 +18358,52 @@ mod tests {
             history_applied_tag_changes(&entry, false, true, Some(&info)),
             vec![dir, copied_at(&dest_of(0).join("A.txt")), b, other]
         );
+    }
+
+    /// PR #3472 review: a file that was gone when the Redo began and was restored before its folder was
+    /// carried is at the destination, so its tag follows. Its old landing under another name is not
+    /// kept then. Fails when: `arrived_in` is not read by either.
+    #[test]
+    fn a_copy_redo_tags_a_restored_file_that_arrived() {
+        let (entry, _) = copy_dir_entry_with_children();
+        let mut info = with_gone(
+            copy_redo_progress(&[0, 1, 2]),
+            &[(src_of(0).join("A.txt"), false)],
+        );
+        let all = |info: &TransferUndoInfo| {
+            history_applied_tag_changes(&entry, false, true, Some(info)).len()
+        };
+        assert_eq!(all(&info), entry.tag_changes.len() - 1);
+        let landings = |info: &TransferUndoInfo| {
+            let mut record = entry.record.clone();
+            let OperationRecord::Copy {
+                descendant_landings,
+                ..
+            } = &mut record
+            else {
+                panic!("a copy");
+            };
+            descendant_landings.insert(
+                src_of(0),
+                vec![crate::application::job_manager::DescendantLanding {
+                    src: src_of(0).join("A.txt"),
+                    dest: dest_of(0).join("A~1.txt"),
+                    rel_dir: Vec::new(),
+                    whole: false,
+                }],
+            );
+            match rebuild_copy_landings(record, info) {
+                OperationRecord::Copy {
+                    descendant_landings,
+                    ..
+                } => descendant_landings.len(),
+                _ => panic!("a copy"),
+            }
+        };
+        assert_eq!(landings(&info), 1);
+        info.gone_sources[0].arrived_in = vec![dest_of(0)];
+        assert_eq!(all(&info), entry.tag_changes.len());
+        assert_eq!(landings(&info), 0);
     }
 
     /// #3461: where the source folder tells names apart by case, `a.txt` being gone says nothing

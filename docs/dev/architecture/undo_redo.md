@@ -755,8 +755,12 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     `redo_probe_sources`) and hands the list to the job (`JobManager::request_copy_items_probing`). The job asks the source file system before the transfer, on its
     own thread (each probe names its item, `SourceProbe`, because below a flat ID a child does not start with its folder; an archive answers them together, `FileSystem::try_exists_each` / `ArchiveProvider::exists_each`, and a ZIP in one scan by the rule of its lookup), and notes those certainly absent in `TransferUndoInfo::gone_sources`, which are taken out like the rows (one noted under another name is matched at that landing, `gone_at_recorded_landings`). The record put on the Undo keeps the noted pair of such a child (`rebuild_copy_landings`), so that the next redo asks about it again while it is still gone. An unknown answer keeps the tag. A landing
     that cannot be turned back (an ID-based key, or a name below an ID that the record does not note) is not asked about.
-    - What was gone is asked about once more after the transfer (`still_gone`), in the redo and in a first copy or duplicate: a file that was restored while the job ran
-      can have been carried, and not every route names what is below a folder, so one that is there again is not in `gone_sources`.
+    - A file that was gone can be restored while the job runs. It is carried if its folder had not been yet, and is not if it had, so asking the source again cannot
+      tell. After the transfer, in the redo and in a first copy or duplicate, `gone_after_transfer` looks for each gone source in each item of the results and notes
+      those that hold it (`GoneSource::arrived_in`); the readers leave out a tag only for an item that does not. The pairs that the job noted decide. Where they do
+      not name everything (a folder created anew between path-based file systems), the destination is asked for the name below the item, and where the folder of the
+      source tells names apart by case, the spelling there must be the same, or it is the file of a twin. It is not asked below an item that landed on an existing one,
+      where an unrelated file can have the name. An error counts as "not there".
     - A first copy or duplicate asks in the same way (#3466): `TagFollowPlan::source_probes` lists the tagged keys below the items from the keys of the plan, and
       `arrived_item_changes` treats `gone_sources` like the rows. The key is on the sending side there, so nothing has to be turned back. The changes left out are not in
       the record either, as for a skipped file, so a redo after the file was restored brings the file without its tag.

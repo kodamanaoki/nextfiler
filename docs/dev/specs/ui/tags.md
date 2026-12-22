@@ -844,8 +844,9 @@ such a folder either, merged or not.
 Recycle Bin keeps its key, so that restoring it brings the tag back, and a file deleted outside the
 application leaves its key too. When a folder is copied or duplicated, the job asks the source about each
 tagged file below it before the transfer, and the tags of those that are certainly gone are not copied (when
-the answer is unknown, the tag is copied). Those are asked about once more after the transfer: a file restored
-while the job ran can have been carried, so its tag is copied. The keys at the source are not touched. It is not asked where the
+the answer is unknown, the tag is copied). A file restored while the job ran is carried only if its folder had
+not been carried yet, so after the transfer the job looks for each of them in the copy itself: the tag is copied
+where the file is there, for each copy of a numbered duplicate on its own. The keys at the source are not touched. It is not asked where the
 keys go by ID (Google Drive, Box, pCloud, MEGA): there only what arrived is followed in the first place. On a connection or a cloud the question is one
 round trip per tagged file, before the first byte is carried. A tag left out here is not in the history
 either, as for a skipped file: a Redo after the file was restored brings the file without its tag.

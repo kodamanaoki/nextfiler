@@ -808,10 +808,9 @@ pub struct TransferUndoInfo {
     /// before the transfer (#3461, #3465, #3466). A source that was gone from the start leaves no
     /// row on any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag
     /// follow-up of a copy or a duplicate and of their Redo, which must not tag a key that has no
-    /// file in the folder it created. A probe that failed (unknown) is not recorded, and neither is
-    /// a source that is there again after the transfer: it was restored meanwhile and can have been
-    /// carried.
-    pub gone_sources: Vec<UnarrivedItem>,
+    /// file in the folder it created. A probe that failed (unknown) is not recorded. Each has the
+    /// products that hold it all the same, because it was restored while the job ran.
+    pub gone_sources: Vec<GoneSource>,
 }
 
 /// What arrived below one item that landed on an existing one ([`TransferUndoInfo::merged_arrivals`],
@@ -864,11 +863,36 @@ pub struct UnarrivedItem {
     pub exact_components: Vec<bool>,
 }
 
+/// A source that was gone before the transfer ([`TransferUndoInfo::gone_sources`], #3461).
+#[derive(Debug, Clone)]
+pub struct GoneSource {
+    pub item: UnarrivedItem,
+    /// The destinations of the items of the results that hold it, because it was restored in time for
+    /// them (PR #3472 review). One source can be sent to several, as in a numbered duplicate, and be
+    /// restored between two of them.
+    pub arrived_in: Vec<PathBuf>,
+}
+
+impl GoneSource {
+    /// Whether the item of the results that landed at `dest` does not hold this source.
+    pub fn is_missing_in(&self, dest: &std::path::Path) -> bool {
+        !self.arrived_in.iter().any(|at| at == dest)
+    }
+}
+
 /// [`TransferUndoInfo::merged_arrivals`] by source. An overwritten file has an entry too, so a search
 /// through the list for each of 10,000 items would hold up the UI thread.
 pub struct MergedIndex<'a>(std::collections::HashMap<&'a std::path::Path, Vec<&'a MergedArrival>>);
 
 impl<'a> MergedIndex<'a> {
+    fn new(arrivals: &'a [MergedArrival]) -> Self {
+        let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
+        for merged in arrivals {
+            by_src.entry(merged.src.as_path()).or_default().push(merged);
+        }
+        Self(by_src)
+    }
+
     /// What arrived below the item `src` of `fs` that landed on an existing one.
     pub fn of(&self, fs: &dyn FileSystem, src: &std::path::Path) -> Option<&'a MergedArrival> {
         self.0
@@ -898,11 +922,7 @@ impl TransferUndoInfo {
     }
 
     pub fn merged_index(&self) -> MergedIndex<'_> {
-        let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
-        for merged in &self.merged_arrivals {
-            by_src.entry(merged.src.as_path()).or_default().push(merged);
-        }
-        MergedIndex(by_src)
+        MergedIndex::new(&self.merged_arrivals)
     }
 
     /// Whether the boundary path `src` of the source file system `fs` is a top-level item whose
