@@ -661,6 +661,57 @@ fn list_directory_failing_after_a_cancellation_is_cancelled() {
     );
 }
 
+/// A cancellation while the only page is on its way: what it brought is not handed on (#3474).
+#[test]
+fn list_directory_cancelled_during_the_last_page_hands_nothing_on() {
+    let mut server = Server::new();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let _page = server
+        .mock("POST", "/files/list_folder")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            br#"{"entries":[{".tag":"file","name":"a.txt","path_display":"/a.txt"}],"cursor":"","has_more":false}"#.to_vec()
+        })
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    let result = fs.list_directory(&home_url(""), &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(sink.items.is_empty());
+}
+
+/// A listing canceled before it starts does not refresh the access token (#3474).
+#[test]
+fn list_directory_cancelled_beforehand_does_not_refresh_the_token() {
+    let (auth, refreshes) =
+        crate::tests::mocks::cloud_auth_mock::auth_service_counting_refreshes(ServiceType::Dropbox);
+    let fs = DropboxFileSystem::new(auth).with_base_url("http://localhost:1");
+    let list = |cancel: bool| {
+        fs.list_directory(
+            &home_url(""),
+            &mut VecSink::default(),
+            Some(&AtomicBool::new(cancel)),
+        )
+    };
+
+    let result = list(true);
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+    // The token is due: the same listing refreshes it when it is not canceled.
+    assert!(list(false).is_err(), "nothing listens there");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+}
+
 // ─── exists / get_item / error mapping (get_metadata, mockito) ────────────
 
 #[test]

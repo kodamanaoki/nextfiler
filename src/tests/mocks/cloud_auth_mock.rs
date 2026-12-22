@@ -14,6 +14,7 @@ use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
 use crate::domain::error::AppError;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// An `AuthTokenProvider` that always returns the same access token on sign-in.
@@ -206,4 +207,38 @@ pub fn auth_service_refreshing(
         )),
         service_type,
     )
+}
+
+/// A signed-in `AuthService` whose access token is due for a refresh, and the count of the
+/// refreshes. For tests that a route asks for no token.
+pub fn auth_service_counting_refreshes(
+    service_type: ServiceType,
+) -> (Arc<AuthService>, Arc<AtomicUsize>) {
+    struct Counting(RefreshingTokenProvider, Arc<AtomicUsize>);
+    impl AuthTokenProvider for Counting {
+        fn login(
+            &self,
+            config: &AuthConfig,
+            parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            self.0.login(config, parent_window)
+        }
+        fn refresh(
+            &self,
+            config: &AuthConfig,
+            refresh_token: &str,
+        ) -> Result<AuthToken, crate::domain::auth::RefreshError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.refresh(config, refresh_token)
+        }
+    }
+
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let provider =
+        RefreshingTokenProvider::new("initial_token", Duration::from_secs(300), "refreshed_token");
+    let auth = auth_service_with_provider(
+        Arc::new(Counting(provider, refreshes.clone())),
+        service_type,
+    );
+    (auth, refreshes)
 }

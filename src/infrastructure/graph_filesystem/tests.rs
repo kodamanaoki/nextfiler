@@ -1480,3 +1480,55 @@ fn listing_failing_after_a_cancellation_is_cancelled() {
         "{result:?}"
     );
 }
+
+/// A cancellation while the only page is on its way: what it brought is not handed on (#3474).
+#[test]
+fn listing_cancelled_during_the_last_page_hands_nothing_on() {
+    let mut server = Server::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let _page = server
+        .mock("GET", "/drives/testdrive/root:/folder:/children")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            br#"{"value": [{"name": "a.txt", "size": 1, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}]}"#.to_vec()
+        })
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    let result = fs.list_directory(Path::new("folder"), &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(sink.items.is_empty());
+}
+
+/// A listing canceled before it starts does not refresh the access token (#3474).
+#[test]
+fn listing_cancelled_beforehand_does_not_refresh_the_token() {
+    let (auth, refreshes) = crate::tests::mocks::cloud_auth_mock::auth_service_counting_refreshes(
+        crate::domain::auth::ServiceType::Box,
+    );
+    let fs = GraphFileSystem::with_provider(auth, TestProvider).with_base_url("http://localhost:1");
+    let list = |cancel: bool| {
+        fs.list_directory(
+            Path::new("folder"),
+            &mut VecSink::default(),
+            Some(&AtomicBool::new(cancel)),
+        )
+    };
+
+    let result = list(true);
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+    // The token is due: the same listing refreshes it when it is not canceled.
+    assert!(list(false).is_err(), "nothing listens there");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+}

@@ -40,13 +40,3 @@ pub fn check_cancellation(token: Option<&std::sync::atomic::AtomicBool>) -> Resu
     }
     Ok(())
 }
-
-/// The error to report for work that `token` may have canceled: [`AppError::OperationCancelled`]
-/// once it is set, and `error` as it is otherwise.
-///
-/// A request under way when the user cancels can still fail, for example by the timeout of a server
-/// that has stopped answering — a likely reason to cancel. That failure is not what the user is to be
-/// told about (#3474).
-pub fn cancelled_or(token: Option<&std::sync::atomic::AtomicBool>, error: AppError) -> AppError {
-    check_cancellation(token).err().unwrap_or(error)
-}

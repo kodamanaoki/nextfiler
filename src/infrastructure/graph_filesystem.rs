@@ -29,7 +29,7 @@ use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
 };
 use crate::infrastructure::search_filesystem::CLOUD_LOCATION_SEPARATOR;
-use crate::infrastructure::transfer_utils::{cancelled_or, check_cancellation, notify_progress};
+use crate::infrastructure::transfer_utils::{check_cancellation, notify_progress};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
 use std::future::Future;
@@ -1446,10 +1446,13 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let items = self
-            .list_with_refresh(path, cancel)
-            .map_err(|error| cancelled_or(cancel, error))?;
-        sink.push_batch(items);
+        // Before the access token, whose refresh is a request too, and again whatever the outcome: a
+        // canceled listing hands nothing on, and its failure (the timeout of a server that stopped
+        // answering, for example) is not an error to show (#3474).
+        check_cancellation(cancel)?;
+        let listed = self.list_with_refresh(path, cancel);
+        check_cancellation(cancel)?;
+        sink.push_batch(listed?);
         Ok(())
     }
 
