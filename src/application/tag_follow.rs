@@ -561,8 +561,14 @@ pub fn retarget_redone_copy(
     left: &[&Path],
 ) -> Vec<TagKeyChange> {
     let side = LandingSide::Copied;
-    let mut landed = landing_tops(changes, &[tops.as_slice(), &below].concat(), side);
-    landed.extend(reparented_keys(changes, &below, side));
+    // First, because the first of two for one key counts: `landing_tops` takes a parent that differs in
+    // case only for the same one and changes the last name alone.
+    let mut landed = reparented_keys(changes, &below, side);
+    landed.extend(landing_tops(
+        changes,
+        &[tops.as_slice(), &below].concat(),
+        side,
+    ));
     let arrived = rebase_landing_side(changes, &landed, side);
     if left.is_empty() {
         return arrived;
@@ -599,7 +605,8 @@ pub fn retarget_redone_copy(
 /// kept under another name can be in a folder that only one run renamed. [`landing_tops`] leaves them
 /// out, because for an item of the record another parent means another place.
 ///
-/// Only a key spelled like the planned landing is taken. The part of it that both landings share stays as
+/// A parent that differs in case only counts too: the record notes the landing as it is spelled now, and
+/// the next Redo looks the key up by that. Only a key spelled like the planned landing is taken. The part of it that both landings share stays as
 /// it is spelled.
 fn reparented_keys(
     changes: &[TagKeyChange],
@@ -608,7 +615,7 @@ fn reparented_keys(
 ) -> Vec<(String, String)> {
     let moved: Vec<&MoveLanding> = landings
         .iter()
-        .filter(|l| !same_parent(&l.planned, &l.actual))
+        .filter(|l| l.planned.parent() != l.actual.parent())
         .collect();
     if moved.is_empty() {
         return Vec::new();
@@ -4215,7 +4222,8 @@ mod tests {
     /// PR #3478 review: a child matched by its source goes to its landing also below another folder, with
     /// the shared part of the key as it was spelled, on a server too; a deeper or shallower folder counts.
     /// The landing of a MEGA handle is not built from names. Fails when: only a landing in the same folder
-    /// is followed, or the names are not encoded.
+    /// is followed, a folder that differs in case only is taken for the same one, or the names are
+    /// not encoded.
     #[test]
     fn retarget_redone_copy_follows_a_child_into_another_folder() {
         let to = |from: &str, planned: &str, actual: &str| {
@@ -4235,6 +4243,8 @@ mod tests {
             (r"C:\dst\F\A\r.txt", r"C:\dst\F\B c\100%#.txt"),
             (r"C:\dst\F\r.txt", r"C:\dst\F\B\C\r.txt"),
             (r"C:\dst\F\A\B\r.txt", r"C:\dst\F\r.txt"),
+            (r"C:\dst\F\A\r.txt", r"C:\dst\F\a\r.txt"),
+            (r"C:\dst\F\A\r.txt", r"C:\dst\F\a\R (2).txt"),
             (r"C:\dst\F\A\r.txt", r"C:\dst\F (2)\B\r.txt"),
         ] {
             assert_eq!(to(planned, planned, actual), key(actual));

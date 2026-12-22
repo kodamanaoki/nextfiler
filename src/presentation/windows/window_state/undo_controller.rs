@@ -16612,6 +16612,14 @@ mod tests {
             let file = format!("{top}\\C\\a.txt");
             assert_eq!(redone(next, back(top, &file)).0, [key(top), key(&file)]);
         }
+        // The folder changes in case only, and then the file is in another one.
+        let mut entry = entry;
+        for folder in ["A", "a", "B", "b"] {
+            let file = format!("{top}\\{folder}\\a.txt");
+            let (applied, next) = redone(entry, back(top, &file));
+            assert_eq!(applied, [key(top), key(&file)]);
+            entry = next;
+        }
     }
 
     /// #3468: between path-based ends, `a.txt` was kept as `a~1.txt` beside `A.txt`. It is gone for one or
