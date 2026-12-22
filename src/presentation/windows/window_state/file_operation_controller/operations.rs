@@ -15261,9 +15261,7 @@ mod tests {
     }
 
     /// Builds a batch rename plan in which every entry is a target to execute (`Ok`). A sequence
-    /// of `(boundary path, new name)`. The new path follows the same rule as `renamed_path`
-    /// in [`crate::application::batch_rename`] (a boundary path without a parent is the new name
-    /// itself).
+    /// of `(boundary path, new name)`. The new path is the one `batch_rename::build_plan` gives.
     fn batch_plan(entries: &[(&str, &str)]) -> crate::application::batch_rename::RenamePlan {
         use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
         RenamePlan {
@@ -15271,10 +15269,7 @@ mod tests {
                 .iter()
                 .map(|(old, new)| {
                     let old_path = PathBuf::from(old);
-                    let new_path = match old_path.parent() {
-                        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new),
-                        _ => PathBuf::from(new),
-                    };
+                    let new_path = crate::domain::fs_boundary_path::renamed_path(&old_path, new);
                     RenamePlanEntry {
                         old_path: old_path.clone(),
                         old_name: old_path

@@ -3268,6 +3268,27 @@ mod tests {
         }
     }
 
+    /// A shared link can list an item under a path whose end is not its name, and the item is found by
+    /// its name all the same (#3483). Fails when: the name is taken from the listed path.
+    #[test]
+    fn cloud_preview_finds_an_item_listed_under_another_path() {
+        let mock = MockFileSystem::new(vec![]);
+        let item = crate::domain::file_system::FileItem::new(
+            "my file.docx".to_string(),
+            PathBuf::from("https://contoso.sharepoint.com/sites/a/_layouts/15/Doc.aspx"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        );
+        let old = cloud_path("a.docx");
+        mock.set_directory_listing(old.parent().unwrap().to_path_buf(), vec![item]);
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let snapshot = collect_existing(&fs, &[(old, "a.docx".to_string())]);
+        assert!(snapshot.exists(fs.as_ref(), &cloud_path("my file.docx")));
+        assert!(!snapshot.exists(fs.as_ref(), &cloud_path("Doc.aspx")));
+    }
+
     /// The names are compared, not their encoded text: `É` and `é` have different escapes and are one
     /// name where case is not told apart (#3483).
     ///

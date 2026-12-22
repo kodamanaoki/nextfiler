@@ -24,6 +24,7 @@ use crate::domain::FileSystem;
 use crate::domain::file_system::{
     DescendedPlacement, FileTimestamps, TransferSource, is_same_filesystem,
 };
+use crate::domain::fs_boundary_path::boundary_name;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
@@ -1344,7 +1345,7 @@ fn record_tag_spans(
 /// collision (`FOF_RENAMEONCOLLISION`), and undoing with the planned `new_path` built at
 /// submission would rename **someone else's file** that collided. If `undo_info` has a pair whose
 /// old path matches `old_path`, `new_path` / `new_name` are replaced by its new path and
-/// `file_name()`. A file system that does not carry the actual destination (`undo_info` is
+/// name. A file system that does not carry the actual destination (`undo_info` is
 /// `None`, or there is no pair) and anything other than `Rename` is returned as it is.
 fn build_rename_record(
     record: OperationRecord,
@@ -1371,10 +1372,7 @@ fn build_rename_record(
             fs,
             old_path,
             old_name,
-            new_name: actual
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(new_name),
+            new_name: name_of(actual, new_name),
             new_path: actual.clone(),
         },
         None => OperationRecord::Rename {
@@ -2443,11 +2441,7 @@ fn retargeted_history_tag_changes(
         return tag_follow::retarget_redone_copy(&entry.tag_changes, landings, below, &left);
     }
     let landing = |from: &Path, depart_name: &str, planned: &str| {
-        let actual = actual
-            .get(from)?
-            .file_name()?
-            .to_string_lossy()
-            .into_owned();
+        let actual = Some(boundary_name(actual.get(from)?)).filter(|name| !name.is_empty())?;
         Some(tag_follow::LandingRename {
             depart_name: depart_name.to_string(),
             planned: planned.to_string(),
@@ -4959,8 +4953,8 @@ fn link_undo_overwritten_count(record: &OperationRecord) -> usize {
 
 /// The display name of `path`. `fallback` if no name can be obtained (a root, etc.).
 fn name_of(path: &Path, fallback: String) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+    Some(boundary_name(path))
+        .filter(|name| !name.is_empty())
         .unwrap_or(fallback)
 }
 
@@ -8106,6 +8100,26 @@ mod tests {
             tag_changes: Vec::new(),
             tag_spans: None,
         }
+    }
+
+    /// A landing on a cloud is a path with an encoded name, and the record takes the name itself from it
+    /// (#3483). Fails when: the end of the path is taken for the name.
+    #[test]
+    fn a_landing_with_an_encoded_path_gives_the_name_itself() {
+        let at = |name: &str| format!("https://contoso.sharepoint.com/sites/a/Docs/{name}");
+        let record = OperationRecord::Rename {
+            fs: local_fs(),
+            old_path: PathBuf::from(at("a.txt")),
+            old_name: "a.txt".to_string(),
+            new_path: PathBuf::from(at("b.txt")),
+            new_name: "b.txt".to_string(),
+        };
+        let info = rename_info(&at("a.txt"), &at("my%20file%20%282%29.txt"));
+        let want = (
+            PathBuf::from(at("my%20file%20%282%29.txt")),
+            "my file (2).txt".to_string(),
+        );
+        assert_eq!(rename_dest(&build_rename_record(record, Some(&info))), want);
     }
 
     /// #2353: If the Undo of a single rename (`b.txt -> a.txt`) collides with an `a.txt` the user

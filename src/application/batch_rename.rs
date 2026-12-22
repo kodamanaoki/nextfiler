@@ -1357,9 +1357,8 @@ pub fn apply_plan(
         let (new_path, new_name) = match outcome.actual_paths.get(&index) {
             Some(actual) => (
                 actual.clone(),
-                actual
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
+                Some(boundary_name(actual))
+                    .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| e.new_name.clone()),
             ),
             None => (e.new_path.clone(), e.new_name.clone()),

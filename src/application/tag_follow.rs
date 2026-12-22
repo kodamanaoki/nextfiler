@@ -2269,8 +2269,8 @@ impl TagFollowPlan {
                 // name at submission.
                 let actual = info
                     .and_then(|i| i.items.first())
-                    .and_then(|(_, new)| new.file_name())
-                    .map(|n| n.to_string_lossy().into_owned());
+                    .map(|(_, new)| boundary_name(new))
+                    .filter(|name| !name.is_empty());
                 let new_name = actual.as_deref().unwrap_or(new_name);
                 let Some(to) = renamed_identity_key(key, new_name) else {
                     return Vec::new();
