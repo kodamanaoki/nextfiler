@@ -1885,7 +1885,8 @@ pub enum TagFollowPlan {
     /// collision avoidance as the results, so that is preferred over the `new_name` at submission.
     /// An FS that returns no results settles with `new_name` (as planned).
     Rename {
-        /// The FS boundary path of the item, as it is passed to the job.
+        /// The FS boundary path of the item, exactly as it is passed to the job: it names the owner
+        /// of the source probes, and the job ignores a probe of an item it does not have (#3476).
         path: PathBuf,
         key: String,
         new_name: String,

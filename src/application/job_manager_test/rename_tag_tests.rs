@@ -7,7 +7,6 @@ use crate::application::tag_follow::{TagFollowPlan, apply_all};
 use crate::application::tag_manager::TagManager;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo, RenameIntent};
-use crate::domain::fs_boundary_path::join_child;
 use crate::domain::tag::{TagColor, TagId};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::com_scope::ComScope;
@@ -60,7 +59,8 @@ fn rename(
                 old_path: path.clone(),
                 old_name: path.file_name().unwrap().to_str().unwrap().to_string(),
                 new_name: new.to_string(),
-                new_path: join_child(path.parent().unwrap(), new),
+                // Joined as `batch_rename::compute_new_path` does: a `\` in an `https://` path.
+                new_path: path.parent().unwrap().join(new),
                 status: EntryStatus::Ok,
             })
             .collect();
@@ -182,6 +182,40 @@ fn a_rename_only_in_case_moves_the_tag_of_a_gone_file_unless_case_matters() {
                 .map(|entry| key(&entry.unwrap().path()))
                 .collect();
             assert_eq!(store.assigned_keys(), listed, "batch={batch} exact={exact}");
+        }
+    }
+}
+
+/// The same on a cloud that ignores case (OneDrive, SharePoint, Dropbox). Its listed paths are encoded,
+/// and the new path of a batch has a `\`, so the paths as a whole do not compare equal. `other` is no
+/// change of case, and its key stays. Fails when: the paths are compared and not the names, or the
+/// listed name is not decoded.
+#[test]
+fn a_rename_only_in_case_on_a_cloud_moves_the_tag_of_a_gone_file() {
+    let docs = "https://contoso.sharepoint.com/sites/a/Shared%20Documents";
+    for batch in [false, true] {
+        for (old, new, moves) in [
+            ("Photo", "photo", true),
+            ("My%20Photo", "my photo", true),
+            ("%C3%84rzte%2B", "\u{e4}rzte+", true),
+            ("My%20Photo", "other", false),
+        ] {
+            let folder = PathBuf::from(format!("{docs}/{old}"));
+            let gone = key(Path::new(&format!("{docs}/{old}/gone.txt")));
+            let (store, red) = store_with(std::slice::from_ref(&gone));
+            let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+            let items = [(folder.clone(), key(&folder), new)];
+            let free = AtomicBool::new(false);
+            let (result, _) = rename(batch, &items, &cloud, &store, &free, &|| false);
+            result.expect("rename");
+            let encoded = urlencoding::encode(new).into_owned();
+            let want = if moves {
+                key(Path::new(&format!("{docs}/{encoded}/gone.txt")))
+            } else {
+                gone
+            };
+            assert_eq!(store.assigned_keys(), [want.clone()], "batch={batch} {old}");
+            assert_eq!(store.assigned_ids(&want), red);
         }
     }
 }

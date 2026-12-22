@@ -2094,6 +2094,8 @@ impl JobManager {
         })))
     }
 
+    /// Submits a single rename that asks about no tagged file. A command of the user goes through
+    /// [`request_rename_probing`](Self::request_rename_probing), or the tags of gone files move (#3476).
     pub fn request_rename(
         &self,
         target: PathBuf,
@@ -2130,7 +2132,7 @@ impl JobManager {
 
     /// Submits a batch rename job (#934, parent #43). `plan` is what the caller (#935) computed
     /// with [`batch_rename::build_plan`]. If there are 0 execution targets (`Ok`), nothing is
-    /// submitted.
+    /// submitted. Asks about no tagged file, see [`request_rename`](Self::request_rename).
     pub fn request_batch_rename(
         &self,
         plan: crate::application::batch_rename::RenamePlan,

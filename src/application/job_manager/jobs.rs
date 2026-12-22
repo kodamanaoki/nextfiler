@@ -4241,6 +4241,38 @@ fn gone_before_rename<'a>(
     Ok(gone)
 }
 
+/// The text of an `https://` boundary path (SharePoint / OneDrive / Dropbox) with one kind of
+/// separator, since a planned path joined with [`Path::join`] has a `\` in it. `None` = not one.
+fn https_text(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    text.starts_with("https://")
+        .then(|| text.replace('\\', "/"))
+}
+
+/// Whether the rename of `old` to `new` keeps the name under the rule of `fs` for a folder that does
+/// not tell names apart by case, so that `old` still leads to the item. The names are compared, not
+/// the paths: a listed `https://` path is encoded, the planned one holds the new name as typed.
+fn is_same_place(fs: &dyn FileSystem, old: &Path, new: &Path) -> bool {
+    let name = |path: &Path| match https_text(path) {
+        Some(url) => {
+            let (body, _) = crate::domain::virtual_path::split_https_url_query(&url);
+            body.rsplit('/').next().unwrap_or_default().to_string()
+        }
+        None => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut old_name = name(old);
+    if https_text(old).is_some()
+        && let Ok(decoded) = urlencoding::decode(&old_name)
+    {
+        old_name = decoded.into_owned();
+    }
+    crate::infrastructure::path_identity::same_name(fs.name_equivalence(), &old_name, &name(new))
+}
+
 /// `gone` (the answers of [`gone_before_rename`]) for [`TransferUndoInfo::gone_sources`], after the
 /// `(old path, new path)` pairs of `renamed` were renamed.
 ///
@@ -4280,10 +4312,17 @@ fn gone_after_rename(
             let in_place = pairs.peek().is_some()
                 && pairs.all(|(old, new)| {
                     let at = old.components().count().saturating_sub(1);
-                    crate::infrastructure::path_identity::same_path(old, new)
+                    is_same_place(fs.as_ref(), old, new)
                         && !item.exact_components.get(at).copied().unwrap_or(false)
                 });
             !in_place
+        })
+        .collect();
+    let renamed: Vec<(&Path, PathBuf)> = renamed
+        .iter()
+        .map(|(old, new)| {
+            let new = https_text(new).map_or_else(|| new.clone(), PathBuf::from);
+            (old.as_path(), new)
         })
         .collect();
     let products: Vec<Product> = renamed
