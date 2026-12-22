@@ -699,7 +699,7 @@ pub struct CarriedItem<'a> {
     pub previous: &'a [crate::application::job_manager::DescendantLanding],
     /// `arrived` has only what landed under another name (`PartialArrival::paired` is false), or
     /// nothing, because the item was carried in one piece (`MergedArrival::whole`): a change that no
-    /// pair stands for arrived under its own name.
+    /// pair stands for arrived under its own name, also if `previous` has another one for it.
     pub only_renamed: bool,
 }
 
@@ -740,17 +740,7 @@ fn arrived_changes(
 ) -> Vec<TagKeyChange> {
     let planned_url = boundary_url(item.planned);
     // The part of the key that is the item, for each change.
-    let split = |key: &str| {
-        let is_item = |a: &str| {
-            VirtualPath::from_string(a).fs_boundary_path() == item.planned
-                || same_location(a, &planned_url)
-        };
-        match key_and_ancestors(key).find(|a| is_item(a)) {
-            Some(top) => Some(top.len()),
-            // The boundary path of a flat ID has two forms (`landing_tops`), and nothing is below it.
-            None => is_flat_id_key(key).then_some(key.len()),
-        }
-    };
+    let split = |key: &str| item_part(key, item.planned, &planned_url);
     let mut tops = Vec::new();
     let mut below = Vec::new();
     for change in changes {
@@ -781,15 +771,27 @@ fn arrived_changes(
         .iter()
         .map(|c| (c.src.as_path(), &c.dest))
         .collect();
+    let at_source = NamesAtSource::new(item.previous);
     let by_sent = SentPairs::new(item.arrived, exact_dirs);
     let mut by_names: HashMap<Vec<String>, &crate::application::job_manager::DescendantLanding> =
         HashMap::new();
     let mut by_folded: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    for child in item.arrived {
-        let place = previous
-            .get(child.src.as_path())
-            .map_or(child.src.as_path(), |dest| dest.as_path());
+    // Those whose place is noted come first. A child that is not noted can have the name that another one
+    // landed under (a new `a~1.txt`), and the changes there are of that other one, whether it arrived or
+    // not (PR #3479 review). Only the folder that a noted one went into is there itself.
+    let (noted, others): (Vec<_>, Vec<_>) = item
+        .arrived
+        .iter()
+        .partition(|child| previous.contains_key(child.src.as_path()));
+    for child in noted.into_iter().chain(others) {
+        let before = previous.get(child.src.as_path());
+        let place = before.map_or(child.src.as_path(), |dest| dest.as_path());
         let names = names_of(place, child.rel_dir.len());
+        if before.is_none()
+            && (by_names.contains_key(&names) || at_source.get(&names).is_some_and(|n| !n.joined))
+        {
+            continue;
+        }
         by_folded
             .entry(location_match_key(&format!(
                 "{planned_url}/{}",
@@ -845,7 +847,10 @@ fn arrived_changes(
                 landed.extend_from_slice(&names[names.len() - up..]);
                 landed
             }
-            _ if item.only_renamed => names.clone(),
+            _ if item.only_renamed => match at_source.get(&names) {
+                Some(noted) => noted.names.clone(),
+                None => names.clone(),
+            },
             _ => continue,
         };
         let top = names_of(item.actual, 1);
@@ -871,6 +876,104 @@ fn arrived_changes(
         }
     }
     out
+}
+
+/// The names that the children noted by a previous copy have at the source, by those they landed under
+/// (#3475), both below the item. Every child that has other names there is noted, also one in a folder
+/// that landed elsewhere, so a place that is not noted has the names of the source.
+///
+/// Only a whole place is looked up, never a folder above it: where `Sub` and `sub` met, both are in the
+/// one folder `Sub`, and what is below it can be from either.
+struct NamesAtSource {
+    by_place: HashMap<Vec<String>, NamedAtSource>,
+}
+
+struct NamedAtSource {
+    names: Vec<String>,
+    /// A folder that went into another one of the transfer, whose name differs in case only. Two files
+    /// that meet do not end up like this in a record: one gets another name, or the copy that replaced
+    /// one with the other cannot be undone. So it needs no look at what is in it: it can be empty.
+    joined: bool,
+}
+
+impl NamesAtSource {
+    fn new(previous: &[crate::application::job_manager::DescendantLanding]) -> Self {
+        let by_place = previous
+            .iter()
+            .filter(|c| !c.rel_dir.is_empty())
+            .map(|c| {
+                let place = names_of(&c.dest, c.rel_dir.len());
+                let names = names_of(&c.src, c.rel_dir.len());
+                let joined = place.last() != names.last()
+                    && place.last().map(|n| n.to_lowercase())
+                        == names.last().map(|n| n.to_lowercase());
+                (place, NamedAtSource { names, joined })
+            })
+            .collect();
+        Self { by_place }
+    }
+
+    fn get(&self, place: &[String]) -> Option<&NamedAtSource> {
+        self.by_place.get(place)
+    }
+}
+
+/// How many bytes of `key` are the item landed at `planned`; `None` if the key is not at or below it.
+fn item_part(key: &str, planned: &Path, planned_url: &str) -> Option<usize> {
+    let is_item = |a: &str| {
+        VirtualPath::from_string(a).fs_boundary_path() == planned || same_location(a, planned_url)
+    };
+    match key_and_ancestors(key).find(|a| is_item(a)) {
+        Some(top) => Some(top.len()),
+        // The boundary path of a flat ID has two forms (`landing_tops`), and nothing is below it.
+        None => is_flat_id_key(key).then_some(key.len()),
+    }
+}
+
+/// Whether the file or folder of a change of a copy arrived, by the rows of what did not
+/// ([`arrival_by_rows`]).
+enum Arrival {
+    Arrived,
+    /// The noted folder did not, but the one that it went into did.
+    OnlyTheOther,
+    Missing,
+}
+
+/// Looks `change` up in `rows` ([`UnarrivedRows::landed_under`]) by its names at the source, because the
+/// rows name the items of the source (#3475).
+fn arrival_by_rows(
+    change: &TagKeyChange,
+    planned: &Path,
+    planned_url: &str,
+    at_source: &NamesAtSource,
+    rows: &UnarrivedRows,
+) -> Arrival {
+    if rows.is_empty() {
+        return Arrival::Arrived;
+    }
+    let noted = LandingSide::Copied.key(change).and_then(|key| {
+        let at = item_part(key, planned, planned_url)?;
+        let place = last_names(key, key[at..].matches('/').count());
+        let noted = at_source.get(&place)?;
+        let own = noted
+            .names
+            .iter()
+            .try_fold(VirtualPath::from_string(&key[..at]), |at, name| {
+                at.join(name)
+            })?;
+        Some((noted, own.to_canonical_url()))
+    });
+    match noted {
+        Some((noted, own)) if rows.covers(&own) => {
+            if noted.joined && !rows.covers_copy(change) {
+                Arrival::OnlyTheOther
+            } else {
+                Arrival::Missing
+            }
+        }
+        None if rows.covers_copy(change) => Arrival::Missing,
+        _ => Arrival::Arrived,
+    }
 }
 
 /// The pairs of what arrived, looked up by the key of the sending side.
@@ -921,14 +1024,15 @@ impl<'a> SentPairs<'a> {
 /// move keeps the whole sending side then.
 ///
 /// `changes` are those of the item, `planned` is the landing they describe, `previous` is what the
-/// record of a copy noted below it, and `landing_is_to` is false for an Undo.
-pub fn partly_arrived_copies(
+/// record of a copy noted below it, and `landing_is_to` is false for an Undo. `unarrived` are the rows
+/// that did not arrive, by their paths at the source.
+pub fn partly_arrived_copies<'a>(
     changes: &[TagKeyChange],
     partial: &crate::application::job_manager::PartialArrival,
     planned: &Path,
     previous: &[crate::application::job_manager::DescendantLanding],
     landing_is_to: bool,
-    unarrived: &[crate::application::job_manager::UnarrivedItem],
+    unarrived: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
     exact_dirs: &HashSet<PathBuf>,
 ) -> Vec<TagKeyChange> {
     let side = if landing_is_to {
@@ -955,12 +1059,23 @@ pub fn partly_arrived_copies(
         true => UnarrivedRows::default(),
         false => UnarrivedRows::landed_under(unarrived, &partial.src, planned),
     };
+    let at_source = NamesAtSource::new(previous);
+    let planned_url = boundary_url(planned);
     // A change of a move is looked up by its sending side, so it becomes a copy only afterwards.
-    let (moved, copied): (Vec<_>, Vec<_>) = changes
-        .iter()
-        .filter(|c| as_copy(c).is_some_and(|c| !rows.covers_copy(&c)))
-        .cloned()
-        .partition(|c| matches!(c, TagKeyChange::Moved { .. }));
+    let (mut moved, mut copied, mut of_the_other) = (Vec::new(), Vec::new(), Vec::new());
+    for change in changes {
+        let Some(copy) = as_copy(change) else {
+            continue;
+        };
+        match arrival_by_rows(&copy, planned, &planned_url, &at_source, &rows) {
+            Arrival::Missing => {}
+            Arrival::OnlyTheOther => of_the_other.push(copy),
+            Arrival::Arrived if matches!(change, TagKeyChange::Moved { .. }) => {
+                moved.push(change.clone());
+            }
+            Arrival::Arrived => copied.push(copy),
+        }
+    }
     let item = CarriedItem {
         sent: &partial.src,
         planned,
@@ -971,6 +1086,14 @@ pub fn partly_arrived_copies(
     };
     let mut out = arrived_changes(&moved, &item, side, exact_dirs);
     out.extend(arrived_copies(&copied, &item, exact_dirs));
+    if !of_the_other.is_empty() {
+        // The folder there is the other one, under its own name.
+        let item = CarriedItem {
+            previous: &[],
+            ..item
+        };
+        out.extend(arrived_copies(&of_the_other, &item, exact_dirs));
+    }
     out.iter().filter_map(as_copy).collect()
 }
 

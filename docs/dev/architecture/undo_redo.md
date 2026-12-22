@@ -748,6 +748,11 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     arrived. The one that stopped it and those not tried do not: after a failure they have rows, after a cancellation `StoppedArrival::missing` names them
     (`TransferUndoInfo::unarrived` holds both). A folder whose creation failed, in which nothing arrived either, is not at the destination, so it gets no tag. A cancelled redo
     of a copy applies no tags of `partly_arrived` at all, as for what merged (#3429).
+  - The redo of a copy that brings a folder created anew only in part also leaves out the files gone from the source (#3475), as for a folder that arrived completely (`gone_sources`, below).
+    Where the first copy kept a child under another name (`a.txt` as `a~1.txt` beside `A.txt`), the change is turned back into the names at the source (`tag_follow::NamesAtSource`) and
+    matched there with the rows and the gone sources, and if the child arrived without a pair this time, it has its own name again and the tag goes there. Only the pair of the child itself
+    counts, not that of a folder above it: a destination that ignores case puts `sub` into `Sub`, and what is below can be from either. If `sub` did not arrive, the tag of the
+    folder stays at `Sub`.
   - Under a folder that was created, only the rows that did not arrive are taken out (`UnarrivedRows::landed_under` carries them over to the arriving side, which is all
     that a `Copied` change holds). The record keeps these changes for the next redo, which can bring the file.
   - A file deleted from the source since the copy leaves no row, and the created folder holds nothing of its name (#3461). So the redo turns the landing of each
