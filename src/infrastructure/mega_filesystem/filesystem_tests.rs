@@ -234,14 +234,27 @@ fn get_item_and_try_exists() {
 }
 
 /// PR #3477 review: `sub` holds a file whose name is spelled like the handle of a file that is gone
-/// from it. Asked about many paths, the gone one is not there; `try_exists` finds the namesake. Fails
-/// when: a handle is looked up as a name, or an item that is there, the root or a name is not found.
+/// from it. Asked about many paths, the gone one is not there; `try_exists` finds the namesake. The
+/// same through search results, which are the source of a move from there. Fails when: a handle is
+/// looked up as a name, an item that is there, the root or a name is not found, or the search file
+/// system does not pass the question on.
 #[test]
 fn try_exists_each_does_not_take_a_namesake_for_a_gone_handle() {
     let mut nodes = tree_nodes();
     nodes.push(file("NAMESAKE", SUB, "GONE0001", 3));
     let m = Mega::new(&nodes, standard);
-    let fs = fs_of(&m);
+    let mega: Arc<dyn FileSystem> = Arc::new(fs_of(&m));
+    let search = crate::infrastructure::search_filesystem::SearchFileSystem::new(
+        mega.clone(),
+        crate::domain::virtual_path::VirtualPath::from_string("mega://me@example.com/"),
+        crate::domain::virtual_path::SearchQuery::new("sub"),
+    );
+    for fs in [mega, Arc::new(search)] {
+        asks_by_handle(fs.as_ref());
+    }
+}
+
+fn asks_by_handle(fs: &dyn FileSystem) {
     let gone = PathBuf::from("/DIRA0001/SUBC0003/GONE0001");
     assert!(fs.try_exists(&gone).unwrap(), "by name");
 
