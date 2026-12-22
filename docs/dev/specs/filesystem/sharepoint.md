@@ -244,7 +244,7 @@ The `item_path` embedded in a Graph API URL is percent-encoded segment by segmen
 
 - A feature that overlays a network overlay on icons for SharePoint paths is **unimplemented (an idea)**. The current overlay (`OverlayState`) is only the VCS state badges (modified, added, deleted, conflicted, untracked).
 - At the right end of the status bar, the icons of the connected cloud services line up (`cloud_status_icons.rs`). Microsoft 365 (SharePoint) is one of them, and the tooltip shows the connected user (`Microsoft 365: {user}`). **Showing the connected tenant is unimplemented (an idea)**.
-- Pagination: Fetching additional pages by the Graph API's `@odata.nextLink` is implemented (for listing, the fetch loop in `graph_filesystem.rs` follows `next_link`. Server-side search advances page by page, and the 401 retry redoes only the failed page).
+- Pagination: Fetching additional pages by the Graph API's `@odata.nextLink` is implemented (for listing, the fetch loop in `graph_filesystem.rs` follows `next_link`; a sharing link has its own loop in `sharepoint_filesystem/sharing.rs`. Server-side search advances page by page, and the 401 retry redoes only the failed page).
 
 ---
 
