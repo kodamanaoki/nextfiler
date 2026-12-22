@@ -2956,17 +2956,10 @@ impl FileJob for RenameJob {
         let is_renamed = outcome.renamed.contains(&0);
         let actual = outcome.actual_paths.get(&0).filter(|_| is_renamed);
         let gone_sources = if is_renamed {
-            let landed = actual.cloned().or_else(|| {
-                let parent = self.target.parent()?;
-                Some(crate::domain::fs_boundary_path::join_child(
-                    parent,
-                    &self.new_name,
-                ))
-            });
-            let renamed: Vec<_> = landed
-                .map(|landed| (self.target.clone(), landed))
-                .into_iter()
-                .collect();
+            let renamed = [match actual {
+                Some(actual) => Renamed::as_reported(&self.target, actual),
+                None => Renamed::as_planned(&self.target, &self.new_name),
+            }];
             gone_after_rename(gone, &self.probe_sources, &renamed, &self.fs, ctx)
         } else {
             Vec::new()
@@ -3080,7 +3073,23 @@ impl FileJob for BatchRenameJob {
             .iter()
             .map(|e| (e.old_path.clone(), e.new_path.clone()))
             .collect();
-        let gone_sources = gone_after_rename(gone, &self.probe_sources, &renamed, &self.fs, ctx);
+        let planned: std::collections::HashMap<&Path, &Path> = self
+            .plan
+            .applicable()
+            .map(|e| (e.old_path.as_path(), e.new_path.as_path()))
+            .collect();
+        let landed: Vec<Renamed> = outcome
+            .undo
+            .entries
+            .iter()
+            .map(|e| match planned.get(e.old_path.as_path()) {
+                Some(planned) if *planned == e.new_path => {
+                    Renamed::as_planned(&e.old_path, &e.new_name)
+                }
+                _ => Renamed::as_reported(&e.old_path, &e.new_path),
+            })
+            .collect();
+        let gone_sources = gone_after_rename(gone, &self.probe_sources, &landed, &self.fs, ctx);
         // Carry the `(old path, new path)` pairs that were actually renamed to the Undo
         // infrastructure (#935). The point is to write them out **regardless of success or
         // failure**, so that on a mid-way cancel or a partial failure the successful part can be
@@ -4249,32 +4258,68 @@ fn https_text(path: &Path) -> Option<String> {
         .then(|| text.replace('\\', "/"))
 }
 
-/// Whether the rename of `old` to `new` keeps the name under the rule of `fs` for a folder that does
-/// not tell names apart by case, so that `old` still leads to the item. The names are compared, not
-/// the paths: a listed `https://` path is encoded, the planned one holds the new name as typed.
-fn is_same_place(fs: &dyn FileSystem, old: &Path, new: &Path) -> bool {
-    let name = |path: &Path| match https_text(path) {
-        Some(url) => {
-            let (body, _) = crate::domain::virtual_path::split_https_url_query(&url);
-            body.rsplit('/').next().unwrap_or_default().to_string()
-        }
-        None => path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+/// The last name of a boundary path. A listed `https://` path is encoded, so its name is decoded.
+fn name_at(path: &Path) -> String {
+    use crate::domain::fs_boundary_path::split_child;
+    let Some(url) = https_text(path) else {
+        return split_child(path).1;
     };
-    let mut old_name = name(old);
-    if https_text(old).is_some()
-        && let Ok(decoded) = urlencoding::decode(&old_name)
-    {
-        old_name = decoded.into_owned();
+    let name = split_child(Path::new(&url)).1;
+    match urlencoding::decode(&name) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => name,
     }
-    crate::infrastructure::path_identity::same_name(fs.name_equivalence(), &old_name, &name(new))
+}
+
+/// An item that a job renamed, for [`gone_after_rename`].
+struct Renamed {
+    old: PathBuf,
+    new_name: String,
+    /// Where the item is now, in the form the file system lists it.
+    new: PathBuf,
+}
+
+impl Renamed {
+    /// Renamed as planned. In an `https://` path the typed name is encoded: the file system decodes
+    /// it, so a name typed as `G%20X` would lead to its neighbour `G X` (PR #3480 review).
+    fn as_planned(old: &Path, new_name: &str) -> Self {
+        use crate::domain::fs_boundary_path::{join_child, split_child};
+        let new = match https_text(old) {
+            Some(url) => join_child(
+                &split_child(Path::new(&url)).0,
+                &urlencoding::encode(new_name),
+            ),
+            None => join_child(&split_child(old).0, new_name),
+        };
+        Self {
+            old: old.to_path_buf(),
+            new_name: new_name.to_string(),
+            new,
+        }
+    }
+
+    /// The file system reported where the item landed.
+    fn as_reported(old: &Path, new: &Path) -> Self {
+        Self {
+            old: old.to_path_buf(),
+            new_name: name_at(new),
+            new: new.to_path_buf(),
+        }
+    }
+
+    /// Whether the name is the same under the rule of `fs` for a folder that does not tell names
+    /// apart by case, so that the old path still leads to the item.
+    fn is_same_place(&self, fs: &dyn FileSystem) -> bool {
+        crate::infrastructure::path_identity::same_name(
+            fs.name_equivalence(),
+            &name_at(&self.old),
+            &self.new_name,
+        )
+    }
 }
 
 /// `gone` (the answers of [`gone_before_rename`]) for [`TransferUndoInfo::gone_sources`], after the
-/// `(old path, new path)` pairs of `renamed` were renamed.
+/// items of `renamed` were renamed.
 ///
 /// A file below items that were **renamed in place** is left out, so that its tag is moved. That is a
 /// change of letter case only, in a folder that does not tell names apart by case: the old path still
@@ -4283,7 +4328,7 @@ fn is_same_place(fs: &dyn FileSystem, old: &Path, new: &Path) -> bool {
 fn gone_after_rename(
     gone: Vec<super::UnarrivedItem>,
     probes: &[super::SourceProbe],
-    renamed: &[(PathBuf, PathBuf)],
+    renamed: &[Renamed],
     fs: &Arc<dyn FileSystem>,
     ctx: &JobContext,
 ) -> Vec<super::GoneSource> {
@@ -4291,9 +4336,9 @@ fn gone_after_rename(
     if gone.is_empty() {
         return Vec::new();
     }
-    let landed: HashMap<&Path, &Path> = renamed
+    let landed: HashMap<&Path, &Renamed> = renamed
         .iter()
-        .map(|(old, new)| (old.as_path(), new.as_path()))
+        .map(|item| (item.old.as_path(), item))
         .collect();
     let mut owners = HashMap::<&Path, Vec<&Path>>::new();
     for probe in probes {
@@ -4305,32 +4350,22 @@ fn gone_after_rename(
             let owners = owners
                 .get(item.path.as_path())
                 .map_or(&[][..], Vec::as_slice);
-            let mut pairs = owners
-                .iter()
-                .filter_map(|old| landed.get(old).map(|new| (*old, *new)))
-                .peekable();
+            let mut pairs = owners.iter().filter_map(|old| landed.get(old)).peekable();
             let in_place = pairs.peek().is_some()
-                && pairs.all(|(old, new)| {
-                    let at = old.components().count().saturating_sub(1);
-                    is_same_place(fs.as_ref(), old, new)
+                && pairs.all(|renamed| {
+                    let at = renamed.old.components().count().saturating_sub(1);
+                    renamed.is_same_place(fs.as_ref())
                         && !item.exact_components.get(at).copied().unwrap_or(false)
                 });
             !in_place
         })
         .collect();
-    let renamed: Vec<(&Path, PathBuf)> = renamed
-        .iter()
-        .map(|(old, new)| {
-            let new = https_text(new).map_or_else(|| new.clone(), PathBuf::from);
-            (old.as_path(), new)
-        })
-        .collect();
     let products: Vec<Product> = renamed
         .iter()
-        .map(|(old, new)| Product {
+        .map(|item| Product {
             fs: fs.as_ref(),
-            src: old,
-            dest: new,
+            src: &item.old,
+            dest: &item.new,
             noted: &[],
             all_noted: false,
         })

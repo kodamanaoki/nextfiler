@@ -220,6 +220,32 @@ fn a_rename_only_in_case_on_a_cloud_moves_the_tag_of_a_gone_file() {
     }
 }
 
+/// After the rename a cloud is asked about the new path in the form of its listing, with the typed name
+/// encoded. `G%20X` is a name of its own, not the neighbour `G X`, which has a `gone.txt`; and a file
+/// restored in time is found below `My New`. Fails when: the typed name goes into the path as it is.
+#[test]
+fn a_rename_on_a_cloud_looks_for_the_file_under_the_encoded_name() {
+    let docs = "https://contoso.sharepoint.com/sites/a/Shared%20Documents";
+    for batch in [false, true] {
+        for (new, there, want) in [
+            ("G%20X", "G%20X/gone.txt", "F/gone.txt"),
+            ("My New", "My%20New/gone.txt", "My%20New/gone.txt"),
+        ] {
+            let folder = PathBuf::from(format!("{docs}/F"));
+            let gone = key(Path::new(&format!("{docs}/F/gone.txt")));
+            let (store, _) = store_with(&[gone]);
+            let there = format!("{docs}/{there}");
+            let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![there.as_str()]));
+            let items = [(folder.clone(), key(&folder), new)];
+            let free = AtomicBool::new(false);
+            let (result, _) = rename(batch, &items, &cloud, &store, &free, &|| false);
+            result.expect("rename");
+            let want = key(Path::new(&format!("{docs}/{want}")));
+            assert_eq!(store.assigned_keys().join("|"), want, "batch={batch} {new}");
+        }
+    }
+}
+
 /// `back.txt` is not there when the job asks, and is restored before the folder is renamed: it goes with
 /// the folder, and its tag too, also when the job is canceled right after. `gone.txt` stays away. Fails
 /// when: the renamed folder is not looked at afterwards, or not after a cancellation.
