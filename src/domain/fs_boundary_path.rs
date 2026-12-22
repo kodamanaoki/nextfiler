@@ -136,6 +136,49 @@ pub fn split_child(path: &Path) -> (PathBuf, String) {
     )
 }
 
+/// Whether the last segment of the FS boundary path `path` is a percent-encoded name rather than the
+/// name itself: a cloud `https://` URL (SharePoint / OneDrive / Dropbox) (#3483).
+pub fn has_encoded_name(path: &Path) -> bool {
+    is_https_url(&path.to_string_lossy())
+}
+
+/// The name of the item at the FS boundary path `path`, as the user sees it (#3483).
+///
+/// The last segment of an `https://` path is decoded, and a `\` that [`Path::join`] put in is taken
+/// as a separator. Any other path has the name itself there (for a flat-ID cloud, the ID). Empty if
+/// there is no name, as for [`split_child`].
+pub fn boundary_name(path: &Path) -> String {
+    if !has_encoded_name(path) {
+        return split_child(path).1;
+    }
+    let url = path.to_string_lossy().replace('\\', "/");
+    let name = split_child(Path::new(&url)).1;
+    match urlencoding::decode(&name) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => name,
+    }
+}
+
+/// The FS boundary path of the item at `old` after it is renamed to `new_name`, a name as the user
+/// typed it (#3483). [`boundary_name`] gives the name back.
+///
+/// In an `https://` path the name is encoded, as the listing has it. The file system decodes the path
+/// it is given, so with the typed name `my%20file.txt` in it, the path would lead to the neighbour
+/// `my file.txt`, and `my file.txt` would not be equal to the listed path.
+pub fn renamed_path(old: &Path, new_name: &str) -> PathBuf {
+    if has_encoded_name(old) {
+        let url = old.to_string_lossy().replace('\\', "/");
+        return join_child(
+            &split_child(Path::new(&url)).0,
+            &urlencoding::encode(new_name),
+        );
+    }
+    match old.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => join_child(parent, new_name),
+        _ => PathBuf::from(new_name),
+    }
+}
+
 /// Whether `name` is a "one-segment real name" that may be passed to [`join_child`].
 ///
 /// [`join_child`] only joins the spelling it is given as is, so **the guarantee that it points
@@ -351,6 +394,45 @@ mod tests {
             join_child(Path::new("gdrive://root/0B1a"), "New File"),
             PathBuf::from("gdrive://root/0B1a/New File")
         );
+    }
+
+    /// The path after a rename has the form of the listing, and gives the typed name back (#3483).
+    ///
+    /// Fails when: the name goes into an `https://` path as it is, or is encoded in another path.
+    #[test]
+    fn renamed_path_has_the_form_of_the_listing() {
+        for (old, name, want) in [
+            (
+                "https://h.com/d%20d/a.txt",
+                "my file.txt",
+                "https://h.com/d%20d/my%20file.txt",
+            ),
+            (
+                "https://h.com/d/a.txt",
+                "my%20file.txt",
+                "https://h.com/d/my%2520file.txt",
+            ),
+            (
+                "https://h.com/d/a.txt",
+                "a#1 é.txt",
+                "https://h.com/d/a%231%20%C3%A9.txt",
+            ),
+            (
+                "https://h.com/d/a%20b?role=x",
+                "c d",
+                "https://h.com/d/c%20d?role=x",
+            ),
+            ("https://h.com/d\\a.txt", "b c", "https://h.com/d/b%20c"),
+            ("C:\\d d\\a.txt", "my%20file.txt", "C:\\d d\\my%20file.txt"),
+            ("/srv/a.txt", "b #1?.txt", "/srv/b #1?.txt"),
+        ] {
+            let new = renamed_path(Path::new(old), name);
+            assert_eq!(new.to_string_lossy(), want, "{old} -> {name}");
+            assert_eq!(boundary_name(&new), name, "{want}");
+        }
+        assert_eq!(renamed_path(Path::new("a.txt"), "b"), PathBuf::from("b"));
+        // Escapes that are not UTF-8 stay as they are.
+        assert_eq!(boundary_name(Path::new("https://h.com/d/%FF")), "%FF");
     }
 
     /// A spelling that can point outside the current folder is not a "one-segment real name" (#868

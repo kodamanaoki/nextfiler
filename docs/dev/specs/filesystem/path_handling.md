@@ -648,6 +648,8 @@ Appending a child to the spelling that `fs_boundary_path()` returned, and splitt
 | ---- | ---- |
 | `join_child(dir, name)` | `Path::join` only for a local physical path (`is_absolute()` is true), otherwise `/` concatenation. **An https:// URL is appended before the query and the query is reattached** |
 | `split_child(path)` | The inverse of `join_child`. For an https:// URL it removes the query and takes the last segment, and **returns the query to the parent**. Otherwise `Path::parent()` / `Path::file_name()` |
+| `renamed_path(old, new_name)` | Where the item at `old` is after a rename to `new_name`, in the form of the listing: in an https:// URL the name is percent-encoded (#3483) |
+| `boundary_name(path)` | The name the user sees at `path`: the last segment, decoded for an https:// URL (#3483) |
 | `is_plain_child_name(name)` | Whether it is a "one-segment real name" that may be passed (rejects empty / `.` / `..` / separators / `:`, #868) |
 
 - **The discrimination is made by the shape "does it start with `https://`"**. It cannot be decided by "does it contain `?`" — the boundary paths of SFTP /
@@ -663,6 +665,10 @@ Appending a child to the spelling that `fs_boundary_path()` returned, and splitt
   Meanwhile Graph's `create_dir` could read the name and parent **by coincidence correctly** from that broken spelling with `Path::file_name()` /
   `Path::parent()`, so fixing only the joining side would break that one in turn
   (#1804).
+- **Build a path from a typed name with `renamed_path`, and compare names with `boundary_name`** (#3483). The listing encodes the names in an
+  https:// URL and the file system decodes the path it is given, so with the typed name as it is, `my file.txt` was never equal to the listed
+  `my%20file.txt` — the preview of a batch rename missed the conflict — and the literal name `my%20file.txt` led to its neighbour `my file.txt`.
+  Comparing the encoded text is not enough either: `É` (`%C3%89`) and `é` (`%C3%A9`) are one name where case is not told apart.
 - **If you can avoid splitting back at all, choose that** (#1855). `create_dir` now
   takes `(parent, name)` separately and no longer goes through `split_child`. The round trip of joining and then splitting back
   **does not close even if the rules are paired** for an FS where the separator can appear in names — Google Drive allows
