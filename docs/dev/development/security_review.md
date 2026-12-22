@@ -109,8 +109,8 @@ Hardening in place:
   sessions, the signed download links and the MEGA `sid` in it need no sign-in, and an error text
   reaches the screen and the operation log. All but MEGA (`without_url()`) go through
   `http_client::error_text`, which names the cause instead; `tests/http_error_url_test.rs` finds a
-  conversion that does not (#3486). S3 and WebDAV, whose URLs carry no permission, still name it
-  outside their downloads.
+  conversion that does not (#3486). S3 and WebDAV still name it outside their
+  downloads.
 - The Google Drive bearer is attached only for Google hosts.
 - Only public client identifiers are embedded (the Microsoft public client with PKCE, the pCloud
   token-flow client id).

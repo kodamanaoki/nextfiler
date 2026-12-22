@@ -10,9 +10,9 @@
 //!
 //! 1. The argument of `map_err` / `unwrap_or_else` directly after a request (`.send()`, `.json()`,
 //!    `.text()`, `.bytes()` or `.chunk()`, awaited) names one of [`CLEANERS`].
-//! 2. A `match` arm that binds an error (`Err(e)`) and wraps it with `io::Error::other` names one
-//!    too. This is the form of the retry loops, where the request and the arm are apart, so it is
-//!    looked for only in the files that name `reqwest`.
+//! 2. A `match` arm that binds an error (`Err(e)`) and builds a message from it (see
+//!    [`WRAPPERS`]) names one too. This is the form of the retry loops, where the request and the
+//!    arm are apart, so it is looked for only in the files that name `reqwest`.
 //! 3. A function called `map_reqwest_error` names `error_text` or `without_url`.
 //!
 //! A new file system is covered without being listed. A string scan cannot follow a result that is
@@ -20,7 +20,7 @@
 //!
 //! # What is not targeted
 //!
-//! [`EXEMPT`]: these were left out of #3486 because their URLs carry no permission of their own.
+//! [`EXEMPT`]: these were left out of #3486 (a proposal for the clouds and Seafile only).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,14 @@ const EXEMPT: &[&str] = &[
 ];
 
 const CLEANERS: &[&str] = &["error_text", "map_reqwest_error"];
+
+/// What an `Err(e)` arm calls when it turns `e` into an error of ours: `io::Error::other(…)`, and
+/// `to_string` / `format!` for the payload of an `AppError`.
+const WRAPPERS: &[&str] = &["other", "to_string", "format"];
+
+/// Calls whose `Err` is not an HTTP error when a `match` is made directly on them: building a Tokio
+/// runtime, and receiving from a channel.
+const NOT_REQUESTS: &[&str] = &["build", "recv"];
 
 const REQUEST_METHODS: &[&str] = &["send", "json", "text", "bytes", "chunk"];
 
@@ -76,12 +84,16 @@ fn the_scan_finds_each_form() {
         async fn generic() { r.json::<T>().await.map_err(|e| failed(format!("{e}")))?; }
         async fn arm() { match resp { Err(e) => Err(io::Error::other(e)), Ok(r) => Ok(()) } }
         async fn nested_arm() { match x { Ok(Err(e)) => Err(Error::other(format!("{e}"))), _ => a } }
+        async fn app_error_arm() { match r { Err(e) => Err(E::A(e.to_string().into())), _ => a } }
+        async fn format_arm() { match r { Err(e) => Err(E::A(format!("x: {e}"))), _ => a } }
         fn map_reqwest_error(e: reqwest::Error) -> E { E::A(e.to_string()) }
+        impl P { fn map_reqwest_error(e: reqwest::Error) -> E { E::A(e.to_string()) } }
 
         async fn clean() { r.send().await.map_err(|e| E::A(error_text(&e).into()))?; }
         async fn mapped() { r.send().await.map_err(|e| map_reqwest_error(e, "x"))?; }
         async fn clean_arm() { match r { Err(e) => Err(io::Error::other(error_text(&e))), _ => a } }
         async fn defaulted() { r.text().await.unwrap_or_default(); }
+        fn runtime() { match b.build() { Err(e) => Err(E::A(format!("{e}"))), _ => a } }
         fn not_a_request() { block_on(x).map_err(io::Error::other)?; }
 
         #[cfg(test)]
@@ -102,6 +114,9 @@ fn the_scan_finds_each_form() {
             "generic",
             "arm",
             "nested_arm",
+            "app_error_arm",
+            "format_arm",
+            "map_reqwest_error",
             "map_reqwest_error"
         ]
     );
@@ -157,6 +172,7 @@ impl<'ast> Visit<'ast> for NameSearch<'_> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        syn::visit::visit_path(self, &node.path);
         self.walk(node.tokens.clone());
     }
 }
@@ -223,6 +239,7 @@ impl<'ast> Visit<'ast> for Scan {
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         self.function.push(node.sig.ident.to_string());
+        self.check_mapper(&node.sig, &node.block);
         syn::visit::visit_impl_item_fn(self, node);
         self.function.pop();
     }
@@ -243,15 +260,18 @@ impl<'ast> Visit<'ast> for Scan {
         syn::visit::visit_expr_method_call(self, node);
     }
 
-    fn visit_arm(&mut self, node: &'ast syn::Arm) {
-        if self.names_reqwest
-            && binds_an_error(&node.pat)
-            && names_any(&["other"], |s| s.visit_expr(&node.body))
-        {
-            let clean = names_any(CLEANERS, |s| s.visit_expr(&node.body));
-            self.check(clean, node.fat_arrow_token.spans[0]);
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        let local = matches!(node.expr.as_ref(), syn::Expr::MethodCall(call)
+            if NOT_REQUESTS.iter().any(|m| call.method == m));
+        if self.names_reqwest && !local {
+            for arm in &node.arms {
+                if binds_an_error(&arm.pat) && names_any(WRAPPERS, |s| s.visit_expr(&arm.body)) {
+                    let clean = names_any(CLEANERS, |s| s.visit_expr(&arm.body));
+                    self.check(clean, arm.fat_arrow_token.spans[0]);
+                }
+            }
         }
-        syn::visit::visit_arm(self, node);
+        syn::visit::visit_expr_match(self, node);
     }
 }
 

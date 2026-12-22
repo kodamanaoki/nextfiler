@@ -19,7 +19,8 @@ not listed.
 - When a transfer or another request to a cloud or to Seafile fails because of the network, the
   message and the operation log no longer contain the address of the request, which for some
   transfers works without signing in. They name the cause instead, such as a timeout or a refused
-  connection. Entries already in the operation log are not changed (#3486).
+  connection. MEGA already left the address out and is not changed, and neither are the entries
+  already in the operation log (#3486).
 
 ## [0.2.1] - 2026-12-05
 
