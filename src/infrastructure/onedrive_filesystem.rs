@@ -290,17 +290,17 @@ impl GraphFileSystem<OneDriveProvider> {
     async fn list_sharing_url_async(
         &self,
         sharing_url: &str,
+        token: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
         let share_id = encode_sharing_url(sharing_url);
-        let token = self.get_token()?;
 
         // Fetch the metadata (webUrl, etc.) of the shared item
         let item_url = format!("{}/shares/{}/driveItem", self.base_url, share_id);
         let response = self
             .client
             .get(&item_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
@@ -381,7 +381,7 @@ impl GraphFileSystem<OneDriveProvider> {
             let response = self
                 .client
                 .get(&url)
-                .bearer_auth(&token)
+                .bearer_auth(token)
                 .send()
                 .await
                 .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
@@ -694,8 +694,9 @@ impl GraphProvider for OneDriveProvider {
     async fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
+        token: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
-        fs.list_sharing_url_async(url, cancel).await
+        fs.list_sharing_url_async(url, token, cancel).await
     }
 }
