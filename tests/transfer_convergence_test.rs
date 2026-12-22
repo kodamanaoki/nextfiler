@@ -125,7 +125,9 @@ const NON_TRANSFER_REQUESTS: [&str; 55] = [
     // Batch file creation (#2678). Only creates in place and has no destination to carry to.
     "request_create_files_from_template",
     "request_rename",
+    "request_rename_probing",
     "request_batch_rename",
+    "request_batch_rename_probing",
     "request_change_attributes",
     "request_update_timestamps",
     // Only removes `Zone.Identifier` (#1373). Like an attribute change, it rewrites the target
