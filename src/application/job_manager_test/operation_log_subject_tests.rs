@@ -130,6 +130,7 @@ fn rename_job_declares_from_and_to() {
     let job = RenameJob {
         target: PathBuf::from("C:\\src\\a.txt"),
         new_name: "z.txt".to_string(),
+        probe_sources: Vec::new(),
         intent: RenameIntent::NewName,
         fs,
         hwnd: None,
@@ -151,6 +152,7 @@ fn batch_rename_declares_each_pair() {
         status,
     };
     let job = BatchRenameJob {
+        probe_sources: Vec::new(),
         plan: RenamePlan {
             entries: vec![
                 entry("a.txt", "x.txt", EntryStatus::Ok),
@@ -464,6 +466,7 @@ fn rename_records_where_it_actually_landed() {
     let job = RenameJob {
         target: PathBuf::from("C:\\src\\a.txt"),
         new_name: "b.txt".to_string(),
+        probe_sources: Vec::new(),
         intent: RenameIntent::NewName,
         fs,
         hwnd: None,

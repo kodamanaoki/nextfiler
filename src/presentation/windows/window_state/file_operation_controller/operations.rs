@@ -1660,7 +1660,7 @@ impl FileOperationController {
     }
 
     /// What the job of `plan` is to ask its source about before the transfer
-    /// ([`TagFollowPlan::source_probes`], #3466, #3471).
+    /// ([`TagFollowPlan::source_probes`], #3466, #3471, #3476).
     ///
     /// [`TagFollowPlan::source_probes`]: crate::application::tag_follow::TagFollowPlan::source_probes
     fn tag_source_probes(
@@ -4358,15 +4358,19 @@ impl FileOperationController {
             .filter(|_| state.ui.tags.store().is_some_and(|s| !s.is_empty()))
             .map(
                 |key| crate::application::tag_follow::TagFollowPlan::Rename {
+                    path: path.clone(),
                     key,
                     new_name: new_name.clone(),
                 },
             );
+        // The tagged files below the item, for the job to ask which are gone (#3476).
+        let probes = Self::tag_source_probes(state, follow.as_ref());
         let job_id =
             Self::with_job_manager_history(state, Some(JobHistoryContext::Forward(record)), |jm| {
-                jm.request_rename(
+                jm.request_rename_probing(
                     path,
                     new_name,
+                    probes,
                     crate::domain::file_system::RenameIntent::NewName,
                     fs,
                     Some(window.into()),
@@ -4578,12 +4582,15 @@ impl FileOperationController {
                 fs: active_fs.clone(),
                 undo,
             };
+        // The tagged files below the items, for the job to ask which are gone (#3476).
+        let probes = Self::tag_source_probes(state, follow.as_ref());
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardBatchRename(pending)),
             |jm| {
-                jm.request_batch_rename(
+                jm.request_batch_rename_probing(
                     plan,
+                    probes,
                     crate::domain::file_system::RenameIntent::NewName,
                     active_fs,
                     Some(window.into()),
@@ -14760,7 +14767,7 @@ mod tests {
             .next()
             .expect("a tag-following plan must be registered as well");
         match plan {
-            crate::application::tag_follow::TagFollowPlan::Rename { key, new_name } => {
+            crate::application::tag_follow::TagFollowPlan::Rename { key, new_name, .. } => {
                 assert_eq!(
                     key,
                     &VirtualPath::from_string(LOCAL_PIN).to_canonical_url(),
@@ -20533,6 +20540,111 @@ mod tests {
             [r"s\F\a.txt", r"s\F\b.txt"],
             [r"d\F\a.txt", r"d\F\b.txt"],
         );
+    }
+
+    /// #3476: a rename of `F` to `G`, single and in a batch, from the submission to the completion with
+    /// the real job on a temp folder, and then its Undo and Redo. Before each step one more file is gone
+    /// from the folder (`a.txt`, `b.txt`, `c.txt`), and its key stays where the file was. `d.txt` is there
+    /// all the time and takes its tag along. Fails when: one of the six submissions does not hand the job
+    /// the files to ask about.
+    #[test]
+    fn a_rename_and_its_undo_and_redo_leave_the_tags_of_gone_files() {
+        use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
+        use crate::application::job_manager::{JobManager, file_op};
+        use crate::application::tag_follow::TagFollowPlan;
+        use crate::domain::tag::TagStore;
+        use crate::infrastructure::local_filesystem::LocalFileSystem;
+        use crate::tests::mocks::CapturingFileOperationNotifier;
+
+        for batch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |rel: &str| dir.path().join(rel);
+            let key =
+                |rel: &str| VirtualPath::from_string(at(rel).to_str().unwrap()).to_canonical_url();
+            std::fs::create_dir(at("F")).unwrap();
+            for name in ["b.txt", "c.txt", "d.txt"] {
+                std::fs::write(at("F").join(name), name).unwrap();
+            }
+            let (mut state, store, tag) = state_with_tagged(&key(r"F\a.txt"), vec![]);
+            for name in ["b.txt", "c.txt", "d.txt"] {
+                store.assign(&key(&format!(r"F\{name}")), &tag);
+            }
+            let notifier = std::sync::Arc::new(CapturingFileOperationNotifier::new());
+            state.services.job_manager = Some(JobManager::new(notifier.clone()));
+            let fs: std::sync::Arc<dyn crate::domain::FileSystem> =
+                std::sync::Arc::new(LocalFileSystem::new());
+            state.services.file_system = fs.clone();
+            let window = HWND(std::ptr::null_mut());
+            let op = if batch {
+                let plan = RenamePlan {
+                    entries: vec![RenamePlanEntry {
+                        old_path: at("F"),
+                        old_name: "F".into(),
+                        new_name: "G".into(),
+                        new_path: at("G"),
+                        status: EntryStatus::Ok,
+                    }],
+                };
+                let undo = BatchRenameUndo {
+                    entries: vec![RenamedEntry {
+                        old_path: at("F"),
+                        old_name: "F".into(),
+                        new_path: at("G"),
+                        new_name: "G".into(),
+                    }],
+                };
+                let follow = TagFollowPlan::BatchRename {
+                    sources: [(at("F"), key("F"))].into(),
+                };
+                FileOperationController::submit_batch_rename(
+                    &mut state,
+                    plan,
+                    undo,
+                    fs,
+                    Some(follow),
+                    window,
+                );
+                file_op::BATCH_RENAME
+            } else {
+                assert!(FileOperationController::submit_single_rename(
+                    &mut state,
+                    window,
+                    0,
+                    at("F"),
+                    "F".into(),
+                    "G".into(),
+                    fs,
+                    Some(key("F")),
+                ));
+                file_op::RENAME
+            };
+            let mut steps = 0;
+            let mut finish = |state: &mut WindowState, step: &str, tagged: [&str; 4]| {
+                steps += 1;
+                let job = *state.ui.undo.pending.keys().next().expect("a job");
+                notifier.wait_for_completion_count(steps);
+                let info = notifier.transfer_undos.lock().unwrap()[steps - 1].clone();
+                UndoController::handle_completion(state, job, op, true, info);
+                let mut keys = store.assigned_keys();
+                keys.sort();
+                let mut want: Vec<String> = tagged.iter().map(|rel| key(rel)).collect();
+                want.sort();
+                assert_eq!(keys, want, "batch={batch} {step}");
+            };
+            let first = [r"F\a.txt", r"G\b.txt", r"G\c.txt", r"G\d.txt"];
+            finish(&mut state, "rename", first);
+
+            std::fs::remove_file(at(r"G\b.txt")).unwrap();
+            UndoController::perform_undo(&mut state, window);
+            let undone = [r"F\a.txt", r"G\b.txt", r"F\c.txt", r"F\d.txt"];
+            finish(&mut state, "undo", undone);
+
+            std::fs::remove_file(at(r"F\c.txt")).unwrap();
+            UndoController::perform_redo(&mut state, window);
+            let redone = [r"F\a.txt", r"G\b.txt", r"F\c.txt", r"G\d.txt"];
+            finish(&mut state, "redo", redone);
+            assert!(at(r"G\d.txt").exists() && !at("F").exists());
+        }
     }
 
     /// When the Undo of a copy could send only some of the destinations to the Recycle Bin, the

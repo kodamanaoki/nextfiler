@@ -805,12 +805,14 @@ pub struct TransferUndoInfo {
     /// everything else below arrived under its own name.
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
     /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`],
-    /// [`MoveJob::probe_sources`], [`DuplicateJob::probe_sources`]) that were certainly absent from
-    /// their source file system before the transfer (#3461, #3465, #3466, #3467, #3471). A source
+    /// [`MoveJob::probe_sources`], [`DuplicateJob::probe_sources`], [`RenameJob::probe_sources`],
+    /// [`BatchRenameJob::probe_sources`]) that were certainly absent from their source file system
+    /// before the transfer (#3461, #3465, #3466, #3467, #3471, #3476). A source
     /// that was gone from the start leaves no row on any route, so it is not in
     /// [`unarrived`](Self::unarrived). The reader is the tag follow-up of a copy or a duplicate and
     /// of their Redo, which must not tag a key that has no file in the folder it created, and that
-    /// of a move and of its Undo / Redo, which must also leave the key at the sending side. A probe
+    /// of a move or a rename and of their Undo / Redo, which must also leave the key at the sending
+    /// side (not below a folder renamed only in case, where the old path leads to the new one). A probe
     /// that failed (unknown) is not recorded. Each has the products that hold it all the same,
     /// because it was restored while the job ran.
     pub gone_sources: Vec<GoneSource>,
@@ -2100,9 +2102,26 @@ impl JobManager {
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
+        self.request_rename_probing(target, new_name, Vec::new(), intent, fs, hwnd)
+    }
+
+    /// [`request_rename`](Self::request_rename) of a folder with tagged files below it (#3476): the
+    /// job asks before the rename which of `probe_sources` are gone, for example to the Recycle Bin,
+    /// and puts the certainly absent ones in [`TransferUndoInfo::gone_sources`]. Each names `target`
+    /// as its [`SourceProbe::item`].
+    pub fn request_rename_probing(
+        &self,
+        target: PathBuf,
+        new_name: String,
+        probe_sources: Vec<SourceProbe>,
+        intent: crate::domain::file_system::RenameIntent,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> Option<JobId> {
         Some(self.submit(Box::new(RenameJob {
             target,
             new_name,
+            probe_sources,
             intent,
             fs,
             hwnd: hwnd.map(|h| h.0),
@@ -2119,11 +2138,26 @@ impl JobManager {
         fs: Arc<dyn FileSystem>,
         hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
+        self.request_batch_rename_probing(plan, Vec::new(), intent, fs, hwnd)
+    }
+
+    /// [`request_batch_rename`](Self::request_batch_rename) with the tagged files below the items to
+    /// ask about, as [`request_rename_probing`](Self::request_rename_probing) (#3476). Each names the
+    /// old path of its item.
+    pub fn request_batch_rename_probing(
+        &self,
+        plan: crate::application::batch_rename::RenamePlan,
+        probe_sources: Vec<SourceProbe>,
+        intent: crate::domain::file_system::RenameIntent,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+    ) -> Option<JobId> {
         if !plan.has_applicable() {
             return None;
         }
         Some(self.submit(Box::new(BatchRenameJob {
             plan,
+            probe_sources,
             intent,
             fs,
             hwnd: hwnd.map(|h| h.0),
