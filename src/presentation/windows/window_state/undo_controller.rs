@@ -19651,6 +19651,64 @@ mod tests {
         }
     }
 
+    /// PR #3479 review: `sub`, which went into `Sub`, was empty, so the record notes nothing below it. Fails
+    /// when: a joined folder is told by what is in it, and the tag of `Sub` is dropped with `sub`.
+    #[test]
+    fn a_partly_done_copy_redo_keeps_the_tag_of_a_folder_that_an_empty_one_joined() {
+        let at = copied_at(&dest_of(0).join("Sub"));
+        let mut entry = copy3(vec![at.clone()], Some(vec![1, 0, 0]));
+        let pairs = partly_created_info(&dest_of(0), &[("sub", "Sub")], &[]);
+        if let OperationRecord::Copy {
+            descendant_landings,
+            ..
+        } = &mut entry.record
+        {
+            descendant_landings.insert(src_of(0), pairs.partly_arrived[0].descendants.clone());
+        }
+        let info = with_gone(
+            partly_created_info(&dest_of(0), &[], &[("x.txt", true)]),
+            &[(src_of(0).join("sub"), true)],
+        );
+        assert_eq!(
+            history_applied_tag_changes(&entry, false, true, Some(&info)),
+            [at]
+        );
+    }
+
+    /// PR #3479 review: a new file at the source has the name that `a.txt` landed under before
+    /// (`a~1.txt`), and it is among the noted pairs of this Redo. The tag is of `a.txt`, so it goes to
+    /// where that one landed, or nowhere, also where the folder was there before. Fails when: the pair of
+    /// the new file is found by that name.
+    #[test]
+    fn a_partly_done_copy_redo_does_not_take_a_new_file_for_a_renamed_child() {
+        let (entry, [dir, ..]) = copy_entry_with_a_renamed_child();
+        let new = ("a~1.txt", "a~1~1.txt");
+        let applied = |merged: bool, pairs: &[(&str, &str)], gone: &[(PathBuf, bool)]| {
+            let mut info = partly_created_info(&dest_of(0), pairs, &[("x.txt", true)]);
+            info.partly_arrived[0].merged = merged;
+            info.partly_arrived[0].paired = merged;
+            info.exact_sent_dirs = std::collections::HashSet::from([src_of(0)]);
+            history_applied_tag_changes(&entry, false, true, Some(&with_gone(info, gone)))
+        };
+        let upper_gone = (src_of(0).join("A.txt"), true);
+        let own = [dir, copied_at(&dest_of(0).join("a.txt"))];
+        assert_eq!(
+            applied(false, &[new], std::slice::from_ref(&upper_gone)),
+            own
+        );
+        for pairs in [[new, ("a.txt", "a.txt")], [("a.txt", "a.txt"), new]] {
+            assert_eq!(
+                applied(true, &pairs, std::slice::from_ref(&upper_gone)),
+                own,
+                "{pairs:?}"
+            );
+        }
+        let both = [upper_gone, (src_of(0).join("a.txt"), true)];
+        for merged in [false, true] {
+            assert_eq!(applied(merged, &[new], &both), own[..1], "{merged}");
+        }
+    }
+
     /// #3444: the folder was created anew and only a part of it arrived, and `b.txt` met another item of
     /// the transfer there, so it has a new name. Only such a child is noted as a pair; the others are
     /// where their names say, also if the folder itself got another name. Fails when: the pair is not

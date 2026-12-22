@@ -771,19 +771,27 @@ fn arrived_changes(
         .iter()
         .map(|c| (c.src.as_path(), &c.dest))
         .collect();
-    let at_source = NamesAtSource::new(match item.only_renamed {
-        true => item.previous,
-        false => &[],
-    });
+    let at_source = NamesAtSource::new(item.previous);
     let by_sent = SentPairs::new(item.arrived, exact_dirs);
     let mut by_names: HashMap<Vec<String>, &crate::application::job_manager::DescendantLanding> =
         HashMap::new();
     let mut by_folded: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    for child in item.arrived {
-        let place = previous
-            .get(child.src.as_path())
-            .map_or(child.src.as_path(), |dest| dest.as_path());
+    // Those whose place is noted come first. A child that is not noted can have the name that another one
+    // landed under (a new `a~1.txt`), and the changes there are of that other one, whether it arrived or
+    // not (PR #3479 review). Only the folder that a noted one went into is there itself.
+    let (noted, others): (Vec<_>, Vec<_>) = item
+        .arrived
+        .iter()
+        .partition(|child| previous.contains_key(child.src.as_path()));
+    for child in noted.into_iter().chain(others) {
+        let before = previous.get(child.src.as_path());
+        let place = before.map_or(child.src.as_path(), |dest| dest.as_path());
         let names = names_of(place, child.rel_dir.len());
+        if before.is_none()
+            && (by_names.contains_key(&names) || at_source.get(&names).is_some_and(|n| !n.joined))
+        {
+            continue;
+        }
         by_folded
             .entry(location_match_key(&format!(
                 "{planned_url}/{}",
@@ -882,21 +890,21 @@ struct NamesAtSource {
 
 struct NamedAtSource {
     names: Vec<String>,
-    /// A folder that went into another one of the transfer whose name differs in case only.
+    /// A folder that went into another one of the transfer, whose name differs in case only. Two files
+    /// that meet do not end up like this in a record: one gets another name, or the copy that replaced
+    /// one with the other cannot be undone. So it needs no look at what is in it: it can be empty.
     joined: bool,
 }
 
 impl NamesAtSource {
     fn new(previous: &[crate::application::job_manager::DescendantLanding]) -> Self {
-        let folders: HashSet<&Path> = previous.iter().filter_map(|c| c.src.parent()).collect();
         let by_place = previous
             .iter()
             .filter(|c| !c.rel_dir.is_empty())
             .map(|c| {
                 let place = names_of(&c.dest, c.rel_dir.len());
                 let names = names_of(&c.src, c.rel_dir.len());
-                let joined = folders.contains(c.src.as_path())
-                    && place.last() != names.last()
+                let joined = place.last() != names.last()
                     && place.last().map(|n| n.to_lowercase())
                         == names.last().map(|n| n.to_lowercase());
                 (place, NamedAtSource { names, joined })
