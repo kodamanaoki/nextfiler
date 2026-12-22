@@ -213,10 +213,12 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<serde_json::Value, AppError>> + Send;
 
     /// Resolves a sharing link and lists the contents of the folder (a provider-specific route).
-    /// `cancel` is looked at before every request (#3474).
+    /// `token` is the access token of the listing: on a 401, the caller tells `force_refresh` that it
+    /// was refused (#3482). `cancel` is looked at before every request (#3474).
     fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
+        token: &str,
         cancel: Option<&AtomicBool>,
     ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send;
 }
@@ -475,7 +477,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         check_cancellation(cancel)?;
         let url_str = path.to_string_lossy();
         if P::is_sharing_url(url_str.as_ref()) {
-            return P::list_sharing_url(self, url_str.as_ref(), cancel).await;
+            return P::list_sharing_url(self, url_str.as_ref(), token, cancel).await;
         }
 
         let ctx = self.provider.resolve_context(self, path).await?;

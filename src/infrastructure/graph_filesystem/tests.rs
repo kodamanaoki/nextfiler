@@ -84,6 +84,7 @@ impl GraphProvider for TestProvider {
     async fn list_sharing_url(
         _fs: &GraphFileSystem<Self>,
         _url: &str,
+        _token: &str,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
         unreachable!("TestProvider does not verify sharing links")

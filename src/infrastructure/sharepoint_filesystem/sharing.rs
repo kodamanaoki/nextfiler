@@ -32,13 +32,35 @@ fn encode_sharing_url(url: &str) -> String {
     format!("u!{}", encoded)
 }
 
+/// Sends one GET of the sharing link listing. A 401 becomes [`AppError::Unauthorized`], on which the
+/// caller refreshes the access token and lists again, as for an ordinary folder (#3482).
+async fn get_shared(
+    fs: &SharePointFileSystem,
+    url: &str,
+    token: &str,
+    context: &str,
+) -> Result<reqwest::Response, AppError> {
+    let response = fs
+        .client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(AppError::Unauthorized);
+    }
+    graph_api_utils::check_graph_response(response, context, AppError::SharePointError).await
+}
+
 /// Resolves a SharePoint sharing link and lists the contents of the folder.
 ///
-/// `cancel` is looked at between the two requests (#3474). The caller has looked at it just before
-/// this.
+/// `cancel` is looked at before every page of the children (#3474). The caller has looked at it just
+/// before this.
 pub(crate) async fn list_sharing_url_async(
     fs: &SharePointFileSystem,
     sharing_url: &str,
+    token: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<FileItem>, AppError> {
     log::debug!(
@@ -46,7 +68,6 @@ pub(crate) async fn list_sharing_url_async(
         sharing_url
     );
     let share_id = encode_sharing_url(sharing_url);
-    let token = fs.get_token()?;
 
     // Fetch the metadata (webUrl) of the shared item
     #[derive(serde::Deserialize)]
@@ -56,18 +77,8 @@ pub(crate) async fn list_sharing_url_async(
     }
 
     let item_url = format!("{}/shares/{}/driveItem", fs.base_url, share_id);
-    let response = fs
-        .client
-        .get(&item_url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
-    let response =
-        graph_api_utils::check_graph_response(response, "driveItem", AppError::SharePointError)
-            .await?;
-
-    let shared_item: SharedItem = response
+    let shared_item: SharedItem = get_shared(fs, &item_url, token, "driveItem")
+        .await?
         .json()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
@@ -104,45 +115,42 @@ pub(crate) async fn list_sharing_url_async(
     ));
 
     // Fetch the child items
-    check_cancellation(cancel)?;
-    let children_url = format!("{}/shares/{}/driveItem/children", fs.base_url, share_id);
-    let response = fs
-        .client
-        .get(&children_url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
-    let response =
-        graph_api_utils::check_graph_response(response, "children", AppError::SharePointError)
-            .await?;
+    let mut next_url = Some(format!(
+        "{}/shares/{}/driveItem/children",
+        fs.base_url, share_id
+    ));
+    while let Some(url) = next_url.take() {
+        check_cancellation(cancel)?;
+        let json: GraphResponse<GraphItem> = get_shared(fs, &url, token, "children")
+            .await?
+            .json()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
 
-    let json: GraphResponse<GraphItem> = response
-        .json()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        for gi in json.value {
+            let file_type = if gi.folder.is_some() {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
 
-    for gi in json.value {
-        let file_type = if gi.folder.is_some() {
-            FileType::Directory
-        } else {
-            FileType::File
-        };
+            let last_modified = gi.last_modified_time();
+            let created = gi.created_time();
 
-        let last_modified = gi.last_modified_time();
-        let created = gi.created_time();
+            // If there is a webUrl, use it as the path; otherwise build it from the parent path
+            let child_path = if let Some(web_url) = gi.web_url {
+                PathBuf::from(web_url)
+            } else {
+                PathBuf::from(format!("{}/{}", folder_web_url, gi.name))
+            };
 
-        // If there is a webUrl, use it as the path; otherwise build it from the parent path
-        let child_path = if let Some(web_url) = gi.web_url {
-            PathBuf::from(web_url)
-        } else {
-            PathBuf::from(format!("{}/{}", folder_web_url, gi.name))
-        };
+            items.push(
+                FileItem::new(gi.name, child_path, file_type, gi.size, last_modified, 0)
+                    .with_created(created),
+            );
+        }
 
-        items.push(
-            FileItem::new(gi.name, child_path, file_type, gi.size, last_modified, 0)
-                .with_created(created),
-        );
+        next_url = json.next_link;
     }
 
     Ok(items)

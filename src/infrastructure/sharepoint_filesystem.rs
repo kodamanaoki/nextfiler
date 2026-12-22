@@ -160,8 +160,9 @@ impl GraphProvider for SharePointProvider {
     fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
+        token: &str,
         cancel: Option<&AtomicBool>,
     ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send {
-        sharing::list_sharing_url_async(fs, url, cancel)
+        sharing::list_sharing_url_async(fs, url, token, cancel)
     }
 }

@@ -2555,3 +2555,144 @@ fn list_directory_cancelled_during_the_retry_requests_no_second_page() {
     retried.assert();
     second.assert();
 }
+
+// -----------------------------------------------------------------------
+// Sharing link: every page, and a 401 (#3482)
+// -----------------------------------------------------------------------
+
+const SHARING_LINK: &str = "https://contoso.sharepoint.com/:f:/s/s/abc";
+
+/// The requests of listing [`SHARING_LINK`] and their replies: the shared item and its children in
+/// two pages.
+fn sharing_link_replies(server: &Server) -> [(mockito::Matcher, String); 3] {
+    let file = |name: &str| {
+        format!(
+            r#"{{"name": "{name}", "size": 1, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}}"#
+        )
+    };
+    [
+        (
+            mockito::Matcher::Regex(r"^/shares/[^/]+/driveItem$".to_string()),
+            r#"{"webUrl": "https://contoso.sharepoint.com/sites/s/Shared%20Documents/F"}"#
+                .to_string(),
+        ),
+        (
+            mockito::Matcher::Regex(r"^/shares/[^/]+/driveItem/children$".to_string()),
+            format!(
+                r#"{{"value": [{}], "@odata.nextLink": "{}/page2"}}"#,
+                file("a.txt"),
+                server.url()
+            ),
+        ),
+        (
+            mockito::Matcher::Exact("/page2".to_string()),
+            format!(r#"{{"value": [{}]}}"#, file("b.txt")),
+        ),
+    ]
+}
+
+fn names(items: &[FileItem]) -> Vec<&str> {
+    items.iter().map(|item| item.name.as_str()).collect()
+}
+
+/// The items after the first page are listed too, and every request carries the access token.
+#[test]
+fn sharing_link_lists_every_page() {
+    let mut server = Server::new();
+    let mocks = sharing_link_replies(&server).map(|(path, body)| {
+        server
+            .mock("GET", path)
+            .match_header("authorization", "Bearer initial_token")
+            .with_status(200)
+            .with_body(body)
+            .expect(1)
+            .create()
+    });
+
+    let fs = create_test_fs_refreshable(&server.url());
+    let items = collect_directory(&fs, Path::new(SHARING_LINK)).unwrap();
+
+    assert_eq!(names(&items), ["..", "a.txt", "b.txt"]);
+    for mock in mocks {
+        mock.assert();
+    }
+}
+
+/// A cancellation during the first page requests no second.
+#[test]
+fn sharing_link_cancelled_during_the_first_page_requests_no_second() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut server = Server::new();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut index = 0;
+    let mocks = sharing_link_replies(&server).map(|(path, body)| {
+        let pressed = cancel.clone();
+        let at = index;
+        index += 1;
+        server
+            .mock("GET", path)
+            .with_status(200)
+            .with_body_from_request(move |_| {
+                if at == 1 {
+                    pressed.store(true, Ordering::Relaxed);
+                }
+                body.clone().into_bytes()
+            })
+            .expect(usize::from(at <= 1))
+            .create()
+    });
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    let result = fs.list_directory(Path::new(SHARING_LINK), &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(sink.items.is_empty());
+    for mock in mocks {
+        mock.assert();
+    }
+}
+
+/// A 401 for the shared item or for either page of its children: the token is refreshed, and the
+/// listing is sent again from the start with the new one, so no item is listed twice.
+#[test]
+fn sharing_link_refused_with_a_401_is_listed_again_with_a_refreshed_token() {
+    for refused_at in 0..3 {
+        let mut server = Server::new();
+        let mut mocks = Vec::new();
+        for (index, (path, body)) in sharing_link_replies(&server).into_iter().enumerate() {
+            let refused = index == refused_at;
+            mocks.push(
+                server
+                    .mock("GET", path.clone())
+                    .match_header("authorization", "Bearer initial_token")
+                    .with_status(if refused { 401 } else { 200 })
+                    .with_body(if refused { "Unauthorized" } else { &body })
+                    .expect(usize::from(index <= refused_at))
+                    .create(),
+            );
+            mocks.push(
+                server
+                    .mock("GET", path)
+                    .match_header("authorization", "Bearer refreshed_token")
+                    .with_status(200)
+                    .with_body(&body)
+                    .expect(1)
+                    .create(),
+            );
+        }
+
+        let fs = create_test_fs_refreshable(&server.url());
+        let items = collect_directory(&fs, Path::new(SHARING_LINK))
+            .unwrap_or_else(|e| panic!("refused at {refused_at}: {e:?}"));
+
+        assert_eq!(names(&items), ["..", "a.txt", "b.txt"], "{refused_at}");
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+}
