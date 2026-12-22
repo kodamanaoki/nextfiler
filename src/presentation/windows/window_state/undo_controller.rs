@@ -3610,17 +3610,9 @@ fn partly_arrived_tag_changes(
     if info.partly_arrived.is_empty() {
         return Vec::new();
     }
-    let is_copy = matches!(entry.record, OperationRecord::Copy { .. });
-    // Where the pairs name everything that arrived, no row is read.
-    let reads_rows = info.partly_arrived.iter().any(|p| !p.paired);
-    let (unarrived, gone) = if is_copy && reads_rows {
-        let gone = info.gone_sources.iter().map(|gone| &gone.item);
-        (
-            at_recorded_landings(&info.unarrived, items, descendant_landings),
-            at_recorded_landings(gone, items, descendant_landings),
-        )
-    } else {
-        (info.unarrived.clone(), Vec::new())
+    let gone_sources = match &entry.record {
+        OperationRecord::Copy { .. } => info.gone_sources.as_slice(),
+        _ => &[],
     };
     let (_, slices) = item_tag_slices(entry, items.len());
     let mut out = Vec::new();
@@ -3651,9 +3643,12 @@ fn partly_arrived_tag_changes(
             descendant_landings.get(src).map_or(&[], Vec::as_slice),
             !undo,
             // One restored in time for this item arrived with it (PR #3472 review).
-            unarrived
-                .iter()
-                .chain(missing_in(info, &gone, Some(&partial.dest))),
+            info.unarrived.iter().chain(
+                gone_sources
+                    .iter()
+                    .filter(|gone| gone.is_missing_in(&partial.dest))
+                    .map(|gone| &gone.item),
+            ),
             &info.exact_sent_dirs,
         ));
     }
@@ -3694,8 +3689,7 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     // and the folder created anew holds nothing of that name (#3461). The job asked the source
     // for each of them (`redo_probe_sources`), and those certainly absent are matched like rows,
     // spelled by the landing the record holds for them.
-    let gone = info.gone_sources.iter().map(|gone| &gone.item);
-    let gone = at_recorded_landings(gone, items, descendant_landings);
+    let gone = gone_at_recorded_landings(info, items, descendant_landings);
     let actual = actual_index(info);
     let rows: Vec<tag_follow::UnarrivedRows> = items
         .iter()
@@ -3778,28 +3772,28 @@ fn missing_in<'a>(
         .map(|(item, _)| item)
 }
 
-/// `rows`, sources that did not arrive in the Redo of a copy: those found gone
-/// ([`TransferUndoInfo::gone_sources`], #3461), or the rows of a folder that arrived in part
-/// ([`TransferUndoInfo::unarrived`], #3475). One for each, in the same order, each at or below a child that
+/// The sources found gone ([`TransferUndoInfo::gone_sources`], #3461), each at or below a child that
 /// the record notes under another name (`descendant_landings`, #3451) rewritten so that
 /// [`tag_follow::UnarrivedRows::landed_under`], which only swaps the item's source for its
 /// destination, arrives at that landing (`src\a.txt` noted at `dest\a~1.txt` becomes
 /// `src\a~1.txt`). The others are kept as they are. This is the reverse of how
 /// [`redo_probe_sources`] turned the landing back into the source.
-fn at_recorded_landings<'a>(
-    rows: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
+fn gone_at_recorded_landings(
+    info: &TransferUndoInfo,
     items: &[(PathBuf, PathBuf)],
     descendant_landings: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
 ) -> Vec<crate::application::job_manager::UnarrivedItem> {
-    rows.into_iter()
-        .map(|row| {
+    info.gone_sources
+        .iter()
+        .map(|gone| &gone.item)
+        .map(|gone| {
             let respelled = items.iter().find_map(|(src, dest)| {
                 descendant_landings
                     .get(src)
                     .into_iter()
                     .flatten()
                     .filter_map(|landing| {
-                        let rest = row.path.strip_prefix(&landing.src).ok()?;
+                        let rest = gone.path.strip_prefix(&landing.src).ok()?;
                         let below = landing.dest.strip_prefix(dest).ok()?;
                         // `join("")` would add a separator, so an empty rest is not joined.
                         let at: PathBuf = src
@@ -3816,10 +3810,10 @@ fn at_recorded_landings<'a>(
                 // The landing is a name of its own, so it is matched as spelled.
                 Some(path) => crate::application::job_manager::UnarrivedItem {
                     exact_components: vec![true; path.components().count()],
-                    fs: row.fs.clone(),
+                    fs: gone.fs.clone(),
                     path,
                 },
-                None => row.clone(),
+                None => gone.clone(),
             }
         })
         .collect()
@@ -5085,7 +5079,9 @@ fn undo_transfer_sources(record: &OperationRecord) -> Vec<TransferSource> {
 /// without asking, its tag would go to a name with no file in the folder the Redo creates. The
 /// landing is turned back into the source through the landing noted below the item
 /// (`descendant_landings`: a name changed on the way, #3451) or else by its path below the item's
-/// destination. A key that is neither (an ID-based landing) is not asked about and keeps its tag;
+/// destination. Only the pair of the file itself is taken, not that of a folder above it: what is below
+/// a renamed folder has pairs of its own, and where `sub` went into `Sub`, a file without one was in `Sub`
+/// (#3475). A key that is neither (an ID-based landing) is not asked about and keeps its tag;
 /// so is the item itself, which the pre-submission check and the job look at.
 ///
 /// Nothing is asked where the keys of the destination go by identity: every arrival below an item is
@@ -5119,18 +5115,9 @@ fn redo_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
                 .get(src)
                 .into_iter()
                 .flatten()
-                .filter_map(|landing| {
-                    let rest = at.strip_prefix(&landing.dest).ok()?;
-                    if by_identity && !rest.as_os_str().is_empty() {
-                        return None;
-                    }
-                    // `join("")` would add a separator that the file system reads as a folder.
-                    let source: PathBuf =
-                        landing.src.components().chain(rest.components()).collect();
-                    Some((landing.dest.components().count(), source))
-                })
-                .max_by_key(|(depth, _)| *depth)
-                .map(|(_, source)| source);
+                .find(|landing| landing.dest == at)
+                // Without a separator at the end, which the file system reads as a folder.
+                .map(|landing| landing.src.components().collect::<PathBuf>());
             let source = noted.or_else(|| {
                 let rest = at.strip_prefix(dest).ok()?;
                 (!by_identity && !rest.as_os_str().is_empty()).then(|| src.join(rest))
@@ -19576,6 +19563,90 @@ mod tests {
                 history_applied_tag_changes(&entry, false, true, Some(&info)),
                 want,
                 "{skipped}"
+            );
+        }
+    }
+
+    /// #3475 (self-review): the first copy put `sub` into `Sub`, because the destination ignores case.
+    /// `Sub` has `up.txt` and `sub` has `c.txt`; the record notes the pairs of `sub` only. What is below
+    /// the one folder is told apart by its own pair. Fails when: the pair of the folder is taken for all
+    /// that is below it (the tag of `up.txt` moves to `sub`, or is dropped with `sub`), also when the job
+    /// is told what to ask about.
+    #[test]
+    fn a_partly_done_copy_redo_tells_two_joined_folders_apart() {
+        let dir = dest_of(0);
+        let changes = ["Sub", "Sub\\up.txt", "Sub\\c.txt"].map(|n| copied_at(&dir.join(n)));
+        let mut entry = copy3(changes.to_vec(), Some(vec![3, 0, 0]));
+        let OperationRecord::Copy {
+            descendant_landings,
+            ..
+        } = &mut entry.record
+        else {
+            panic!("a copy");
+        };
+        let joined = [("sub", "Sub"), ("sub\\c.txt", "Sub\\c.txt")];
+        let pairs = partly_created_info(&dir, &joined, &[]).partly_arrived[0]
+            .descendants
+            .clone();
+        descendant_landings.insert(src_of(0), pairs);
+        assert_eq!(
+            redo_probe_sources(&entry)
+                .into_iter()
+                .map(|probe| probe.path)
+                .collect::<Vec<_>>(),
+            ["sub", "Sub\\up.txt", "sub\\c.txt"].map(|n| src_of(0).join(n))
+        );
+
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let cases: [Case; 6] = [
+            // (what happened, renamed this time, skipped, gone, where the tags go)
+            (
+                "both came",
+                &joined,
+                &["x.txt"],
+                &[],
+                &["Sub", "Sub\\up.txt", "Sub\\c.txt"],
+            ),
+            (
+                "the other one came first",
+                &[("Sub", "sub"), ("Sub\\up.txt", "sub\\up.txt")],
+                &["x.txt"],
+                &[],
+                &["sub", "sub\\up.txt", "sub\\c.txt"],
+            ),
+            ("sub failed", &[], &["sub"], &[], &["Sub\\up.txt", "Sub"]),
+            (
+                "sub gone",
+                &[],
+                &["x.txt"],
+                &["sub", "sub\\c.txt"],
+                &["Sub\\up.txt", "Sub"],
+            ),
+            (
+                "c.txt gone",
+                &joined[..1],
+                &["x.txt"],
+                &["sub\\c.txt"],
+                &["Sub", "Sub\\up.txt"],
+            ),
+            ("Sub failed", &[], &["Sub"], &[], &["sub", "sub\\c.txt"]),
+        ];
+        for (label, renamed, skipped, gone, want) in cases {
+            let skipped: Vec<_> = skipped.iter().map(|n| (*n, true)).collect();
+            let gone: Vec<_> = gone.iter().map(|n| (src_of(0).join(n), true)).collect();
+            let mut info = with_gone(partly_created_info(&dir, renamed, &skipped), &gone);
+            info.exact_sent_dirs = std::collections::HashSet::from([src_of(0)]);
+            let want: Vec<_> = want.iter().map(|n| copied_at(&dir.join(n))).collect();
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, true, Some(&info)),
+                want,
+                "{label}"
             );
         }
     }

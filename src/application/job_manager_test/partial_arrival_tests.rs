@@ -469,7 +469,16 @@ fn names_that_meet_in_a_created_folder_are_noted_as_renamed_pairs() {
             1,
             "{label}: {srcs:?}"
         );
-        assert!(renamed.len() >= 2, "{label}: {srcs:?}");
+        // Of the folder that went into the other one, both it and what is below it (#3475).
+        let is_noted = |dir: &str, file: &str| {
+            let dir = root.join(dir);
+            srcs.contains(&dir.join(file)) && srcs.contains(&dir)
+        };
+        assert!(
+            is_noted("sub", "deep.txt") || is_noted("Sub", "up.txt"),
+            "{label}: {srcs:?}"
+        );
+        assert_eq!(renamed.len(), 3, "{label}: {srcs:?}");
     }
 }
 
