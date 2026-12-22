@@ -214,7 +214,7 @@ fn a_rename_only_in_case_on_a_cloud_moves_the_tag_of_a_gone_file() {
             } else {
                 gone
             };
-            assert_eq!(store.assigned_keys(), [want.clone()], "batch={batch} {old}");
+            assert_eq!(store.assigned_keys().join("|"), want, "batch={batch} {old}");
             assert_eq!(store.assigned_ids(&want), red);
         }
     }
