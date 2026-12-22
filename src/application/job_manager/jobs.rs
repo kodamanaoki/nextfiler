@@ -5460,13 +5460,19 @@ impl FileJob for MoveJob {
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
         // A file restored in time has left the sending side with its folder, also if a later item was
-        // canceled, and its tag would stay at a key without a file (PR #3473 review). So a local
-        // destination is asked all the same; it is one lookup for each file that was gone. No further
-        // round trip is made to a server after a cancellation.
+        // canceled, and its tag would stay at a key without a file (PR #3473 review). So a destination on
+        // a local disk is asked all the same; it is one lookup for each file that was gone. Nothing
+        // across the network is asked after a cancellation, also not a share (by its UNC path, a mapped
+        // drive or a link): one lookup on a stalled one can hold the cancellation for a long time. Nor
+        // is a shell location (`::{GUID}`, no absolute path), which does not tell where it leads.
         let not_canceled = std::sync::atomic::AtomicBool::new(false);
-        let cancel = match self.dest_fs.as_shell_actionable() {
-            Some(_) => &not_canceled,
-            None => ctx.cancellation_token,
+        let on_local_disk = self.dest_fs.as_shell_actionable().is_some()
+            && self.dest.is_absolute()
+            && crate::infrastructure::local_filesystem::query::stays_on_local_volumes(&self.dest);
+        let cancel = if on_local_disk {
+            &not_canceled
+        } else {
+            ctx.cancellation_token
         };
         undo.note_gone_sources(gone, self.dest_fs.as_ref(), cancel);
         undo.finish(&conflict, ctx);

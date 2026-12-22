@@ -1146,13 +1146,49 @@ fn move_job_notes_probed_sources_that_are_gone_before_it_carries_them() {
 
 /// PR #3473 review: `back.txt` is restored before its folder `F` is moved whole, and the job is canceled
 /// after that, with `H` still to come. The file is at the destination, so it is noted as arrived. Fails
-/// when: the destination is not asked after a cancellation.
+/// when: a local destination is not asked after a cancellation.
 #[test]
 fn a_canceled_move_job_notes_a_restored_source_that_it_carried_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("d");
+    assert_eq!(arrived_in_a_canceled_move(dir.path(), &dest), [true, false]);
+}
+
+/// PR #3473 review: the same move to a share, which is also served by `LocalFileSystem`, and to a local
+/// folder that is a link to the share. A lookup on a stalled share would hold the cancellation, so
+/// nothing is noted as arrived. Fails when: a share is asked after a cancellation, by its own path or
+/// through a link.
+#[test]
+fn a_canceled_move_job_does_not_ask_a_share() {
+    for through_a_link in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(share) = super::merge_tag_tests::over_the_share(dir.path()) else {
+            return;
+        };
+        let mut dest = share.join("d");
+        if through_a_link {
+            let link = dir.path().join("link");
+            if let Err(e) = std::os::windows::fs::symlink_dir(&dest, &link) {
+                eprintln!("skipped: a symbolic link cannot be created: {e}");
+                return;
+            }
+            dest = link;
+        }
+        assert_eq!(
+            arrived_in_a_canceled_move(dir.path(), &dest),
+            [false, false],
+            "through a link: {through_a_link}"
+        );
+    }
+}
+
+/// Moves `G`, `F` and `H` of `root` to `dest`, which is its folder `d`. `F\back.txt` is restored before
+/// `F` is carried, and the job is canceled once `F` has left. Whether `back.txt` and `gone.txt` are
+/// noted as arrived.
+fn arrived_in_a_canceled_move(root: &Path, dest: &Path) -> Vec<bool> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let _com = crate::infrastructure::com_scope::ComScope::new();
-    let dir = tempfile::tempdir().unwrap();
-    let at = |rel: &str| dir.path().join(rel);
+    let at = |rel: &str| root.join(rel);
     std::fs::create_dir(at("d")).unwrap();
     let names = ["G", "F", "H"];
     for name in names {
@@ -1177,7 +1213,7 @@ fn a_canceled_move_job_notes_a_restored_source_that_it_carried_before() {
         probe_sources: ["back.txt", "gone.txt"]
             .map(|n| of_item(&at("F"), at("F").join(n)))
             .to_vec(),
-        dest: at("d"),
+        dest: dest.to_path_buf(),
         dest_fs: Arc::new(LocalFileSystem::new()),
         hwnd: None,
     };
@@ -1202,16 +1238,14 @@ fn a_canceled_move_job_notes_a_restored_source_that_it_carried_before() {
     assert!(cancel.load(Ordering::SeqCst), "canceled");
     assert!(at("d/F/back.txt").exists(), "restored and carried");
     let info = ctx.transfer_undo.borrow().clone().expect("the results");
-    let arrived: Vec<_> = info
+    let paths: Vec<_> = info
         .gone_sources
         .iter()
-        .map(|g| (g.item.path.clone(), !g.arrived_in.is_empty()))
+        .map(|g| g.item.path.clone())
         .collect();
-    assert_eq!(
-        arrived,
-        [
-            (at("F").join("back.txt"), true),
-            (at("F").join("gone.txt"), false)
-        ]
-    );
+    assert_eq!(paths, ["back.txt", "gone.txt"].map(|n| at("F").join(n)));
+    info.gone_sources
+        .iter()
+        .map(|g| !g.arrived_in.is_empty())
+        .collect()
 }
