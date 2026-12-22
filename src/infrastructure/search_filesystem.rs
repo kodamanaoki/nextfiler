@@ -1434,6 +1434,23 @@ impl FileSystem for SearchFileSystem {
         }
     }
 
+    /// The base answers in its own way (one pass over an archive, handles only for MEGA), which the
+    /// default would lose by asking [`try_exists`](Self::try_exists) one by one (#3471).
+    fn try_exists_each(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|path| match is_search_location(path) {
+                true => self.base_path.clone(),
+                false => path.clone(),
+            })
+            .collect();
+        self.base_fs.try_exists_each(&paths, cancel)
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }

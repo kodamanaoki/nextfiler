@@ -806,13 +806,13 @@ pub struct TransferUndoInfo {
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
     /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`],
     /// [`MoveJob::probe_sources`], [`DuplicateJob::probe_sources`]) that were certainly absent from
-    /// their source file system before the transfer (#3461, #3465, #3466, #3467). A source that was
-    /// gone from the start leaves no row on any route, so it is not in
+    /// their source file system before the transfer (#3461, #3465, #3466, #3467, #3471). A source
+    /// that was gone from the start leaves no row on any route, so it is not in
     /// [`unarrived`](Self::unarrived). The reader is the tag follow-up of a copy or a duplicate and
     /// of their Redo, which must not tag a key that has no file in the folder it created, and that
-    /// of the Undo / Redo of a move, which must also leave the key at the sending side. A probe that
-    /// failed (unknown) is not recorded. Each has the products that hold it all the same, because it
-    /// was restored while the job ran.
+    /// of a move and of its Undo / Redo, which must also leave the key at the sending side. A probe
+    /// that failed (unknown) is not recorded. Each has the products that hold it all the same,
+    /// because it was restored while the job ran.
     pub gone_sources: Vec<GoneSource>,
 }
 
@@ -2412,9 +2412,9 @@ impl JobManager {
     }
 
     /// [`request_move_items`](Self::request_move_items) that also asks the job to probe sources, as
-    /// [`request_copy_items_probing`](Self::request_copy_items_probing) does. The Undo and the Redo
-    /// of a move use it (#3467): without the probes, the tag of a file that is in the Recycle Bin
-    /// leaves the key it would be restored to.
+    /// [`request_copy_items_probing`](Self::request_copy_items_probing) does. A first move (#3471)
+    /// and its Undo and Redo (#3467) use it: without the probes, the tag of a file that is in the
+    /// Recycle Bin leaves the key it would be restored to.
     pub fn request_move_items_probing(
         &self,
         items: Vec<TransferSource>,

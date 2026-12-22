@@ -284,6 +284,18 @@ fn resolve_last_segment_by_name() {
     ));
 }
 
+/// An old handle counts as there while its successor is a child of the same parent. Fails when: only
+/// the exact handle is looked at.
+#[test]
+fn is_there_accepts_the_successor_of_an_overwritten_handle() {
+    let mut tree = tree();
+    let path = p("/DIR00001/DIR00002/OLDFILE1");
+    assert!(!is_there(&tree, &path));
+    tree.record_successor("OLDFILE1", "FILE0001");
+    assert!(is_there(&tree, &path));
+    assert!(!is_there(&tree, &p("/DIR00001/OLDFILE1")), "another parent");
+}
+
 #[test]
 fn resolve_follows_successor_of_overwritten_handle() {
     let mut tree = named_tree();

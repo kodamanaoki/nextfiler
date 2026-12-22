@@ -73,7 +73,7 @@ const TRANSFER_REQUESTS: [&str; 7] = [
     // A copy, or its Redo, that also asks the job about the sources of its tagged files (#3461, #3466).
     "request_copy_items_probing",
     "request_move_items",
-    // The same for the Undo / Redo of a move (#3467).
+    // The same for a move (#3471) and its Undo / Redo (#3467).
     "request_move_items_probing",
     "request_duplicate_items",
     // The same for a duplicate (#3465, #3466).
@@ -235,7 +235,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_confirmed_transfer",
-        "request_move_items",
+        "request_move_items_probing",
     ),
     // An exception (duplicate #1427). A separate command whose destination is fixed to the current
     // folder, and what it carries is not `(sources, dest)` but a new name per item. Only the
@@ -451,7 +451,7 @@ fn the_convergence_point_is_the_only_place_that_submits_a_plain_transfer() {
         at_merge_point,
         BTreeSet::from([
             "request_copy_items_probing".to_string(),
-            "request_move_items".to_string()
+            "request_move_items_probing".to_string()
         ]),
     );
     assert_eq!(

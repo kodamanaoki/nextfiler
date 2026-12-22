@@ -484,6 +484,30 @@ impl FileSystem for TagAggregateFileSystem {
         fs.try_exists(&target)
     }
 
+    /// Each item's own FS answers in its own way (handles only for MEGA, #3471). The rows lie in
+    /// different file systems, so they are asked one by one.
+    fn try_exists_each(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        paths
+            .iter()
+            .map(|path| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+                if self.is_own_location(path) {
+                    return self.try_exists(path);
+                }
+                let (fs, target) = self.delegate(path)?;
+                fs.try_exists_each(&[target], cancel)
+                    .pop()
+                    .unwrap_or(Err(AppError::OperationCancelled))
+            })
+            .collect()
+    }
+
     /// Forwards to the item's own FS (#3386): the rows lie in folders of different file systems.
     fn name_equivalence_in(
         &self,
@@ -685,6 +709,17 @@ mod tests {
                 return Err(AppError::Io(std::io::Error::from_raw_os_error(59)));
             }
             Ok(self.exists(path))
+        }
+
+        /// Recorded apart from `try_exists`, so that a test can tell which one was asked.
+        fn try_exists_each(
+            &self,
+            paths: &[PathBuf],
+            _cancel: Option<&AtomicBool>,
+        ) -> Vec<Result<bool, AppError>> {
+            let mut probed = self.probed.lock().unwrap();
+            probed.extend(paths.iter().map(|p| format!("each {}", p.display())));
+            paths.iter().map(|p| Ok(self.exists(p))).collect()
         }
 
         fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -1153,6 +1188,43 @@ mod tests {
             ),
             "an entry that exists is Ok(true)"
         );
+    }
+
+    /// PR #3477 review: many paths are asked with the delegate's own `try_exists_each`. Fails when:
+    /// the default asks `try_exists` instead, an answer is out of order, or the cancellation is not
+    /// seen.
+    #[test]
+    fn try_exists_each_asks_the_items_own_filesystem_in_its_way() {
+        let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 1)]);
+        let (store, tag) = store_with(&[]);
+        let fs = TagAggregateFileSystem::new(
+            store,
+            tag,
+            Arc::new(StubResolver::default().with("archive://", inner.clone())),
+        );
+        let paths = [
+            PathBuf::from(r"archive:///C:/a.zip!/dir/missing.txt"),
+            PathBuf::from(r"archive:///C:/a.zip!/dir/x.txt"),
+        ];
+
+        let answers = fs.try_exists_each(&paths, None);
+        assert!(
+            matches!(answers.as_slice(), [Ok(false), Ok(true)]),
+            "{answers:?}"
+        );
+        assert_eq!(
+            inner.probed(),
+            [r"each dir\missing.txt", r"each dir\x.txt"],
+            "the delegate's own batch method is asked"
+        );
+        let answers = fs.try_exists_each(&paths, Some(&AtomicBool::new(true)));
+        assert!(matches!(
+            answers.as_slice(),
+            [
+                Err(AppError::OperationCancelled),
+                Err(AppError::OperationCancelled)
+            ]
+        ));
     }
 
     /// `open_read_bounded` also forwards the cancel token as it is to the delegate's FS (#2108).

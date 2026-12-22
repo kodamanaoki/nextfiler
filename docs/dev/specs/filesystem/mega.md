@@ -601,7 +601,7 @@ real one instead:
 | Route | How the key follows |
 | --- | --- |
 | Rename within MEGA | the handle does not change; nothing to do |
-| Move within the same MEGA FS (#2755) | `move_items` returns `/<destination chain>/<handle>`; `natively_moved_identity_key` builds the key, and the keys beneath move by prefix |
+| Move within the same MEGA FS (#2755) | `move_items` returns `/<destination chain>/<handle>`; `natively_moved_identity_key` builds the key, and the keys beneath move by prefix, except those of files that are certainly gone from the source, which stay (#3471). `try_exists_each` answers that by handle only, so a sibling whose name is spelled like the handle does not count |
 | Copy or move into MEGA from another FS (#2763) | the job re-reads each written file with `landed_identity` and records the folders it creates; the top and **each item beneath** get their own new-handle key (`streamed_into_handles_changes`) |
 | Undo / Redo that recreates items in MEGA, or carries them out of MEGA (#2764) | the old handle key is re-pointed to the new handle in the results (`relanded_handle_key`, `descendant_flat_landings`), choosing the longest matching landing |
 | Copy or move out of MEGA to another FS (#2764, #2780) | only the top's key is moved by prefix; the keys beneath (handles, which the destination's names cannot replace) are built from the landings the job recorded for each descendant. A child split out by Flatten / Lift finds its source key by appending its handle chain relative to the top, not the names (#2780) |

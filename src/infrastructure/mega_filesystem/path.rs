@@ -103,22 +103,43 @@ fn walk<'a>(tree: &'a MegaTree, chain: &[String], path: &Path) -> Result<&'a Meg
 /// that is a child of the same parent); (3) an exact match of the name (case-sensitive; if several
 /// have the same name, the first = the same rule as `resolve_existing`).
 fn find_last<'a>(tree: &'a MegaTree, parent: &MegaNode, last: &str) -> Option<&'a MegaNode> {
+    find_last_by_handle(tree, parent, last).or_else(|| {
+        tree.children_named(&parent.handle, last, |a, b| a == b)
+            .into_iter()
+            .next()
+    })
+}
+
+/// (1) and (2) of [`find_last`]: `last` is read only as a handle, not as a name.
+fn find_last_by_handle<'a>(
+    tree: &'a MegaTree,
+    parent: &MegaNode,
+    last: &str,
+) -> Option<&'a MegaNode> {
     let in_parent = |node: &&MegaNode| node.parent.as_deref() == Some(parent.handle.as_str());
-    if is_handle(last) {
-        if let Some(node) = tree.get(last).filter(in_parent) {
-            return Some(node);
-        }
-        if let Some(node) = tree
-            .successor_of(last)
+    if !is_handle(last) {
+        return None;
+    }
+    tree.get(last).filter(in_parent).or_else(|| {
+        tree.successor_of(last)
             .and_then(|new| tree.get(new))
             .filter(in_parent)
-        {
-            return Some(node);
-        }
+    })
+}
+
+/// Whether the item that the chain of handles `path` points at is there. Unlike [`resolve`], a last
+/// segment in the shape of a handle is never read as a name: when the item is gone, a sibling whose
+/// name is spelled like its handle is not it. An old handle still counts as its successor. A last
+/// segment that cannot be a handle can only be a name, and is looked up as [`resolve`] does.
+pub fn is_there(tree: &MegaTree, path: &Path) -> bool {
+    match parse_boundary(path) {
+        Ok(mut chain) => match chain.pop() {
+            Some(last) => walk(tree, &chain, path)
+                .is_ok_and(|parent| find_last_by_handle(tree, parent, &last).is_some()),
+            None => tree.root_handle().is_some(),
+        },
+        Err(_) => resolve(tree, path).is_ok(),
     }
-    tree.children_named(&parent.handle, last, |a, b| a == b)
-        .into_iter()
-        .next()
 }
 
 /// Looks up the node of a boundary path. The empty chain is the root node.

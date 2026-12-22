@@ -1539,9 +1539,11 @@ impl TagSourceKeys {
         self.by_fs.iter().map(|(_, map)| map.len()).sum()
     }
 
-    /// The `(boundary path, identity key)` entries of the tables of all the FSes regardless of FS.
-    fn entries(&self) -> impl Iterator<Item = (&PathBuf, &String)> {
-        self.by_fs.iter().flat_map(|(_, map)| map)
+    /// The `(FS, boundary path, identity key)` entries of the tables of all the FSes.
+    fn entries(&self) -> impl Iterator<Item = (&dyn FileSystem, &PathBuf, &String)> {
+        self.by_fs
+            .iter()
+            .flat_map(|(fs, map)| map.iter().map(|(path, key)| (fs.as_ref(), path, key)))
     }
 
     /// Lines up the values (identity keys) of the tables of all the FSes regardless of FS.
@@ -1686,42 +1688,47 @@ impl TagFollowPlan {
         }
     }
 
-    /// The source paths of the tagged files below the items of a copy or a duplicate, for the job to
-    /// ask before the transfer which of them are gone (#3466;
+    /// The source paths of the tagged files below the items of a transfer or a duplicate, for the job
+    /// to ask before the transfer which of them are gone (#3466, #3471;
     /// [`TransferUndoInfo::gone_sources`](crate::application::job_manager::TransferUndoInfo::gone_sources)).
     ///
     /// A file sent to the Recycle Bin, or deleted outside the app, keeps its key, and the keys below
     /// an item are picked up by prefix: without asking, the tag would go to a name with no file at
-    /// the destination.
+    /// the destination, and a move would also take it from the key that restoring the file brings
+    /// back.
     ///
-    /// Empty for a move. An item whose keys go by identity (a flat ID, a MEGA handle) is left out:
-    /// below it only what arrived is followed. So is one whose key does not point at the path that is
-    /// sent, because the path of a child could not be told from its key; its tags are followed as they
-    /// are.
+    /// An item whose keys go by identity (a flat ID, a MEGA handle) is left out, because below it
+    /// only what arrived is followed. The exception is a move within one MEGA account: the handles
+    /// stay, so there too the keys go by prefix. An item whose key does not point at the path that is
+    /// sent is left out as well, because the path of a child could not be told from its key; its tags
+    /// are followed as they are.
     pub fn source_probes(
         &self,
         store: &TagManager,
     ) -> Vec<crate::application::job_manager::SourceProbe> {
-        let sources = match self {
+        let (sources, moved_within) = match self {
             Self::Transfer {
-                is_move: false,
+                is_move,
                 sources,
+                dest_fs,
                 ..
-            }
-            | Self::Duplicate { sources, .. } => sources,
+            } => (sources, dest_fs.as_ref().filter(|_| *is_move)),
+            Self::Duplicate { sources, .. } => (sources, None),
             _ => return Vec::new(),
         };
         // Each key looks its ancestors up here, rather than each item scanning all the keys, because
         // this runs on the UI thread. The same path of two connections has two keys.
         let items: HashMap<&str, &PathBuf> = sources
             .entries()
-            .filter(|(path, key)| {
+            .filter(|(fs, path, key)| {
                 let top = VirtualPath::from_string(key);
+                let keeps_handles =
+                    || moved_within.is_some_and(|dest| is_same_filesystem(*fs, dest.0.as_ref()));
                 !is_flat_id_key(key)
-                    && !names_by_identity(&top)
+                    && (!names_by_identity(&top) || keeps_handles())
                     && (top.fs_boundary_path() == **path || same_location(key, &boundary_url(path)))
             })
-            .map(|(path, key)| (key.as_str(), path))
+            .map(|(_, path, key)| (key.as_str(), path))
             .collect();
         if items.is_empty() {
             return Vec::new();
@@ -2891,6 +2898,40 @@ mod tests {
             to: format!("{new_sub}/FILE0002"),
             tags: vec![red],
         }));
+    }
+
+    /// #3471: a file below a folder moved within MEGA that is in the Rubbish Bin keeps its tag at the
+    /// source, where the application restores it once the folder is back; the folder and the file that
+    /// is there take theirs along. Fails when: the gone file is moved by prefix with the rest.
+    #[test]
+    fn a_native_mega_move_leaves_the_tag_of_a_gone_file() {
+        let (there, gone) = (
+            format!("{MEGA_SUB}/FILE0002"),
+            format!("{MEGA_SUB}/FILE0009"),
+        );
+        let (store, red, _) = store_with(&[MEGA_SUB, &there, &gone]);
+        let fs = mock_fs();
+        let plan = mega_transfer(&fs, Some(&fs), true, MEGA_SUB);
+        let mut info = transfer_info(&fs, "/DIRA0001/SUBC0003", "/DIRB0002/SUBC0003");
+        info.gone_sources = vec![crate::application::job_manager::GoneSource {
+            item: unarrived_item(&fs, "/DIRA0001/SUBC0003/FILE0009", true),
+            arrived_in: Vec::new(),
+        }];
+
+        let changes = plan.resolve(&store, true, Some(&info));
+        assert!(apply_all(&store, &changes));
+
+        assert_eq!(store.assigned_ids(&gone), vec![red.clone()]);
+        assert!(store.assigned_ids(&there).is_empty());
+        let mut keys = store.assigned_keys();
+        keys.sort();
+        let mut want = vec![
+            gone,
+            format!("{MEGA_DEST}/SUBC0003"),
+            format!("{MEGA_DEST}/SUBC0003/FILE0002"),
+        ];
+        want.sort();
+        assert_eq!(keys, want);
     }
 
     /// The results of a streaming landing are the handle of the node written (#2763). Results that
@@ -5620,8 +5661,10 @@ mod tests {
 
     /// #3466: a copy and a duplicate ask about the tagged keys below their items, and only those: not
     /// the item itself, not its neighbour `F2`, not an item whose keys go by identity or whose key
-    /// does not point at the path that is sent. A move asks nothing. Fails when: one of the exclusions
-    /// is dropped, or a path is not in the form of the source file system.
+    /// does not point at the path that is sent. A move asks the same (#3471), and within one MEGA
+    /// account also about the MEGA item, whose keys go by prefix there. Fails when: one of the
+    /// exclusions is dropped, a move asks nothing, a move or a copy to another place asks about the
+    /// MEGA item, or a path is not in the form of the source file system.
     #[test]
     fn source_probes_lists_the_tagged_files_below_the_items() {
         let fs = mock_fs();
@@ -5673,7 +5716,27 @@ mod tests {
             dest_dirs: HashMap::new(),
         };
         assert_eq!(asked(&duplicate), want);
-        assert!(asked(&transfer(&fs, true, r"D:\out", &srcs)).is_empty());
+        let elsewhere = mock_fs();
+        for (is_move, dest_fs, asks_mega) in [
+            (true, &elsewhere, false),
+            (true, &fs, true),
+            (false, &fs, false),
+        ] {
+            let mut want = want.clone();
+            if asks_mega {
+                want.push((
+                    "/DIRA0001/SUBC0003".into(),
+                    "/DIRA0001/SUBC0003/FILE0009".into(),
+                ));
+                want.sort();
+            }
+            let mut plan = transfer(&fs, is_move, r"D:\out", &srcs);
+            let TagFollowPlan::Transfer { dest_fs: to, .. } = &mut plan else {
+                unreachable!()
+            };
+            *to = Some(SourceFs(dest_fs.clone()));
+            assert_eq!(asked(&plan), want, "move: {is_move}, MEGA: {asks_mega}");
+        }
     }
 
     /// A row that did not arrive (#3403). `exact_name`: whether its own folder tells names apart

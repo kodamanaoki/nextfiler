@@ -233,6 +233,52 @@ fn get_item_and_try_exists() {
     ));
 }
 
+/// PR #3477 review: `sub` holds a file whose name is spelled like the handle of a file that is gone
+/// from it. Asked about many paths, the gone one is not there; `try_exists` finds the namesake. The
+/// same through search results, which are the source of a move from there. Fails when: a handle is
+/// looked up as a name, an item that is there, the root or a name is not found, or the search file
+/// system does not pass the question on.
+#[test]
+fn try_exists_each_does_not_take_a_namesake_for_a_gone_handle() {
+    let mut nodes = tree_nodes();
+    nodes.push(file("NAMESAKE", SUB, "GONE0001", 3));
+    let m = Mega::new(&nodes, standard);
+    let mega: Arc<dyn FileSystem> = Arc::new(fs_of(&m));
+    let search = crate::infrastructure::search_filesystem::SearchFileSystem::new(
+        mega.clone(),
+        crate::domain::virtual_path::VirtualPath::from_string("mega://me@example.com/"),
+        crate::domain::virtual_path::SearchQuery::new("sub"),
+    );
+    for fs in [mega, Arc::new(search)] {
+        asks_by_handle(fs.as_ref());
+    }
+}
+
+fn asks_by_handle(fs: &dyn FileSystem) {
+    let gone = PathBuf::from("/DIRA0001/SUBC0003/GONE0001");
+    assert!(fs.try_exists(&gone).unwrap(), "by name");
+
+    let paths = [
+        gone,
+        "/DIRA0001/SUBC0003/NAMESAKE".into(),
+        "/DIRB0002/FILE0002".into(),
+        "/".into(),
+        "/DIRA0001/b.txt".into(),
+    ];
+    let answers = fs.try_exists_each(&paths, None);
+    let answers: Vec<bool> = answers.into_iter().map(Result::unwrap).collect();
+    assert_eq!(answers, [false, true, false, true, true]);
+
+    let canceled = AtomicBool::new(true);
+    let answers = fs.try_exists_each(&paths, Some(&canceled));
+    assert_eq!(answers.len(), paths.len());
+    assert!(
+        answers
+            .iter()
+            .all(|a| matches!(a, Err(AppError::OperationCancelled)))
+    );
+}
+
 /// If communication fails, it is raised as an `Err` as it is. Collapsing "could not be confirmed"
 /// into "does not exist" becomes the basis of a disappearance judgment or an unconfirmed overwrite
 /// (#2139).
@@ -245,6 +291,7 @@ fn try_exists_surfaces_communication_failure() {
         .create();
     let fs = MegaFileSystem::new(client_for(&server), "me@example.com".to_string());
     assert!(fs.try_exists(Path::new("/FILE0001")).is_err());
+    assert!(fs.try_exists_each(&["/FILE0001".into()], None)[0].is_err());
     assert!(
         !fs.exists(Path::new("/FILE0001")),
         "`exists` folds to false as the compatibility form"

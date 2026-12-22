@@ -846,10 +846,18 @@ application leaves its key too. When a folder is copied or duplicated, the job a
 tagged file below it before the transfer, and the tags of those that are certainly gone are not copied (when
 the answer is unknown, the tag is copied). A file restored while the job ran is carried only if its folder had
 not been carried yet, so after the transfer the job looks for each of them in the copy itself: the tag is copied
-where the file is there, for each copy of a numbered duplicate on its own. The keys at the source are not touched. It is not asked where the
+where the file is there, for each copy of a numbered duplicate on its own. The keys at the source are not touched. A copy does not ask where the
 keys go by ID (Google Drive, Box, pCloud, MEGA): there only what arrived is followed in the first place. On a connection or a cloud the question is one
 round trip per tagged file, before the first byte is carried. A tag left out here is not in the history
 either, as for a skipped file: a Redo after the file was restored brings the file without its tag.
+
+A move asks in the same way (#3471). The tag of a file that is certainly gone from the source is not moved
+but stays at its key, so that restoring the file from the Recycle Bin brings the tag back, and the destination
+shows none. A move within one MEGA account asks too, because the keys below the folder are moved with it there.
+NextFiler restores a file from MEGA's Rubbish Bin only while its folder is at the original place, so undoing the
+move and then the deletion brings the tag back. A file restored outside the application while the folder is moved
+is expected to go to the folder where it is now (its parent is an ID), and then has no tag: this follows from the
+choice to keep the key at the source as elsewhere.
 
 In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
