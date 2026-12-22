@@ -799,6 +799,12 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     (UNC, mapped drive, or behind a link, also one below the destination) or a server is not asked any more, so there the tag of such a file stays at the old key.
   - The record put on the other stack is split as always (`split_move`), not narrowed: an item that it holds keeps these changes, so that the next step
     takes the tag along if the file is back.
+- **A rename and a batch rename do the same, first and in their Undo / Redo** (#3476). `TagFollowPlan::source_probes` and `move_probe_sources` list the tagged files below the items
+  (`JobManager::request_rename_probing`, `request_batch_rename_probing`), `gone_before_rename` asks and `gone_after_rename` notes those certainly absent, and
+  `tag_follow::never_carried` takes their changes out, for the first rename and in `without_gone_moves`.
+  - Below an item renamed only in case, in a folder that ignores case, a gone file is not noted: its old path leads to the renamed folder, where it is listed with the new spelling.
+  - A file system that does not report where a rename landed (all but the local one) has results only if something was gone, and then without a pair in `items`, so that the planned
+    destination is still the submitter's.
 - **A child that a transfer renamed inside a new folder** (#3451). Between path-based file systems the job notes only the children that landed under another name
   (`TransferUndoInfo::renamed_below`; all the pairs go to `descendant_items` only where one end is ID-based, `job_manager::records_descendants`). A first copy or move
   reads them like the pairs of `partly_arrived` (`has_renamed`), and the record of a copy keeps them in `descendant_landings` (`TransferUndoInfo::landings_below`).
