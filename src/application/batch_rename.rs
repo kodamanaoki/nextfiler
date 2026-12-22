@@ -32,6 +32,7 @@ use crate::domain::FileSystem;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_name::split_stem_ext;
 use crate::domain::file_system::{ByteProgressScope, NameEquivalence, ProgressInfo};
+use crate::domain::fs_boundary_path::{boundary_name, renamed_path};
 use crate::domain::wildcard::wildcard_to_regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -967,16 +968,6 @@ fn compute_new_name(
     }
 }
 
-/// Computes the new path from the old path and the new name. For a hierarchical-path FS it is the
-/// new name under the parent; if there is no parent (directly under the root and so on), it is the
-/// new name itself.
-fn compute_new_path(old_path: &Path, new_name: &str) -> PathBuf {
-    match old_path.parent() {
-        Some(parent) => parent.join(new_name),
-        None => PathBuf::from(new_name),
-    }
-}
-
 /// Whether it is invalid as a file name (Windows). Empty, `.`/`..`, illegal characters, trailing
 /// space/dot.
 fn is_invalid_name(name: &str) -> bool {
@@ -1022,7 +1013,9 @@ impl FolderRules for NameEquivalence {
 /// span folders, and a case-sensitive attribute belongs to a single folder). The parent folders
 /// are compared by [`FolderRules::folder_key`] and only the last name is folded by the rule of
 /// its folder (#3394), so `DIR\a.txt` and `dir\a.txt` in a case-sensitive folder are not mixed
-/// up, and one folder reached by two spellings is still one folder. Duplicates in the
+/// up, and one folder reached by two spellings is still one folder. The last name is the one the user
+/// sees ([`boundary_name`]): an `https://` path has it percent-encoded, where folding the case would
+/// not fold `É` and `é` (#3483). Duplicates in the
 /// batch, collisions with existing items, and the decision of "is it a rename to itself" are all
 /// made with that key (the folder key plus [`NameEquivalence::name_key`]), so in a folder that
 /// distinguishes case, `readme.txt` -> `README.TXT` is treated as a different path and becomes a
@@ -1060,10 +1053,10 @@ where
     E: Fn(&Path) -> bool,
 {
     let key_of = |path: &Path| match (path.parent(), path.file_name()) {
-        (Some(parent), Some(file_name)) => format!(
+        (Some(parent), Some(_)) => format!(
             "{}/{}",
             folders.folder_key(parent),
-            folders.rule_at(path).name_key(&file_name.to_string_lossy())
+            folders.rule_at(path).name_key(&boundary_name(path))
         ),
         _ => folders.rule_at(path).key(path),
     };
@@ -1091,7 +1084,7 @@ where
             };
             let new_path = match status {
                 EntryStatus::Pending | EntryStatus::MissingValue => old_path.clone(),
-                _ => compute_new_path(old_path, &new_name),
+                _ => renamed_path(old_path, &new_name),
             };
             RenamePlanEntry {
                 old_path: old_path.clone(),
@@ -1364,9 +1357,8 @@ pub fn apply_plan(
         let (new_path, new_name) = match outcome.actual_paths.get(&index) {
             Some(actual) => (
                 actual.clone(),
-                actual
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
+                Some(boundary_name(actual))
+                    .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| e.new_name.clone()),
             ),
             None => (e.new_path.clone(), e.new_name.clone()),

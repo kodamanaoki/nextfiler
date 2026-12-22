@@ -176,6 +176,43 @@ fn batch_rename_declares_each_pair() {
     assert_eq!(s.items[1].to.as_deref(), Some("C:\\src\\y.txt"));
 }
 
+/// On a cloud with `https://` paths both sides of a rename are listed paths, so that the new one leads
+/// to the item (#3483). Fails when: the typed name goes into the path as it is.
+#[test]
+fn a_rename_on_a_cloud_declares_the_encoded_path() {
+    let old = PathBuf::from("https://contoso.sharepoint.com/sites/a/Docs/a%20b.txt");
+    let want = "https://contoso.sharepoint.com/sites/a/Docs/my%20%2520.txt";
+    let new_name = "my %20.txt";
+    let plan = crate::application::batch_rename::build_plan(
+        &[(old.clone(), "a b.txt".to_string())],
+        &crate::application::batch_rename::FixedStringReplace::new("a b.txt", new_name),
+        crate::application::batch_rename::ExtensionScope::FullName,
+        &crate::domain::file_system::NameEquivalence::IgnoreCase,
+        |_| false,
+        &|_| crate::application::rename_tokens::TokenLookup::EMPTY,
+    );
+    let batch = BatchRenameJob {
+        plan,
+        probe_sources: Vec::new(),
+        intent: RenameIntent::NewName,
+        fs: mock().1,
+        hwnd: None,
+    };
+    let single = RenameJob {
+        target: old.clone(),
+        new_name: new_name.to_string(),
+        probe_sources: Vec::new(),
+        intent: RenameIntent::NewName,
+        fs: mock().1,
+        hwnd: None,
+    };
+    for subjects in [batch.log_subjects(), single.log_subjects()] {
+        let subjects = subjects.expect("a rename is a recorded subject");
+        assert_eq!(subjects.items[0].path, old.to_string_lossy());
+        assert_eq!(subjects.items[0].to.as_deref(), Some(want));
+    }
+}
+
 #[test]
 fn sync_apply_declares_deletes_and_copies() {
     let (_, fs) = mock();

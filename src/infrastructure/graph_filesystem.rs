@@ -1025,6 +1025,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let token = self.get_token()?;
 
         let url = item_url(&content_root, P::item_path(&ctx));
+        // No conflictBehavior: without it Graph refuses a name that exists with 409
+        // `nameAlreadyExists` and changes nothing (measured on Personal and Business, #3483).
         let body = serde_json::json!({ "name": new_name });
 
         let response = self

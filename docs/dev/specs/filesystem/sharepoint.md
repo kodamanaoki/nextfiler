@@ -460,6 +460,12 @@ PATCH /drives/{driveId}/root:/{itemPath}
 { "name": "New name.docx" }
 ```
 
+The request names no `conflictBehavior`, and the documentation of [driveItem: update][update-doc] does not say what happens when the folder
+already has an item of the new name. **A rename on a SharePoint site was not measured.** On OneDrive for Business (2026-12-23, #3483) the service
+refused it with 409 `nameAlreadyExists` and changed neither item, for a file and a folder in every combination and for a name that differed only
+in case, while a change of the case of the item's own name succeeded. A site is expected to do the same: it is served by the same API, and the
+move of §5.5 was measured to be refused there.
+
 ### 5.9 Creating a folder (`create_dir`)
 
 ```json

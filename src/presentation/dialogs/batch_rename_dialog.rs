@@ -73,6 +73,7 @@ use crate::domain::file_system::FileType;
 // the order is the saved order) are held by `domain::named_presets` (extracted in #1487, when the
 // pattern-mark presets became its second user). Here only the names are aligned.
 use crate::domain::file_system::NameEquivalence;
+use crate::domain::fs_boundary_path::{boundary_name, has_encoded_name};
 use crate::domain::named_presets::{
     button_states as preset_button_states, find as find_preset,
     normalize_name as normalize_preset_name, sanitize as sanitize_presets, upsert as upsert_preset,
@@ -1155,7 +1156,8 @@ struct ParentSnapshot {
     /// The name rule of this folder (#3386). A selection can span folders, and a case-sensitive
     /// attribute belongs to a single folder, so it is held per parent.
     case: NameEquivalence,
-    /// The set of existing paths (normalized by `case`). `None` when the enumeration failed.
+    /// The set of existing paths ([`existing_key`], normalized by `case`). `None` when the
+    /// enumeration failed.
     existing: Option<HashSet<String>>,
     /// The identity key of this folder (#3394), compared by [`build_plan`] instead of the folded
     /// path. Spellings that differ only in case and whose file identities are all known share a
@@ -1184,14 +1186,31 @@ impl ExistingSnapshot {
     /// Whether `path` exists. A path whose parent is not in the snapshot (including a path with no
     /// parent) cannot be in the set, so it falls to `fs.exists`.
     fn exists(&self, fs: &dyn FileSystem, path: &Path) -> bool {
-        match self.parent_of(path) {
-            Some(ParentSnapshot {
-                case,
-                existing: Some(set),
-                ..
-            }) => set.contains(&case.key(path)),
+        match (path.parent(), self.parent_of(path)) {
+            (
+                Some(dir),
+                Some(ParentSnapshot {
+                    case,
+                    existing: Some(set),
+                    ..
+                }),
+            ) => set.contains(&existing_key(*case, dir, path, &boundary_name(path))),
             _ => fs.exists(path),
         }
+    }
+}
+
+/// The key of an existing item of the folder `dir`, for the set of [`ParentSnapshot`]. `name` is the
+/// name the user sees.
+///
+/// In an `https://` path the last segment is percent-encoded, and folding the case of the encoded text
+/// would not fold `É` and `é`, so the name takes its place (#3483). The listing gives the name itself:
+/// a shared link can list its items under a path that the service made up.
+fn existing_key(case: NameEquivalence, dir: &Path, path: &Path, name: &str) -> String {
+    if has_encoded_name(path) {
+        format!("{}/{}", case.key(dir), case.name_key(name))
+    } else {
+        case.key(path)
     }
 }
 
@@ -1298,8 +1317,12 @@ fn collect_existing_with(
             let entries = crate::domain::file_system::collect_directory(fs.as_ref(), &parent).ok();
             let names: Vec<&str> = entries.iter().flatten().map(|i| i.name.as_str()).collect();
             let case = fs.name_equivalence_in(&parent, &names);
-            let existing =
-                entries.map(|items| items.iter().map(|item| case.key(&item.path)).collect());
+            let existing = entries.map(|items| {
+                items
+                    .iter()
+                    .map(|item| existing_key(case, &parent, &item.path, &item.name))
+                    .collect()
+            });
             let folder_key = case.key(&parent);
             (
                 parent,
@@ -3146,6 +3169,145 @@ mod tests {
             |p| snapshot.exists(fs.as_ref(), p),
             &|_| TokenLookup::EMPTY,
         )
+    }
+
+    /// Gives each item the name at its index.
+    struct NamesInOrder(Vec<&'static str>);
+
+    impl crate::application::batch_rename::RenameRule for NamesInOrder {
+        fn apply(&self, _input: &str, index: usize) -> String {
+            self.0[index].to_string()
+        }
+    }
+
+    /// Where a cloud with `https://` paths (SharePoint / OneDrive / Dropbox) lists `name`.
+    fn cloud_path(name: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "https://contoso.sharepoint.com/sites/a/Shared%20Documents/{}",
+            urlencoding::encode(name)
+        ))
+    }
+
+    /// The statuses of renaming `(old, new)` in a cloud folder that holds `there`, judged as the
+    /// dialog does. `listed` false = the folder cannot be enumerated, and each path is asked about.
+    fn cloud_statuses(
+        there: &[&str],
+        renames: &[(&str, &'static str)],
+        listed: bool,
+    ) -> Vec<EntryStatus> {
+        let paths: Vec<String> = there
+            .iter()
+            .map(|name| cloud_path(name).to_string_lossy().into_owned())
+            .collect();
+        let mock = MockFileSystem::new(paths.iter().map(String::as_str).collect());
+        if listed {
+            let items = there.iter().map(|name| {
+                crate::domain::file_system::FileItem::new(
+                    name.to_string(),
+                    cloud_path(name),
+                    crate::domain::file_system::FileType::File,
+                    0,
+                    None,
+                    0,
+                )
+            });
+            let dir = cloud_path("x").parent().unwrap().to_path_buf();
+            mock.set_directory_listing(dir, items.collect());
+        }
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let items: Vec<_> = renames
+            .iter()
+            .map(|(old, _)| (cloud_path(old), old.to_string()))
+            .collect();
+        let mut snapshot = collect_existing(&fs, &items);
+        if !listed {
+            for parent in snapshot.0.values_mut() {
+                parent.existing = None;
+            }
+        }
+        let plan = build_plan(
+            &items,
+            &NamesInOrder(renames.iter().map(|(_, new)| *new).collect()),
+            ExtensionScope::FullName,
+            &SnapshotRules {
+                snapshot: &snapshot,
+                fs: fs.as_ref(),
+            },
+            |p| snapshot.exists(fs.as_ref(), p),
+            &|_| TokenLookup::EMPTY,
+        );
+        plan.entries.into_iter().map(|e| e.status).collect()
+    }
+
+    /// On a cloud with `https://` paths the listed path is percent-encoded, so an existing name with
+    /// a space, a non-ASCII character, `#` or `%` is a conflict too, and the literal name
+    /// `my%20file.txt` is not one next to `my file.txt` (#3483).
+    ///
+    /// Fails when: the planned path takes the typed name as it is.
+    #[test]
+    fn cloud_preview_finds_an_existing_name_that_is_encoded_in_the_path() {
+        let exists = EntryStatus::Conflict(ConflictKind::ExistsOnDisk);
+        for listed in [true, false] {
+            for name in [
+                "my file.txt",
+                "報告書.txt",
+                "a#1.txt",
+                "100%.txt",
+                "a+b.txt",
+            ] {
+                let statuses = cloud_statuses(&["a.txt", name], &[("a.txt", name)], listed);
+                assert_eq!(
+                    statuses,
+                    std::slice::from_ref(&exists),
+                    "{name} listed={listed}"
+                );
+            }
+            let there = ["a.txt", "my file.txt"];
+            let statuses = cloud_statuses(&there, &[("a.txt", "my%20file.txt")], listed);
+            assert_eq!(statuses, [EntryStatus::Ok], "listed={listed}");
+        }
+    }
+
+    /// A shared link can list an item under a path whose end is not its name, and the item is found by
+    /// its name all the same (#3483). Fails when: the name is taken from the listed path.
+    #[test]
+    fn cloud_preview_finds_an_item_listed_under_another_path() {
+        let mock = MockFileSystem::new(vec![]);
+        let item = crate::domain::file_system::FileItem::new(
+            "my file.docx".to_string(),
+            PathBuf::from("https://contoso.sharepoint.com/sites/a/_layouts/15/Doc.aspx"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        );
+        let old = cloud_path("a.docx");
+        mock.set_directory_listing(old.parent().unwrap().to_path_buf(), vec![item]);
+        let fs: Arc<dyn FileSystem> = Arc::new(mock);
+        let snapshot = collect_existing(&fs, &[(old, "a.docx".to_string())]);
+        assert!(snapshot.exists(fs.as_ref(), &cloud_path("my file.docx")));
+        assert!(!snapshot.exists(fs.as_ref(), &cloud_path("Doc.aspx")));
+    }
+
+    /// The names are compared, not their encoded text: `É` and `é` have different escapes and are one
+    /// name where case is not told apart (#3483).
+    ///
+    /// Fails when: the last name of an `https://` path is folded without being decoded.
+    #[test]
+    fn cloud_preview_folds_the_case_of_an_encoded_name() {
+        let exists = EntryStatus::Conflict(ConflictKind::ExistsOnDisk);
+        let duplicate = EntryStatus::Conflict(ConflictKind::DuplicateInBatch);
+        let there = ["a.txt", "b.txt", "É.txt"];
+        let statuses = cloud_statuses(&there, &[("a.txt", "é.txt")], true);
+        assert_eq!(statuses, [exists]);
+        // A change of case only is a rename to itself.
+        let statuses = cloud_statuses(&there, &[("É.txt", "é.txt")], true);
+        assert_eq!(statuses, [EntryStatus::Ok]);
+        // Two new names in one batch, and one that stays.
+        let statuses = cloud_statuses(&there, &[("a.txt", "Ö.txt"), ("b.txt", "ö.txt")], true);
+        assert_eq!(statuses, [duplicate.clone(), duplicate.clone()]);
+        let statuses = cloud_statuses(&there, &[("a.txt", "é.txt"), ("É.txt", "É.txt")], true);
+        assert_eq!(statuses, [duplicate, EntryStatus::Unchanged]);
     }
 
     /// In a folder that distinguishes case, `a.txt` → `A.TXT` while `A.TXT` exists is a conflict

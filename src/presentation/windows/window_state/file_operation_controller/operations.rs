@@ -4335,7 +4335,7 @@ impl FileOperationController {
         // FS uses new_name under the parent; any other (an FS that keeps the id, like GD) keeps the
         // original path. Undo renames new_path back to old_name.
         let new_path = match path.parent() {
-            Some(parent) => parent.join(&new_name),
+            Some(_) => crate::domain::fs_boundary_path::renamed_path(&path, &new_name),
             None => path.clone(),
         };
         // `old_name` is the caller's name (the listing's `item.name` / the tree's `node_text`).
@@ -14779,6 +14779,44 @@ mod tests {
         }
     }
 
+    /// The history record of a single rename on a cloud holds the path the item is listed under, as
+    /// that of a batch does, and the name as typed (#3483). Fails when: the typed name goes into the
+    /// path as it is.
+    #[test]
+    fn a_single_rename_on_a_cloud_records_the_listed_path() {
+        use crate::presentation::windows::window_state::pane_test_support::{
+            attach_listing_job_manager, create_test_state,
+        };
+        use crate::presentation::windows::window_state::undo_controller::{
+            JobHistoryContext, OperationRecord,
+        };
+        let mut state = create_test_state();
+        let _rx = attach_listing_job_manager(&mut state);
+        let docs = "https://contoso.sharepoint.com/sites/a/Shared%20Documents";
+        assert!(FileOperationController::submit_single_rename(
+            &mut state,
+            HWND(std::ptr::null_mut()),
+            0,
+            PathBuf::from(format!("{docs}/a%20b.txt")),
+            "a b.txt".into(),
+            "my%20file.txt".into(),
+            std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![])),
+            None,
+        ));
+        let context = state.ui.undo.pending.values().next().expect("a job");
+        let JobHistoryContext::Forward(OperationRecord::Rename {
+            new_path, new_name, ..
+        }) = context
+        else {
+            panic!("it should be registered with a Rename context");
+        };
+        assert_eq!(
+            new_path.to_string_lossy(),
+            format!("{docs}/my%2520file.txt")
+        );
+        assert_eq!(new_name, "my%20file.txt");
+    }
+
     /// The rename-following key of the cross-FS aggregated listing is derived from **the row's
     /// value**. Deriving it from the FS boundary form (`abc123`) would flow into a key that
     /// nobody points at, `file:///abc123` (the same pattern as #2069, #2114).
@@ -15192,7 +15230,7 @@ mod tests {
 
         // (b) Two rows in different folders on the same `local` proceed to the batch rename dialog
         //     (the control). "Separate folders" is not a reason to refuse — the new paths of a
-        //     batch are built from each row's parent (`compute_new_path`), so only the FS has to
+        //     batch are built from each row's parent (`renamed_path`), so only the FS has to
         //     match.
         {
             let rows = ["C:\\a\\x.txt", "C:\\b\\y.txt"];
@@ -15223,9 +15261,7 @@ mod tests {
     }
 
     /// Builds a batch rename plan in which every entry is a target to execute (`Ok`). A sequence
-    /// of `(boundary path, new name)`. The new path follows the same rule as `compute_new_path`
-    /// in [`crate::application::batch_rename`] (a boundary path without a parent is the new name
-    /// itself).
+    /// of `(boundary path, new name)`. The new path is the one `batch_rename::build_plan` gives.
     fn batch_plan(entries: &[(&str, &str)]) -> crate::application::batch_rename::RenamePlan {
         use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
         RenamePlan {
@@ -15233,10 +15269,7 @@ mod tests {
                 .iter()
                 .map(|(old, new)| {
                     let old_path = PathBuf::from(old);
-                    let new_path = match old_path.parent() {
-                        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new),
-                        _ => PathBuf::from(new),
-                    };
+                    let new_path = crate::domain::fs_boundary_path::renamed_path(&old_path, new);
                     RenamePlanEntry {
                         old_path: old_path.clone(),
                         old_name: old_path

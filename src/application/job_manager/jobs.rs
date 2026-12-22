@@ -13,6 +13,7 @@ use crate::domain::file_system::{
     ByteProgressScope, DeleteOutcome, EmptyDirRemoval, FileTimestamps, ProgressInfo, ResourceKey,
     TransferSource, TrashedItem, is_same_filesystem, resource_key_of,
 };
+use crate::domain::fs_boundary_path::{boundary_name, renamed_path};
 use crate::domain::job_ui::{
     ConflictInfo, ConflictResolution, ConflictResolver, ConflictSide, JobUiDelegate,
     UnattendedPolicy,
@@ -3007,10 +3008,7 @@ impl FileJob for RenameJob {
         use crate::application::operation_log::{OperationSubjects, SubjectItem};
         // The job does not hold the display name from before the rename, so the new name is used
         // for `name`.
-        let to = match self.target.parent() {
-            Some(parent) => crate::domain::fs_boundary_path::join_child(parent, &self.new_name),
-            None => PathBuf::from(&self.new_name),
-        };
+        let to = renamed_path(&self.target, &self.new_name);
         Some(OperationSubjects::new(
             [SubjectItem::renamed(
                 self.new_name.clone(),
@@ -4250,27 +4248,6 @@ fn gone_before_rename<'a>(
     Ok(gone)
 }
 
-/// The text of an `https://` boundary path (SharePoint / OneDrive / Dropbox) with one kind of
-/// separator, since a planned path joined with [`Path::join`] has a `\` in it. `None` = not one.
-fn https_text(path: &Path) -> Option<String> {
-    let text = path.to_string_lossy();
-    text.starts_with("https://")
-        .then(|| text.replace('\\', "/"))
-}
-
-/// The last name of a boundary path. A listed `https://` path is encoded, so its name is decoded.
-fn name_at(path: &Path) -> String {
-    use crate::domain::fs_boundary_path::split_child;
-    let Some(url) = https_text(path) else {
-        return split_child(path).1;
-    };
-    let name = split_child(Path::new(&url)).1;
-    match urlencoding::decode(&name) {
-        Ok(decoded) => decoded.into_owned(),
-        Err(_) => name,
-    }
-}
-
 /// An item that a job renamed, for [`gone_after_rename`].
 struct Renamed {
     old: PathBuf,
@@ -4283,18 +4260,10 @@ impl Renamed {
     /// Renamed as planned. In an `https://` path the typed name is encoded: the file system decodes
     /// it, so a name typed as `G%20X` would lead to its neighbour `G X` (PR #3480 review).
     fn as_planned(old: &Path, new_name: &str) -> Self {
-        use crate::domain::fs_boundary_path::{join_child, split_child};
-        let new = match https_text(old) {
-            Some(url) => join_child(
-                &split_child(Path::new(&url)).0,
-                &urlencoding::encode(new_name),
-            ),
-            None => join_child(&split_child(old).0, new_name),
-        };
         Self {
             old: old.to_path_buf(),
             new_name: new_name.to_string(),
-            new,
+            new: renamed_path(old, new_name),
         }
     }
 
@@ -4302,7 +4271,7 @@ impl Renamed {
     fn as_reported(old: &Path, new: &Path) -> Self {
         Self {
             old: old.to_path_buf(),
-            new_name: name_at(new),
+            new_name: boundary_name(new),
             new: new.to_path_buf(),
         }
     }
@@ -4312,7 +4281,7 @@ impl Renamed {
     fn is_same_place(&self, fs: &dyn FileSystem) -> bool {
         crate::infrastructure::path_identity::same_name(
             fs.name_equivalence(),
-            &name_at(&self.old),
+            &boundary_name(&self.old),
             &self.new_name,
         )
     }

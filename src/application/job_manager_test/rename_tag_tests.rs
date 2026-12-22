@@ -7,6 +7,7 @@ use crate::application::tag_follow::{TagFollowPlan, apply_all};
 use crate::application::tag_manager::TagManager;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo, RenameIntent};
+use crate::domain::fs_boundary_path::renamed_path;
 use crate::domain::tag::{TagColor, TagId};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::com_scope::ComScope;
@@ -59,8 +60,8 @@ fn rename(
                 old_path: path.clone(),
                 old_name: path.file_name().unwrap().to_str().unwrap().to_string(),
                 new_name: new.to_string(),
-                // Joined as `batch_rename::compute_new_path` does: a `\` in an `https://` path.
-                new_path: path.parent().unwrap().join(new),
+                // As `batch_rename::build_plan` does.
+                new_path: renamed_path(path, new),
                 status: EntryStatus::Ok,
             })
             .collect();
@@ -242,6 +243,30 @@ fn a_rename_on_a_cloud_looks_for_the_file_under_the_encoded_name() {
             result.expect("rename");
             let want = key(Path::new(&format!("{docs}/{want}")));
             assert_eq!(store.assigned_keys().join("|"), want, "batch={batch} {new}");
+        }
+    }
+}
+
+/// The tags follow a rename on a cloud whose paths are encoded, to the key of the listed path (#3483).
+/// Fails when: the encoded name in the planned path is encoded once more for the key.
+#[test]
+fn a_rename_on_a_cloud_moves_the_tag_to_the_key_of_the_listed_path() {
+    let docs = "https://contoso.sharepoint.com/sites/a/Shared%20Documents";
+    for batch in [false, true] {
+        for (new, listed) in [
+            ("my file.txt", "my%20file.txt"),
+            ("my%20file.txt", "my%2520file.txt"),
+            ("報告#1.txt", "%E5%A0%B1%E5%91%8A%231.txt"),
+        ] {
+            let file = PathBuf::from(format!("{docs}/a%20b.txt"));
+            let (store, _) = store_with(&[key(&file)]);
+            let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+            let items = [(file.clone(), key(&file), new)];
+            let free = AtomicBool::new(false);
+            let (result, _) = rename(batch, &items, &cloud, &store, &free, &|| false);
+            result.expect("rename");
+            let want = key(Path::new(&format!("{docs}/{listed}")));
+            assert_eq!(store.assigned_keys(), [want], "batch={batch} {new}");
         }
     }
 }

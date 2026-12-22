@@ -959,6 +959,45 @@ fn test_personal_declares_web_openable_capability() {
     assert!(fs.as_web_openable().is_some());
 }
 
+/// A rename to a name that exists is refused by the service, and the refusal reaches the user as an
+/// error (#3483). The new name goes in the body as it was typed, and the item is looked up by the
+/// decoded path.
+///
+/// Fails when: a 409 is taken for success, or the path of the item is encoded twice.
+#[test]
+fn a_rename_to_an_existing_name_reports_the_refusal() {
+    use crate::domain::FileSystem;
+
+    for drive_type in [OneDriveType::Personal, OneDriveType::Business] {
+        let mut server = Server::new();
+        let patch = server
+            .mock("PATCH", "/me/drive/root:/Docs/a%20b.txt")
+            .match_body(mockito::Matcher::Json(
+                serde_json::json!({ "name": "my%20file #1.txt" }),
+            ))
+            .with_status(409)
+            .with_body(r#"{"error":{"code":"nameAlreadyExists","message":"exists"}}"#)
+            .create();
+        let path = match drive_type {
+            OneDriveType::Personal => "https://onedrive.live.com/Docs/a%20b.txt",
+            OneDriveType::Business => {
+                "https://contoso-my.sharepoint.com/personal/u/Documents/Docs/a%20b.txt"
+            }
+        };
+        let fs = create_test_fs(&server.url(), drive_type);
+        let result = fs
+            .as_writable()
+            .unwrap()
+            .rename(Path::new(path), "my%20file #1.txt", None);
+        let error = result.expect_err("the refusal is an error");
+        assert!(
+            format!("{error:?}").contains("nameAlreadyExists"),
+            "{error:?}"
+        );
+        patch.assert();
+    }
+}
+
 // -----------------------------------------------------------------------
 // #1102: `@microsoft.graph.conflictBehavior` is not supported on OneDrive Consumer
 //

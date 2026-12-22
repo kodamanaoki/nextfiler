@@ -76,6 +76,7 @@ use crate::application::navigator::{
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
+use crate::domain::fs_boundary_path::boundary_name;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{VirtualPath, location_match_key, same_location};
 use std::collections::{HashMap, HashSet};
@@ -2268,8 +2269,8 @@ impl TagFollowPlan {
                 // name at submission.
                 let actual = info
                     .and_then(|i| i.items.first())
-                    .and_then(|(_, new)| new.file_name())
-                    .map(|n| n.to_string_lossy().into_owned());
+                    .map(|(_, new)| boundary_name(new))
+                    .filter(|name| !name.is_empty());
                 let new_name = actual.as_deref().unwrap_or(new_name);
                 let Some(to) = renamed_identity_key(key, new_name) else {
                     return Vec::new();
@@ -2343,8 +2344,8 @@ fn batch_rename_changes(
     for (old, new) in outcome {
         let before = changes.len();
         if let Some(from) = sources.get(old)
-            && let Some(new_name) = new.file_name().map(|n| n.to_string_lossy().to_string())
-            && let Some(to) = renamed_identity_key(from, &new_name)
+            // The key encodes the name itself, so an encoded one must be decoded first (#3483).
+            && let Some(to) = renamed_identity_key(from, &boundary_name(new))
         {
             let moved = subtree_changes(store, keys, from, &to, true);
             changes.extend(gone.drop_changes(moved, false));

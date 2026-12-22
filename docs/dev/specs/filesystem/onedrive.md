@@ -393,6 +393,7 @@ POST /me/drive/root:/{srcPath}:/copy[?@microsoft.graph.conflictBehavior=replace]
   and when the user chose to overwrite on Personal, it is stopped before sending with `AppError::OverwriteUnsupported`.
   The same applies when the same-name item at the destination is a folder (`replace` is for files only)
 
+[update-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-update?view=graph-rest-1.0
 [copy-doc]: https://learn.microsoft.com/en-us/graph/api/driveitem-copy?view=graph-rest-1.0
 - If the copy source is the root of the drive itself, it is stopped with `AppError::Unsupported`
   (`graph_filesystem::ensure_not_drive_root`; shared by copy/move, #1102)
@@ -440,6 +441,11 @@ DELETE /me/drive/root:/{itemPath}
 PATCH /me/drive/root:/{itemPath}
 { "name": "New name.docx" }
 ```
+
+If the folder already has an item of the new name, the service refuses the rename with 409 `nameAlreadyExists` and changes neither item,
+so the request names no `conflictBehavior`. The documentation of [driveItem: update][update-doc] does not say this; it was measured on real
+Personal and Business accounts (2026-12-23, #3483), where `conflictBehavior=fail` made no difference.
+It holds for a file and a folder in every combination and for a name that differs only in case. A change of the case of the item's own name succeeds.
 
 ### 5.9 Creating a folder (`create_dir`)
 
