@@ -755,6 +755,13 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     `redo_probe_sources`) and hands the list to the job (`JobManager::request_copy_items_probing`). The job asks the source file system before the transfer, on its
     own thread (each probe names its item, `SourceProbe`, because below a flat ID a child does not start with its folder; an archive answers them together, `FileSystem::try_exists_each` / `ArchiveProvider::exists_each`, and a ZIP in one scan by the rule of its lookup), and notes those certainly absent in `TransferUndoInfo::gone_sources`, which are taken out like the rows (one noted under another name is matched at that landing, `gone_at_recorded_landings`). The record put on the Undo keeps the noted pair of such a child (`rebuild_copy_landings`), so that the next redo asks about it again while it is still gone. An unknown answer keeps the tag. A landing
     that cannot be turned back (an ID-based key, or a name below an ID that the record does not note) is not asked about.
+    - The kept pair goes along with the item, as the key in the record does (#3468; `pairs_left`, `tag_follow::retarget_redone_copy`): a child that did not arrive has no landing of
+      its own, so neither may take the landing of another, nor the name it has at the source. If they came apart, the redo that brings the child back could not tag it.
+      Where one end goes by identity and every arrival is noted, that is every child without a pair this time, also one the source gave no answer about.
+      A child that is matched by its source goes to its landing also when that is in another folder now (`tag_follow::reparented_keys`): out of Google Drive, a restored file can come back elsewhere.
+    - **Where the keys of the destination go by identity (MEGA), nothing is asked** (#3468). Every arrival below an item is noted there (`descendant_items`), so
+      `without_unarrived_copies` keeps a change only for a noted arrival, whatever kept the others away, and `rebuild_copy_landings` keeps the pairs of all the others. A copy to
+      Google Drive, Box or pCloud records no tag at all, so its redo has none to misplace.
     - A file that was gone can be restored while the job runs. It is carried if its folder had not been yet, and is not if it had, so asking the source again cannot
       tell. After the transfer, in the redo and in a first copy or duplicate, `gone_after_transfer` looks for each gone source in each item of the results and notes
       those that hold it (`GoneSource::arrived_in`); the readers leave out a tag only for an item that does not. The pairs that the job noted decide. Where they do

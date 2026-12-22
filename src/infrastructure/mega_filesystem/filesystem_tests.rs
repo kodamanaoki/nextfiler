@@ -2241,3 +2241,87 @@ fn node_times_past_system_time_are_no_date() {
     assert_eq!(item.last_modified, None);
     assert_eq!(item.created, None);
 }
+
+// ─── The copy job to MEGA, run again (#3468) ─────────────────────────
+
+/// A folder is copied to MEGA three times by the job, as a copy and its Redos do: with everything there,
+/// with one file and one subfolder gone from the source, and with them back. Each time the results note
+/// the new handle of exactly what arrived below the folder; the Redo tags by that alone.
+/// Fails when: something gone is noted, something that arrived is not, or a landing is not its handle.
+#[test]
+fn copying_a_folder_again_notes_exactly_what_arrived() {
+    use crate::application::job_manager::{JobManager, TransferBehavior};
+    use crate::domain::file_system::TransferSource;
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+
+    // Every node gets a handle of its own.
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let mut m = Mega::new(&tree_nodes(), move |command, url| {
+        let answer = standard(command, url)?;
+        if command["a"] != "p" {
+            return Some(answer);
+        }
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(answer.replace(NEW0, &format!("RUN{n:05}")))
+    });
+    let _chunk = m
+        .server
+        .mock("POST", "/ul/0")
+        .with_body(TOKEN)
+        .expect_at_least(1)
+        .create();
+    let fs: Arc<dyn FileSystem> = Arc::new(fs_of(&m));
+    let local: Arc<dyn FileSystem> =
+        Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
+
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().join("Top");
+    let write_all = || {
+        std::fs::create_dir_all(top.join("In")).unwrap();
+        for name in ["a.txt", "b.txt", "In\\c.txt"] {
+            std::fs::write(top.join(name), "hello").unwrap();
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut copy = |dest_name: &str, want: &[&str]| {
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let jobs = JobManager::new(notifier.clone());
+        jobs.request_copy_items(
+            vec![TransferSource {
+                dest_name: Some(dest_name.to_string()),
+                ..TransferSource::all_from(vec![top.clone()], vec!["Top".to_string()], &local)
+                    .remove(0)
+            }],
+            PathBuf::from("/DIRA0001"),
+            fs.clone(),
+            None,
+            TransferBehavior::default(),
+        );
+        notifier.wait_for_completion_count(1);
+        let info = notifier.transfer_undos.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(info.items.len(), 1, "{info:?}");
+        let landed_top = &info.items[0].1;
+        let noted = info.descendant_items.get(&top).cloned().unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        for child in &noted {
+            let below = child.dest.strip_prefix(landed_top).expect("below the item");
+            for handle in below.components() {
+                let handle = handle.as_os_str().to_string_lossy();
+                assert!(handle.starts_with("RUN"), "{child:?}");
+            }
+            assert!(seen.insert(child.dest.clone()), "a new handle: {child:?}");
+            let src = child.src.strip_prefix(&top).unwrap();
+            names.push(src.to_string_lossy().into_owned());
+        }
+        names.sort();
+        assert_eq!(names, want);
+    };
+    write_all();
+    let all = ["In", "In\\c.txt", "a.txt", "b.txt"];
+    copy("one", &all);
+    std::fs::remove_file(top.join("a.txt")).unwrap();
+    std::fs::remove_dir_all(top.join("In")).unwrap();
+    copy("two", &["b.txt"]);
+    write_all();
+    copy("three", &all);
+}
