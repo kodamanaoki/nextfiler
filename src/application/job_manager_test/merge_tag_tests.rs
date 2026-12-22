@@ -33,6 +33,8 @@ enum Mode {
     VerifiedMove,
 }
 
+const MODES: [Mode; 3] = [Mode::Copy, Mode::Move, Mode::VerifiedMove];
+
 /// A source: the folder, its file system and its tag key.
 type Source = (PathBuf, Arc<dyn FileSystem>, String);
 
@@ -110,7 +112,7 @@ fn transfer_until(
         })
     } else {
         Box::new(MoveJob {
-            probe_sources: Vec::new(),
+            probe_sources: plan.source_probes(store),
             verify: mode == Mode::VerifiedMove,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -374,13 +376,20 @@ fn two_servers_with_the_same_path_keep_their_own_pairs() {
     }
 }
 
-/// #3466: `F` is copied to a place that has none, after `a.txt` and the folder `box` were taken away
-/// from it (sent to the Recycle Bin, or deleted outside the app); their keys are still in the store.
-/// Only `b.txt` gets a tag at the destination, and the keys at the source all stay, so that a restored
-/// file has its tag again. Fails when: the gone sources are not read, only the row's own key is left
-/// out and not what was below a gone folder, or the keys at the source are touched.
+/// #3466, #3471: `F` is copied or moved to a place that has none, after `a.txt` and the folder `box`
+/// were taken away from it (sent to the Recycle Bin, or deleted outside the app); their keys are still
+/// in the store. Only `b.txt` gets a tag at the destination, and the keys of the gone files stay at the
+/// source, so that a restored file has its tag again. Fails when: the gone sources are not asked about
+/// or not read, only the row's own key is left out and not what was below a gone folder, or the keys at
+/// the source are touched.
 #[test]
-fn a_copy_tags_nothing_that_is_gone_from_the_source() {
+fn a_transfer_tags_nothing_that_is_gone_from_the_source() {
+    for mode in MODES {
+        tags_nothing_that_is_gone(mode);
+    }
+}
+
+fn tags_nothing_that_is_gone(mode: Mode) {
     let dir = tempfile::tempdir().unwrap();
     let at = |rel: &str| dir.path().join(rel);
     std::fs::create_dir_all(at(r"s\F")).unwrap();
@@ -393,20 +402,33 @@ fn a_copy_tags_nothing_that_is_gone_from_the_source() {
     let (store, red) = store_with(&keys);
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let src: Source = (at(r"s\F"), fs.clone(), key(&at(r"s\F")));
-    transfer(Mode::Copy, &[src], (&at("d"), fs), None, &store);
+    transfer(mode, &[src], (&at("d"), fs), None, &store);
 
-    for source in &keys {
-        assert_eq!(store.assigned_ids(source), red, "{source}");
+    // Only a copy leaves the key of the file that was carried.
+    let mut want = vec![keys[0].clone(), keys[2].clone(), key(&at(r"d\F\b.txt"))];
+    if mode == Mode::Copy {
+        want.push(keys[1].clone());
     }
-    assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
-    assert_eq!(store.assigned_keys().len(), keys.len() + 1);
+    want.sort();
+    let mut tagged = store.assigned_keys();
+    tagged.sort();
+    assert_eq!(tagged, want, "{mode:?}");
+    for key in &tagged {
+        assert_eq!(store.assigned_ids(key), red, "{mode:?} {key}");
+    }
 }
 
-/// #3466: in a folder that tells names apart by case, `a.txt` is gone and `A.txt` is there; the tag of
-/// `A.txt` is copied and that of `a.txt` is not. Fails when: the gone source is matched with case
-/// folded.
+/// #3466, #3471: in a folder that tells names apart by case, `a.txt` is gone and `A.txt` is there; the
+/// tag of `A.txt` goes to the destination and that of `a.txt` stays. Fails when: the gone source is
+/// matched with case folded, or a move asks for the rule of the folder after it took it away.
 #[test]
-fn a_copy_tells_a_gone_source_from_its_case_twin() {
+fn a_transfer_tells_a_gone_source_from_its_case_twin() {
+    for mode in MODES {
+        tells_a_gone_source_from_its_case_twin(mode);
+    }
+}
+
+fn tells_a_gone_source_from_its_case_twin(mode: Mode) {
     let dir = tempfile::tempdir().unwrap();
     let at = |rel: &str| dir.path().join(rel);
     std::fs::create_dir_all(at(r"s\F")).unwrap();
@@ -420,16 +442,29 @@ fn a_copy_tells_a_gone_source_from_its_case_twin() {
     let (store, red) = store_with(&keys);
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let src: Source = (at(r"s\F"), fs.clone(), key(&at(r"s\F")));
-    transfer(Mode::Copy, &[src], (&at("d"), fs), None, &store);
+    transfer(mode, &[src], (&at("d"), fs), None, &store);
 
-    assert_eq!(store.assigned_ids(&key(&at(r"d\F\A.txt"))), red);
-    assert!(store.assigned_ids(&key(&at(r"d\F\a.txt"))).is_empty());
+    let tags = |rel: &str| store.assigned_ids(&key(&at(rel)));
+    assert_eq!(tags(r"d\F\A.txt"), red, "{mode:?}");
+    assert!(tags(r"d\F\a.txt").is_empty(), "{mode:?}");
+    assert_eq!(tags(r"s\F\a.txt"), red, "{mode:?}");
+    assert_eq!(
+        tags(r"s\F\A.txt").is_empty(),
+        mode != Mode::Copy,
+        "{mode:?}"
+    );
 }
 
-/// #3466: when the source cannot tell whether the file is there, its tag is copied as before. Fails
-/// when: an error is taken for "gone".
+/// #3466, #3471: when the source cannot tell whether the file is there, its tag goes to the destination
+/// as before. Fails when: an error is taken for "gone".
 #[test]
-fn a_copy_keeps_the_tag_of_a_source_whose_presence_is_unknown() {
+fn a_transfer_keeps_the_tag_of_a_source_whose_presence_is_unknown() {
+    for mode in MODES {
+        keeps_the_tag_of_an_unknown_source(mode);
+    }
+}
+
+fn keeps_the_tag_of_an_unknown_source(mode: Mode) {
     let dir = tempfile::tempdir().unwrap();
     let root = PathBuf::from("/home/F");
     let url = |name: &str| {
@@ -443,11 +478,18 @@ fn a_copy_keeps_the_tag_of_a_source_whose_presence_is_unknown() {
     let server: Arc<dyn FileSystem> = Arc::new(server);
     let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let src: Source = (root, server, url(""));
-    transfer(Mode::Copy, &[src], (dir.path(), disk), None, &store);
+    transfer(mode, &[src], (dir.path(), disk), None, &store);
 
-    let there = dir.path().join("F");
-    assert_eq!(store.assigned_ids(&key(&there.join("unknown.txt"))), red);
-    assert!(store.assigned_ids(&key(&there.join("gone.txt"))).is_empty());
+    let there = |name: &str| store.assigned_ids(&key(&dir.path().join("F").join(name)));
+    assert_eq!(there("unknown.txt"), red, "{mode:?}");
+    assert!(there("gone.txt").is_empty(), "{mode:?}");
+    assert_eq!(store.assigned_ids(&keys[1]), red, "{mode:?}");
+}
+
+/// Puts a file back as the Recycle Bin does, with its folder if a move took that away.
+fn restore_file(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "back").unwrap();
 }
 
 /// Fixtures of a source restored midway: `s\G` with a file, and `s\F` with `b.txt`, but without the
@@ -462,12 +504,19 @@ fn restored_midway(root: &Path) -> (TagManager, Vec<TagId>) {
     store_with(&keys)
 }
 
-/// PR #3472 review: `back.txt` is not there when the copy starts, and is restored between its two items.
-/// If its folder comes second it arrives, so it gets its tag; if the folder was already carried, there is
-/// no such file at the destination, and no tag. `gone.txt` stays away and gets none. Fails when: the
-/// destination is not looked at after the transfer, or the source is asked instead.
+/// PR #3472 review, #3471: `back.txt` is not there when the transfer starts, and is restored between its
+/// two items. If its folder comes second it arrives, so it gets its tag; if the folder was already
+/// carried, there is no such file at the destination, and no tag. `gone.txt` stays away and gets none.
+/// Whatever does not arrive keeps its key at the source. Fails when: the destination is not looked at
+/// after the transfer, or the source is asked instead.
 #[test]
-fn a_copy_tags_a_file_restored_while_it_runs_only_if_it_arrived() {
+fn a_transfer_tags_a_file_restored_while_it_runs_only_if_it_arrived() {
+    for mode in MODES {
+        tags_a_restored_file_only_if_it_arrived(mode);
+    }
+}
+
+fn tags_a_restored_file_only_if_it_arrived(mode: Mode) {
     for (order, arrives) in [([r"s\G", r"s\F"], true), ([r"s\F", r"s\G"], false)] {
         let dir = tempfile::tempdir().unwrap();
         let at = |rel: &str| dir.path().join(rel);
@@ -482,21 +531,29 @@ fn a_copy_tags_a_file_restored_while_it_runs_only_if_it_arrived() {
         let first = at("d").join(at(order[0]).file_name().unwrap());
         let second = at("d").join(at(order[1]).file_name().unwrap());
         // For the folder that comes first, wait until the next one has begun.
+        let restored = AtomicBool::new(false);
         let restore = || {
-            if if arrives { &first } else { &second }.exists() {
-                std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+            let begun = if arrives { &first } else { &second }.exists();
+            if begun && !restored.swap(true, Ordering::SeqCst) {
+                restore_file(&at(r"s\F\back.txt"));
             }
             false
         };
         let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
-        transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
+        transfer_until(mode, &srcs, (&at("d"), disk), None, &store, &restore);
 
-        assert!(at(r"s\F\back.txt").exists(), "restored, {order:?}");
-        assert_eq!(at(r"d\F\back.txt").exists(), arrives, "{order:?}");
-        assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
-        let tags = store.assigned_ids(&key(&at(r"d\F\back.txt")));
-        assert_eq!(tags, if arrives { red } else { Vec::new() }, "{order:?}");
-        assert!(store.assigned_ids(&key(&at(r"d\F\gone.txt"))).is_empty());
+        let label = format!("{mode:?} {order:?}");
+        let moved = mode != Mode::Copy;
+        assert!(restored.load(Ordering::SeqCst), "{label}");
+        let left = at(r"s\F\back.txt").exists();
+        assert_eq!(left, !(moved && arrives), "{label}");
+        assert_eq!(at(r"d\F\back.txt").exists(), arrives, "{label}");
+        let tagged = |rel: &str| store.assigned_ids(&key(&at(rel))) == red;
+        assert!(tagged(r"d\F\b.txt"), "{label}");
+        assert_eq!(tagged(r"d\F\back.txt"), arrives, "{label}");
+        assert_eq!(tagged(r"s\F\back.txt"), left, "{label}");
+        assert!(!tagged(r"d\F\gone.txt"), "{label}");
+        assert!(tagged(r"s\F\gone.txt"), "{label}");
     }
 }
 
@@ -504,7 +561,13 @@ fn a_copy_tags_a_file_restored_while_it_runs_only_if_it_arrived() {
 /// was carried with its twin `back.txt`. The destination, which ignores case, has a file for either
 /// name, but it is the twin's. Fails when: the spelling at the destination is not compared.
 #[test]
-fn a_copy_does_not_take_a_case_twin_for_a_restored_file() {
+fn a_transfer_does_not_take_a_case_twin_for_a_restored_file() {
+    for mode in MODES {
+        does_not_take_a_case_twin(mode);
+    }
+}
+
+fn does_not_take_a_case_twin(mode: Mode) {
     let dir = tempfile::tempdir().unwrap();
     let at = |rel: &str| dir.path().join(rel);
     for made in [r"s\F", r"s\G", "d"] {
@@ -525,16 +588,18 @@ fn a_copy_does_not_take_a_case_twin_for_a_restored_file() {
         .into();
     let restore = || {
         if at(r"d\G").exists() {
-            std::fs::write(at(r"s\F\BACK.txt"), "back").unwrap();
+            restore_file(&at(r"s\F\BACK.txt"));
         }
         false
     };
     let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
-    transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
+    transfer_until(mode, &srcs, (&at("d"), disk), None, &store, &restore);
 
-    assert_eq!(std::fs::read_dir(at(r"s\F")).unwrap().count(), 2);
+    let left = std::fs::read_dir(at(r"s\F")).unwrap().count();
+    assert_eq!(left, if mode == Mode::Copy { 2 } else { 1 }, "{mode:?}");
     assert!(at(r"d\F\BACK.txt").exists(), "the twin answers to the name");
-    assert_eq!(store.assigned_keys(), vec![key(&at(r"s\F\BACK.txt"))]);
+    let kept = vec![key(&at(r"s\F\BACK.txt"))];
+    assert_eq!(store.assigned_keys(), kept, "{mode:?}");
 }
 
 /// The same for a numbered duplicate: `back.txt` is restored when the turn of `F~2` comes, so `F~2` has

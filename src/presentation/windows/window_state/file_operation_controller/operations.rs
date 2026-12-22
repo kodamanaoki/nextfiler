@@ -1441,8 +1441,8 @@ impl FileOperationController {
         // notification returns is an FS boundary path, and the canonical URL cannot be restored
         // from it, #2069).
         let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, &dest_fs, tag_keys);
-        // The tagged files below the items, for the copy to ask which are gone from the source
-        // (#3466).
+        // The tagged files below the items, for the job to ask which are gone from the source
+        // (#3466, #3471).
         let probes = Self::tag_source_probes(state, follow.as_ref());
         // The behavior of the transfer (access rights #1583 / folder modification time #1486 /
         // unattended mode #1448) is resolved from the settings just before submission. It is handed
@@ -1454,8 +1454,9 @@ impl FileOperationController {
             Some(JobHistoryContext::ForwardTransfer(pending)),
             |jm| {
                 if is_move {
-                    jm.request_move_items(
+                    jm.request_move_items_probing(
                         sources,
+                        probes,
                         target_dir,
                         dest_fs,
                         Some(window.into()),
@@ -1659,7 +1660,7 @@ impl FileOperationController {
     }
 
     /// What the job of `plan` is to ask its source about before the transfer
-    /// ([`TagFollowPlan::source_probes`], #3466).
+    /// ([`TagFollowPlan::source_probes`], #3466, #3471).
     ///
     /// [`TagFollowPlan::source_probes`]: crate::application::tag_follow::TagFollowPlan::source_probes
     fn tag_source_probes(
@@ -20457,6 +20458,81 @@ mod tests {
             assert!(!tagged(&format!(r"{product}\a.txt")), "{product}");
             assert!(tagged(r"s\F\a.txt") && tagged(r"s\F\b.txt"), "{product}");
         }
+    }
+
+    /// #3471: a move of `F`, whose tagged `a.txt` is no longer there, from the submission to the
+    /// completion with the real job on a temp folder, and then its Undo. `b.txt` takes its tag along
+    /// and back; the key of `a.txt` stays at the source all the time, and the destination has none.
+    /// Fails when: the submission of a move does not hand the job the sources to ask about, or the
+    /// record holds a change of `a.txt`.
+    #[test]
+    fn a_move_leaves_the_tag_of_a_file_gone_from_the_source() {
+        use crate::application::job_manager::{JobManager, file_op};
+        use crate::domain::tag::TagStore;
+        use crate::infrastructure::local_filesystem::LocalFileSystem;
+        use crate::tests::mocks::CapturingFileOperationNotifier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = |rel: &str| dir.path().join(rel);
+        let key =
+            |rel: &str| VirtualPath::from_string(at(rel).to_str().unwrap()).to_canonical_url();
+        std::fs::create_dir_all(at(r"s\F")).unwrap();
+        std::fs::create_dir_all(at("d")).unwrap();
+        std::fs::write(at(r"s\F\b.txt"), "b").unwrap();
+        let (mut state, store, tag) = state_with_tagged(&key(r"s\F\a.txt"), vec![]);
+        store.assign(&key(r"s\F\b.txt"), &tag);
+        let notifier = std::sync::Arc::new(CapturingFileOperationNotifier::new());
+        state.services.job_manager = Some(JobManager::new(notifier.clone()));
+        let fs: std::sync::Arc<dyn crate::domain::FileSystem> =
+            std::sync::Arc::new(LocalFileSystem::new());
+        state.services.file_system = fs.clone();
+        let window = HWND(std::ptr::null_mut());
+        let assert_tags = |step: &str, tagged: [&str; 2], free: [&str; 2]| {
+            for rel in tagged {
+                assert_eq!(store.tags_for(&key(rel)).len(), 1, "{step}: {rel}");
+            }
+            for rel in free {
+                assert!(store.tags_for(&key(rel)).is_empty(), "{step}: {rel}");
+            }
+        };
+
+        let tag_keys = crate::application::tag_follow::TagSourceKeys::single_fs(
+            fs.clone(),
+            [(at(r"s\F"), key(r"s\F"))].into(),
+        );
+        let job = FileOperationController::submit_transfer(
+            &mut state,
+            true,
+            TransferSource::all_from(vec![at(r"s\F")], vec!["F".to_string()], &fs),
+            VirtualPath::from_string(at("d").to_str().unwrap()),
+            fs.clone(),
+            window,
+            Some(at("s")),
+            tag_keys,
+            PasteFollowUp::default(),
+        )
+        .expect("a job id should be assigned");
+        notifier.wait_for_completion(file_op::MOVE_ITEMS);
+        let info = notifier.transfer_undos.lock().unwrap()[0].clone();
+        UndoController::handle_completion(&mut state, job, file_op::MOVE_ITEMS, true, info);
+        assert!(at(r"d\F\b.txt").exists() && !at(r"s\F").exists());
+        assert_tags(
+            "move",
+            [r"s\F\a.txt", r"d\F\b.txt"],
+            [r"d\F\a.txt", r"s\F\b.txt"],
+        );
+
+        UndoController::perform_undo(&mut state, window);
+        let undo = *state.ui.undo.pending.keys().next().expect("an Undo job");
+        notifier.wait_for_completion_count(2);
+        let info = notifier.transfer_undos.lock().unwrap()[1].clone();
+        UndoController::handle_completion(&mut state, undo, file_op::MOVE_ITEMS, true, info);
+        assert!(at(r"s\F\b.txt").exists());
+        assert_tags(
+            "undo",
+            [r"s\F\a.txt", r"s\F\b.txt"],
+            [r"d\F\a.txt", r"d\F\b.txt"],
+        );
     }
 
     /// When the Undo of a copy could send only some of the destinations to the Recycle Bin, the

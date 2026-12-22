@@ -764,6 +764,8 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     - A first copy or duplicate asks in the same way (#3466): `TagFollowPlan::source_probes` lists the tagged keys below the items from the keys of the plan, and
       `arrived_item_changes` treats `gone_sources` like the rows. The key is on the sending side there, so nothing has to be turned back. The changes left out are not in
       the record either, as for a skipped file, so a redo after the file was restored brings the file without its tag.
+    - A first move does the same (#3471), and its `Moved` changes leave the key of the gone file at the source. MEGA handles are asked about only when the move
+      stays within one file system: there the keys below the item go by prefix, everywhere else only by the landings.
   - When a merge is taken apart because a file and a folder collide inside it (#3409), the children that overwrote a file or merged into a folder are handled the same
     way (`landed_children`).
   - After a cancellation nothing is applied for what a redo of a copy merged (`JobEnd` tells a cancellation from a failure).
