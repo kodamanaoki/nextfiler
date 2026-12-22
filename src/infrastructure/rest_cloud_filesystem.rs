@@ -33,6 +33,7 @@ use crate::domain::file_system::{
 };
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::transfer_utils::cancelled_or;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -742,17 +743,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     }
 
     /// Collects all pages into one listing and applies the provider's formatting.
-    ///
-    /// The cancellation is looked at before the token too: getting one can be a refresh over the
-    /// network, and its failure would hide the cancellation behind an error (#3474).
     async fn list_all(
         &self,
         path: &Path,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
-        if Self::is_cancelled(cancellation_token) {
-            return Err(AppError::OperationCancelled);
-        }
         let token = self.get_token()?;
         let http = self.http(&token);
         self.list_all_on(&http, path, cancellation_token).await
@@ -1758,7 +1753,8 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let items = block_on_async(self.list_all(path, cancel))??;
+        let items = block_on_async(self.list_all(path, cancel))?
+            .map_err(|error| cancelled_or(cancel, error))?;
         sink.push_batch(items);
         Ok(())
     }

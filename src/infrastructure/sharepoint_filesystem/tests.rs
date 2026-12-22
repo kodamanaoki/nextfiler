@@ -2496,3 +2496,62 @@ fn sharing_link_cancelled_while_it_is_resolved_requests_no_children() {
     item.assert();
     children.assert();
 }
+
+/// The listing sent again after a 401 stops at a page boundary too.
+#[test]
+fn list_directory_cancelled_during_the_retry_requests_no_second_page() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _refused = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(401)
+        .create();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let page = format!(
+        r#"{{"value": [], "@odata.nextLink": "{}/page2"}}"#,
+        server.url()
+    );
+    let retried = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer refreshed_token")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            page.clone().into_bytes()
+        })
+        .expect(1)
+        .create();
+    let second = server
+        .mock("GET", "/page2")
+        .with_status(200)
+        .with_body(r#"{"value": []}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs_refreshable(&server.url());
+    let result = fs.list_directory(
+        Path::new("testsite|testdrive|folder"),
+        &mut crate::domain::file_system::VecSink::default(),
+        Some(&cancel),
+    );
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    retried.assert();
+    second.assert();
+}

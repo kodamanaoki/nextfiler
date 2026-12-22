@@ -1456,26 +1456,27 @@ fn listing_cancelled_during_the_first_page_requests_no_second() {
     second.assert();
 }
 
-/// A listing canceled before it starts says so even when no token can be had: the sign-in error
-/// must not take the place of the cancellation.
+/// A request that fails after the user has canceled (a server that stopped answering, for example)
+/// is a cancellation, not an error to show.
 #[test]
-fn listing_cancelled_beforehand_does_not_ask_for_a_token() {
-    let auth = crate::tests::mocks::cloud_auth_mock::auth_service_logged_out(
-        crate::domain::auth::ServiceType::Box,
-    );
-    let fs = GraphFileSystem::with_provider(auth, TestProvider).with_base_url("http://localhost:1");
-    let list = |cancel: &AtomicBool| {
-        fs.list_directory(Path::new("folder"), &mut VecSink::default(), Some(cancel))
-    };
+fn listing_failing_after_a_cancellation_is_cancelled() {
+    let mut server = Server::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let _failing = server
+        .mock("GET", "/drives/testdrive/root:/folder:/children")
+        .with_status(500)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            Vec::new()
+        })
+        .create();
 
-    let not_cancelled = list(&AtomicBool::new(false));
+    let fs = test_fs(&server.url());
+    let result = fs.list_directory(Path::new("folder"), &mut VecSink::default(), Some(&cancel));
+
     assert!(
-        matches!(not_cancelled, Err(ref e) if !matches!(e, AppError::OperationCancelled)),
-        "without a cancellation the missing sign-in is the error: {not_cancelled:?}"
-    );
-    let cancelled = list(&AtomicBool::new(true));
-    assert!(
-        matches!(cancelled, Err(AppError::OperationCancelled)),
-        "{cancelled:?}"
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
     );
 }
