@@ -13,6 +13,7 @@
 //! their builders for the clients that add settings of their own, #3185).
 //! Calling `reqwest::Client::builder()` directly drops both, so always go through [`builder`].
 
+use crate::domain::error::IoDetail;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -280,8 +281,68 @@ fn has_local_socket_shortage(err: Option<&(dyn std::error::Error + 'static)>) ->
     false
 }
 
+/// The text of a reqwest error for a message, **without the URL of the request** and with its cause
+/// (#3486).
+///
+/// The `Display` of `reqwest::Error` ends with ` for url (…)`. Some of those URLs need no sign-in —
+/// the upload sessions of Graph and Google Drive, the links of pCloud and Seafile, the copy monitor
+/// of Graph — and the text of an error reaches the screen and the operation log. **Never format a
+/// `reqwest::Error` of a cloud file system any other way** (`tests/http_error_url_test.rs` checks).
+///
+/// Without the URL that `Display` is the same for a refused connection, a dropped one and a
+/// timeout, so the chain of `source()` is appended, which names them. A source can be a
+/// `reqwest::Error` with a URL of its own (a redirect that is not followed), so the URL is cut from
+/// every link of the chain rather than only from the first (`Error::without_url`).
+///
+/// A JSON error goes through [`json_error_text`].
+///
+/// The chain ends at an error of our own request-body streams ([`IoDetail`]): its text is a catalog
+/// key, which must not be shown.
+pub(crate) fn error_text(error: &reqwest::Error) -> String {
+    let mut text = String::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = current {
+        let ours = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<IoDetail>());
+        if ours {
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        match e.downcast_ref::<serde_json::Error>() {
+            Some(json) => text.push_str(&json_error_text(json)),
+            None => {
+                let part = e.to_string();
+                // reqwest writes the URL last.
+                text.push_str(part.split(" for url (").next().unwrap_or_default());
+            }
+        }
+        current = e.source();
+    }
+    text
+}
+
+/// The text of a JSON error of a response, **without the value it rejects** (#3486): serde quotes a
+/// value of an unexpected type, and a value of a response can be a link that needs no sign-in. Such
+/// an error is named by its position, if it has one (`serde_json::from_value` gives none).
+pub(crate) fn json_error_text(error: &serde_json::Error) -> String {
+    if !error.is_data() {
+        return error.to_string();
+    }
+    match error.line() {
+        0 => "unexpected data".to_string(),
+        line => format!("unexpected data at line {line} column {}", error.column()),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_servers;
+
+#[cfg(test)]
+mod error_text_tests;
 
 #[cfg(test)]
 mod timeout_tests;

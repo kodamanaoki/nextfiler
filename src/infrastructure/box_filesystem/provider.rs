@@ -7,6 +7,7 @@ use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence, Rel
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
 use crate::infrastructure::search_filesystem::CLOUD_LOCATION_SEPARATOR;
 use std::io::{Read, Write};
@@ -71,7 +72,7 @@ pub(crate) async fn check_box_response(
         let body = r
             .text()
             .await
-            .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+            .unwrap_or_else(|e| format!("(failed to read body: {})", error_text(&e)));
         AppError::BoxError(ErrorDetail::with_diagnostic(
             "error-detail-server-operation-failed",
             format!("{}: HTTP {} - {}", context, status, body),
@@ -262,14 +263,14 @@ async fn fetch_entry(
                 .bearer_auth(http.token)
                 .send()
                 .await
-                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
+                .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))
         }
     })
     .await?;
     resp.json().await.map_err(|e: reqwest::Error| {
         AppError::BoxError(ErrorDetail::with_diagnostic(
             "error-detail-server-response-invalid",
-            format!("JSON parse error: {}", e),
+            format!("JSON parse error: {}", error_text(&e)),
         ))
     })
 }
@@ -295,7 +296,7 @@ async fn update_item(
                 .json(body)
                 .send()
                 .await
-                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
+                .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))
         }
     })
     .await
@@ -360,7 +361,7 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             if !rest.as_slice().is_empty() {
@@ -480,12 +481,12 @@ async fn multipart_upload(
         .multipart(form)
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+        .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
     let resp = if resp.status() == reqwest::StatusCode::CONFLICT {
         let body = resp
             .text()
             .await
-            .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+            .unwrap_or_else(|e| format!("(failed to read body: {})", error_text(&e)));
         return Err(match created_name {
             Some(name) if is_item_name_in_use_body(&body) => AppError::AlreadyExists(name),
             _ => AppError::BoxError(ErrorDetail::with_diagnostic(
@@ -499,7 +500,7 @@ async fn multipart_upload(
     resp.json().await.map_err(|e: reqwest::Error| {
         AppError::BoxError(ErrorDetail::with_diagnostic(
             "error-detail-server-response-invalid",
-            format!("JSON parse error: {}", e),
+            format!("JSON parse error: {}", error_text(&e)),
         ))
     })
 }
@@ -524,12 +525,12 @@ pub(crate) async fn create_upload_session(
         .json(&body)
         .send()
         .await
-        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+        .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
     let resp = check_box_response(resp, "create_upload_session").await?;
     resp.json().await.map_err(|e: reqwest::Error| {
         AppError::BoxError(ErrorDetail::with_diagnostic(
             "error-detail-server-response-invalid",
-            format!("JSON parse error: {}", e),
+            format!("JSON parse error: {}", error_text(&e)),
         ))
     })
 }
@@ -686,12 +687,12 @@ impl CloudProvider for BoxProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
         let resp = check_box_response(resp, "list_children").await?;
         let page: BoxFolderItems = resp.json().await.map_err(|e: reqwest::Error| {
             AppError::BoxError(ErrorDetail::with_diagnostic(
                 "error-detail-server-response-invalid",
-                format!("JSON parse error: {}", e),
+                format!("JSON parse error: {}", error_text(&e)),
             ))
         })?;
 
@@ -752,12 +753,12 @@ impl CloudProvider for BoxProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
         let resp = check_box_response(resp, "search").await?;
         let page: BoxSearchResults = resp.json().await.map_err(|e: reqwest::Error| {
             AppError::BoxError(ErrorDetail::with_diagnostic(
                 "error-detail-server-response-invalid",
-                format!("JSON parse error: {}", e),
+                format!("JSON parse error: {}", error_text(&e)),
             ))
         })?;
 
@@ -832,12 +833,12 @@ impl CloudProvider for BoxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
         let resp = check_box_response(resp, "create_dir").await?;
         let entry: BoxEntry = resp.json().await.map_err(|e: reqwest::Error| {
             AppError::BoxError(ErrorDetail::with_diagnostic(
                 "error-detail-server-response-invalid",
-                format!("JSON parse error: {}", e),
+                format!("JSON parse error: {}", error_text(&e)),
             ))
         })?;
         // Return the newly assigned actual id (used as the parent of a cross-FS copy).
@@ -915,7 +916,7 @@ impl CloudProvider for BoxProvider {
                     .timeout(crate::infrastructure::http_client::HEAVY_OPERATION_TIMEOUT)
                     .send()
                     .await
-                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
+                    .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))
             }
         })
         .await
@@ -964,7 +965,7 @@ impl CloudProvider for BoxProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))?;
+            .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))?;
         check_box_response(resp, "remove_empty_dir").await?;
         Ok(EmptyDirRemoval::Removed)
     }
@@ -1007,7 +1008,7 @@ impl CloudProvider for BoxProvider {
                     .json(body)
                     .send()
                     .await
-                    .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string().into()))
+                    .map_err(|e: reqwest::Error| AppError::BoxError(error_text(&e).into()))
             }
         })
         .await

@@ -1,6 +1,7 @@
 use super::models::FileLink;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::cloud_primitives::{check_rest_response, spawn_streaming_download};
+use crate::infrastructure::http_client::error_text;
 use std::io::Read;
 
 /// Builds the download URL of the content from the host and path that `getfilelink` returned.
@@ -36,7 +37,7 @@ pub fn open_read(
             let body = r
                 .text()
                 .await
-                .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+                .unwrap_or_else(|e| format!("(failed to read body: {})", error_text(&e)));
             AppError::PCloudError(ErrorDetail::with_diagnostic(
                 "error-detail-download-failed",
                 format!("download: HTTP {status} - {body}"),

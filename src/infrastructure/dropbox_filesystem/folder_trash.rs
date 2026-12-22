@@ -30,6 +30,7 @@ use super::provider::{
     check_dropbox_response, is_path_conflict_summary, is_path_not_found_summary, post_json,
 };
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -515,7 +516,7 @@ fn summary_starts(body: &str, prefix: &str) -> bool {
 async fn json_of(resp: reqwest::Response) -> Result<serde_json::Value, AppError> {
     resp.json()
         .await
-        .map_err(|e| AppError::DropboxError(e.to_string().into()))
+        .map_err(|e| AppError::DropboxError(error_text(&e).into()))
 }
 
 #[cfg(test)]

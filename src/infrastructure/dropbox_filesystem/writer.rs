@@ -2,6 +2,7 @@ use super::DropboxProvider;
 use super::models::url_to_api_path;
 use super::provider::check_dropbox_response;
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use std::io::{self, Write};
 use std::path::Path;
@@ -102,7 +103,7 @@ impl DropboxWriter {
                     .body(chunk)
                     .send()
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(|e| io::Error::other(error_text(&e)))?;
                 check_dropbox_response(resp, "upload_session/append_v2")
                     .await
                     .map_err(io::Error::other)?;
@@ -124,11 +125,14 @@ impl DropboxWriter {
                     .body(chunk)
                     .send()
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(|e| io::Error::other(error_text(&e)))?;
                 let response = check_dropbox_response(resp, "upload_session/start")
                     .await
                     .map_err(io::Error::other)?;
-                let bytes = response.bytes().await.map_err(io::Error::other)?;
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|e| io::Error::other(error_text(&e)))?;
                 let json: serde_json::Value =
                     serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 let session_id = json["session_id"]
@@ -242,7 +246,7 @@ impl DropboxWriter {
                     .body(data)
                     .send()
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(|e| io::Error::other(error_text(&e)))?;
                 check_dropbox_response(resp, "upload_session/finish")
                     .await
                     .map_err(io::Error::other)?;
@@ -267,7 +271,7 @@ impl DropboxWriter {
                     .body(data)
                     .send()
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(|e| io::Error::other(error_text(&e)))?;
                 check_dropbox_response(resp, "upload")
                     .await
                     .map_err(io::Error::other)?;

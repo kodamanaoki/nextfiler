@@ -15,6 +15,7 @@ use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
 use crate::infrastructure::graph_filesystem::{
     GraphFileSystem, GraphProvider, item_path_as_url, item_url,
 };
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::transfer_utils::check_cancellation;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -205,7 +206,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+            .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
             "get drive root",
@@ -215,7 +216,7 @@ impl GraphFileSystem<OneDriveProvider> {
         let root: DriveRoot = response
             .json()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+            .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
         Ok(root.web_url)
     }
 
@@ -243,7 +244,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+            .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
             "resolve item id",
@@ -254,7 +255,7 @@ impl GraphFileSystem<OneDriveProvider> {
         let meta: ItemMeta = response
             .json()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+            .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
 
         // "/drive/root:/Documents/Temp" → "Documents/Temp"
         // "/drive/root:" → "" (directly under the root)
@@ -303,7 +304,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+            .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
         let response = graph_api_utils::check_graph_response(
             response,
             "get shared item",
@@ -314,7 +315,7 @@ impl GraphFileSystem<OneDriveProvider> {
         let shared_item: GraphDriveItem = response
             .json()
             .await
-            .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+            .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
 
         check_cancellation(cancel)?;
         let item_id = shared_item.id;
@@ -384,7 +385,7 @@ impl GraphFileSystem<OneDriveProvider> {
                 .bearer_auth(token)
                 .send()
                 .await
-                .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+                .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
             let response = graph_api_utils::check_graph_response(
                 response,
                 "list shared children",
@@ -395,7 +396,7 @@ impl GraphFileSystem<OneDriveProvider> {
             let json: GraphResponse<GraphItem> = response
                 .json()
                 .await
-                .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+                .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
 
             for gi in json.value {
                 let file_type = if gi.folder.is_some() {
@@ -500,7 +501,7 @@ async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<St
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+        .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
     let response = graph_api_utils::check_graph_response(
         response,
         "get personal drive",
@@ -510,7 +511,7 @@ async fn fetch_personal_cid(fs: &GraphFileSystem<OneDriveProvider>) -> Result<St
     let drive: GraphDriveItem = response
         .json()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+        .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
 
     normalize_cid(&drive.id)
         .or_else(|| drive.web_url.as_deref().and_then(cid_from_web_url))
@@ -536,7 +537,7 @@ async fn fetch_item_web_url(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+        .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
     let response = graph_api_utils::check_graph_response(
         response,
         "get item web url",
@@ -546,7 +547,7 @@ async fn fetch_item_web_url(
     let item: GraphDriveItem = response
         .json()
         .await
-        .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
+        .map_err(|e| AppError::OneDriveError(error_text(&e).into()))?;
 
     item.web_url
         .ok_or_else(|| AppError::OneDriveError(ErrorDetail::key("error-detail-cloud-no-web-url")))

@@ -1,6 +1,7 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::ErrorDetail;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy, UploadChunk};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::upload_config::MAX_CHUNK_ATTEMPTS;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,13 +31,13 @@ pub(crate) async fn do_simple_put(
         .body(bytes)
         .send()
         .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        .map_err(|e| std::io::Error::other(error_text(&e)))?;
 
     if !response.status().is_success() {
         let err = response
             .text()
             .await
-            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
+            .unwrap_or_else(|e| format!("(failed to read response body: {})", error_text(&e)));
         return Err(ErrorDetail::with_diagnostic(
             "error-detail-upload-failed",
             format!("graph drive: {err}"),
@@ -75,13 +76,13 @@ pub(crate) async fn create_upload_session(
         .json(&body)
         .send()
         .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        .map_err(|e| std::io::Error::other(error_text(&e)))?;
 
     if !resp.status().is_success() {
         let err = resp
             .text()
             .await
-            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
+            .unwrap_or_else(|e| format!("(failed to read response body: {})", error_text(&e)));
         return Err(ErrorDetail::with_diagnostic(
             "error-detail-upload-failed",
             format!("create upload session: {err}"),
@@ -92,7 +93,7 @@ pub(crate) async fn create_upload_session(
     let session: UploadSession = resp
         .json()
         .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        .map_err(|e| std::io::Error::other(error_text(&e)))?;
 
     Ok(session.upload_url)
 }

@@ -5,6 +5,7 @@ use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{
     spawn_streaming_download, spawn_streaming_download_sized, spawn_streaming_download_sized_until,
 };
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, FreshToken};
 use std::io::Read;
 use std::path::Path;
@@ -473,12 +474,12 @@ fn send_operation(
             let response = request
                 .send()
                 .await
-                .map_err(|e| AppError::GoogleDriveError(e.to_string().into()))?;
+                .map_err(|e| AppError::GoogleDriveError(error_text(&e).into()))?;
             let response = check_drive_response(response, context).await?;
             response
                 .json::<DriveOperation>()
                 .await
-                .map_err(|e| operation_failed(format!("{context}: {e}")))
+                .map_err(|e| operation_failed(format!("{context}: {}", error_text(&e))))
         },
         waiting,
     )

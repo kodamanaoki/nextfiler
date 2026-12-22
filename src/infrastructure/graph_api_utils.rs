@@ -4,6 +4,7 @@
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::filetime_utils::datetime_to_system_time;
+use crate::infrastructure::http_client::error_text;
 use serde::Deserialize;
 use std::time::SystemTime;
 
@@ -157,7 +158,7 @@ where
         let err_body = response
             .text()
             .await
-            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
+            .unwrap_or_else(|e| format!("(failed to read response body: {})", error_text(&e)));
         return Err(make_err(ErrorDetail::with_diagnostic(
             "error-detail-server-operation-failed",
             format!("{context}: {err_body}"),

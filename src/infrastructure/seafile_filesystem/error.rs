@@ -12,6 +12,7 @@
 //! the only thing that can say "the name is bad" within the same 400.
 
 use crate::domain::error::{AppError, ErrorDetail};
+use crate::infrastructure::http_client::error_text;
 use reqwest::StatusCode;
 
 /// The status Seafile uses for exceeding the quota (not a standard HTTP status).
@@ -97,19 +98,14 @@ pub fn to_io_error(status: StatusCode, body: &str, context: &str) -> std::io::Er
 /// [`std::io::ErrorKind`] of [`AppError::Io`] (the same policy as S3 / WebDAV).
 pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
     use std::io::ErrorKind;
+    let text = format!("{context}: {}", error_text(&error));
     if error.is_timeout() {
-        return AppError::Io(std::io::Error::new(
-            ErrorKind::TimedOut,
-            format!("{context}: {error}"),
-        ));
+        return AppError::Io(std::io::Error::new(ErrorKind::TimedOut, text));
     }
     if error.is_connect() {
-        return AppError::Io(std::io::Error::new(
-            ErrorKind::ConnectionRefused,
-            format!("{context}: {error}"),
-        ));
+        return AppError::Io(std::io::Error::new(ErrorKind::ConnectionRefused, text));
     }
-    AppError::Io(std::io::Error::other(format!("{context}: {error}")))
+    AppError::Io(std::io::Error::other(text))
 }
 
 #[cfg(test)]

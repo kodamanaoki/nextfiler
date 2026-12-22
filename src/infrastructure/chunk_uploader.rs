@@ -10,6 +10,7 @@
 //! A disconnected channel is not a signal of the end (#1553).
 
 use crate::domain::error::ErrorDetail;
+use crate::infrastructure::http_client::error_text;
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
 use std::sync::Arc;
@@ -265,7 +266,7 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Err(e) => return Err(std::io::Error::other(error_text(&e))),
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
@@ -355,7 +356,7 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Err(e) => return Err(std::io::Error::other(error_text(&e))),
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
@@ -494,7 +495,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Err(e) => return Err(std::io::Error::other(error_text(&e))),
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
@@ -502,7 +503,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                         let body: serde_json::Value = r
                             .json()
                             .await
-                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            .map_err(|e| std::io::Error::other(error_text(&e)))?;
                         let part = body.get("part").cloned().ok_or_else(|| {
                             ErrorDetail::with_diagnostic(
                                 "error-detail-server-response-invalid",
@@ -575,7 +576,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
                 }
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Err(e) => return Err(std::io::Error::other(error_text(&e))),
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {

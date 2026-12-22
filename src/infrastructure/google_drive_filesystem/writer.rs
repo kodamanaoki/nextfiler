@@ -2,6 +2,7 @@ use super::provider::extract_file_id;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GoogleDriveChunkStrategy, UploadChunk};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::upload_config::{
     MAX_CHUNK_ATTEMPTS, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
@@ -113,7 +114,7 @@ async fn do_simple_put(
         .body(bytes)
         .send()
         .await
-        .map_err(io::Error::other)?;
+        .map_err(|e| io::Error::other(error_text(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -144,7 +145,10 @@ async fn create_resumable_session(
     if let Some(t) = total_size {
         req = req.header("X-Upload-Content-Length", t.to_string());
     }
-    let resp = req.send().await.map_err(io::Error::other)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| io::Error::other(error_text(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();

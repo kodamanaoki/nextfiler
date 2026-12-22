@@ -876,3 +876,37 @@ async fn box_chunk_upload_survives_a_reply_slower_than_the_idle_timeout() {
         "the slow reply should be waited for: {result:?}"
     );
 }
+
+// ─── F. The URL of an upload session stays out of the error (#3486) ───────────
+
+/// The session URL needs no sign-in, so it must not reach the message of a failed upload.
+#[tokio::test]
+async fn a_dropped_connection_does_not_put_the_session_url_in_the_error() {
+    use crate::infrastructure::http_client::{
+        new_client, test_servers::Reply, test_servers::serve,
+    };
+
+    let base = serve(Reply::Raw(Vec::new())).await;
+    let url = format!("{base}/up?sig=not-a-real-signature");
+    let graph = GraphApiChunkStrategy::new(new_client(), url.clone(), 1)
+        .upload_chunk(b"hello", 0, true, Some(5))
+        .await;
+    let drive = GoogleDriveChunkStrategy::new(new_client(), url.clone(), 1)
+        .upload_chunk(b"hello", 0, true, Some(5))
+        .await;
+    let session = BoxChunkStrategy::new(new_client(), "t".to_string(), url.clone(), url, 1);
+    let part = session.upload_chunk(b"hello", 0, true, Some(5)).await;
+    let commit = session.finalize().await;
+
+    for (name, result) in [
+        ("graph", graph),
+        ("drive", drive),
+        ("box part", part),
+        ("box commit", commit),
+    ] {
+        let text = result.expect_err(name).to_string();
+        assert!(!text.contains("not-a-real-signature"), "{name}: {text}");
+        assert!(!text.contains(&base), "{name}: {text}");
+        assert!(text.contains("connection closed"), "{name}: {text}");
+    }
+}

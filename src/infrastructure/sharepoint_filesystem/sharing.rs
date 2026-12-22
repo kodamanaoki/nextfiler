@@ -10,6 +10,7 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::transfer_utils::check_cancellation;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -46,7 +47,7 @@ async fn get_shared(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(AppError::Unauthorized);
     }
@@ -81,7 +82,7 @@ pub(crate) async fn list_sharing_url_async(
         .await?
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
 
     let folder_web_url = shared_item.web_url.ok_or_else(|| {
         AppError::SharePointError(ErrorDetail::key("error-detail-cloud-no-web-url"))
@@ -125,7 +126,7 @@ pub(crate) async fn list_sharing_url_async(
             .await?
             .json()
             .await
-            .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+            .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
 
         for gi in json.value {
             let file_type = if gi.folder.is_some() {
@@ -261,7 +262,7 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
     let response =
         graph_api_utils::check_graph_response(response, "resolve site", AppError::SharePointError)
             .await?;
@@ -269,7 +270,7 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
     let json: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
 
     json["id"].as_str().map(|s| s.to_string()).ok_or_else(|| {
         AppError::SharePointError(ErrorDetail::with_diagnostic(
@@ -296,12 +297,12 @@ async fn resolve_drive_id(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
 
     let json: GraphResponse<GraphDrive> = response
         .json()
         .await
-        .map_err(|e| AppError::SharePointError(e.to_string().into()))?;
+        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
 
     let decoded_library_name = urlencoding::decode(library_name)
         .unwrap_or(std::borrow::Cow::Borrowed(library_name))

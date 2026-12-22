@@ -8,6 +8,7 @@
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::NameEquivalence;
+use crate::infrastructure::http_client::error_text;
 use std::future::Future;
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -302,7 +303,7 @@ where
                         Ok(checked) => checked.map_err(Into::into),
                         Err(_) => Err(server_timeout()),
                     },
-                    Err(e) => Err(AppError::Io(io::Error::other(e))),
+                    Err(e) => Err(AppError::Io(io::Error::other(error_text(&e)))),
                 }
             };
             let checked = match &abandon {
@@ -363,7 +364,7 @@ where
                     }
                     Ok(None) => break, // EOF
                     Err(e) => {
-                        let _ = tx.send(Err(io::Error::other(e)));
+                        let _ = tx.send(Err(io::Error::other(error_text(&e))));
                         break;
                     }
                 }

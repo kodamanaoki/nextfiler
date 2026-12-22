@@ -105,8 +105,13 @@ Hardening in place:
   launch instead of falling back to the usual folder, and the single-instance pipe and token mutex
   names carry a folder identifier (see `specs/auth/credentials.md` §2). Connection profiles hold no
   secrets. The sign-out marker stores a SHA-256, not the token.
-- MEGA errors drop the URL (`without_url()`) so the `sid` never reaches a message; the Google Drive
-  bearer is attached only for Google hosts.
+- The HTTP errors of the clouds, Seafile and MEGA drop the URL of the request, because the upload
+  sessions, the signed download links and the MEGA `sid` in it need no sign-in, and an error text
+  reaches the screen and the operation log. All but MEGA (`without_url()`) go through
+  `http_client::error_text`, which names the cause instead; `tests/http_error_url_test.rs` finds a
+  conversion that does not (#3486). S3 and WebDAV still name it outside their
+  downloads.
+- The Google Drive bearer is attached only for Google hosts.
 - Only public client identifiers are embedded (the Microsoft public client with PKCE, the pCloud
   token-flow client id).
 - The debug-only token-refresh override is loopback-only, without proxy or redirects, and sends a

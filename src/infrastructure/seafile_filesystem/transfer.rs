@@ -35,6 +35,7 @@ use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{
     ProgressClock, fail_on_stall, spawn_streaming_download,
 };
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::seafile_filesystem::client::SeafileClient;
 use crate::infrastructure::seafile_filesystem::error::to_io_error;
 use reqwest::Method;
@@ -309,7 +310,7 @@ async fn upload(
         .await
         // The body was not pulled (or the answer did not come) for the idle limit.
         .map_err(|_| server_timeout())?;
-    let response = sent.map_err(|e| io::Error::other(format!("{context}: {e}")))?;
+    let response = sent.map_err(|e| io::Error::other(format!("{context}: {}", error_text(&e))))?;
     let status = response.status();
     // The answer's body is bounded per piece by `idle` from here on, not by the clock of the
     // request's body: an answer that keeps arriving is read to its end, one that stops fails.
@@ -344,7 +345,9 @@ async fn read_answer(
         match tokio::time::timeout(idle, response.chunk()).await {
             Ok(Ok(Some(piece))) => bytes.extend_from_slice(&piece),
             Ok(Ok(None)) => break,
-            Ok(Err(e)) if success => return Err(io::Error::other(format!("{context}: {e}"))),
+            Ok(Err(e)) if success => {
+                return Err(io::Error::other(format!("{context}: {}", error_text(&e))));
+            }
             Ok(Err(_)) => break,
             Err(_) => return Err(server_timeout()),
         }

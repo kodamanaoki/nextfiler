@@ -4,6 +4,7 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{ProgressClock, fail_on_stall};
+use crate::infrastructure::http_client::error_text;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::pin::Pin;
@@ -230,7 +231,7 @@ pub(super) async fn upload(
             .map_err(|e| {
                 AppError::PCloudError(ErrorDetail::with_diagnostic(
                     "error-detail-upload-failed",
-                    format!("uploadfile: {e}"),
+                    format!("uploadfile: {}", error_text(&e)),
                 ))
             })?;
         read_json(resp, "uploadfile").await
