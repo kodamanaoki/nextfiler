@@ -758,6 +758,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     - The kept pair goes along with the item, as the key in the record does (#3468; `pairs_left`, `tag_follow::retarget_redone_copy`): a child that did not arrive has no landing of
       its own, so neither may take the landing of another, nor the name it has at the source. If they came apart, the redo that brings the child back could not tag it.
       Where one end goes by identity and every arrival is noted, that is every child without a pair this time, also one the source gave no answer about.
+      A child that is matched by its source goes to its landing also when that is in another folder now (`tag_follow::reparented_keys`): out of Google Drive, a restored file can come back elsewhere.
     - **Where the keys of the destination go by identity (MEGA), nothing is asked** (#3468). Every arrival below an item is noted there (`descendant_items`), so
       `without_unarrived_copies` keeps a change only for a noted arrival, whatever kept the others away, and `rebuild_copy_landings` keeps the pairs of all the others. A copy to
       Google Drive, Box or pCloud records no tag at all, so its redo has none to misplace.

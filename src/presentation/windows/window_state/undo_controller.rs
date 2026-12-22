@@ -16548,8 +16548,9 @@ mod tests {
 
     /// #3468: out of a source whose keys go by ID (Google Drive, MEGA), every arrival is noted too. A file
     /// that did not arrive, with no answer whether it is gone, keeps its pair, so that the next Redo asks
-    /// about it again, and gets its tag when it is back; the folder lands at another name each time. Fails
-    /// when: only the destination decides whether the pair is kept, or the pair stays below the old folder.
+    /// about it again, and gets its tag when it is back, also in another folder; the item lands at another
+    /// name each time. Fails when: only the destination decides whether the pair is kept, the pair stays
+    /// below the old folder, or a landing in another folder is not followed.
     #[test]
     fn a_copy_redo_from_ids_keeps_asking_about_a_file_that_did_not_arrive() {
         let folder = PathBuf::from("/IDFOLDER");
@@ -16594,9 +16595,23 @@ mod tests {
         assert_eq!(redo_probe_sources(&entry), [probe]);
         let top = "D:\\dst\\Sub (4)";
         let file = "D:\\dst\\Sub (4)\\a.txt";
-        let mut info = result(top);
-        info.descendant_items = HashMap::from([(folder.clone(), vec![dl("/IDFILEA", file)])]);
-        assert_eq!(redone(entry, info).0, [key(top), key(file)]);
+        let back = |top: &str, file: &str| {
+            let mut info = result(top);
+            info.descendant_items = HashMap::from([(folder.clone(), vec![dl("/IDFILEA", file)])]);
+            info
+        };
+        let (applied, _) = redone(entry.clone(), back(top, file));
+        assert_eq!(applied, [key(top), key(file)]);
+        // It came back in another folder, and a later Redo finds it there again (PR #3478 review).
+        for top in ["D:\\dst\\Sub (3)", "D:\\dst\\Sub (4)"] {
+            let file = format!("{top}\\B\\a.txt");
+            let (applied, next) = redone(entry.clone(), back(top, &file));
+            assert_eq!(applied, [key(top), key(&file)]);
+            assert_eq!(next.tag_changes.len(), 2);
+            let top = "D:\\dst\\Sub (5)";
+            let file = format!("{top}\\C\\a.txt");
+            assert_eq!(redone(next, back(top, &file)).0, [key(top), key(&file)]);
+        }
     }
 
     /// #3468: between path-based ends, `a.txt` was kept as `a~1.txt` beside `A.txt`. It is gone for one or
@@ -19051,7 +19066,7 @@ mod tests {
                 vec![crate::application::job_manager::DescendantLanding {
                     src: src_of(0).join("a.txt"),
                     dest: dir.join("a~1.txt"),
-                    rel_dir: Vec::new(),
+                    rel_dir: vec!["a1.txt".to_string()],
                     whole: false,
                 }],
             );
@@ -19112,10 +19127,11 @@ mod tests {
             vec![dir.clone(), upper.clone()]
         );
         // `A.txt` gone in a folder that tells case apart leaves `a~1.txt` alone.
-        let info = with_gone(
+        let mut info = with_gone(
             copy_redo_progress(&[0, 1, 2]),
             &[(src_of(0).join("A.txt"), true)],
         );
+        info.renamed_below = descendant_landings_of(&entry);
         assert_eq!(
             history_applied_tag_changes(&entry, false, true, Some(&info)),
             vec![dir, renamed]
