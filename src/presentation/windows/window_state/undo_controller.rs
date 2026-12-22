@@ -1889,6 +1889,7 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
     };
     let actual = actual_index(info);
     let landed_below = info.landings_below();
+    let all_noted = notes_every_arrival(&src_fs, &dest_fs);
     for (src, dest) in &mut items {
         let Some(at) = actual.get(src.as_path()) else {
             continue;
@@ -1903,7 +1904,7 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
         let mut landed = landed_below.get(src).cloned().unwrap_or_default();
         let left: Vec<_> = descendant_landings
             .get(src)
-            .map(|previous| pairs_left(previous, &landed, info, dest_fs.as_ref(), at))
+            .map(|previous| pairs_left(previous, &landed, info, all_noted, at))
             .unwrap_or_default()
             .into_iter()
             .map(|pair| crate::application::job_manager::DescendantLanding {
@@ -1936,21 +1937,28 @@ fn rebuild_copy_landings(record: OperationRecord, info: &TransferUndoInfo) -> Op
     }
 }
 
+/// Whether the job notes every arrival below an item copied from `src_fs` to `dest_fs`, and not only the
+/// renamed ones, because the keys of one of them go by identity (`job_manager::records_descendants`).
+fn notes_every_arrival(src_fs: &Arc<dyn FileSystem>, dest_fs: &Arc<dyn FileSystem>) -> bool {
+    [src_fs, dest_fs]
+        .iter()
+        .any(|fs| crate::application::job_manager::keys_go_by_identity(fs.as_ref()))
+}
+
 /// Those of `previous`, the noted pairs below an item of a copy, whose child did not arrive in the Redo
 /// that landed the item at `at` with the pairs `landed` below it (#3468).
 ///
-/// Where the keys of the destination `dest_fs` go by identity, every arrival is noted, so all without a
-/// pair now. Elsewhere a child without one normally arrived under its own name, so only those that the
-/// job found gone from the source.
+/// Where every arrival is noted (`all_noted`, [`notes_every_arrival`]), those are all without a pair now.
+/// Elsewhere a child without one normally arrived under its own name, so only those that the job found
+/// gone from the source.
 fn pairs_left<'a>(
     previous: &'a [crate::application::job_manager::DescendantLanding],
     landed: &[crate::application::job_manager::DescendantLanding],
     info: &TransferUndoInfo,
-    dest_fs: &dyn FileSystem,
+    all_noted: bool,
     at: &Path,
 ) -> Vec<&'a crate::application::job_manager::DescendantLanding> {
-    let by_identity = crate::application::job_manager::keys_go_by_identity(dest_fs);
-    if !by_identity && info.gone_sources.is_empty() {
+    if !all_noted && info.gone_sources.is_empty() {
         return Vec::new();
     }
     let landed: std::collections::HashSet<&Path> = landed.iter().map(|l| l.src.as_path()).collect();
@@ -1964,7 +1972,7 @@ fn pairs_left<'a>(
         .iter()
         .filter(|pair| {
             let src = pair.src.as_path();
-            !landed.contains(src) && (by_identity || gone.contains(src))
+            !landed.contains(src) && (all_noted || gone.contains(src))
         })
         .collect()
 }
@@ -1979,6 +1987,7 @@ fn moved_with_item(path: &Path, planned: &Path, at: &Path) -> PathBuf {
     if same_path(at, planned) || !same_path(&top, &planned.components().collect::<PathBuf>()) {
         return path.to_path_buf();
     }
+    // `join_child` takes text, which would change a local name that is not valid Unicode.
     path.components()
         .skip(depth)
         .fold(at.to_path_buf(), |at, name| match at.is_absolute() {
@@ -2403,9 +2412,7 @@ fn retargeted_history_tag_changes(
         // The renamed children of a path-based end (#3451), whose lists name only those: a child
         // that only one of the two runs renamed is on one side only. Where the pairs name every
         // child, one on one side only is one that did not arrive.
-        let all_noted = [src_fs, dest_fs]
-            .iter()
-            .any(|fs| crate::application::job_manager::keys_go_by_identity(fs.as_ref()));
+        let all_noted = notes_every_arrival(src_fs, dest_fs);
         let tops: Vec<(&Path, &Path, &Path)> = items
             .iter()
             .filter(|(src, _)| !all_noted && !info.descendant_items.contains_key(src))
@@ -2428,7 +2435,7 @@ fn retargeted_history_tag_changes(
                 let at = actual.get(src.as_path())?;
                 let landed = landed_below.get(src).map_or(&[][..], Vec::as_slice);
                 let previous = descendant_landings.get(src)?;
-                Some(pairs_left(previous, landed, info, dest_fs.as_ref(), at))
+                Some(pairs_left(previous, landed, info, all_noted, at))
             })
             .flatten()
             .map(|pair| pair.dest.as_path())
@@ -16537,6 +16544,59 @@ mod tests {
             ];
             assert_eq!(applied, want, "back after {away}");
         }
+    }
+
+    /// #3468: out of a source whose keys go by ID (Google Drive, MEGA), every arrival is noted too. A file
+    /// that did not arrive, with no answer whether it is gone, keeps its pair, so that the next Redo asks
+    /// about it again, and gets its tag when it is back; the folder lands at another name each time. Fails
+    /// when: only the destination decides whether the pair is kept, or the pair stays below the old folder.
+    #[test]
+    fn a_copy_redo_from_ids_keeps_asking_about_a_file_that_did_not_arrive() {
+        let folder = PathBuf::from("/IDFOLDER");
+        let key = |p: &str| path_key(Path::new(p));
+        let mut entry = mega_copy_entry();
+        let OperationRecord::Copy {
+            src_fs,
+            dest_fs,
+            dest_dir,
+            items,
+            descendant_landings,
+            ..
+        } = &mut entry.record
+        else {
+            panic!("a copy");
+        };
+        std::mem::swap(src_fs, dest_fs);
+        *dest_dir = PathBuf::from("D:\\dst");
+        items[0] = (folder.clone(), PathBuf::from("D:\\dst\\Sub"));
+        *descendant_landings =
+            HashMap::from([(folder.clone(), vec![dl("/IDFILEA", "D:\\dst\\Sub\\a.txt")])]);
+        entry.tag_changes = ["D:\\dst\\Sub", "D:\\dst\\Sub\\a.txt"]
+            .map(|p| copied_at(Path::new(p)))
+            .to_vec();
+        let result = |top: &str| {
+            let mut info = renamed_info(0, true);
+            info.items = vec![(folder.clone(), PathBuf::from(top))];
+            info.item_src_fs = vec![crate::application::job_manager::SourceFs(local_fs())];
+            info
+        };
+        let probe = SourceProbe {
+            item: folder.clone(),
+            path: PathBuf::from("/IDFILEA"),
+        };
+        // No answer, then certainly gone, then back.
+        let (_, entry) = redone(entry, result("D:\\dst\\Sub (2)"));
+        assert_eq!(redo_probe_sources(&entry), [probe.clone()]);
+        let top = "D:\\dst\\Sub (3)";
+        let info = with_gone(result(top), &[(probe.path.clone(), false)]);
+        let (applied, entry) = redone(entry, info);
+        assert_eq!(applied, [key(top)]);
+        assert_eq!(redo_probe_sources(&entry), [probe]);
+        let top = "D:\\dst\\Sub (4)";
+        let file = "D:\\dst\\Sub (4)\\a.txt";
+        let mut info = result(top);
+        info.descendant_items = HashMap::from([(folder.clone(), vec![dl("/IDFILEA", file)])]);
+        assert_eq!(redone(entry, info).0, [key(top), key(file)]);
     }
 
     /// #3468: between path-based ends, `a.txt` was kept as `a~1.txt` beside `A.txt`. It is gone for one or
