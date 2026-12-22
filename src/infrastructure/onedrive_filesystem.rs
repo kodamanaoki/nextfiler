@@ -15,8 +15,10 @@ use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
 use crate::infrastructure::graph_filesystem::{
     GraphFileSystem, GraphProvider, item_path_as_url, item_url,
 };
+use crate::infrastructure::transfer_utils::check_cancellation;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 #[cfg(test)]
@@ -282,7 +284,14 @@ impl GraphFileSystem<OneDriveProvider> {
     }
 
     /// Resolves a sharing link and lists the contents of the folder.
-    async fn list_sharing_url_async(&self, sharing_url: &str) -> Result<Vec<FileItem>, AppError> {
+    ///
+    /// `cancel` is looked at before the children are resolved and before every page of them
+    /// (#3474). The caller has looked at it just before this.
+    async fn list_sharing_url_async(
+        &self,
+        sharing_url: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<FileItem>, AppError> {
         let share_id = encode_sharing_url(sharing_url);
         let token = self.get_token()?;
 
@@ -307,6 +316,7 @@ impl GraphFileSystem<OneDriveProvider> {
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string().into()))?;
 
+        check_cancellation(cancel)?;
         let item_id = shared_item.id;
 
         // Derive url_prefix and item_path from the webUrl and build the path for navigation
@@ -367,6 +377,7 @@ impl GraphFileSystem<OneDriveProvider> {
         // Fetch the child items
         let mut next_url: Option<String> = Some(children_url);
         while let Some(url) = next_url.take() {
+            check_cancellation(cancel)?;
             let response = self
                 .client
                 .get(&url)
@@ -683,7 +694,8 @@ impl GraphProvider for OneDriveProvider {
     async fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
-        fs.list_sharing_url_async(url).await
+        fs.list_sharing_url_async(url, cancel).await
     }
 }

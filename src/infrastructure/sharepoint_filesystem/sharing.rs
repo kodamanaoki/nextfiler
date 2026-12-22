@@ -10,7 +10,9 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
+use crate::infrastructure::transfer_utils::check_cancellation;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// Determines whether it is a SharePoint sharing link (/:f:/s/ etc.).
 pub(crate) fn is_sharing_url(url_str: &str) -> bool {
@@ -31,9 +33,13 @@ fn encode_sharing_url(url: &str) -> String {
 }
 
 /// Resolves a SharePoint sharing link and lists the contents of the folder.
+///
+/// `cancel` is looked at between the two requests (#3474). The caller has looked at it just before
+/// this.
 pub(crate) async fn list_sharing_url_async(
     fs: &SharePointFileSystem,
     sharing_url: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<FileItem>, AppError> {
     log::debug!(
         "[SharePoint::list_sharing_url_async] sharing_url: {:?}",
@@ -98,6 +104,7 @@ pub(crate) async fn list_sharing_url_async(
     ));
 
     // Fetch the child items
+    check_cancellation(cancel)?;
     let children_url = format!("{}/shares/{}/driveItem/children", fs.base_url, share_id);
     let response = fs
         .client

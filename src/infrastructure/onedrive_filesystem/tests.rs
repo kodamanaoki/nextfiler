@@ -2090,3 +2090,78 @@ fn personal_restore_still_uses_items_restore() {
     beta.assert();
     assert_eq!(outcome.restored, vec![PathBuf::from(KEY_A)]);
 }
+
+// ─── Sharing link: cancellation (#3474) ───────────────────────────────────
+
+/// Lists the sharing link `url`, whose children come in two pages, and cancels while request
+/// `cancel_at` (0: the shared item, 1: the first page) is answered. The requests after that one must
+/// not be sent.
+fn assert_sharing_link_stops_after(url: &str, cancel_at: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut server = Server::new();
+    let share = format!("/shares/{}/driveItem", encode_sharing_url(url));
+    let replies = [
+        (
+            share.clone(),
+            r#"{"id": "I1", "webUrl": "https://contoso-my.sharepoint.com/personal/u/Documents/Shared"}"#
+                .to_string(),
+        ),
+        (
+            format!("{share}/children"),
+            format!(
+                r#"{{"value": [{{"name": "a.txt", "size": 1, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}}], "@odata.nextLink": "{}/page2"}}"#,
+                server.url()
+            ),
+        ),
+        ("/page2".to_string(), r#"{"value": []}"#.to_string()),
+    ];
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mocks: Vec<_> = replies
+        .into_iter()
+        .enumerate()
+        .map(|(index, (path, body))| {
+            let pressed = cancel.clone();
+            server
+                .mock("GET", path.as_str())
+                .with_status(200)
+                .with_body_from_request(move |_| {
+                    if index == cancel_at {
+                        pressed.store(true, Ordering::Relaxed);
+                    }
+                    body.clone().into_bytes()
+                })
+                .expect(usize::from(index <= cancel_at))
+                .create()
+        })
+        .collect();
+    // Where a `1drv.ms` link is resolved further and its children are asked for.
+    let by_id = server
+        .mock("GET", Matcher::Regex(r"^/me/drive/items/".to_string()))
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url(), OneDriveType::Business);
+    let mut sink = crate::domain::file_system::VecSink::default();
+    let result = fs.list_directory(Path::new(url), &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(sink.items.is_empty());
+    for mock in mocks {
+        mock.assert();
+    }
+    by_id.assert();
+}
+
+#[test]
+fn sharing_link_cancelled_while_it_is_resolved_requests_no_children() {
+    assert_sharing_link_stops_after("https://1drv.ms/f/c/abc", 0);
+}
+
+#[test]
+fn sharing_link_cancelled_during_the_first_page_requests_no_second() {
+    assert_sharing_link_stops_after("https://contoso-my.sharepoint.com/:f:/g/personal/u/abc", 1);
+}

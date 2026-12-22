@@ -213,9 +213,11 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<serde_json::Value, AppError>> + Send;
 
     /// Resolves a sharing link and lists the contents of the folder (a provider-specific route).
+    /// `cancel` is looked at before every request (#3474).
     fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
+        cancel: Option<&AtomicBool>,
     ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send;
 }
 
@@ -432,21 +434,26 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         path: &Path,
     ) -> Result<Vec<FileItem>, AppError> {
         let token = self.get_token()?;
-        self.list_directory_with(path, &token).await
+        self.list_directory_with(path, &token, None).await
     }
 
     /// [`list_directory_async`](Self::list_directory_async) with the access token the listing
     /// requests carry. The synchronous wrapper hands in the one it read, so on a 401 it tells
     /// `force_refresh` the token that was actually refused, not one read separately (#3187
     /// review).
+    ///
+    /// `cancel` is looked at before the path is resolved and before every page, so a canceled
+    /// listing of a large folder ends with the request under way (#3474).
     async fn list_directory_with(
         &self,
         path: &Path,
         token: &str,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
+        check_cancellation(cancel)?;
         let url_str = path.to_string_lossy();
         if P::is_sharing_url(url_str.as_ref()) {
-            return P::list_sharing_url(self, url_str.as_ref()).await;
+            return P::list_sharing_url(self, url_str.as_ref(), cancel).await;
         }
 
         let ctx = self.provider.resolve_context(self, path).await?;
@@ -483,6 +490,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let mut next_url: Option<String> = Some(initial_url);
         while let Some(url) = next_url.take() {
+            check_cancellation(cancel)?;
             let response = self
                 .client
                 .get(&url)
@@ -1414,20 +1422,24 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
+        // Before the token too: getting one can be a refresh over the network, and its failure
+        // would hide the cancellation behind an error (#3474).
+        check_cancellation(cancel)?;
         // The token the requests carry is read here and handed in, so a 401 tells
         // `force_refresh` the token that was refused — not a sign-in that landed meanwhile
         // (#3187 review) — and the retry carries the one `force_refresh` hands back.
         let sent = self.get_token()?;
-        let result = block_on_async(self.list_directory_with(path, &sent))?;
+        let result = block_on_async(self.list_directory_with(path, &sent, cancel))?;
         // On receiving a 401, refresh and retry in a synchronous context that does not use
         // block_in_place (SharePoint only).
         let items = if P::should_refresh_on_unauthorized()
             && matches!(result, Err(AppError::Unauthorized))
         {
+            check_cancellation(cancel)?;
             let token = self.auth_service.force_refresh(&sent)?;
-            block_on_async(self.list_directory_with(path, &token))??
+            block_on_async(self.list_directory_with(path, &token, cancel))??
         } else {
             result?
         };

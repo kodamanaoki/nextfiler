@@ -742,10 +742,20 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     }
 
     /// Collects all pages into one listing and applies the provider's formatting.
-    async fn list_all(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    ///
+    /// The cancellation is looked at before the token too: getting one can be a refresh over the
+    /// network, and its failure would hide the cancellation behind an error (#3474).
+    async fn list_all(
+        &self,
+        path: &Path,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<FileItem>, AppError> {
+        if Self::is_cancelled(cancellation_token) {
+            return Err(AppError::OperationCancelled);
+        }
         let token = self.get_token()?;
         let http = self.http(&token);
-        self.list_all_on(&http, path, None).await
+        self.list_all_on(&http, path, cancellation_token).await
     }
 
     /// The body of [`list_all`](Self::list_all). The version that **enumerates with an
@@ -1746,9 +1756,9 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let items = block_on_async(self.list_all(path))??;
+        let items = block_on_async(self.list_all(path, cancel))??;
         sink.push_batch(items);
         Ok(())
     }

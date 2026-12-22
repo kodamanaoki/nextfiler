@@ -22,6 +22,7 @@ use crate::infrastructure::graph_filesystem::{GraphFileSystem, GraphProvider};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 pub mod models;
@@ -159,7 +160,8 @@ impl GraphProvider for SharePointProvider {
     fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
+        cancel: Option<&AtomicBool>,
     ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send {
-        sharing::list_sharing_url_async(fs, url)
+        sharing::list_sharing_url_async(fs, url, cancel)
     }
 }

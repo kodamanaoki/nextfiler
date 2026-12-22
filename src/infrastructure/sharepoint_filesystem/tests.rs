@@ -2392,3 +2392,107 @@ fn the_fs_boundary_joins_item_segments_with_slashes_and_round_trips() {
         "writing back the value flattened at the boundary should return to the original URL"
     );
 }
+
+// -----------------------------------------------------------------------
+// list_directory: cancellation (#3474)
+// -----------------------------------------------------------------------
+
+/// A cancellation while the 401 is on its way ends the listing there: the token is not refreshed
+/// and the listing is not sent again.
+#[test]
+fn list_directory_cancelled_during_a_401_does_not_refresh_or_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let refused = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(401)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            b"Unauthorized".to_vec()
+        })
+        .expect(1)
+        .create();
+    let retried = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer refreshed_token")
+        .with_status(200)
+        .with_body(r#"{"value": []}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs_refreshable(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    let result = fs.list_directory(
+        Path::new("testsite|testdrive|folder"),
+        &mut sink,
+        Some(&cancel),
+    );
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert_eq!(fs.get_token().unwrap(), "initial_token", "no refresh");
+    refused.assert();
+    retried.assert();
+}
+
+/// A cancellation while a sharing link is resolved: its children are not requested.
+#[test]
+fn sharing_link_cancelled_while_it_is_resolved_requests_no_children() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut server = Server::new();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let item = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/shares/[^/]+/driveItem$".to_string()),
+        )
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            br#"{"webUrl": "https://contoso.sharepoint.com/sites/s/Shared%20Documents/F"}"#.to_vec()
+        })
+        .expect(1)
+        .create();
+    let children = server
+        .mock(
+            "GET",
+            mockito::Matcher::Regex(r"^/shares/[^/]+/driveItem/children$".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"value": []}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = crate::domain::file_system::VecSink::default();
+    let result = fs.list_directory(
+        Path::new("https://contoso.sharepoint.com/:f:/s/s/abc"),
+        &mut sink,
+        Some(&cancel),
+    );
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    item.assert();
+    children.assert();
+}

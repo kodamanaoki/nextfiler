@@ -19,10 +19,11 @@ use crate::domain::file_system::{
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate, OverwriteChoice};
 use crate::domain::virtual_path::SearchQuery;
 use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
-use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
+use crate::tests::mocks::cloud_auth_mock::{auth_service_logged_out, auth_service_with_token};
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ─── Test scaffolding ─────────────────────────────────────────────────
 
@@ -596,6 +597,65 @@ fn list_directory_paginates_with_continue_cursor() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].name, "a.txt");
     assert_eq!(items[1].name, "b.txt");
+}
+
+/// A cancellation while the first page is on its way ends the listing there: the second page is
+/// not requested, and nothing is handed on (#3474).
+#[test]
+fn list_directory_cancelled_during_the_first_page_requests_no_second() {
+    let mut server = Server::new();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let first = server
+        .mock("POST", "/files/list_folder")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            br#"{"entries":[{".tag":"file","name":"a.txt","path_display":"/a.txt"}],"cursor":"CUR","has_more":true}"#
+                .to_vec()
+        })
+        .expect(1)
+        .create();
+    let second = server
+        .mock("POST", "/files/list_folder/continue")
+        .with_status(200)
+        .with_body(r#"{"entries":[],"cursor":"","has_more":false}"#)
+        .expect(0)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut sink = VecSink::default();
+    let result = fs.list_directory(&home_url(""), &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(sink.items.is_empty());
+    first.assert();
+    second.assert();
+}
+
+/// A listing canceled before it starts says so even when no token can be had: the sign-in error
+/// must not take the place of the cancellation (#3474).
+#[test]
+fn list_directory_cancelled_beforehand_does_not_ask_for_a_token() {
+    let fs = DropboxFileSystem::new(auth_service_logged_out(ServiceType::Dropbox))
+        .with_base_url("http://localhost:1");
+    let list = |cancel: &AtomicBool| {
+        fs.list_directory(&home_url(""), &mut VecSink::default(), Some(cancel))
+    };
+
+    let not_cancelled = list(&AtomicBool::new(false));
+    assert!(
+        matches!(not_cancelled, Err(ref e) if !matches!(e, AppError::OperationCancelled)),
+        "without a cancellation the missing sign-in is the error: {not_cancelled:?}"
+    );
+    let cancelled = list(&AtomicBool::new(true));
+    assert!(
+        matches!(cancelled, Err(AppError::OperationCancelled)),
+        "{cancelled:?}"
+    );
 }
 
 // ─── exists / get_item / error mapping (get_metadata, mockito) ────────────

@@ -84,6 +84,7 @@ impl GraphProvider for TestProvider {
     async fn list_sharing_url(
         _fs: &GraphFileSystem<Self>,
         _url: &str,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
         unreachable!("TestProvider does not verify sharing links")
     }
@@ -1411,4 +1412,70 @@ fn graph_simple_put_upload_survives_a_reply_slower_than_the_idle_timeout() {
         writer.flush().map_err(|e| e.to_string())
     });
     result.expect("Graph simple PUT: the slow reply should be waited for");
+}
+
+// ─── list_directory: cancellation (#3474) ─────────────────────────────────
+
+/// A cancellation while the first page is on its way ends the listing there: the page of
+/// `@odata.nextLink` is not requested, and nothing is handed on.
+#[test]
+fn listing_cancelled_during_the_first_page_requests_no_second() {
+    let mut server = Server::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let page = format!(
+        r#"{{"value": [{{"name": "a.txt", "size": 1, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}}], "@odata.nextLink": "{}/page2"}}"#,
+        server.url()
+    );
+    let first = server
+        .mock("GET", "/drives/testdrive/root:/folder:/children")
+        .with_status(200)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            page.clone().into_bytes()
+        })
+        .expect(1)
+        .create();
+    let second = server
+        .mock("GET", "/page2")
+        .with_status(200)
+        .with_body(r#"{"value": []}"#)
+        .expect(0)
+        .create();
+
+    let fs = test_fs(&server.url());
+    let mut sink = VecSink::default();
+    let result = fs.list_directory(Path::new("folder"), &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert!(sink.items.is_empty());
+    first.assert();
+    second.assert();
+}
+
+/// A listing canceled before it starts says so even when no token can be had: the sign-in error
+/// must not take the place of the cancellation.
+#[test]
+fn listing_cancelled_beforehand_does_not_ask_for_a_token() {
+    let auth = crate::tests::mocks::cloud_auth_mock::auth_service_logged_out(
+        crate::domain::auth::ServiceType::Box,
+    );
+    let fs = GraphFileSystem::with_provider(auth, TestProvider).with_base_url("http://localhost:1");
+    let list = |cancel: &AtomicBool| {
+        fs.list_directory(Path::new("folder"), &mut VecSink::default(), Some(cancel))
+    };
+
+    let not_cancelled = list(&AtomicBool::new(false));
+    assert!(
+        matches!(not_cancelled, Err(ref e) if !matches!(e, AppError::OperationCancelled)),
+        "without a cancellation the missing sign-in is the error: {not_cancelled:?}"
+    );
+    let cancelled = list(&AtomicBool::new(true));
+    assert!(
+        matches!(cancelled, Err(AppError::OperationCancelled)),
+        "{cancelled:?}"
+    );
 }
