@@ -860,8 +860,9 @@ answer is unknown, the tag is kept). The Redo of a duplicate does the same for t
 
 The Undo and the Redo of a move ask in the same way about the side they send (#3467). The tag of a file that
 is certainly gone from there is not moved but stays at its key, so that restoring the file from the Recycle Bin
-brings the tag back, and nothing at the other side shows it. The history keeps the change: a later Undo / Redo,
-after the file was restored, takes its tag along. Here the keys that go by ID are asked about too.
+brings the tag back, and nothing at the other side shows it. As long as the folder stays in the history (one
+that merged into an existing folder does not), the change stays too: a later Undo / Redo, after the file was
+restored, takes its tag along. Here the keys that go by ID are asked about too.
 
 **A file renamed by "Keep both" inside a new folder keeps its tag** (#3451). Two items of one transfer
 can meet even in a folder created anew: `A.txt` and `a.txt` from SFTP or a ZIP meet on Windows, and one is

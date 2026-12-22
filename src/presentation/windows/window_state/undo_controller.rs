@@ -3755,8 +3755,9 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
 /// for an Undo). Each item is sent to one place only, so a source that arrived with any of them, as
 /// it was restored in time, follows.
 ///
-/// Only what is applied now is narrowed. The record on the stack keeps the changes, so that a later
-/// step, after the file is back, takes its tags along (as for a copy, [`without_unarrived_copies`]).
+/// Only what is applied now is narrowed. An item that stays in a record ([`split_move`]) keeps these
+/// changes there, so that a later step, after the file is back, takes its tags along (as for a copy,
+/// [`without_unarrived_copies`]).
 fn without_gone_moves(
     entry: &HistoryEntry,
     undo: bool,
@@ -19296,6 +19297,41 @@ mod tests {
             applied(&with_gone(carried, &[(move_dir_src().join("a.txt"), true)])),
             all
         );
+    }
+
+    /// #3467: the same where the Redo opened the folder and carried its children one by one, and where the
+    /// keys of the sending side are IDs, which say nothing of the folder. Fails when: the change of the
+    /// gone file is applied on one of those ways.
+    #[test]
+    fn a_move_redo_leaves_a_gone_file_of_an_opened_folder_and_one_known_by_its_id() {
+        let (entry, [_, _, b, c]) = move_dir_entry_with_children();
+        let opened = move_redo_descended_info(&["b.txt", "sub"]);
+        let applied = |entry: &HistoryEntry, info: &TransferUndoInfo| {
+            history_applied_tag_changes(entry, false, true, Some(info))
+        };
+        assert_eq!(applied(&entry, &opened), [b.clone(), c]);
+        let gone = [(move_dir_src().join("sub\\c.txt"), false)];
+        assert_eq!(applied(&entry, &with_gone(opened, &gone)), [b]);
+
+        let id = |id: &str| crate::domain::virtual_path::VirtualPath::from_string(id);
+        let changes = ["gdrive://kept", "gdrive://gone"].map(|key| TagKeyChange::Moved {
+            from: id(key).to_canonical_url(),
+            to: path_key(&move_dir_dest().join(&key[9..])),
+            tags: Vec::new(),
+        });
+        let mut entry = HistoryEntry {
+            tag_changes: changes.to_vec(),
+            tag_spans: Some(vec![2]),
+            ..move_dir_entry()
+        };
+        let OperationRecord::Move { items, .. } = &mut entry.record else {
+            panic!("a Move");
+        };
+        items[0].0 = id("gdrive://top").fs_boundary_path();
+        let info = move_info(items.clone(), Vec::new());
+        assert_eq!(applied(&entry, &info), changes);
+        let gone = [(id("gdrive://gone").fs_boundary_path(), false)];
+        assert_eq!(applied(&entry, &with_gone(info, &gone)), changes[..1]);
     }
 
     /// #3467: only what is applied now is narrowed. The record put on the other stack keeps the change, so
