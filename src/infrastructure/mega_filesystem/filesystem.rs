@@ -1307,6 +1307,25 @@ impl FileSystem for MegaFileSystem {
         }
     }
 
+    /// The askers hold paths of items that were there (tag keys, #3471), so a handle is not looked up
+    /// as a name, as [`try_exists`](Self::try_exists) does for the paths the job layer composes: a
+    /// sibling whose name is spelled like the handle of a file in the Rubbish Bin is not that file.
+    fn try_exists_each(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<Result<bool, AppError>> {
+        paths
+            .iter()
+            .map(|path| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+                self.with_tree(|tree| Ok(path::is_there(tree, path)))
+            })
+            .collect()
+    }
+
     /// MEGA is case-sensitive (`a.txt` and `A.txt` are different names. Same names also coexist).
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact

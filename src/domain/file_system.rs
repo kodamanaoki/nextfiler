@@ -1180,7 +1180,8 @@ pub trait FileSystem: Send + Sync {
     /// exactly one entry per path, in the same order. The default asks one by one and fills the
     /// rest with `Err(AppError::OperationCancelled)` once `cancel` is set; a file system whose
     /// single lookup is expensive (an archive: every lookup scans it) overrides this to answer
-    /// all of them from one pass.
+    /// all of them from one pass. So does one whose `try_exists` also reads an ID as a name (MEGA):
+    /// the paths here are those of items that were there, and only the item itself counts (#3471).
     fn try_exists_each(
         &self,
         paths: &[PathBuf],
