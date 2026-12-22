@@ -864,7 +864,9 @@ certainly gone from the renamed folder stays at its key, because the Recycle Bin
 change of letter case only is the exception** where the folder that holds the item does not tell names apart by case
 (`Photo` to `photo`): the old path leads to the renamed folder, so a restored file is listed there with the new spelling, by
 which its tag is looked up, and the tag is moved as before. A rename in Google Drive, Box, pCloud or MEGA moves no key and asks
-nothing. If the job is canceled while it asks, nothing is renamed.
+nothing. If the job is canceled while it asks, nothing is renamed. A tag that the first rename left out is not in the
+history, as for a copy and a move: a Redo after the file was restored leaves the tag at the old key. A tag that only
+an Undo or a Redo left out stays in the history, and goes along in a later step once the file is back.
 
 In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
