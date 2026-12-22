@@ -4121,12 +4121,18 @@ fn gone_after_transfer(
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
         };
+        // No further folder is read once the job is canceled; what was not confirmed did not arrive.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         names
             .entry(dir.to_path_buf())
             .or_insert_with(|| {
-                crate::domain::file_system::collect_directory(dest_fs, dir)
-                    .map(|items| items.into_iter().map(|item| item.name).collect())
-                    .unwrap_or_default()
+                let mut sink = crate::domain::file_system::VecSink::default();
+                match dest_fs.list_directory(dir, &mut sink, Some(cancel)) {
+                    Ok(()) => sink.items.into_iter().map(|item| item.name).collect(),
+                    Err(_) => HashSet::new(),
+                }
             })
             .contains(name.to_string_lossy().as_ref())
     };
@@ -11191,6 +11197,74 @@ mod copy_probe_owner_tests {
         assert!(!arrived("/s/F/BOX/in.txt", true));
         assert!(!arrived("/s/F/unread/x.txt", true));
         assert!(arrived("/s/F/BACK.txt", false));
+    }
+
+    /// A destination on which every path is there, and whose first listing is canceled midway.
+    struct CanceledListing {
+        cancel: AtomicBool,
+        /// The folders listed, each with whether the listing saw the cancellation.
+        listed: std::sync::Mutex<Vec<(PathBuf, bool)>>,
+    }
+
+    impl FileSystem for CanceledListing {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn crate::domain::file_system::ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let seen = cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            self.listed.lock().unwrap().push((path.to_path_buf(), seen));
+            if seen {
+                return Err(AppError::OperationCancelled);
+            }
+            let at = path.join("x.txt");
+            let row = FileItem::new("x.txt".into(), at, FileType::File, 1, None, 0);
+            sink.push_batch(vec![row]);
+            Ok(())
+        }
+        fn exists(&self, _: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            Err(AppError::PathNotFound(path.display().to_string()))
+        }
+    }
+
+    /// The job is canceled while the spelling at the destination is read (PR #3472 review): that listing
+    /// is told so, no other folder is listed, and neither file counts as arrived. Fails when: the
+    /// listing does not get the token, or the next product is still looked at.
+    #[test]
+    fn a_cancellation_stops_the_spelling_check() {
+        let from: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let to = CanceledListing {
+            cancel: AtomicBool::new(false),
+            listed: Default::default(),
+        };
+        let products = ["/d/F~1", "/d/F~2"].map(|dest| Product {
+            fs: from.as_ref(),
+            src: Path::new("/s/F"),
+            dest: Path::new(dest),
+            noted: &[],
+            all_noted: false,
+        });
+        let path = PathBuf::from("/s/F/x.txt");
+        let gone = vec![super::super::UnarrivedItem {
+            fs: super::super::SourceFs(from.clone()),
+            exact_components: vec![true; path.components().count()],
+            path,
+        }];
+        let found = gone_after_transfer(gone, &products, &to, &to.cancel);
+        assert_eq!(
+            *to.listed.lock().unwrap(),
+            vec![(PathBuf::from("/d/F~1"), true)]
+        );
+        assert!(found[0].arrived_in.is_empty());
     }
 
     /// A job that is already canceled asks nothing.
