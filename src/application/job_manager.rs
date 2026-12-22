@@ -805,11 +805,12 @@ pub struct TransferUndoInfo {
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
     /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`],
     /// [`DuplicateJob::probe_sources`]) that were certainly absent from their source file system
-    /// before the transfer (#3461, #3465). A source that was gone from the start leaves no row on
-    /// any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag follow-up
-    /// of the Redo of a copy or a duplicate, which must not tag a key that has no file in the
-    /// folder it created. A probe that failed (unknown) is not recorded.
-    pub gone_sources: Vec<UnarrivedItem>,
+    /// before the transfer (#3461, #3465, #3466). A source that was gone from the start leaves no
+    /// row on any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag
+    /// follow-up of a copy or a duplicate and of their Redo, which must not tag a key that has no
+    /// file in the folder it created. A probe that failed (unknown) is not recorded. Each has the
+    /// products that hold it all the same, because it was restored while the job ran.
+    pub gone_sources: Vec<GoneSource>,
 }
 
 /// What arrived below one item that landed on an existing one ([`TransferUndoInfo::merged_arrivals`],
@@ -862,11 +863,36 @@ pub struct UnarrivedItem {
     pub exact_components: Vec<bool>,
 }
 
+/// A source that was gone before the transfer ([`TransferUndoInfo::gone_sources`], #3461).
+#[derive(Debug, Clone)]
+pub struct GoneSource {
+    pub item: UnarrivedItem,
+    /// The destinations of the items of the results that hold it, because it was restored in time for
+    /// them (PR #3472 review). One source can be sent to several, as in a numbered duplicate, and be
+    /// restored between two of them.
+    pub arrived_in: Vec<PathBuf>,
+}
+
+impl GoneSource {
+    /// Whether the item of the results that landed at `dest` does not hold this source.
+    pub fn is_missing_in(&self, dest: &std::path::Path) -> bool {
+        !self.arrived_in.iter().any(|at| at == dest)
+    }
+}
+
 /// [`TransferUndoInfo::merged_arrivals`] by source. An overwritten file has an entry too, so a search
 /// through the list for each of 10,000 items would hold up the UI thread.
 pub struct MergedIndex<'a>(std::collections::HashMap<&'a std::path::Path, Vec<&'a MergedArrival>>);
 
 impl<'a> MergedIndex<'a> {
+    fn new(arrivals: &'a [MergedArrival]) -> Self {
+        let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
+        for merged in arrivals {
+            by_src.entry(merged.src.as_path()).or_default().push(merged);
+        }
+        Self(by_src)
+    }
+
     /// What arrived below the item `src` of `fs` that landed on an existing one.
     pub fn of(&self, fs: &dyn FileSystem, src: &std::path::Path) -> Option<&'a MergedArrival> {
         self.0
@@ -896,11 +922,7 @@ impl TransferUndoInfo {
     }
 
     pub fn merged_index(&self) -> MergedIndex<'_> {
-        let mut by_src = std::collections::HashMap::<_, Vec<_>>::new();
-        for merged in &self.merged_arrivals {
-            by_src.entry(merged.src.as_path()).or_default().push(merged);
-        }
-        MergedIndex(by_src)
+        MergedIndex::new(&self.merged_arrivals)
     }
 
     /// Whether the boundary path `src` of the source file system `fs` is a top-level item whose
@@ -2316,9 +2338,11 @@ impl JobManager {
     }
 
     /// [`request_copy_items`](Self::request_copy_items) that also asks the job to probe sources
-    /// (#3461). Only the Redo of a copy uses it. Each of `probe_sources` names its owner among
-    /// `items` explicitly ([`SourceProbe::item`]); the job asks that item's file system whether
-    /// the path exists before the transfer, and records the certainly absent ones in
+    /// (#3461). A copy the user starts (#3466) and the Redo of a copy use it, and so must any
+    /// submission whose tags are followed: without the probes, the tag of a file that is in the
+    /// Recycle Bin goes to the destination. Each of `probe_sources` names its owner among `items`
+    /// explicitly ([`SourceProbe::item`]); the job asks that item's file system whether the path
+    /// exists before the transfer, and records the certainly absent ones in
     /// [`TransferUndoInfo::gone_sources`].
     pub fn request_copy_items_probing(
         &self,
@@ -2421,10 +2445,11 @@ impl JobManager {
     }
 
     /// [`request_duplicate_items`](Self::request_duplicate_items) that also asks the job to probe
-    /// sources (#3465). Only the Redo of a duplicate uses it. Each of `probe_sources` names its
-    /// owner among `items` explicitly ([`SourceProbe::item`] is an item's `source`); the job asks
-    /// `fs` whether the path exists before duplicating, and records the certainly absent ones in
-    /// [`TransferUndoInfo::gone_sources`].
+    /// sources (#3465). A duplicate the user starts (#3466) and its Redo use it, for the same
+    /// reason as [`request_copy_items_probing`](Self::request_copy_items_probing). Each of
+    /// `probe_sources` names its owner among `items` explicitly ([`SourceProbe::item`] is an item's
+    /// `source`); the job asks `fs` whether the path exists before duplicating, and records the
+    /// certainly absent ones in [`TransferUndoInfo::gone_sources`].
     pub fn request_duplicate_items_probing(
         &self,
         items: Vec<DuplicateItem>,

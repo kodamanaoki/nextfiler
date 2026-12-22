@@ -91,7 +91,7 @@ struct TransferUndoAccumulator {
     /// Handed to [`TransferUndoInfo::renamed_below`] (#3451).
     renamed_below: std::collections::HashMap<PathBuf, Vec<super::DescendantLanding>>,
     /// Handed to [`TransferUndoInfo::gone_sources`] (#3461).
-    gone_sources: Vec<super::UnarrivedItem>,
+    gone_sources: Vec<super::GoneSource>,
 }
 
 /// Whether folders tell names apart by case, asked once per folder (#3386).
@@ -253,10 +253,48 @@ impl TransferUndoAccumulator {
             .collect();
     }
 
-    /// Takes in the probed sources that were certainly absent before the transfer (#3461), with
-    /// the case rule of every folder on each path, asked here like [`note_unarrived`](Self::note_unarrived).
-    fn note_gone_sources(&mut self, gone: Vec<(super::SourceFs, PathBuf)>) {
-        self.gone_sources = gone_items(gone);
+    /// Takes in the probed sources that were certainly absent (#3461), with the case rule of every
+    /// folder on each path, asked here like [`note_unarrived`](Self::note_unarrived), and with the items
+    /// that hold them all the same ([`gone_after_transfer`]). After the results have their final names.
+    fn note_gone_sources(
+        &mut self,
+        gone: Vec<(super::SourceFs, PathBuf)>,
+        dest_fs: &dyn FileSystem,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        let by_identity = |fs: &dyn FileSystem| {
+            dest_fs
+                .as_writable()
+                .is_some_and(|w| super::records_descendants(fs, w))
+        };
+        let merged_index = super::MergedIndex::new(&self.merged_arrivals);
+        let mut products = Vec::with_capacity(self.items.len() + self.partly_arrived.len());
+        for ((src, dest), fs) in self.items.iter().zip(&self.item_src_fs) {
+            let fs = fs.0.as_ref();
+            let merged = merged_index.of(fs, src);
+            let noted = merged
+                .map(|m| &m.descendants)
+                .or_else(|| self.descendant_items.get(src))
+                .or_else(|| self.renamed_below.get(src));
+            products.push(Product {
+                fs,
+                src,
+                dest,
+                noted: noted.map_or(&[], Vec::as_slice),
+                all_noted: merged.is_some_and(|m| !m.whole) || by_identity(fs),
+            });
+        }
+        products.extend(self.partly_arrived.iter().map(|partial| Product {
+            fs: partial.fs.0.as_ref(),
+            src: &partial.src,
+            dest: &partial.dest,
+            noted: &partial.descendants,
+            all_noted: partial.merged || partial.paired,
+        }));
+        self.gone_sources = gone_after_transfer(gone_items(gone), &products, dest_fs, cancel);
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -3916,35 +3954,60 @@ fn gone_items(gone: Vec<(super::SourceFs, PathBuf)>) -> Vec<super::UnarrivedItem
         .collect()
 }
 
-/// Asks, before a transfer, which of `probes` are certainly absent (#3461, #3465). The file system
-/// asked is that of the item the probe names, found by `owner_fs` (not by path prefix: a flat-ID
-/// source such as Google Drive has children whose path does not start with the parent's); a probe
-/// whose item has no owner is ignored. The paths of one file system are asked in one
-/// `try_exists_each` call. Only `Ok(false)` counts: an error is "unknown" and is left out, so that
-/// a tag is kept rather than dropped. Stops asking when the job is canceled.
+/// Asks, before a transfer, which of `probes` are certainly absent (#3461, #3465, #3466). The file
+/// system asked is that of the item the probe names, looked up in `owners` (not by path prefix: a
+/// flat-ID source such as Google Drive has children whose path does not start with the parent's); a
+/// probe whose item has no owner is ignored. Where the same path is sent from two connections at once,
+/// both are asked, and each answers for its own item. The paths of one file system are asked in one
+/// `try_exists_each` call, each once. Only `Ok(false)` counts: an error is "unknown" and is left out,
+/// so that a tag is kept rather than dropped. Stops asking when the job is canceled.
 fn probe_gone_sources<'a>(
     probes: &[super::SourceProbe],
-    owner_fs: impl Fn(&Path) -> Option<&'a Arc<dyn FileSystem>>,
+    owners: impl Iterator<Item = (&'a Path, &'a Arc<dyn FileSystem>)>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<(super::SourceFs, PathBuf)> {
+    if probes.is_empty() {
+        return Vec::new();
+    }
+    let mut owner_fs = std::collections::HashMap::<&Path, Vec<&Arc<dyn FileSystem>>>::new();
+    for (item, fs) in owners {
+        let known = owner_fs.entry(item).or_default();
+        if !known
+            .iter()
+            .any(|k| crate::domain::file_system::is_same_filesystem(k.as_ref(), fs.as_ref()))
+        {
+            known.push(fs);
+        }
+    }
     // The paths grouped by file system, in first-seen order.
-    let mut groups: Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> = Vec::new();
+    type Group<'p> = (
+        Arc<dyn FileSystem>,
+        Vec<PathBuf>,
+        std::collections::HashSet<&'p Path>,
+    );
+    let mut groups: Vec<Group> = Vec::new();
     for probe in probes {
         if probe.path == probe.item {
             continue;
         }
-        let Some(owner) = owner_fs(&probe.item) else {
-            continue;
-        };
-        match groups.iter_mut().find(|(fs, _)| {
-            crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.as_ref())
-        }) {
-            Some((_, paths)) => paths.push(probe.path.clone()),
-            None => groups.push((owner.clone(), vec![probe.path.clone()])),
+        for owner in owner_fs.get(probe.item.as_path()).into_iter().flatten() {
+            let at = groups
+                .iter()
+                .position(|(fs, ..)| {
+                    crate::domain::file_system::is_same_filesystem(fs.as_ref(), owner.as_ref())
+                })
+                .unwrap_or_else(|| {
+                    groups.push(((*owner).clone(), Vec::new(), Default::default()));
+                    groups.len() - 1
+                });
+            let (_, paths, seen) = &mut groups[at];
+            if seen.insert(&probe.path) {
+                paths.push(probe.path.clone());
+            }
         }
     }
     let mut gone = Vec::new();
-    for (fs, paths) in groups {
+    for (fs, paths, _) in groups {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
@@ -3956,6 +4019,137 @@ fn probe_gone_sources<'a>(
         }
     }
     gone
+}
+
+/// One item of the results, as [`gone_after_transfer`] looks below it.
+struct Product<'a> {
+    fs: &'a dyn FileSystem,
+    src: &'a Path,
+    dest: &'a Path,
+    /// What the job noted below it.
+    noted: &'a [super::DescendantLanding],
+    /// Whether everything that arrived below it is in `noted`: it landed on an existing item, where
+    /// the place of a file can hold an unrelated one, or its names are IDs.
+    all_noted: bool,
+}
+
+/// `gone` (the answers of [`probe_gone_sources`]), each with the products that hold it all the same: a
+/// file restored from the Recycle Bin while the job ran is carried if its folder had not been yet, and
+/// is not if it had (PR #3472 review). So the source is not asked again; the pairs that the job noted
+/// tell, and where they do not name what arrived, the product itself is asked.
+///
+/// A product that nothing else was carried to has only what came from the source, under its names. It
+/// is asked by the names below it; where the folder of the source tells names apart by case, the listing
+/// of the product must spell the name the same, or it is another file. Only `Ok(true)` counts: what was absent
+/// before the transfer stays gone when the answer is an error, as after a cancellation.
+fn gone_after_transfer(
+    gone: Vec<super::UnarrivedItem>,
+    products: &[Product<'_>],
+    dest_fs: &dyn FileSystem,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<super::GoneSource> {
+    use std::collections::{HashMap, HashSet};
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let mut by_src = HashMap::<&Path, Vec<usize>>::new();
+    let mut noted = HashMap::<&Path, Vec<(usize, &super::DescendantLanding)>>::new();
+    let mut carried_to = HashMap::<&Path, usize>::new();
+    for (at, product) in products.iter().enumerate() {
+        by_src.entry(product.src).or_default().push(at);
+        *carried_to.entry(product.dest).or_default() += 1;
+        for landing in product.noted {
+            noted.entry(&landing.src).or_default().push((at, landing));
+        }
+    }
+    let mut out: Vec<super::GoneSource> = gone
+        .into_iter()
+        .map(|item| super::GoneSource {
+            item,
+            arrived_in: Vec::new(),
+        })
+        .collect();
+    // `(number of the source, number of the product, number of names below the known landing)`, and
+    // the path to ask about.
+    let mut asked: Vec<(usize, usize, usize)> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for (number, source) in out.iter_mut().enumerate() {
+        let from = |at: usize| {
+            crate::domain::file_system::is_same_filesystem(
+                products[at].fs,
+                source.item.fs.0.as_ref(),
+            )
+        };
+        // The nearest known landing at or above the source decides, for each product.
+        let mut settled = HashSet::new();
+        for (depth, above) in source.item.path.ancestors().enumerate() {
+            let mut ask = |at: usize, landing: &Path| {
+                if carried_to[products[at].dest] > 1 {
+                    return;
+                }
+                let Ok(rest) = source.item.path.strip_prefix(above) else {
+                    return;
+                };
+                asked.push((number, at, depth));
+                paths.push(rest.iter().fold(landing.to_path_buf(), |dir, name| {
+                    crate::domain::fs_boundary_path::join_child(&dir, &name.to_string_lossy())
+                }));
+            };
+            for (at, landing) in noted.get(above).into_iter().flatten() {
+                if !from(*at) || !settled.insert(*at) {
+                    continue;
+                }
+                if depth == 0 {
+                    source.arrived_in.push(products[*at].dest.to_path_buf());
+                } else if landing.whole || !products[*at].all_noted {
+                    ask(*at, &landing.dest);
+                }
+            }
+            for at in by_src.get(above).into_iter().flatten() {
+                if from(*at) && settled.insert(*at) && depth > 0 && !products[*at].all_noted {
+                    ask(*at, products[*at].dest);
+                }
+            }
+        }
+    }
+    let answers = dest_fs.try_exists_each(&paths, Some(cancel));
+    // The names in each folder that was looked at; empty if it could not be read.
+    let mut names = HashMap::<PathBuf, HashSet<String>>::new();
+    // Whether the destination itself spells `path` so. The file system that is asked for `BACK.txt` can
+    // find `back.txt`, and not every one gives back the name on the disk for a path, but a listing does.
+    let mut is_spelled = |path: &Path| {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        // No further folder is read once the job is canceled; what was not confirmed did not arrive.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        names
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let mut sink = crate::domain::file_system::VecSink::default();
+                match dest_fs.list_directory(dir, &mut sink, Some(cancel)) {
+                    Ok(()) => sink.items.into_iter().map(|item| item.name).collect(),
+                    Err(_) => HashSet::new(),
+                }
+            })
+            .contains(name.to_string_lossy().as_ref())
+    };
+    for (((number, at, depth), path), answer) in asked.into_iter().zip(paths).zip(answers) {
+        let source = &mut out[number];
+        // The last `depth` names, those below the landing, from the last one up.
+        let exact_below = source.item.exact_components.iter().rev().take(depth);
+        let is_it = matches!(answer, Ok(true))
+            && path
+                .ancestors()
+                .zip(exact_below)
+                .all(|(at, exact)| !exact || is_spelled(at));
+        if is_it {
+            source.arrived_in.push(products[at].dest.to_path_buf());
+        }
+    }
+    out
 }
 
 pub struct CopyJob {
@@ -4001,12 +4195,9 @@ impl CopyJob {
     ) -> Vec<(super::SourceFs, PathBuf)> {
         probe_gone_sources(
             &self.probe_sources,
-            |item| {
-                self.items
-                    .iter()
-                    .find(|owner| owner.path == item)
-                    .map(|owner| &owner.fs)
-            },
+            self.items
+                .iter()
+                .map(|owner| (owner.path.as_path(), &owner.fs)),
             cancel,
         )
     }
@@ -4099,9 +4290,6 @@ impl FileJob for CopyJob {
         undo.note_descended(placements);
         undo.note_settled(&settled);
         let gone = self.probe_gone_sources(ctx.cancellation_token);
-        if !gone.is_empty() {
-            undo.note_gone_sources(gone);
-        }
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -4417,6 +4605,7 @@ impl FileJob for CopyJob {
 
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
+        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token);
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
         // carried. Even if the transfer failed midway, the files that could be written are
@@ -5362,8 +5551,8 @@ impl FileJob for DuplicateJob {
     /// appearance, so a series with a gap in the middle would be mismatched.
     ///
     /// Before the loop, [`probe_sources`](Self::probe_sources) are asked and the certainly absent
-    /// ones go to [`TransferUndoInfo::gone_sources`] (#3465); the Redo of a duplicate must not tag
-    /// a key that has no file in the folder it created.
+    /// ones go to [`TransferUndoInfo::gone_sources`] (#3465); neither a duplicate (#3466) nor its
+    /// Redo must tag a key that has no file in the folder it created.
     ///
     /// The cancel flag is checked both **between items** (this loop) and **inside an item**
     /// (`ctx.cancellation_token` passed to `duplicate_item`; #2066). With only the check between
@@ -5390,16 +5579,13 @@ impl FileJob for DuplicateJob {
             return Err(unsupported_write_err());
         };
         let total = self.items.len();
-        let gone_sources = gone_items(probe_gone_sources(
+        let gone = probe_gone_sources(
             &self.probe_sources,
-            |item| {
-                self.items
-                    .iter()
-                    .any(|owner| owner.source == item)
-                    .then_some(&self.fs)
-            },
+            self.items
+                .iter()
+                .map(|owner| (owner.source.as_path(), &self.fs)),
             ctx.cancellation_token,
-        ));
+        );
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let mut first_error: Option<AppError> = None;
@@ -5483,6 +5669,22 @@ impl FileJob for DuplicateJob {
             })
             .collect();
         let (_snapshots, acl_res) = adjust_transfer_acl(self.fs.as_ref(), &dests, &[], &self.acl);
+        let products: Vec<Product> = created
+            .iter()
+            .map(|(src, dest)| Product {
+                fs: self.fs.as_ref(),
+                src,
+                dest,
+                noted: &[],
+                all_noted: false,
+            })
+            .collect();
+        let gone_sources = gone_after_transfer(
+            gone_items(gone),
+            &products,
+            self.fs.as_ref(),
+            ctx.cancellation_token,
+        );
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             virtual_trash_fs: None,
             trash_gone: Vec::new(),
@@ -10863,6 +11065,206 @@ mod copy_probe_owner_tests {
         let gone = job.probe_gone_sources(&cancel);
         let paths: Vec<PathBuf> = gone.into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, vec![PathBuf::from("idgone")]);
+    }
+
+    /// The same path sent from two connections at once is asked on both, and each answers for its own
+    /// item (#3466). Fails when only the first item of that path is asked, or when a repeated probe is
+    /// noted twice.
+    #[test]
+    fn copy_job_probes_the_same_path_on_each_connection() {
+        let has: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["/home/F/a.txt"]));
+        let lacks: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let ask = probe("/home/F", "/home/F/a.txt");
+        let job = job(
+            vec![source("/home/F", &has), source("/home/F", &lacks)],
+            vec![ask.clone(), ask],
+        );
+        let gone = job.probe_gone_sources(&AtomicBool::new(false));
+        assert_eq!(gone.len(), 1);
+        assert!(crate::domain::file_system::is_same_filesystem(
+            gone[0].0.0.as_ref(),
+            lacks.as_ref()
+        ));
+    }
+
+    /// Which products hold a source that was gone before the transfer (PR #3472 review): a noted pair
+    /// answers for itself; below a folder carried in one piece, or a renamed one of a new folder, the
+    /// destination is asked at that landing; below an item whose pairs are all noted, nothing else is.
+    /// An error, and a destination that two items share, count as "not there". Fails when: one of
+    /// these is asked at the source's name, is not asked, or is taken for arrived.
+    #[test]
+    fn a_gone_source_is_looked_up_in_each_product() {
+        let from: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let to = MockFileSystem::new(vec![
+            "/d/new/x.txt",
+            "/d/new/sub~1/in.txt",
+            "/d/merged/x.txt",
+            "/d/merged/whole/in.txt",
+            "/d/merged/sub/in.txt",
+            "/d/shared/x.txt",
+        ])
+        .presence_unknown(vec!["/d/unknown/x.txt"]);
+        let landing = |src: &str, dest: &str, whole| super::super::DescendantLanding {
+            src: PathBuf::from(src),
+            dest: PathBuf::from(dest),
+            rel_dir: Vec::new(),
+            whole,
+        };
+        let renamed = [landing("/s/F/sub", "/d/new/sub~1", false)];
+        let below = [
+            landing("/s/F/noted.txt", "/d/merged/noted~1.txt", false),
+            landing("/s/F/whole", "/d/merged/whole", true),
+            landing("/s/F/sub", "/d/merged/sub", false),
+        ];
+        let src = Path::new("/s/F");
+        let fs = from.as_ref();
+        let product = |dest, noted, all_noted| Product {
+            fs,
+            src,
+            dest: Path::new(dest),
+            noted,
+            all_noted,
+        };
+        let products = [
+            product("/d/new", &renamed[..], false),
+            product("/d/merged", &below[..], true),
+            product("/d/unknown", &[], false),
+            product("/d/shared", &[], false),
+            product("/d/shared", &[], false),
+        ];
+        let arrived = |path: &str| {
+            let gone = gone_items(vec![(
+                super::super::SourceFs(from.clone()),
+                PathBuf::from(path),
+            )]);
+            let found = gone_after_transfer(gone, &products, &to, &AtomicBool::new(false));
+            assert_eq!(found.len(), 1);
+            let mut at = found[0].arrived_in.clone();
+            at.sort();
+            at
+        };
+        let at = |dests: &[&str]| dests.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(arrived("/s/F/x.txt"), at(&["/d/new"]));
+        assert_eq!(arrived("/s/F/sub/in.txt"), at(&["/d/new"]));
+        assert_eq!(arrived("/s/F/whole/in.txt"), at(&["/d/merged"]));
+        assert_eq!(arrived("/s/F/noted.txt"), at(&["/d/merged"]));
+        assert_eq!(arrived("/s/F/none.txt"), at(&[]));
+    }
+
+    /// A destination that ignores case and is not the local disk (Dropbox) finds `back.txt` for
+    /// `BACK.txt`; where the source tells the two apart, only the name in its listing counts (PR #3472
+    /// review), also for a folder above, and a listing that fails confirms nothing. Where the source
+    /// ignores case, the answer is enough. Fails when: the name asked for is taken for the one there,
+    /// or an exact folder above is not looked at.
+    #[test]
+    fn a_gone_source_is_told_from_the_case_twin_that_a_server_finds() {
+        let from: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let to = MockFileSystem::new(vec![
+            "/d/F/BACK.txt",
+            "/d/F/back.txt",
+            "/d/F/BOX/in.txt",
+            "/d/F/unread/x.txt",
+        ]);
+        let row = |dir: &str, name: &str| {
+            let at = crate::domain::fs_boundary_path::join_child(Path::new(dir), name);
+            FileItem::new(name.to_string(), at, FileType::File, 1, None, 0)
+        };
+        let listed = |dir: &str, names: &[&str]| {
+            let rows = names.iter().map(|name| row(dir, name)).collect();
+            to.set_directory_listing(PathBuf::from(dir), rows);
+        };
+        listed("/d/F", &["back.txt", "box", "unread"]);
+        listed("/d/F/BOX", &["in.txt"]);
+        let products = [Product {
+            fs: from.as_ref(),
+            src: Path::new("/s/F"),
+            dest: Path::new("/d/F"),
+            noted: &[],
+            all_noted: false,
+        }];
+        let arrived = |path: &str, exact: bool| {
+            let path = PathBuf::from(path);
+            let gone = vec![super::super::UnarrivedItem {
+                fs: super::super::SourceFs(from.clone()),
+                exact_components: vec![exact; path.components().count()],
+                path,
+            }];
+            let found = gone_after_transfer(gone, &products, &to, &AtomicBool::new(false));
+            !found[0].arrived_in.is_empty()
+        };
+        assert!(!arrived("/s/F/BACK.txt", true));
+        assert!(arrived("/s/F/back.txt", true));
+        assert!(!arrived("/s/F/BOX/in.txt", true));
+        assert!(!arrived("/s/F/unread/x.txt", true));
+        assert!(arrived("/s/F/BACK.txt", false));
+    }
+
+    /// A destination on which every path is there, and whose first listing is canceled midway.
+    struct CanceledListing {
+        cancel: AtomicBool,
+        /// The folders listed, each with whether the listing saw the cancellation.
+        listed: std::sync::Mutex<Vec<(PathBuf, bool)>>,
+    }
+
+    impl FileSystem for CanceledListing {
+        fn list_directory(
+            &self,
+            path: &Path,
+            sink: &mut dyn crate::domain::file_system::ListingSink,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let seen = cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            self.listed.lock().unwrap().push((path.to_path_buf(), seen));
+            if seen {
+                return Err(AppError::OperationCancelled);
+            }
+            let at = path.join("x.txt");
+            let row = FileItem::new("x.txt".into(), at, FileType::File, 1, None, 0);
+            sink.push_batch(vec![row]);
+            Ok(())
+        }
+        fn exists(&self, _: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(Vec::new())
+        }
+        fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+            Err(AppError::PathNotFound(path.display().to_string()))
+        }
+    }
+
+    /// The job is canceled while the spelling at the destination is read (PR #3472 review): that listing
+    /// is told so, no other folder is listed, and neither file counts as arrived. Fails when: the
+    /// listing does not get the token, or the next product is still looked at.
+    #[test]
+    fn a_cancellation_stops_the_spelling_check() {
+        let from: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let to = CanceledListing {
+            cancel: AtomicBool::new(false),
+            listed: Default::default(),
+        };
+        let products = ["/d/F~1", "/d/F~2"].map(|dest| Product {
+            fs: from.as_ref(),
+            src: Path::new("/s/F"),
+            dest: Path::new(dest),
+            noted: &[],
+            all_noted: false,
+        });
+        let path = PathBuf::from("/s/F/x.txt");
+        let gone = vec![super::super::UnarrivedItem {
+            fs: super::super::SourceFs(from.clone()),
+            exact_components: vec![true; path.components().count()],
+            path,
+        }];
+        let found = gone_after_transfer(gone, &products, &to, &to.cancel);
+        assert_eq!(
+            *to.listed.lock().unwrap(),
+            vec![(PathBuf::from("/d/F~1"), true)]
+        );
+        assert!(found[0].arrived_in.is_empty());
     }
 
     /// A job that is already canceled asks nothing.

@@ -2272,7 +2272,7 @@ fn duplicate_job_notes_probed_sources_that_are_gone() {
             .expect("undo info")
             .gone_sources
             .iter()
-            .map(|g| g.path.clone())
+            .map(|g| g.item.path.clone())
             .collect::<Vec<PathBuf>>()
     };
 

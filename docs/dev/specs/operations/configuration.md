@@ -2204,7 +2204,7 @@ section) and the side that **removes** them (unattended mode) under "Confirmatio
   "N items will be copied", so stacking one would ask the same question twice (the same treatment
   as regarding the destination input dialog of extract / compress as the confirmation).
 - **Duplicate (#1427) does not pass through the merge point, but `before_copy` does apply**
-  (exception 3). `submit_duplicate` throws `request_duplicate_items` directly — what it carries
+  (exception 3). `submit_duplicate` throws `request_duplicate_items_probing` directly — what it carries
   is not `(sources, dest)` but a new name per item, so it cannot be moved there — so **only the
   confirmation was added to the approval function `confirm_duplicate` on the submitting side**
   (#1924). What decides it is not the number of items but **whether a dialog that doubles as the

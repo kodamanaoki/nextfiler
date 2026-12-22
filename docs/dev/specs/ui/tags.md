@@ -838,7 +838,20 @@ what merged, #3429). A folder that a streaming transfer (between two file system
 cannot copy or move by itself) carries and that stops midway, by a failure or a cancellation, is treated
 the same way, also where it did not merge: the files that were written completely get the tags, the one
 being written does not (#3449). The exception is the same: a cancelled redo of a copy applies none for
-such a folder either, merged or not. In the Redo of a copy that creates the folder anew, a file that has
+such a folder either, merged or not.
+
+**A file that is not at the source gives no tag to the destination** (#3466). Sending a file to the
+Recycle Bin keeps its key, so that restoring it brings the tag back, and a file deleted outside the
+application leaves its key too. When a folder is copied or duplicated, the job asks the source about each
+tagged file below it before the transfer, and the tags of those that are certainly gone are not copied (when
+the answer is unknown, the tag is copied). A file restored while the job ran is carried only if its folder had
+not been carried yet, so after the transfer the job looks for each of them in the copy itself: the tag is copied
+where the file is there, for each copy of a numbered duplicate on its own. The keys at the source are not touched. It is not asked where the
+keys go by ID (Google Drive, Box, pCloud, MEGA): there only what arrived is followed in the first place. On a connection or a cloud the question is one
+round trip per tagged file, before the first byte is carried. A tag left out here is not in the history
+either, as for a skipped file: a Redo after the file was restored brings the file without its tag.
+
+In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
 the source about each tagged file before copying, and leaves out those that are certainly gone (when the
 answer is unknown, the tag is kept). The Redo of a duplicate does the same for the item it creates anew

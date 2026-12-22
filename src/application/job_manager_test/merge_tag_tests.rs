@@ -1,7 +1,10 @@
 //! The tags of a folder that merged into an existing one (#3446): they go to what arrived, under the
 //! name it arrived with, and not to a file that was there before. The results come from real jobs.
 
-use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferSource, TransferUndoInfo};
+use super::super::{
+    CopyJob, DuplicateItem, DuplicateJob, FileJob, JobContext, MoveJob, TransferSource,
+    TransferUndoInfo,
+};
 use crate::application::tag_follow::{TagFollowPlan, TagSourceKeys, apply_all};
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
@@ -94,7 +97,7 @@ fn transfer_until(
     let dest = dest.to_path_buf();
     let job: Box<dyn FileJob> = if mode == Mode::Copy {
         Box::new(CopyJob {
-            probe_sources: Vec::new(),
+            probe_sources: plan.source_probes(store),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -283,7 +286,8 @@ fn a_cancelled_merge_tags_what_arrived_before() {
 
 /// `F` with the files `names` on a server.
 fn server(root: &Path, names: &[&str]) -> Arc<dyn FileSystem> {
-    let fs = MockFileSystem::new(vec![]);
+    let mut fs = MockFileSystem::new(vec![]);
+    fs.existing_paths = names.iter().map(|name| root.join(name)).collect();
     fs.mark_as_dir(root.to_path_buf());
     let rows = names
         .iter()
@@ -367,4 +371,238 @@ fn two_servers_with_the_same_path_keep_their_own_pairs() {
             assert_eq!(store.assigned_ids(&landed[0]), red, "{label}");
         }
     }
+}
+
+/// #3466: `F` is copied to a place that has none, after `a.txt` and the folder `box` were taken away
+/// from it (sent to the Recycle Bin, or deleted outside the app); their keys are still in the store.
+/// Only `b.txt` gets a tag at the destination, and the keys at the source all stay, so that a restored
+/// file has its tag again. Fails when: the gone sources are not read, only the row's own key is left
+/// out and not what was below a gone folder, or the keys at the source are touched.
+#[test]
+fn a_copy_tags_nothing_that_is_gone_from_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    std::fs::create_dir_all(at(r"s\F")).unwrap();
+    std::fs::create_dir_all(at("d")).unwrap();
+    std::fs::write(at(r"s\F\b.txt"), "b").unwrap();
+    let keys: Vec<String> = ["a.txt", "b.txt", r"box\in.txt"]
+        .iter()
+        .map(|rel| key(&at(r"s\F").join(rel)))
+        .collect();
+    let (store, red) = store_with(&keys);
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let src: Source = (at(r"s\F"), fs.clone(), key(&at(r"s\F")));
+    transfer(Mode::Copy, &[src], (&at("d"), fs), None, &store);
+
+    for source in &keys {
+        assert_eq!(store.assigned_ids(source), red, "{source}");
+    }
+    assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
+    assert_eq!(store.assigned_keys().len(), keys.len() + 1);
+}
+
+/// #3466: in a folder that tells names apart by case, `a.txt` is gone and `A.txt` is there; the tag of
+/// `A.txt` is copied and that of `a.txt` is not. Fails when: the gone source is matched with case
+/// folded.
+#[test]
+fn a_copy_tells_a_gone_source_from_its_case_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    std::fs::create_dir_all(at(r"s\F")).unwrap();
+    std::fs::create_dir_all(at("d")).unwrap();
+    if !crate::infrastructure::local_filesystem::query::set_case_sensitive(&at(r"s\F"), true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    std::fs::write(at(r"s\F\A.txt"), "A").unwrap();
+    let keys = [key(&at(r"s\F\A.txt")), key(&at(r"s\F\a.txt"))];
+    let (store, red) = store_with(&keys);
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let src: Source = (at(r"s\F"), fs.clone(), key(&at(r"s\F")));
+    transfer(Mode::Copy, &[src], (&at("d"), fs), None, &store);
+
+    assert_eq!(store.assigned_ids(&key(&at(r"d\F\A.txt"))), red);
+    assert!(store.assigned_ids(&key(&at(r"d\F\a.txt"))).is_empty());
+}
+
+/// #3466: when the source cannot tell whether the file is there, its tag is copied as before. Fails
+/// when: an error is taken for "gone".
+#[test]
+fn a_copy_keeps_the_tag_of_a_source_whose_presence_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = PathBuf::from("/home/F");
+    let url = |name: &str| {
+        VirtualPath::from_string(&format!("sftp://host/home/F{name}")).to_canonical_url()
+    };
+    let keys = [url("/unknown.txt"), url("/gone.txt")];
+    let (store, red) = store_with(&keys);
+    let server = MockFileSystem::new(vec![]).presence_unknown(vec!["/home/F/unknown.txt"]);
+    server.mark_as_dir(root.clone());
+    server.set_directory_listing(root.clone(), Vec::new());
+    let server: Arc<dyn FileSystem> = Arc::new(server);
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let src: Source = (root, server, url(""));
+    transfer(Mode::Copy, &[src], (dir.path(), disk), None, &store);
+
+    let there = dir.path().join("F");
+    assert_eq!(store.assigned_ids(&key(&there.join("unknown.txt"))), red);
+    assert!(store.assigned_ids(&key(&there.join("gone.txt"))).is_empty());
+}
+
+/// Fixtures of a source restored midway: `s\G` with a file, and `s\F` with `b.txt`, but without the
+/// tagged `back.txt` and `gone.txt`. Returns the store and the tag.
+fn restored_midway(root: &Path) -> (TagManager, Vec<TagId>) {
+    for dir in [r"s\G", r"s\F", "d"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join(r"s\G\g.txt"), "g").unwrap();
+    std::fs::write(root.join(r"s\F\b.txt"), "b").unwrap();
+    let keys = ["b.txt", "back.txt", "gone.txt"].map(|n| key(&root.join(r"s\F").join(n)));
+    store_with(&keys)
+}
+
+/// PR #3472 review: `back.txt` is not there when the copy starts, and is restored between its two items.
+/// If its folder comes second it arrives, so it gets its tag; if the folder was already carried, there is
+/// no such file at the destination, and no tag. `gone.txt` stays away and gets none. Fails when: the
+/// destination is not looked at after the transfer, or the source is asked instead.
+#[test]
+fn a_copy_tags_a_file_restored_while_it_runs_only_if_it_arrived() {
+    for (order, arrives) in [([r"s\G", r"s\F"], true), ([r"s\F", r"s\G"], false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |rel: &str| dir.path().join(rel);
+        let (store, red) = restored_midway(dir.path());
+        // Two instances, so that the items are carried one after the other.
+        let srcs: Vec<Source> = order
+            .map(|rel| {
+                let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+                (at(rel), fs, key(&at(rel)))
+            })
+            .into();
+        let first = at("d").join(at(order[0]).file_name().unwrap());
+        let second = at("d").join(at(order[1]).file_name().unwrap());
+        // For the folder that comes first, wait until the next one has begun.
+        let restore = || {
+            if if arrives { &first } else { &second }.exists() {
+                std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+            }
+            false
+        };
+        let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+        transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
+
+        assert!(at(r"s\F\back.txt").exists(), "restored, {order:?}");
+        assert_eq!(at(r"d\F\back.txt").exists(), arrives, "{order:?}");
+        assert_eq!(store.assigned_ids(&key(&at(r"d\F\b.txt"))), red);
+        let tags = store.assigned_ids(&key(&at(r"d\F\back.txt")));
+        assert_eq!(tags, if arrives { red } else { Vec::new() }, "{order:?}");
+        assert!(store.assigned_ids(&key(&at(r"d\F\gone.txt"))).is_empty());
+    }
+}
+
+/// The same where the folder of the source tells names apart by case: `BACK.txt` is restored after `F`
+/// was carried with its twin `back.txt`. The destination, which ignores case, has a file for either
+/// name, but it is the twin's. Fails when: the spelling at the destination is not compared.
+#[test]
+fn a_copy_does_not_take_a_case_twin_for_a_restored_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    for made in [r"s\F", r"s\G", "d"] {
+        std::fs::create_dir_all(at(made)).unwrap();
+    }
+    if !crate::infrastructure::local_filesystem::query::set_case_sensitive(&at(r"s\F"), true) {
+        eprintln!("skipped: cannot set the case-sensitive attribute here");
+        return;
+    }
+    std::fs::write(at(r"s\F\back.txt"), "twin").unwrap();
+    std::fs::write(at(r"s\G\g.txt"), "g").unwrap();
+    let (store, _) = store_with(&[key(&at(r"s\F\BACK.txt"))]);
+    let srcs: Vec<Source> = [r"s\F", r"s\G"]
+        .map(|rel| {
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+            (at(rel), fs, key(&at(rel)))
+        })
+        .into();
+    let restore = || {
+        if at(r"d\G").exists() {
+            std::fs::write(at(r"s\F\BACK.txt"), "back").unwrap();
+        }
+        false
+    };
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    transfer_until(Mode::Copy, &srcs, (&at("d"), disk), None, &store, &restore);
+
+    assert_eq!(std::fs::read_dir(at(r"s\F")).unwrap().count(), 2);
+    assert!(at(r"d\F\BACK.txt").exists(), "the twin answers to the name");
+    assert_eq!(store.assigned_keys(), vec![key(&at(r"s\F\BACK.txt"))]);
+}
+
+/// The same for a numbered duplicate: `back.txt` is restored when the turn of `F~2` comes, so `F~2` has
+/// it and `F~1` does not. Fails when: one answer is taken for both, or the source is asked instead.
+#[test]
+fn a_duplicate_tags_a_file_restored_while_it_runs_only_where_it_arrived() {
+    let _com = ComScope::new();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |rel: &str| dir.path().join(rel);
+    let (store, red) = restored_midway(dir.path());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let here = VirtualPath::from_string(at("s").to_str().unwrap());
+    let items: Vec<DuplicateItem> = ["F~1", "F~2"]
+        .map(|name| DuplicateItem {
+            source: at(r"s\F"),
+            display_name: name.to_string(),
+            new_name: name.to_string(),
+            dest_dir: here.clone(),
+        })
+        .into();
+    let plan = TagFollowPlan::Duplicate {
+        sources: TagSourceKeys::single_fs(
+            fs.clone(),
+            items
+                .iter()
+                .map(|i| (i.source.clone(), key(&i.source)))
+                .collect(),
+        ),
+        dest_dirs: items
+            .iter()
+            .map(|i| (i.source.clone(), here.clone()))
+            .collect(),
+    };
+    let job = DuplicateJob {
+        items,
+        probe_sources: plan.source_probes(&store),
+        fs,
+        hwnd: None,
+        acl: Default::default(),
+    };
+    let cancel = AtomicBool::new(false);
+    let progress = |info: ProgressInfo| {
+        if info.current_item_name == "F~2" {
+            std::fs::write(at(r"s\F\back.txt"), "back").unwrap();
+        }
+    };
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &KeepBoth,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).expect("the duplicate succeeds");
+    let info = ctx.transfer_undo.borrow().clone().expect("the results");
+    apply_all(
+        &store,
+        &plan.resolve_with_spans(&store, true, Some(&info)).0,
+    );
+
+    assert!(!at(r"s\F~1\back.txt").exists());
+    assert!(at(r"s\F~2\back.txt").exists());
+    let tags = |rel: &str| store.assigned_ids(&key(&at(rel)));
+    for product in ["F~1", "F~2"] {
+        assert_eq!(tags(&format!(r"s\{product}\b.txt")), red);
+        assert!(tags(&format!(r"s\{product}\gone.txt")).is_empty());
+    }
+    assert!(tags(r"s\F~1\back.txt").is_empty());
+    assert_eq!(tags(r"s\F~2\back.txt"), red);
 }

@@ -70,11 +70,11 @@ const SRC_DIR: &str = "src";
 /// [`NON_TRANSFER_REQUESTS`] it covers the whole.
 const TRANSFER_REQUESTS: [&str; 6] = [
     "request_copy_items",
-    // The Redo of a copy, which also asks the job about the sources of its tagged files (#3461).
+    // A copy, or its Redo, that also asks the job about the sources of its tagged files (#3461, #3466).
     "request_copy_items_probing",
     "request_move_items",
     "request_duplicate_items",
-    // The Redo of a duplicate, which also asks the job about the sources of its tagged files (#3465).
+    // The same for a duplicate (#3465, #3466).
     "request_duplicate_items_probing",
     "request_sync_apply",
 ];
@@ -228,7 +228,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_confirmed_transfer",
-        "request_copy_items",
+        "request_copy_items_probing",
     ),
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
@@ -243,7 +243,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/file_operation_controller/operations.rs",
         "submit_duplicate",
-        "request_duplicate_items",
+        "request_duplicate_items_probing",
     ),
     // An exception (folder synchronization #940). Decided to be a permanent exception (#1916). The
     // preview is opened by posting, so the submission is in `open_preview` of the delivery
@@ -425,11 +425,32 @@ fn the_scan_covers_production_code_only() {
 fn the_convergence_point_is_the_only_place_that_submits_a_plain_transfer() {
     let submitters: BTreeSet<String> = collect_submissions()
         .into_iter()
-        .filter(|s| s.method == "request_copy_items" || s.method == "request_move_items")
+        .filter(|s| {
+            [
+                "request_copy_items",
+                "request_copy_items_probing",
+                "request_move_items",
+            ]
+            .contains(&s.method.as_str())
+        })
         .filter(|s| !s.file.ends_with("undo_controller.rs"))
         .map(|s| s.function)
         .collect();
 
+    // Each verb is looked at by itself: with only one of them picked up, the set of functions would
+    // be the same (#3466).
+    let at_merge_point: BTreeSet<String> = collect_submissions()
+        .into_iter()
+        .filter(|s| s.function == "submit_confirmed_transfer")
+        .map(|s| s.method)
+        .collect();
+    assert_eq!(
+        at_merge_point,
+        BTreeSet::from([
+            "request_copy_items_probing".to_string(),
+            "request_move_items".to_string()
+        ]),
+    );
     assert_eq!(
         submitters,
         BTreeSet::from(["submit_confirmed_transfer".to_string()]),

@@ -1539,6 +1539,11 @@ impl TagSourceKeys {
         self.by_fs.iter().map(|(_, map)| map.len()).sum()
     }
 
+    /// The `(boundary path, identity key)` entries of the tables of all the FSes regardless of FS.
+    fn entries(&self) -> impl Iterator<Item = (&PathBuf, &String)> {
+        self.by_fs.iter().flat_map(|(_, map)| map)
+    }
+
     /// Lines up the values (identity keys) of the tables of all the FSes regardless of FS.
     pub fn values(&self) -> impl Iterator<Item = &String> {
         self.by_fs.iter().flat_map(|(_, map)| map.values())
@@ -1679,6 +1684,61 @@ impl TagFollowPlan {
                 .collect(),
             dest_fs: Some(crate::application::job_manager::SourceFs(dest_fs)),
         }
+    }
+
+    /// The source paths of the tagged files below the items of a copy or a duplicate, for the job to
+    /// ask before the transfer which of them are gone (#3466;
+    /// [`TransferUndoInfo::gone_sources`](crate::application::job_manager::TransferUndoInfo::gone_sources)).
+    ///
+    /// A file sent to the Recycle Bin, or deleted outside the app, keeps its key, and the keys below
+    /// an item are picked up by prefix: without asking, the tag would go to a name with no file at
+    /// the destination.
+    ///
+    /// Empty for a move. An item whose keys go by identity (a flat ID, a MEGA handle) is left out:
+    /// below it only what arrived is followed. So is one whose key does not point at the path that is
+    /// sent, because the path of a child could not be told from its key; its tags are followed as they
+    /// are.
+    pub fn source_probes(
+        &self,
+        store: &TagManager,
+    ) -> Vec<crate::application::job_manager::SourceProbe> {
+        let sources = match self {
+            Self::Transfer {
+                is_move: false,
+                sources,
+                ..
+            }
+            | Self::Duplicate { sources, .. } => sources,
+            _ => return Vec::new(),
+        };
+        // Each key looks its ancestors up here, rather than each item scanning all the keys, because
+        // this runs on the UI thread. The same path of two connections has two keys.
+        let items: HashMap<&str, &PathBuf> = sources
+            .entries()
+            .filter(|(path, key)| {
+                let top = VirtualPath::from_string(key);
+                !is_flat_id_key(key)
+                    && !names_by_identity(&top)
+                    && (top.fs_boundary_path() == **path || same_location(key, &boundary_url(path)))
+            })
+            .map(|(path, key)| (key.as_str(), path))
+            .collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        store
+            .assigned_keys()
+            .iter()
+            .flat_map(|key| {
+                key_and_ancestors(key)
+                    .skip(1)
+                    .filter_map(|ancestor| items.get(ancestor))
+                    .map(|item| crate::application::job_manager::SourceProbe {
+                        item: (*item).clone(),
+                        path: VirtualPath::from_string(key).fs_boundary_path(),
+                    })
+            })
+            .collect()
     }
 
     /// Whether the plan has not a single target. If empty it is not registered (matching at
@@ -2048,12 +2108,26 @@ fn arrived_item_changes<'a>(
     landed_natively: impl Fn(&dyn FileSystem) -> Option<bool>,
     dest_dir_for: impl Fn(&Path) -> Option<(&'a VirtualPath, &'a [String])>,
 ) -> Vec<Vec<TagKeyChange>> {
-    // The rows that did not arrive, per source file system (normally one).
+    // The rows that did not arrive, per source file system (normally one). A source that was gone
+    // before the transfer leaves no row, so the ones the job found by asking are added (#3466). One
+    // that was restored in time for some of the items is looked at for each item.
+    let (restored, gone): (Vec<_>, Vec<_>) = info
+        .gone_sources
+        .iter()
+        .partition(|gone| !gone.arrived_in.is_empty());
+    let restored: Vec<_> = restored
+        .into_iter()
+        .map(|gone| (gone, UnarrivedRows::new([&gone.item])))
+        .collect();
     let mut unarrived: Vec<(
         &dyn FileSystem,
         Vec<&crate::application::job_manager::UnarrivedItem>,
     )> = Vec::new();
-    for item in &info.unarrived {
+    for item in info
+        .unarrived
+        .iter()
+        .chain(gone.into_iter().map(|gone| &gone.item))
+    {
         match unarrived
             .iter_mut()
             .find(|(f, _)| is_same_filesystem(*f, item.fs.0.as_ref()))
@@ -2123,12 +2197,28 @@ fn arrived_item_changes<'a>(
             // merged into an existing one is reported as one carried item even when the user
             // skipped some of its files, and moving or copying their tags would put them on the
             // unrelated file of the same name at the destination.
-            match unarrived.iter().find(|(f, _)| is_same_filesystem(*f, fs)) {
-                None => subtree_changes(store, keys, &from, &to, item_is_move),
-                Some((_, skipped)) => {
+            let mut skipped: Vec<&UnarrivedRows> = unarrived
+                .iter()
+                .filter(|(f, _)| is_same_filesystem(*f, fs))
+                .map(|(_, rows)| rows)
+                .collect();
+            skipped.extend(
+                restored
+                    .iter()
+                    .filter(|(gone, _)| {
+                        gone.is_missing_in(dest) && is_same_filesystem(gone.item.fs.0.as_ref(), fs)
+                    })
+                    .map(|(_, row)| row),
+            );
+            match skipped.is_empty() {
+                true => subtree_changes(store, keys, &from, &to, item_is_move),
+                false => {
                     let kept: Vec<String> = keys
                         .iter()
-                        .filter(|key| is_key_at_or_under(key, &from) && !skipped.covers(key))
+                        .filter(|key| {
+                            is_key_at_or_under(key, &from)
+                                && !skipped.iter().any(|rows| rows.covers(key))
+                        })
                         .cloned()
                         .collect();
                     subtree_changes(store, &kept, &from, &to, item_is_move)
@@ -5526,6 +5616,64 @@ mod tests {
         assert_eq!(store.assigned_ids(&child), vec![red.clone()]);
         assert_eq!(store.assigned_ids(&url(r"D:\out\U")), vec![red.clone()]);
         assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
+    }
+
+    /// #3466: a copy and a duplicate ask about the tagged keys below their items, and only those: not
+    /// the item itself, not its neighbour `F2`, not an item whose keys go by identity or whose key
+    /// does not point at the path that is sent. A move asks nothing. Fails when: one of the exclusions
+    /// is dropped, or a path is not in the form of the source file system.
+    #[test]
+    fn source_probes_lists_the_tagged_files_below_the_items() {
+        let fs = mock_fs();
+        let sftp =
+            |p: &str| VirtualPath::from_string(&format!("sftp://host{p}")).to_canonical_url();
+        let (store, ..) = store_with(&[
+            &url(r"C:\S\F"),
+            &url(r"C:\S\F\a b.txt"),
+            &url(r"C:\S\F\sub\c.txt"),
+            &url(r"C:\S\F2\d.txt"),
+            &sftp("/home/G/e.txt"),
+            "gdrive://folder/x",
+            &format!("{MEGA_SUB}/FILE0009"),
+            &url(r"C:\Other\f.txt"),
+        ]);
+        let items = [
+            (r"C:\S\F", url(r"C:\S\F")),
+            ("/home/G", sftp("/home/G")),
+            ("folder", "gdrive://folder".to_string()),
+            ("/DIRA0001/SUBC0003", MEGA_SUB.to_string()),
+            (r"D:\elsewhere", url(r"C:\Other")),
+        ];
+        let srcs: Vec<(&str, &str)> = items.iter().map(|(p, k)| (*p, k.as_str())).collect();
+        let asked = |plan: &TagFollowPlan| {
+            let mut probes: Vec<(PathBuf, PathBuf)> = plan
+                .source_probes(&store)
+                .into_iter()
+                .map(|p| (p.item, p.path))
+                .collect();
+            probes.sort();
+            probes
+        };
+        let want: Vec<(PathBuf, PathBuf)> = [
+            ("/home/G", "/home/G/e.txt"),
+            (r"C:\S\F", r"C:\S\F\a b.txt"),
+            (r"C:\S\F", r"C:\S\F\sub\c.txt"),
+        ]
+        .map(|(item, path)| (item.into(), path.into()))
+        .into();
+        let mut want = want;
+        want.sort();
+        let copy = transfer(&fs, false, r"D:\out", &srcs);
+        assert_eq!(asked(&copy), want);
+        let TagFollowPlan::Transfer { sources, .. } = copy else {
+            unreachable!()
+        };
+        let duplicate = TagFollowPlan::Duplicate {
+            sources,
+            dest_dirs: HashMap::new(),
+        };
+        assert_eq!(asked(&duplicate), want);
+        assert!(asked(&transfer(&fs, true, r"D:\out", &srcs)).is_empty());
     }
 
     /// A row that did not arrive (#3403). `exact_name`: whether its own folder tells names apart
