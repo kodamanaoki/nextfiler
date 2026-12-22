@@ -859,6 +859,15 @@ move and then the deletion brings the tag back. A file restored outside the appl
 is expected to go to the folder where it is now (its parent is an ID), and then has no tag: this follows from the
 choice to keep the key at the source as elsewhere.
 
+A rename asks in the same way, single and in a batch, and so do its Undo and Redo (#3476): the tag of a file that is
+certainly gone from the renamed folder stays at its key, because the Recycle Bin restores the file to the old path. **A
+change of letter case only is the exception** where the folder that holds the item does not tell names apart by case
+(`Photo` to `photo`): the old path leads to the renamed folder, so a restored file is listed there with the new spelling, by
+which its tag is looked up, and the tag is moved as before. A rename in Google Drive, Box, pCloud or MEGA moves no key and asks
+nothing. If the job is canceled while it asks, nothing is renamed. A tag that the first rename left out is not in the
+history, as for a copy and a move: a Redo after the file was restored leaves the tag at the old key. A tag that only
+an Undo or a Redo left out stays in the history, and goes along in a later step once the file is back.
+
 In the Redo of a copy that creates the folder anew, a file that has
 been deleted from the source since the copy gets no tag at the destination either (#3461): the Redo asks
 the source about each tagged file before copying, and leaves out those that are certainly gone (when the

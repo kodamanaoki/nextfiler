@@ -80,6 +80,8 @@ mod partial_arrival_tests;
 mod per_item_fs_tests;
 #[path = "job_manager_test/refactor_unit_tests.rs"]
 mod refactor_unit_tests;
+#[path = "job_manager_test/rename_tag_tests.rs"]
+mod rename_tag_tests;
 #[path = "job_manager_test/same_instance_spool_tests.rs"]
 mod same_instance_spool_tests;
 #[path = "job_manager_test/same_name_tests.rs"]

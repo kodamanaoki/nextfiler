@@ -1884,7 +1884,13 @@ pub enum TagFollowPlan {
     /// (#2353). For local, the shell returns the actual destination (`b (2).txt`) it gave by
     /// collision avoidance as the results, so that is preferred over the `new_name` at submission.
     /// An FS that returns no results settles with `new_name` (as planned).
-    Rename { key: String, new_name: String },
+    Rename {
+        /// The FS boundary path of the item, exactly as it is passed to the job: it names the owner
+        /// of the source probes, and the job ignores a probe of an item it does not have (#3476).
+        path: PathBuf,
+        key: String,
+        new_name: String,
+    },
     /// Batch rename (#935). Of the results' `(old path, new path)` pairs, applies only those that
     /// appeared among the submitted items (the rest is not touched on cancellation partway or
     /// partial failure).
@@ -1949,14 +1955,14 @@ impl TagFollowPlan {
         }
     }
 
-    /// The source paths of the tagged files below the items of a transfer or a duplicate, for the job
-    /// to ask before the transfer which of them are gone (#3466, #3471;
+    /// The source paths of the tagged files below the items of a transfer, a duplicate or a rename, for
+    /// the job to ask before the transfer which of them are gone (#3466, #3471, #3476;
     /// [`TransferUndoInfo::gone_sources`](crate::application::job_manager::TransferUndoInfo::gone_sources)).
     ///
     /// A file sent to the Recycle Bin, or deleted outside the app, keeps its key, and the keys below
     /// an item are picked up by prefix: without asking, the tag would go to a name with no file at
-    /// the destination, and a move would also take it from the key that restoring the file brings
-    /// back.
+    /// the destination, and a move or a rename would also take it from the key that restoring the
+    /// file brings back.
     ///
     /// An item whose keys go by identity (a flat ID, a MEGA handle) is left out, because below it
     /// only what arrived is followed. The exception is a move within one MEGA account: the handles
@@ -1967,24 +1973,39 @@ impl TagFollowPlan {
         &self,
         store: &TagManager,
     ) -> Vec<crate::application::job_manager::SourceProbe> {
-        let (sources, moved_within) = match self {
+        let mut moved_within = None;
+        let sources: Vec<(Option<&dyn FileSystem>, &PathBuf, &String)> = match self {
             Self::Transfer {
                 is_move,
                 sources,
                 dest_fs,
                 ..
-            } => (sources, dest_fs.as_ref().filter(|_| *is_move)),
-            Self::Duplicate { sources, .. } => (sources, None),
-            _ => return Vec::new(),
+            } => {
+                moved_within = dest_fs.as_ref().filter(|_| *is_move);
+                sources
+                    .entries()
+                    .map(|(fs, p, k)| (Some(fs), p, k))
+                    .collect()
+            }
+            Self::Duplicate { sources, .. } => sources
+                .entries()
+                .map(|(fs, p, k)| (Some(fs), p, k))
+                .collect(),
+            // A rename within MEGA changes no handle, so no key follows and nothing is asked.
+            Self::Rename { path, key, .. } => vec![(None, path, key)],
+            Self::BatchRename { sources } => sources.iter().map(|(p, k)| (None, p, k)).collect(),
+            Self::Forget { .. } => return Vec::new(),
         };
         // Each key looks its ancestors up here, rather than each item scanning all the keys, because
         // this runs on the UI thread. The same path of two connections has two keys.
         let items: HashMap<&str, &PathBuf> = sources
-            .entries()
+            .into_iter()
             .filter(|(fs, path, key)| {
                 let top = VirtualPath::from_string(key);
-                let keeps_handles =
-                    || moved_within.is_some_and(|dest| is_same_filesystem(*fs, dest.0.as_ref()));
+                let keeps_handles = || {
+                    fs.zip(moved_within)
+                        .is_some_and(|(fs, dest)| is_same_filesystem(fs, dest.0.as_ref()))
+                };
                 !is_flat_id_key(key)
                     && (!names_by_identity(&top) || keeps_handles())
                     && (top.fs_boundary_path() == **path || same_location(key, &boundary_url(path)))
@@ -2083,9 +2104,8 @@ impl TagFollowPlan {
     ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
         match self {
             Self::BatchRename { sources } => {
-                let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
                 let keys = store.assigned_keys();
-                let (changes, spans) = batch_rename_changes(store, &keys, sources, outcome);
+                let (changes, spans) = batch_rename_changes(store, &keys, sources, info);
                 (changes, Some(spans))
             }
             // The partial failure of the Undo / Redo of a move also separates tags per item
@@ -2243,7 +2263,7 @@ impl TagFollowPlan {
                 })
                 .0
             }
-            Self::Rename { key, new_name } => {
+            Self::Rename { key, new_name, .. } => {
                 // If there is a real name given by collision avoidance, use it (#2353). If not, the
                 // name at submission.
                 let actual = info
@@ -2254,12 +2274,13 @@ impl TagFollowPlan {
                 let Some(to) = renamed_identity_key(key, new_name) else {
                     return Vec::new();
                 };
-                subtree_changes(store, &keys, key, &to, true)
+                let changes = subtree_changes(store, &keys, key, &to, true);
+                match info {
+                    Some(info) => never_carried(info).drop_changes(changes, false),
+                    None => changes,
+                }
             }
-            Self::BatchRename { sources } => {
-                let outcome = info.map(|i| i.items.as_slice()).unwrap_or(&[]);
-                batch_rename_changes(store, &keys, sources, outcome).0
-            }
+            Self::BatchRename { sources } => batch_rename_changes(store, &keys, sources, info).0,
             Self::Forget { sources } => {
                 // **`Ok` is the contract "everything submitted was removed"** (the same rule as
                 // `DeleteOutcome::from_progress`). If the results were counted again on success,
@@ -2294,15 +2315,29 @@ impl TagFollowPlan {
     }
 }
 
+/// The sources that were gone before a move or a rename and that none of its items holds all the same
+/// (`TransferUndoInfo::gone_sources`, #3467, #3476). Each item is sent to one place only, so a source
+/// that arrived with any of them, as it was restored in time, follows.
+pub fn never_carried(info: &crate::application::job_manager::TransferUndoInfo) -> UnarrivedRows {
+    UnarrivedRows::new(
+        info.gone_sources
+            .iter()
+            .filter(|gone| gone.arrived_in.is_empty())
+            .map(|gone| &gone.item),
+    )
+}
+
 /// From the results' `(old path, new path)` of a batch rename, builds the list of changes and the
 /// counts per item (#2358). The counts have the same order and count as the results, and are 0 for
-/// items not in `sources`, etc.
+/// items not in `sources`, etc. The files that were gone before the rename are left out (#3476).
 fn batch_rename_changes(
     store: &TagManager,
     keys: &[String],
     sources: &HashMap<PathBuf, String>,
-    outcome: &[(PathBuf, PathBuf)],
+    info: Option<&crate::application::job_manager::TransferUndoInfo>,
 ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
+    let outcome = info.map_or(&[][..], |i| i.items.as_slice());
+    let gone = info.map(never_carried).unwrap_or_default();
     let mut changes = Vec::new();
     let mut spans = Vec::with_capacity(outcome.len());
     for (old, new) in outcome {
@@ -2311,7 +2346,8 @@ fn batch_rename_changes(
             && let Some(new_name) = new.file_name().map(|n| n.to_string_lossy().to_string())
             && let Some(to) = renamed_identity_key(from, &new_name)
         {
-            changes.extend(subtree_changes(store, keys, from, &to, true));
+            let moved = subtree_changes(store, keys, from, &to, true);
+            changes.extend(gone.drop_changes(moved, false));
         }
         spans.push((old.clone(), changes.len() - before));
     }
@@ -3735,6 +3771,7 @@ mod tests {
     fn a_rename_moves_the_key_to_the_new_name() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = TagFollowPlan::Rename {
+            path: PathBuf::from(r"C:\work\a.txt"),
             key: url(r"C:\work\a.txt"),
             new_name: "b.txt".to_string(),
         };
@@ -4397,6 +4434,7 @@ mod tests {
     fn a_rename_follows_the_actual_destination_when_reported() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
         let plan = TagFollowPlan::Rename {
+            path: PathBuf::from(r"C:\work\a.txt"),
             key: url(r"C:\work\a.txt"),
             new_name: "b.txt".to_string(),
         };
@@ -6006,6 +6044,43 @@ mod tests {
         assert_eq!(store.assigned_ids(&child), vec![red.clone()]);
         assert_eq!(store.assigned_ids(&url(r"D:\out\U")), vec![red.clone()]);
         assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
+    }
+
+    /// #3476: a rename asks about the tagged keys below its items as a transfer does, not about the item,
+    /// its neighbour `F2`, or below one whose keys go by identity: no rename moves those. Fails when: one
+    /// of the two kinds asks nothing, or one of the exclusions is dropped.
+    #[test]
+    fn source_probes_of_a_rename_lists_the_tagged_files_below_the_items() {
+        let (store, ..) = store_with(&[
+            &url(r"C:\S\F"),
+            &url(r"C:\S\F\sub\c.txt"),
+            &url(r"C:\S\F2\d.txt"),
+            "gdrive://folder/x",
+            &format!("{MEGA_SUB}/FILE0009"),
+        ]);
+        let items = [
+            (r"C:\S\F", url(r"C:\S\F")),
+            ("folder", "gdrive://folder".to_string()),
+            ("/DIRA0001/SUBC0003", MEGA_SUB.to_string()),
+        ]
+        .map(|(path, key)| (PathBuf::from(path), key));
+        let want = [crate::application::job_manager::SourceProbe {
+            item: r"C:\S\F".into(),
+            path: r"C:\S\F\sub\c.txt".into(),
+        }];
+        let batch = TagFollowPlan::BatchRename {
+            sources: items.clone().into(),
+        };
+        assert_eq!(batch.source_probes(&store), want);
+        for (i, (path, key)) in items.into_iter().enumerate() {
+            let single = TagFollowPlan::Rename {
+                path,
+                key,
+                new_name: "G".to_string(),
+            };
+            let want = if i == 0 { &want[..] } else { &[] };
+            assert_eq!(single.source_probes(&store), want, "{single:?}");
+        }
     }
 
     /// #3466: a copy and a duplicate ask about the tagged keys below their items, and only those: not

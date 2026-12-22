@@ -2919,6 +2919,9 @@ impl FileJob for CreateLinksJob {
 pub struct RenameJob {
     pub target: PathBuf,
     pub new_name: String,
+    /// The tagged files below [`target`](Self::target) that the job asks about before the rename
+    /// (#3476). Those that are certainly absent go to [`TransferUndoInfo::gone_sources`].
+    pub probe_sources: Vec<super::SourceProbe>,
     /// What the new name is (the Undo restores via `RestoreName`; #2366).
     pub intent: crate::domain::file_system::RenameIntent,
     pub fs: Arc<dyn FileSystem>,
@@ -2934,6 +2937,7 @@ impl FileJob for RenameJob {
         let Some(w) = self.fs.as_writable() else {
             return Err(unsupported_write_err());
         };
+        let gone = gone_before_rename(&self.probe_sources, [&self.target], &self.fs, ctx)?;
         // Run it as a single-item `rename_batch` and, if the FS knows the actual destination,
         // receive it (#2353). For collision avoidance the shell on the local FS may append
         // `b (2).txt`, and an Undo by the planned name would rename someone else's file that it
@@ -2947,10 +2951,20 @@ impl FileJob for RenameJob {
             None,
         );
         // If the FS does not know the actual destination, do not put it in (do not build the
-        // planned path here; the UI side uses the planned value).
-        if outcome.renamed.contains(&0)
-            && let Some(actual) = outcome.actual_paths.get(&0)
-        {
+        // planned path here; the UI side uses the planned value). Only the files that were gone
+        // are noted then (#3476), and the planned path serves to look for them.
+        let is_renamed = outcome.renamed.contains(&0);
+        let actual = outcome.actual_paths.get(&0).filter(|_| is_renamed);
+        let gone_sources = if is_renamed {
+            let renamed = [match actual {
+                Some(actual) => Renamed::as_reported(&self.target, actual),
+                None => Renamed::as_planned(&self.target, &self.new_name),
+            }];
+            gone_after_rename(gone, &self.probe_sources, &renamed, &self.fs, ctx)
+        } else {
+            Vec::new()
+        };
+        if actual.is_some() || !gone_sources.is_empty() {
             *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
                 virtual_trash_fs: None,
                 trash_gone: Vec::new(),
@@ -2958,7 +2972,10 @@ impl FileJob for RenameJob {
                 ensured_dirs: Default::default(),
                 virtual_trashed: Vec::new(),
                 links: Default::default(),
-                items: vec![(self.target.clone(), actual.clone())],
+                items: actual
+                    .map(|actual| (self.target.clone(), actual.clone()))
+                    .into_iter()
+                    .collect(),
                 clean: outcome.error.is_none(),
                 overwrote: false,
                 overwritten: Vec::new(),
@@ -2977,7 +2994,7 @@ impl FileJob for RenameJob {
                 partly_arrived: Vec::new(),
                 merged_arrivals: Vec::new(),
                 renamed_below: Default::default(),
-                gone_sources: Vec::new(),
+                gone_sources,
             });
         }
         match outcome.error {
@@ -3016,6 +3033,9 @@ impl FileJob for RenameJob {
 /// sticks to execution only (it puts only success or failure in the completion notification).
 pub struct BatchRenameJob {
     pub plan: crate::application::batch_rename::RenamePlan,
+    /// The tagged files below the items of [`plan`](Self::plan) that the job asks about before the
+    /// rename, as [`RenameJob::probe_sources`] (#3476).
+    pub probe_sources: Vec<super::SourceProbe>,
     /// What the new name is (the Undo restores via `RestoreName`; #2366).
     pub intent: crate::domain::file_system::RenameIntent,
     pub fs: Arc<dyn FileSystem>,
@@ -3030,6 +3050,12 @@ impl FileJob for BatchRenameJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        let gone = gone_before_rename(
+            &self.probe_sources,
+            self.plan.applicable().map(|e| &e.old_path),
+            &self.fs,
+            ctx,
+        )?;
         // Unless progress is notified, the progress dialog is not created and the cancel button on
         // it does not appear either (= a batch rename of a large number of items cannot be
         // interrupted), so always pass ctx.progress.
@@ -3041,6 +3067,29 @@ impl FileJob for BatchRenameJob {
             Some(ctx.cancellation_token),
             Some(ctx.progress),
         );
+        let renamed: Vec<(PathBuf, PathBuf)> = outcome
+            .undo
+            .entries
+            .iter()
+            .map(|e| (e.old_path.clone(), e.new_path.clone()))
+            .collect();
+        let planned: std::collections::HashMap<&Path, &Path> = self
+            .plan
+            .applicable()
+            .map(|e| (e.old_path.as_path(), e.new_path.as_path()))
+            .collect();
+        let landed: Vec<Renamed> = outcome
+            .undo
+            .entries
+            .iter()
+            .map(|e| match planned.get(e.old_path.as_path()) {
+                Some(planned) if *planned == e.new_path => {
+                    Renamed::as_planned(&e.old_path, &e.new_name)
+                }
+                _ => Renamed::as_reported(&e.old_path, &e.new_path),
+            })
+            .collect();
+        let gone_sources = gone_after_rename(gone, &self.probe_sources, &landed, &self.fs, ctx);
         // Carry the `(old path, new path)` pairs that were actually renamed to the Undo
         // infrastructure (#935). The point is to write them out **regardless of success or
         // failure**, so that on a mid-way cancel or a partial failure the successful part can be
@@ -3059,12 +3108,7 @@ impl FileJob for BatchRenameJob {
             ensured_dirs: Default::default(),
             virtual_trashed: Vec::new(),
             links: Default::default(),
-            items: outcome
-                .undo
-                .entries
-                .iter()
-                .map(|e| (e.old_path.clone(), e.new_path.clone()))
-                .collect(),
+            items: renamed,
             clean: outcome.error.is_none(),
             // A rename does not overwrite (collisions are already excluded by the plan) and has
             // nothing to do with a source remaining after a move.
@@ -3085,7 +3129,7 @@ impl FileJob for BatchRenameJob {
             partly_arrived: Vec::new(),
             merged_arrivals: Vec::new(),
             renamed_below: Default::default(),
-            gone_sources: Vec::new(),
+            gone_sources,
         });
         match outcome.error {
             Some(err) => Err(err),
@@ -4162,6 +4206,177 @@ fn gone_after_transfer(
         }
     }
     out
+}
+
+/// Which paths of `fs` a job that takes its sources away asks about even after a cancellation, for
+/// [`gone_after_transfer`].
+///
+/// A file restored in time has left the sending side with its folder, also if a later item was
+/// canceled, and its tag would stay at a key without a file (PR #3473 review). So a place on a
+/// local disk is asked about all the same; it is one lookup for each file that was gone. Nothing
+/// across the network is asked after a cancellation, also not a share (by its UNC path, a mapped
+/// drive or a link): one lookup on a stalled one can hold the cancellation for a long time. Each
+/// path is judged, not the destination, since a folder below it can be a link too. A shell location
+/// (`::{GUID}`, no absolute path) does not tell where it leads, so it is not asked either.
+fn on_local_disk(fs: &dyn FileSystem) -> impl Fn(&Path) -> bool {
+    let by_path = fs.as_shell_actionable().is_some();
+    move |path| {
+        by_path
+            && path.is_absolute()
+            && crate::infrastructure::local_filesystem::query::stays_on_local_volumes(path)
+    }
+}
+
+/// Asks, before the rename of `targets`, which of `probes` are certainly absent (#3476), as a move
+/// does. If the job is canceled meanwhile, nothing is renamed: what was not asked about would count
+/// as present, and its tag would be moved to a name without a file.
+fn gone_before_rename<'a>(
+    probes: &[super::SourceProbe],
+    targets: impl IntoIterator<Item = &'a PathBuf>,
+    fs: &Arc<dyn FileSystem>,
+    ctx: &JobContext,
+) -> Result<Vec<super::UnarrivedItem>, AppError> {
+    if probes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = targets.into_iter().map(|target| (target.as_path(), fs));
+    let gone = gone_items(probe_gone_sources(probes, owners, ctx.cancellation_token));
+    if ctx
+        .cancellation_token
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(AppError::OperationCancelled);
+    }
+    Ok(gone)
+}
+
+/// The text of an `https://` boundary path (SharePoint / OneDrive / Dropbox) with one kind of
+/// separator, since a planned path joined with [`Path::join`] has a `\` in it. `None` = not one.
+fn https_text(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    text.starts_with("https://")
+        .then(|| text.replace('\\', "/"))
+}
+
+/// The last name of a boundary path. A listed `https://` path is encoded, so its name is decoded.
+fn name_at(path: &Path) -> String {
+    use crate::domain::fs_boundary_path::split_child;
+    let Some(url) = https_text(path) else {
+        return split_child(path).1;
+    };
+    let name = split_child(Path::new(&url)).1;
+    match urlencoding::decode(&name) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => name,
+    }
+}
+
+/// An item that a job renamed, for [`gone_after_rename`].
+struct Renamed {
+    old: PathBuf,
+    new_name: String,
+    /// Where the item is now, in the form the file system lists it.
+    new: PathBuf,
+}
+
+impl Renamed {
+    /// Renamed as planned. In an `https://` path the typed name is encoded: the file system decodes
+    /// it, so a name typed as `G%20X` would lead to its neighbour `G X` (PR #3480 review).
+    fn as_planned(old: &Path, new_name: &str) -> Self {
+        use crate::domain::fs_boundary_path::{join_child, split_child};
+        let new = match https_text(old) {
+            Some(url) => join_child(
+                &split_child(Path::new(&url)).0,
+                &urlencoding::encode(new_name),
+            ),
+            None => join_child(&split_child(old).0, new_name),
+        };
+        Self {
+            old: old.to_path_buf(),
+            new_name: new_name.to_string(),
+            new,
+        }
+    }
+
+    /// The file system reported where the item landed.
+    fn as_reported(old: &Path, new: &Path) -> Self {
+        Self {
+            old: old.to_path_buf(),
+            new_name: name_at(new),
+            new: new.to_path_buf(),
+        }
+    }
+
+    /// Whether the name is the same under the rule of `fs` for a folder that does not tell names
+    /// apart by case, so that the old path still leads to the item.
+    fn is_same_place(&self, fs: &dyn FileSystem) -> bool {
+        crate::infrastructure::path_identity::same_name(
+            fs.name_equivalence(),
+            &name_at(&self.old),
+            &self.new_name,
+        )
+    }
+}
+
+/// `gone` (the answers of [`gone_before_rename`]) for [`TransferUndoInfo::gone_sources`], after the
+/// items of `renamed` were renamed.
+///
+/// A file below items that were **renamed in place** is left out, so that its tag is moved. That is a
+/// change of letter case only, in a folder that does not tell names apart by case: the old path still
+/// leads to the renamed folder, so restoring the file puts it there, and it is listed with the new
+/// spelling, by which its tag is looked up.
+fn gone_after_rename(
+    gone: Vec<super::UnarrivedItem>,
+    probes: &[super::SourceProbe],
+    renamed: &[Renamed],
+    fs: &Arc<dyn FileSystem>,
+    ctx: &JobContext,
+) -> Vec<super::GoneSource> {
+    use std::collections::HashMap;
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let landed: HashMap<&Path, &Renamed> = renamed
+        .iter()
+        .map(|item| (item.old.as_path(), item))
+        .collect();
+    let mut owners = HashMap::<&Path, Vec<&Path>>::new();
+    for probe in probes {
+        owners.entry(&probe.path).or_default().push(&probe.item);
+    }
+    let gone = gone
+        .into_iter()
+        .filter(|item| {
+            let owners = owners
+                .get(item.path.as_path())
+                .map_or(&[][..], Vec::as_slice);
+            let mut pairs = owners.iter().filter_map(|old| landed.get(old)).peekable();
+            let in_place = pairs.peek().is_some()
+                && pairs.all(|renamed| {
+                    let at = renamed.old.components().count().saturating_sub(1);
+                    renamed.is_same_place(fs.as_ref())
+                        && !item.exact_components.get(at).copied().unwrap_or(false)
+                });
+            !in_place
+        })
+        .collect();
+    let products: Vec<Product> = renamed
+        .iter()
+        .map(|item| Product {
+            fs: fs.as_ref(),
+            src: &item.old,
+            dest: &item.new,
+            noted: &[],
+            all_noted: false,
+        })
+        .collect();
+    gone_after_transfer(
+        gone,
+        &products,
+        fs.as_ref(),
+        ctx.cancellation_token,
+        on_local_disk(fs.as_ref()),
+    )
 }
 
 pub struct CopyJob {
@@ -5473,24 +5688,11 @@ impl FileJob for MoveJob {
 
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
-        // A file restored in time has left the sending side with its folder, also if a later item was
-        // canceled, and its tag would stay at a key without a file (PR #3473 review). So a place on a
-        // local disk is asked about all the same; it is one lookup for each file that was gone. Nothing
-        // across the network is asked after a cancellation, also not a share (by its UNC path, a mapped
-        // drive or a link): one lookup on a stalled one can hold the cancellation for a long time. Each
-        // path is judged, not `dest`, since a folder below it can be a link too. A shell location
-        // (`::{GUID}`, no absolute path) does not tell where it leads, so it is not asked either.
-        let by_path = self.dest_fs.as_shell_actionable().is_some();
-        let on_local_disk = |path: &std::path::Path| {
-            by_path
-                && path.is_absolute()
-                && crate::infrastructure::local_filesystem::query::stays_on_local_volumes(path)
-        };
         undo.note_gone_sources(
             gone,
             self.dest_fs.as_ref(),
             ctx.cancellation_token,
-            on_local_disk,
+            on_local_disk(self.dest_fs.as_ref()),
         );
         undo.finish(&conflict, ctx);
         // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
@@ -10077,6 +10279,7 @@ mod rename_job_tests {
         RenameJob {
             target: a.clone(),
             new_name: "b.txt".to_string(),
+            probe_sources: Vec::new(),
             intent: crate::domain::file_system::RenameIntent::NewName,
             fs: fs.clone(),
             hwnd: None,
@@ -10127,6 +10330,7 @@ mod rename_job_tests {
         RenameJob {
             target: PathBuf::from("C:\\d\\a.txt"),
             new_name: "b.txt".to_string(),
+            probe_sources: Vec::new(),
             intent: crate::domain::file_system::RenameIntent::NewName,
             fs,
             hwnd: None,

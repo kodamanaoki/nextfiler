@@ -3878,14 +3878,13 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
     narrowed
 }
 
-/// `entry`, the record of a move, without the tag changes of the files that were already gone from
-/// the sending side when its Undo / Redo ran (`TransferUndoInfo::gone_sources`, #3467). Such a file
+/// `entry`, the record of a move or a rename, without the tag changes of the files that were already
+/// gone from the sending side when its Undo / Redo ran (`TransferUndoInfo::gone_sources`, #3467, #3476). Such a file
 /// leaves no row, and its key is to stay where restoring it from the Recycle Bin brings it back.
 /// `None` for another record, or if nothing was gone.
 ///
-/// A change of a move holds its sending side, so it is matched there (the record's `from`, or `to`
-/// for an Undo). Each item is sent to one place only, so a source that arrived with any of them, as
-/// it was restored in time, follows.
+/// Such a change holds its sending side, so it is matched there (the record's `from`, or `to` for an
+/// Undo).
 ///
 /// Only what is applied now is narrowed. An item that stays in a record ([`split_move`]) keeps these
 /// changes there, so that a later step, after the file is back, takes its tags along (as for a copy,
@@ -3895,15 +3894,8 @@ fn without_gone_moves(
     undo: bool,
     info: &TransferUndoInfo,
 ) -> Option<HistoryEntry> {
-    let OperationRecord::Move { items, .. } = &entry.record else {
-        return None;
-    };
-    let gone = tag_follow::UnarrivedRows::new(
-        info.gone_sources
-            .iter()
-            .filter(|gone| gone.arrived_in.is_empty())
-            .map(|gone| &gone.item),
-    );
+    let items = moved_items(&entry.record)?;
+    let gone = tag_follow::never_carried(info);
     if gone.is_empty() {
         return None;
     }
@@ -5173,9 +5165,29 @@ fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
     probes
 }
 
-/// The paths on the sending side of the files whose tags the Undo / Redo of a move is to carry below
-/// its items (#3467), for the job to ask before the transfer ([`TransferUndoInfo::gone_sources`]);
-/// the same reason as [`redo_probe_sources`] for a copy. A change of a move holds the key of the
+/// The `(source, destination)` of each item of a record whose tag changes move keys from one to the
+/// other: a move, a rename and a batch rename (#3476). `None` for another record.
+fn moved_items(record: &OperationRecord) -> Option<Vec<(&PathBuf, &PathBuf)>> {
+    match record {
+        OperationRecord::Move { items, .. } => {
+            Some(items.iter().map(|(src, dest)| (src, dest)).collect())
+        }
+        OperationRecord::Rename {
+            old_path, new_path, ..
+        } => Some(vec![(old_path, new_path)]),
+        OperationRecord::BatchRename { undo, .. } => Some(
+            undo.entries
+                .iter()
+                .map(|e| (&e.old_path, &e.new_path))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The paths on the sending side of the files whose tags the Undo / Redo of a move or a rename is to
+/// carry below its items (#3467, #3476), for the job to ask before the transfer ([`TransferUndoInfo::gone_sources`]);
+/// the same reason as [`redo_probe_sources`] for a copy. Such a change holds the key of the
 /// sending side, so nothing has to be turned back, and a key that is an ID of its own is asked about
 /// too. The item itself is not: the pre-submission check and the job look at it.
 ///
@@ -5183,12 +5195,12 @@ fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
 /// If the spans are lost, it is the item above the key, or else any: the owner only tells the file
 /// system, which is one for the whole record.
 fn move_probe_sources(entry: &HistoryEntry, undo: bool) -> Vec<SourceProbe> {
-    let OperationRecord::Move { items, .. } = &entry.record else {
+    let Some(items) = moved_items(&entry.record) else {
         return Vec::new();
     };
     let sent: Vec<&PathBuf> = items
         .iter()
-        .map(|(src, dest)| if undo { dest } else { src })
+        .map(|(src, dest)| if undo { *dest } else { *src })
         .collect();
     let tops: std::collections::HashSet<&Path> = sent.iter().map(|top| top.as_path()).collect();
     let ranges = item_tag_ranges(entry, items.len());
@@ -6852,9 +6864,11 @@ impl UndoController {
                 old_name,
                 new_path,
                 ..
-            } => jm.request_rename(
+            } => jm.request_rename_probing(
                 new_path.clone(),
                 old_name.clone(),
+                // The same as the Undo of a Move below (#3476).
+                move_probe_sources(&entry, true),
                 crate::domain::file_system::RenameIntent::RestoreName,
                 fs.clone(),
                 hwnd,
@@ -6997,8 +7011,9 @@ impl UndoController {
             ),
             // The Undo of a batch rename: submits the reverse plan (new_path -> old_name in reverse
             // order) as the same batch rename job as the forward one (#935).
-            OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
+            OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename_probing(
                 undo.to_undo_plan(),
+                move_probe_sources(&entry, true),
                 crate::domain::file_system::RenameIntent::RestoreName,
                 fs.clone(),
                 hwnd,
@@ -7063,9 +7078,11 @@ impl UndoController {
                 old_path,
                 new_name,
                 ..
-            } => jm.request_rename(
+            } => jm.request_rename_probing(
                 old_path.clone(),
                 new_name.clone(),
+                // The same as the Redo of a Move below (#3476).
+                move_probe_sources(&entry, false),
                 crate::domain::file_system::RenameIntent::NewName,
                 fs.clone(),
                 hwnd,
@@ -7229,8 +7246,9 @@ impl UndoController {
                 jm.request_redo_create_links(sources, dest_dir.clone(), fs.clone(), *mode)
             }
             // The Redo of a batch rename: re-applies the forward plan old_path -> new_name (#935).
-            OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename(
+            OperationRecord::BatchRename { fs, undo } => jm.request_batch_rename_probing(
                 undo.to_redo_plan(),
+                move_probe_sources(&entry, false),
                 crate::domain::file_system::RenameIntent::NewName,
                 fs.clone(),
                 hwnd,
@@ -20127,6 +20145,131 @@ mod tests {
         entry.tag_spans = None;
         assert_eq!(id(&entry).item, src_of(0));
         assert_eq!(move_probe_sources(&entry, true), undo);
+    }
+
+    /// The renames of `n` folders `C:\\d\\F{i}` -> `C:\\d\\G{i}`, each with the tagged `a.txt` and `b.txt`,
+    /// as a batch, or as a single rename for `None` (#3476).
+    fn renamed_folders(n: Option<usize>) -> HistoryEntry {
+        use crate::application::batch_rename::RenamedEntry;
+        let entries: Vec<_> = (0..n.unwrap_or(1))
+            .map(|i| RenamedEntry {
+                old_path: PathBuf::from(format!("C:\\d\\F{i}")),
+                old_name: format!("F{i}"),
+                new_path: PathBuf::from(format!("C:\\d\\G{i}")),
+                new_name: format!("G{i}"),
+            })
+            .collect();
+        let tag_changes = entries
+            .iter()
+            .flat_map(|e| {
+                ["a.txt", "b.txt"].map(|name| TagKeyChange::Moved {
+                    from: path_key(&e.old_path.join(name)),
+                    to: path_key(&e.new_path.join(name)),
+                    tags: Vec::new(),
+                })
+            })
+            .collect();
+        let (record, tag_spans) = match n {
+            Some(n) => (
+                OperationRecord::BatchRename {
+                    fs: local_fs(),
+                    undo: BatchRenameUndo { entries },
+                },
+                Some(vec![2; n]),
+            ),
+            None => {
+                let e = entries[0].clone();
+                let record = OperationRecord::Rename {
+                    fs: local_fs(),
+                    old_path: e.old_path,
+                    old_name: e.old_name,
+                    new_path: e.new_path,
+                    new_name: e.new_name,
+                };
+                (record, None)
+            }
+        };
+        HistoryEntry {
+            meta: EntryMeta::default(),
+            record,
+            tag_changes,
+            tag_spans,
+        }
+    }
+
+    /// The `(sent, arrival)` of the item `i` of [`renamed_folders`].
+    fn renamed_pair(i: usize, undo: bool) -> (PathBuf, PathBuf) {
+        let [old, new] = ["F", "G"].map(|name| PathBuf::from(format!("C:\\d\\{name}{i}")));
+        if undo { (new, old) } else { (old, new) }
+    }
+
+    /// #3476: the Undo and the Redo of a rename ask about the tagged files below their items on the side
+    /// that is sent, each with its item, and leave the change of a gone one out of what is applied, but not
+    /// out of the record, so that a later step takes the tag along if the file is back. One restored in
+    /// time follows. Fails when: one of the two records is not asked about or not narrowed, the other side
+    /// is taken, `arrived_in` is not read, or the record is narrowed.
+    #[test]
+    fn rename_undo_and_redo_leave_the_tag_of_a_gone_file_where_it_is() {
+        for n in [None, Some(2)] {
+            for undo in [false, true] {
+                let label = format!("n={n:?} undo={undo}");
+                let entry = renamed_folders(n);
+                let pairs: Vec<_> = (0..n.unwrap_or(1)).map(|i| renamed_pair(i, undo)).collect();
+                let probes: Vec<_> = pairs
+                    .iter()
+                    .flat_map(|(sent, _)| {
+                        ["a.txt", "b.txt"].map(|name| SourceProbe {
+                            item: sent.clone(),
+                            path: sent.join(name),
+                        })
+                    })
+                    .collect();
+                assert_eq!(move_probe_sources(&entry, undo), probes, "{label}");
+
+                let mut info = renamed_info(0, true);
+                info.items = pairs.clone();
+                let mut info = with_gone(info, &[(pairs[0].0.join("a.txt"), false)]);
+                let applied = |info: &TransferUndoInfo| {
+                    history_applied_tag_changes(&entry, undo, true, Some(info))
+                };
+                assert_eq!(applied(&info), entry.tag_changes[1..], "{label}");
+
+                let context = match undo {
+                    false => JobHistoryContext::Redo(entry.clone()),
+                    true => JobHistoryContext::Undo(entry.clone()),
+                };
+                let mut s = UndoState::default();
+                complete_history(&mut s, context, true, Some(info.clone()));
+                let stack = if undo { &s.redo_stack } else { &s.undo_stack };
+                assert_eq!(stack[0].tag_changes, entry.tag_changes, "{label}");
+
+                info.gone_sources[0].arrived_in = vec![pairs[0].1.clone()];
+                assert_eq!(applied(&info), entry.tag_changes, "{label}");
+            }
+        }
+    }
+
+    /// #3476: when only the second of two folders could be renamed, only its changes are applied, without
+    /// that of its gone file. Fails when: the spans are not counted again after the narrowing.
+    #[test]
+    fn a_partial_batch_rename_step_with_a_gone_file_keeps_the_items_apart() {
+        let entry = renamed_folders(Some(2));
+        for undo in [false, true] {
+            let (sent, arrival) = renamed_pair(1, undo);
+            let mut info = renamed_info(0, false);
+            info.items = vec![(sent.clone(), arrival)];
+            for (gone, want) in [
+                (sent.join("a.txt"), &entry.tag_changes[3..]),
+                (
+                    renamed_pair(0, undo).0.join("a.txt"),
+                    &entry.tag_changes[2..],
+                ),
+            ] {
+                let info = with_gone(info.clone(), &[(gone, false)]);
+                let applied = history_applied_tag_changes(&entry, undo, false, Some(&info));
+                assert_eq!(applied, want, "undo={undo}");
+            }
+        }
     }
 
     /// #3444: a folder that arrives in MEGA only in part, by the Redo of a copy and by the Undo of a
