@@ -85,6 +85,7 @@ fn copy_job_declares_sources_and_destination() {
 fn move_job_declares_sources_and_destination() {
     let (_, fs) = mock();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: sources(&fs),
         dest: PathBuf::from("D:\\moved"),
         dest_fs: fs.clone(),

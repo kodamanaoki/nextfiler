@@ -481,9 +481,10 @@ impl UnfinishedRows {
     }
 }
 
-/// A source path that a copy or duplicate job is asked to probe before the transfer (#3461, #3465).
+/// A source path that a copy, move or duplicate job is asked to probe before the transfer (#3461,
+/// #3465, #3467).
 ///
-/// `item` is, exactly, the `path` of one of a copy job's `items` or the `source` of one of a
+/// `item` is, exactly, the `path` of one of a copy or move job's `items` or the `source` of one of a
 /// duplicate job's; `path` is a source path below that item. For a flat-ID source (Google Drive)
 /// `path` does not start with `item`, so the owner is decided by this field, never by a name
 /// prefix.
@@ -804,11 +805,11 @@ pub struct TransferUndoInfo {
     /// everything else below arrived under its own name.
     pub renamed_below: std::collections::HashMap<PathBuf, Vec<DescendantLanding>>,
     /// The paths the submitter asked to be probed ([`CopyJob::probe_sources`],
-    /// [`DuplicateJob::probe_sources`]) that were certainly absent from their source file system
-    /// before the transfer (#3461, #3465, #3466). A source that was gone from the start leaves no
+    /// [`MoveJob::probe_sources`], [`DuplicateJob::probe_sources`]) that were certainly absent from
+    /// their source file system before the transfer (#3461, #3465, #3466, #3467). A source that was gone from the start leaves no
     /// row on any route, so it is not in [`unarrived`](Self::unarrived). The reader is the tag
-    /// follow-up of a copy or a duplicate and of their Redo, which must not tag a key that has no
-    /// file in the folder it created. A probe that failed (unknown) is not recorded. Each has the
+    /// follow-up of a copy or a duplicate and of their Redo, and that of the Undo / Redo of a move,
+    /// which must not tag a key that has no file in the folder it created. A probe that failed (unknown) is not recorded. Each has the
     /// products that hold it all the same, because it was restored while the job ran.
     pub gone_sources: Vec<GoneSource>,
 }
@@ -2405,6 +2406,36 @@ impl JobManager {
         hwnd: Option<WindowHandle>,
         behavior: TransferBehavior,
     ) -> Option<JobId> {
+        self.submit_move(items, Vec::new(), dst, dest_fs, hwnd, behavior)
+    }
+
+    /// [`request_move_items`](Self::request_move_items) that also asks the job to probe sources, as
+    /// [`request_copy_items_probing`](Self::request_copy_items_probing) does. The Undo and the Redo
+    /// of a move use it (#3467): without the probes, the tag of a file that is in the Recycle Bin
+    /// leaves the key it would be restored to.
+    pub fn request_move_items_probing(
+        &self,
+        items: Vec<TransferSource>,
+        probe_sources: Vec<SourceProbe>,
+        dst: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        behavior: TransferBehavior,
+    ) -> Option<JobId> {
+        self.submit_move(items, probe_sources, dst, dest_fs, hwnd, behavior)
+    }
+
+    /// The submission shared by [`request_move_items`](Self::request_move_items) and
+    /// [`request_move_items_probing`](Self::request_move_items_probing).
+    fn submit_move(
+        &self,
+        items: Vec<TransferSource>,
+        probe_sources: Vec<SourceProbe>,
+        dst: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        hwnd: Option<WindowHandle>,
+        behavior: TransferBehavior,
+    ) -> Option<JobId> {
         if items.is_empty() {
             return None;
         }
@@ -2417,6 +2448,7 @@ impl JobManager {
         } = behavior;
         Some(self.submit(Box::new(MoveJob {
             items,
+            probe_sources,
             dest: dst,
             dest_fs,
             hwnd: hwnd.map(|h| h.0),

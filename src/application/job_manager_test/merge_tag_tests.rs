@@ -110,6 +110,7 @@ fn transfer_until(
         })
     } else {
         Box::new(MoveJob {
+            probe_sources: Vec::new(),
             verify: mode == Mode::VerifiedMove,
             acl: Default::default(),
             preserve_dir_timestamps: false,

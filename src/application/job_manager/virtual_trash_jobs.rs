@@ -103,6 +103,7 @@ pub(super) fn trash_into_virtual(
         })
         .collect();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: sources,
         dest: entry.clone(),
         dest_fs: policy.local_fs.clone(),

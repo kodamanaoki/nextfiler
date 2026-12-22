@@ -68,11 +68,13 @@ const SRC_DIR: &str = "src";
 /// Only **what carries an existing real entity to another place the user chose** is listed. What is
 /// listed and what is not is exactly the range the merge-point claim covers, so together with
 /// [`NON_TRANSFER_REQUESTS`] it covers the whole.
-const TRANSFER_REQUESTS: [&str; 6] = [
+const TRANSFER_REQUESTS: [&str; 7] = [
     "request_copy_items",
     // A copy, or its Redo, that also asks the job about the sources of its tagged files (#3461, #3466).
     "request_copy_items_probing",
     "request_move_items",
+    // The same for the Undo / Redo of a move (#3467).
+    "request_move_items_probing",
     "request_duplicate_items",
     // The same for a duplicate (#3465, #3466).
     "request_duplicate_items_probing",
@@ -258,7 +260,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/undo_controller.rs",
         "submit_reverse",
-        "request_move_items",
+        "request_move_items_probing",
     ),
     (
         "src/presentation/windows/window_state/undo_controller.rs",
@@ -273,7 +275,7 @@ const ALLOWED_SUBMISSIONS: [(&str, &str, &str); 8] = [
     (
         "src/presentation/windows/window_state/undo_controller.rs",
         "submit_forward",
-        "request_move_items",
+        "request_move_items_probing",
     ),
 ];
 
@@ -430,6 +432,7 @@ fn the_convergence_point_is_the_only_place_that_submits_a_plain_transfer() {
                 "request_copy_items",
                 "request_copy_items_probing",
                 "request_move_items",
+                "request_move_items_probing",
             ]
             .contains(&s.method.as_str())
         })

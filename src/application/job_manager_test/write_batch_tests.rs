@@ -153,6 +153,7 @@ fn move_keeps_sources_when_the_commit_fails() {
     let src_fs: Arc<dyn FileSystem> = src.clone();
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
     let job = MoveJob {
+        probe_sources: Vec::new(),
         items: NAMES
             .iter()
             .map(|n| TransferSource {

@@ -775,6 +775,12 @@ Moves the record according to success or failure for each `JobHistoryContext` of
     leaves a tag behind rather than put it on an unrelated file.
   - A move removes the folders it sent, so the progress sink asks for their rule about case (`exact_sent_dirs`) as it passes them, not after the job.
   - What arrived before a cancellation keeps its tags, in a first copy or move and in the Undo / Redo of a move.
+- **The Undo / Redo of a move leaves the key of a file that is gone from the sending side** (#3467). Where nothing merged there are no pairs, and such a file leaves no row,
+  so its tag would leave the key that restoring it from the Recycle Bin brings back. As in the redo of a copy, the job asks before the transfer
+  (`move_probe_sources`, `JobManager::request_move_items_probing`) and notes those certainly absent in `TransferUndoInfo::gone_sources`. A `Moved` change holds the key of the
+  sending side, so nothing is turned back, and an ID is asked about too, with the item whose span holds it. The case rules of the folders are asked before the transfer, because a move takes the folders away.
+  - `without_gone_moves` takes the changes out at the start of `history_applied_tag_changes`, so that it holds for every part (carried whole, merged, opened, arrived in part), and
+    counts the spans again. The record put on the other stack keeps the changes, so that the next step takes the tag along if the file is back.
 - **A child that a transfer renamed inside a new folder** (#3451). Between path-based file systems the job notes only the children that landed under another name
   (`TransferUndoInfo::renamed_below`; all the pairs go to `descendant_items` only where one end is ID-based, `job_manager::records_descendants`). A first copy or move
   reads them like the pairs of `partly_arrived` (`has_renamed`), and the record of a copy keeps them in `descendant_landings` (`TransferUndoInfo::landings_below`).

@@ -459,6 +459,7 @@ impl Fixture {
         let dest = self.at("d");
         let result = if is_move {
             MoveJob {
+                probe_sources: Vec::new(),
                 items,
                 dest,
                 dest_fs,

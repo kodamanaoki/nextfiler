@@ -173,6 +173,7 @@ fn run_with(
     let dest = to.path.clone();
     let job: Box<dyn FileJob> = if is_move {
         Box::new(MoveJob {
+            probe_sources: Vec::new(),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -1086,4 +1087,59 @@ fn copy_job_notes_a_probed_source_that_differs_only_in_case() {
     let gone = &info.gone_sources[0].item;
     assert_eq!(gone.path, f.join("a.txt"));
     assert!(gone.exact_components.last().copied().unwrap_or(false));
+}
+
+/// Moves the folder `src_root/F` to `dest` with `probe_sources` and returns the results.
+fn probing_move(src_root: &Path, dest: &Path, probes: Vec<SourceProbe>) -> TransferUndoInfo {
+    let _com = crate::infrastructure::com_scope::ComScope::new();
+    let disk: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let job = MoveJob {
+        verify: false,
+        acl: Default::default(),
+        preserve_dir_timestamps: false,
+        unattended: None,
+        timestamp_tolerance: Default::default(),
+        items: TransferSource::all_from(vec![src_root.join("F")], vec!["F".to_string()], &disk),
+        probe_sources: probes,
+        dest: dest.to_path_buf(),
+        dest_fs: disk,
+        hwnd: None,
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = |_: ProgressInfo| {};
+    let ctx = JobContext {
+        job_id: super::super::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &SkipOne,
+        archive_password: None,
+        transfer_undo: std::cell::RefCell::new(None),
+        transfer_report: std::cell::RefCell::new(None),
+    };
+    job.execute(&ctx).expect("the move succeeds");
+    ctx.transfer_undo.borrow().clone().expect("the results")
+}
+
+/// A move asks before it carries anything (#3467): afterwards every source is gone. So is the folder,
+/// whose rule about case has to be known by then. Fails when: the question comes after the move, a
+/// present file is noted, or the rule is asked too late.
+#[test]
+fn move_job_notes_probed_sources_that_are_gone_before_it_carries_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, dest) = (dir.path().join("F"), dir.path().join("d"));
+    std::fs::create_dir(&f).unwrap();
+    std::fs::create_dir(&dest).unwrap();
+    let exact = crate::infrastructure::local_filesystem::query::set_case_sensitive(&f, true);
+    std::fs::write(f.join("A.txt"), b"a").unwrap();
+    let probes = ["A.txt", "gone.txt"]
+        .map(|n| of_item(&f, f.join(n)))
+        .to_vec();
+    let info = probing_move(dir.path(), &dest, probes);
+    assert!(!f.exists() && dest.join("F").join("A.txt").exists());
+    let [gone] = info.gone_sources.as_slice() else {
+        panic!("one source is gone: {:?}", info.gone_sources);
+    };
+    assert_eq!(gone.item.path, f.join("gone.txt"));
+    assert!(gone.arrived_in.is_empty());
+    assert_eq!(gone.item.exact_components.last(), Some(&exact));
 }

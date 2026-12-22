@@ -78,6 +78,7 @@ fn run_move_job(src_fs: Arc<dyn FileSystem>, dest_fs: Arc<dyn FileSystem>) -> Re
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let ctx = job_ctx(&progress, &cancel, &ui);
     MoveJob {
+        probe_sources: Vec::new(),
         items: TransferSource::all_from(vec![PathBuf::from(SRC)], Vec::new(), &src_fs),
         dest: PathBuf::from(DEST_DIR),
         dest_fs,
@@ -111,6 +112,7 @@ fn run_job_from(
     let items = TransferSource::all_from(vec![PathBuf::from(src)], Vec::new(), &fs);
     if is_move {
         MoveJob {
+            probe_sources: Vec::new(),
             items,
             dest: PathBuf::from(dest),
             dest_fs: fs,

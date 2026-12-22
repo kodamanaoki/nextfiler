@@ -1233,7 +1233,9 @@ fn live_items_of_one_job_do_not_overwrite_each_other() {
                     };
                 }
                 let result = if is_move {
-                    run!(MoveJob {})
+                    run!(MoveJob {
+                        probe_sources: Vec::new(),
+                    })
                 } else {
                     run!(CopyJob {
                         probe_sources: Vec::new(),

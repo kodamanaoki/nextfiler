@@ -284,6 +284,7 @@ fn run_with(
     let dest = PathBuf::from("C:\\dest");
     let result = if is_move {
         MoveJob {
+            probe_sources: Vec::new(),
             verify,
             items,
             dest,

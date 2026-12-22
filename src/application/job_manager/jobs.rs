@@ -253,12 +253,11 @@ impl TransferUndoAccumulator {
             .collect();
     }
 
-    /// Takes in the probed sources that were certainly absent (#3461), with the case rule of every
-    /// folder on each path, asked here like [`note_unarrived`](Self::note_unarrived), and with the items
+    /// Takes in the probed sources that were certainly absent ([`gone_items`], #3461), with the items
     /// that hold them all the same ([`gone_after_transfer`]). After the results have their final names.
     fn note_gone_sources(
         &mut self,
-        gone: Vec<(super::SourceFs, PathBuf)>,
+        gone: Vec<super::UnarrivedItem>,
         dest_fs: &dyn FileSystem,
         cancel: &std::sync::atomic::AtomicBool,
     ) {
@@ -294,7 +293,7 @@ impl TransferUndoAccumulator {
             noted: &partial.descendants,
             all_noted: partial.merged || partial.paired,
         }));
-        self.gone_sources = gone_after_transfer(gone_items(gone), &products, dest_fs, cancel);
+        self.gone_sources = gone_after_transfer(gone, &products, dest_fs, cancel);
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -3942,7 +3941,8 @@ impl FileJob for RestoreAllItemsJob {
 
 /// Turns the probed-absent sources into [`UnarrivedItem`](super::UnarrivedItem)s, with the case
 /// rule of every folder on each path, asked here like
-/// [`note_unarrived`](TransferUndoAccumulator::note_unarrived) (#3461, #3465).
+/// [`note_unarrived`](TransferUndoAccumulator::note_unarrived) (#3461, #3465). Called before the
+/// transfer: a move takes the folders away (#3467).
 fn gone_items(gone: Vec<(super::SourceFs, PathBuf)>) -> Vec<super::UnarrivedItem> {
     let mut rules = FolderRules::default();
     gone.into_iter()
@@ -4289,7 +4289,7 @@ impl FileJob for CopyJob {
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         undo.note_settled(&settled);
-        let gone = self.probe_gone_sources(ctx.cancellation_token);
+        let gone = gone_items(self.probe_gone_sources(ctx.cancellation_token));
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -4723,6 +4723,9 @@ pub struct MoveJob {
     /// The move targets. Each item holds `(path, display name, source FS)`, and a selection that
     /// spans several FSs is supported too.
     pub items: Vec<TransferSource>,
+    /// Source paths that the job asks about before the transfer (#3467). The convention is the same
+    /// as [`CopyJob`].
+    pub probe_sources: Vec<super::SourceProbe>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -5112,6 +5115,13 @@ impl FileJob for MoveJob {
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         undo.note_settled(&settled);
+        let gone = gone_items(probe_gone_sources(
+            &self.probe_sources,
+            self.items
+                .iter()
+                .map(|owner| (owner.path.as_path(), &owner.fs)),
+            ctx.cancellation_token,
+        ));
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -5449,6 +5459,7 @@ impl FileJob for MoveJob {
 
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
+        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token);
         undo.finish(&conflict, ctx);
         // The list is written to a **separate slot** from the Undo record (#1904). `undo.finish`
         // drops the record if there was even one overwrite, but the list must be shown precisely
@@ -10733,6 +10744,7 @@ mod unattended_descend_undo_tests {
         let (src, dest) = layout(&tmp);
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
         let info = run(&MoveJob {
+            probe_sources: Vec::new(),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
@@ -10815,6 +10827,7 @@ mod streaming_landing_undo_tests {
             transfer_report: std::cell::RefCell::new(None),
         };
         MoveJob {
+            probe_sources: Vec::new(),
             verify: false,
             acl: Default::default(),
             preserve_dir_timestamps: false,
