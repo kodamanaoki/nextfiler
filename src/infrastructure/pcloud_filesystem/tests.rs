@@ -2357,3 +2357,30 @@ fn an_overwrite_with_a_folder_is_refused_and_the_rest_is_carried() {
         }
     }
 }
+
+/// The link of `getfilelink` is signed and needs no sign-in, so it must not reach the message of a
+/// failed download (#3486).
+#[test]
+fn a_failed_download_does_not_put_the_signed_link_in_the_error() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::serve_blocking;
+
+    let (_rt, host) = serve_blocking(Reply::Raw(Vec::new()));
+    let mut server = Server::new();
+    let _link = server
+        .mock("GET", Matcher::Regex(r"^/getfilelink".to_string()))
+        .with_status(200)
+        .with_body(format!(
+            r#"{{"result":0,"hosts":["{host}"],"path":"/not-a-real-signature/a.txt"}}"#
+        ))
+        .create();
+
+    let fs = create_test_fs(&[server.url()]);
+    let Err(error) = fs.open_read(Path::new("pcloud://f22")) else {
+        panic!("a dropped connection should fail the download");
+    };
+    let text = error.to_string();
+    assert!(!text.contains("not-a-real-signature"), "{text}");
+    assert!(!text.contains(&host), "{text}");
+    assert!(text.contains("connection closed"), "{text}");
+}

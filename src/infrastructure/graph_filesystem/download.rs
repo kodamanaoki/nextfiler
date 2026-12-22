@@ -3,6 +3,7 @@ use crate::domain::error::{AppError, ErrorDetail};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::graph_api_utils;
+use crate::infrastructure::http_client::error_text;
 use std::io;
 use std::path::Path;
 
@@ -39,7 +40,7 @@ pub(crate) fn open_read<P: GraphProvider>(
             let err = r
                 .text()
                 .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", error_text(&e)));
             Err(ErrorDetail::with_diagnostic(
                 "error-detail-download-failed",
                 format!("{}: {}", P::SERVICE_NAME, err),

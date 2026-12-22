@@ -12,6 +12,7 @@ use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 use crate::infrastructure::cloud_primitives::{
     check_rest_response, display_name_at, relative_location,
 };
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::{
     CloudHttp, CloudProvider, RestCloudFileSystem, sort_folders_first,
 };
@@ -53,7 +54,7 @@ pub(super) async fn post_json(
         .json(&body)
         .send()
         .await
-        .map_err(|e| AppError::DropboxError(e.to_string().into()))
+        .map_err(|e| AppError::DropboxError(error_text(&e).into()))
 }
 
 /// [`post_json`] for an operation the server may work on for a long time before answering (a
@@ -70,7 +71,7 @@ async fn post_json_heavy(
         .json(&body)
         .send()
         .await
-        .map_err(|e| AppError::DropboxError(e.to_string().into()))
+        .map_err(|e| AppError::DropboxError(error_text(&e).into()))
 }
 
 /// `files/delete_v2` (sent to the trash). Returns the successful response as is (`trash_one` reads
@@ -223,12 +224,12 @@ impl CloudProvider for DropboxProvider {
             .json(&serde_json::json!({ "url": url }))
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         let resp = check_dropbox_response(resp, "get_shared_link_metadata").await?;
         let meta: SharedLinkMetadata = resp
             .json()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
 
         // No `path_lower` = a sharing link made by someone else. It has no place in one's own path
         // space, so there is no destination to translate to (even with an `id`,
@@ -254,12 +255,12 @@ impl CloudProvider for DropboxProvider {
             .json(&serde_json::json!({ "path": id }))
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         let resp = check_dropbox_response(resp, "get_metadata").await?;
         let entry: DropboxEntry = resp
             .json()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
 
         let path_display = entry.path_display.as_deref().ok_or_else(|| {
             AppError::DropboxError(ErrorDetail::with_diagnostic(
@@ -299,12 +300,12 @@ impl CloudProvider for DropboxProvider {
                     .json(&body)
                     .send()
                     .await
-                    .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+                    .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
                 let resp = check_dropbox_response(resp, "list_folder").await?;
                 let r: ListFolderResponse = resp
                     .json()
                     .await
-                    .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+                    .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
                 (r.entries, r.cursor, r.has_more)
             }
             Some(c) => {
@@ -316,12 +317,12 @@ impl CloudProvider for DropboxProvider {
                     .json(&body)
                     .send()
                     .await
-                    .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+                    .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
                 let resp = check_dropbox_response(resp, "list_folder/continue").await?;
                 let r: ListFolderContinueResponse = resp
                     .json()
                     .await
-                    .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+                    .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
                 (r.entries, r.cursor, r.has_more)
             }
         };
@@ -399,12 +400,12 @@ impl CloudProvider for DropboxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         let resp = check_dropbox_response(resp, "search_v2").await?;
         let r: SearchV2Response = resp
             .json()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
 
         // The "Location" column (#1303) is built once per folder and reused.
         let mut locations: HashMap<String, Option<RelativeLocation>> = HashMap::new();
@@ -464,7 +465,7 @@ impl CloudProvider for DropboxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
 
         let status = resp.status();
         if status.as_u16() == 409 {
@@ -488,7 +489,7 @@ impl CloudProvider for DropboxProvider {
         let entry: DropboxEntry = resp
             .json()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         Ok(entry.to_file_item())
     }
 
@@ -512,7 +513,7 @@ impl CloudProvider for DropboxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         check_dropbox_response(resp, "create_folder_v2").await?;
         // It is hierarchical path-based, so the path of the created folder is the parent and the
         // name joined.
@@ -567,7 +568,7 @@ impl CloudProvider for DropboxProvider {
             .body(vec![])
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         if resp.status().as_u16() == 409 {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -584,7 +585,7 @@ impl CloudProvider for DropboxProvider {
         let entry: DropboxEntry = resp
             .json()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         let url = entry
             .path_display
             .as_deref()
@@ -624,7 +625,7 @@ impl CloudProvider for DropboxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         check_dropbox_response(resp, "move_v2 (rename)").await?;
         Ok(())
     }
@@ -732,7 +733,7 @@ impl CloudProvider for DropboxProvider {
                 .await?
                 .json()
                 .await
-                .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+                .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
             if v[".tag"].as_str() != Some("deleted") {
                 // It is live. With the same ID it has already been restored. With a different item,
                 // stop to avoid an overwrite.
@@ -767,7 +768,7 @@ impl CloudProvider for DropboxProvider {
             .await?
             .json()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         let Some(rev) = v["entries"][0]["rev"].as_str() else {
             return Err(gone());
         };
@@ -836,7 +837,7 @@ impl CloudProvider for DropboxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         check_dropbox_response(resp, "copy_v2").await?;
         Ok(())
     }
@@ -871,7 +872,7 @@ impl CloudProvider for DropboxProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::DropboxError(e.to_string().into()))?;
+            .map_err(|e| AppError::DropboxError(error_text(&e).into()))?;
         check_dropbox_response(resp, "move_v2").await?;
         Ok(())
     }

@@ -28,6 +28,7 @@ use crate::infrastructure::cloud_primitives::relative_location;
 use crate::infrastructure::graph_api_utils::{
     self, GraphItem, GraphMonitorResponse, GraphResponse,
 };
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::search_filesystem::CLOUD_LOCATION_SEPARATOR;
 use crate::infrastructure::transfer_utils::{check_cancellation, notify_progress};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
@@ -411,7 +412,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         let response =
             graph_api_utils::check_graph_response(response, "resolve item id", P::make_error)
                 .await?;
@@ -419,7 +420,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         json["id"].as_str().map(|s| s.to_string()).ok_or_else(|| {
             P::make_error(ErrorDetail::with_diagnostic(
@@ -521,7 +522,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .bearer_auth(token)
                 .send()
                 .await
-                .map_err(|e| P::make_error(e.to_string().into()))?;
+                .map_err(|e| P::make_error(error_text(&e).into()))?;
 
             // SharePoint does a force_refresh on 401 in the caller's synchronous wrapper, so it is
             // turned into Unauthorized just before check_graph_response. OneDrive has already
@@ -539,7 +540,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             let json: GraphResponse<GraphItem> = response
                 .json()
                 .await
-                .map_err(|e| P::make_error(e.to_string().into()))?;
+                .map_err(|e| P::make_error(error_text(&e).into()))?;
 
             for gi in json.value {
                 let file_type = if gi.folder.is_some() {
@@ -630,7 +631,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         log::debug!("[{}::search] status {}", P::SERVICE_NAME, response.status());
 
         // As with listing, SharePoint does a force_refresh on 401 on the synchronous wrapper
@@ -646,7 +647,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let json: GraphResponse<GraphItem> = response
             .json()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         let received = json.value.len();
         let mut items = Vec::with_capacity(received);
@@ -801,7 +802,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         // Treat it the same as the search request. If it were swallowed here, the 401 of
         // SharePoint would turn into an "item whose parent cannot be placed" and never reach the
@@ -821,7 +822,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let gi: GraphItem = response
             .json()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         // The root itself has no `parentReference.path` (it has no parent). The item_path is empty.
         let Some(grandparent) = gi
@@ -855,7 +856,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(AppError::PathNotFound(path.display().to_string()));
@@ -866,7 +867,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let gi: GraphItem = response
             .json()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         let file_type = if gi.folder.is_some() {
             FileType::Directory
@@ -903,7 +904,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
@@ -948,7 +949,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .json(&body)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         graph_api_utils::check_graph_response(response, "create directory", P::make_error).await?;
 
         Ok(())
@@ -994,7 +995,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .body(vec![]) // empty file
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         let full_item_path = if item_path.is_empty() {
             name.to_string()
         } else {
@@ -1036,7 +1037,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .json(&body)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         graph_api_utils::check_graph_response(response, "rename", P::make_error).await?;
 
         Ok(())
@@ -1115,7 +1116,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .json(&body)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         let response =
             graph_api_utils::check_graph_response(response, "copy item", P::make_error).await?;
 
@@ -1149,7 +1150,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                         .get(location_url)
                         .send()
                         .await
-                        .map_err(|e| P::make_error(e.to_string().into()))?;
+                        .map_err(|e| P::make_error(error_text(&e).into()))?;
                     let monitor_resp = graph_api_utils::check_graph_response(
                         monitor_resp,
                         "copy monitor",
@@ -1160,7 +1161,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     let monitor_data: GraphMonitorResponse = monitor_resp
                         .json()
                         .await
-                        .map_err(|e| P::make_error(e.to_string().into()))?;
+                        .map_err(|e| P::make_error(error_text(&e).into()))?;
 
                     let is_completed = if let Some(status) = monitor_data.status.as_deref() {
                         if status == "failed" {
@@ -1332,7 +1333,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .json(&body)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         graph_api_utils::check_graph_response(response, "move item", P::make_error).await?;
 
         Ok(())
@@ -1825,7 +1826,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .bearer_auth(token)
                 .send()
                 .await
-                .map_err(|e| P::make_error(e.to_string().into()))?;
+                .map_err(|e| P::make_error(error_text(&e).into()))?;
             let json = Self::json_from_response(response, path, "resolve item id").await?;
             let id = json["id"].as_str().ok_or_else(|| {
                 P::make_error(ErrorDetail::with_diagnostic(
@@ -1855,7 +1856,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         if !response.status().is_success() {
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Err(AppError::PathNotFound(path.to_string_lossy().into_owned()));
@@ -1936,13 +1937,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         let json: serde_json::Value =
             graph_api_utils::check_graph_response(response, "get drive", P::make_error)
                 .await?
                 .json()
                 .await
-                .map_err(|e| P::make_error(e.to_string().into()))?;
+                .map_err(|e| P::make_error(error_text(&e).into()))?;
         Ok(json["webUrl"].as_str().map(str::to_string))
     }
 
@@ -2039,13 +2040,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .bearer_auth(token)
                 .send()
                 .await
-                .map_err(|e| P::make_error(e.to_string().into()))?;
+                .map_err(|e| P::make_error(error_text(&e).into()))?;
             let json: serde_json::Value =
                 graph_api_utils::check_graph_response(response, "list recycle bin", P::make_error)
                     .await?
                     .json()
                     .await
-                    .map_err(|e| P::make_error(e.to_string().into()))?;
+                    .map_err(|e| P::make_error(error_text(&e).into()))?;
             for v in json["value"].as_array().into_iter().flatten() {
                 if let Some(id) = v["id"].as_str() {
                     items.push((
@@ -2094,13 +2095,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .json(&serde_json::json!({ "ids": [bin.id] }))
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         let json: serde_json::Value =
             graph_api_utils::check_graph_response(response, "restore", P::make_error)
                 .await?
                 .json()
                 .await
-                .map_err(|e| P::make_error(e.to_string().into()))?;
+                .map_err(|e| P::make_error(error_text(&e).into()))?;
         let entry = json["value"]
             .as_array()
             .and_then(|items| items.first())
@@ -2139,7 +2140,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         response
             .json()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))
+            .map_err(|e| P::make_error(error_text(&e).into()))
     }
 
     /// Takes the id from the response of `GET ...?$select=id`. A 404 is `PathNotFound`.
@@ -2270,7 +2271,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         match response.status() {
             s if s.is_success() => Ok(()),
             // That the original parent is at the original path was confirmed in 2. If it is still
@@ -2299,7 +2300,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         match Self::id_from_response(response, src, "check parent").await {
             Ok(_) => Ok(true),
             Err(AppError::PathNotFound(_)) => Ok(false),
@@ -2322,7 +2323,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| P::make_error(e.to_string().into()))?;
+            .map_err(|e| P::make_error(error_text(&e).into()))?;
         match Self::id_from_response(response, src, "check origin").await {
             Ok(id) => Ok(Some(id)),
             Err(AppError::PathNotFound(_)) => Ok(None),

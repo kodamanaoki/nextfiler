@@ -9,6 +9,7 @@ use crate::domain::file_system::{EmptyDirRemoval, FileItem, NameEquivalence, Tim
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
+use crate::infrastructure::http_client::error_text;
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -172,7 +173,7 @@ pub(super) async fn read_json(
         let body = r
             .text()
             .await
-            .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+            .unwrap_or_else(|e| format!("(failed to read body: {})", error_text(&e)));
         AppError::PCloudError(ErrorDetail::with_diagnostic(
             "error-detail-server-operation-failed",
             format!("{method}: HTTP {status} - {body}"),
@@ -182,7 +183,7 @@ pub(super) async fn read_json(
     resp.json().await.map_err(|e: reqwest::Error| {
         AppError::PCloudError(ErrorDetail::with_diagnostic(
             "error-detail-server-response-invalid",
-            format!("{method}: JSON parse error: {e}"),
+            format!("{method}: JSON parse error: {}", error_text(&e)),
         ))
     })
 }
@@ -323,7 +324,9 @@ impl PCloudProvider {
             .bearer_auth(http.token)
             .send()
             .await
-            .map_err(|e: reqwest::Error| AppError::PCloudError(format!("{method}: {e}").into()))?;
+            .map_err(|e: reqwest::Error| {
+                AppError::PCloudError(format!("{method}: {}", error_text(&e)).into())
+            })?;
         read_json(resp, method).await
     }
 

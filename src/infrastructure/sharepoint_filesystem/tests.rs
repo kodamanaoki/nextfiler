@@ -2696,3 +2696,79 @@ fn sharing_link_refused_with_a_401_is_listed_again_with_a_refreshed_token() {
         }
     }
 }
+
+// -----------------------------------------------------------------------
+// The URL of a request stays out of the error (#3486)
+// -----------------------------------------------------------------------
+
+/// The monitor URL of a copy is requested without the token, so it must not reach the message.
+#[tokio::test]
+async fn a_failed_copy_monitor_does_not_put_its_url_in_the_error() {
+    use crate::infrastructure::http_client::test_servers::{Reply, serve};
+
+    let monitor = serve(Reply::Raw(Vec::new())).await;
+    let mut server = Server::new_async().await;
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create_async()
+        .await;
+    let _drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create_async()
+        .await;
+    let _dest = server
+        .mock("GET", "/drives/drive1/root:/folder2")
+        .with_status(200)
+        .with_body(r#"{"id": "folder2_id"}"#)
+        .create_async()
+        .await;
+    let _copy = server
+        .mock("POST", mockito::Matcher::Regex(r"/copy".to_string()))
+        .with_status(202)
+        .with_header("Location", &format!("{monitor}/m?sig=not-a-real-signature"))
+        .create_async()
+        .await;
+
+    let error = create_test_fs(&server.url())
+        .copy_item_async(
+            Path::new("testsite|testdrive|folder/file.txt"),
+            Path::new("testsite|testdrive|folder2"),
+            Some("copied.txt"),
+            None,
+            None,
+            1,
+            0,
+            false,
+        )
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(!text.contains("not-a-real-signature"), "{text}");
+    assert!(!text.contains(&monitor), "{text}");
+    assert!(text.contains("connection closed"), "{text}");
+}
+
+/// The request for a sharing link carries the link in base64url.
+#[test]
+fn a_failed_sharing_link_listing_does_not_put_the_link_in_the_error() {
+    use crate::infrastructure::http_client::test_servers::Reply;
+    use crate::infrastructure::rest_cloud_test_support::serve_blocking;
+
+    let (_rt, base) = serve_blocking(Reply::Raw(Vec::new()));
+    let mut sink = crate::domain::file_system::VecSink::default();
+    let error = create_test_fs(&base)
+        .list_directory(
+            Path::new("https://contoso.sharepoint.com/:f:/s/s/abc"),
+            &mut sink,
+            None,
+        )
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(!text.contains("/shares/"), "{text}");
+    assert!(!text.contains(&base), "{text}");
+    assert!(text.contains("connection closed"), "{text}");
+}

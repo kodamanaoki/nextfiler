@@ -702,3 +702,41 @@ fn seafile_download_survives_a_slow_consumer() {
     });
     assert_eq!(result.expect("the slow consumer should be waited for"), 20);
 }
+
+// ─── The transfer link stays out of the error (#3486) ──────────────────────
+
+/// Checks that the message names the cause and not the link (`tok` stands for its token).
+fn assert_link_left_out(text: &str, base: &str) {
+    assert!(!text.contains("/seafhttp/"), "{text}");
+    assert!(!text.contains(base), "{text}");
+    assert!(text.contains("connection closed"), "{text}");
+}
+
+#[test]
+fn a_failed_upload_does_not_put_the_link_in_the_error() {
+    let (_rt, base) = serve_blocking(Reply::Raw(Vec::new()));
+    let url = base.clone();
+    let (result, _) = finish_within_guard(move || {
+        let mut writer = timeout_writer(&url, 5);
+        writer.write_all(b"hello")?;
+        writer.flush()
+    });
+    let error = result.expect_err("a dropped connection should fail the upload");
+    assert_link_left_out(&error.to_string(), &base);
+}
+
+#[test]
+fn a_failed_download_does_not_put_the_link_in_the_error() {
+    let (_rt, base) = serve_blocking(Reply::Raw(Vec::new()));
+    let mut server = Server::new();
+    let _link = server
+        .mock("GET", "/api2/repos/r1/file/")
+        .match_query(Matcher::Any)
+        .with_status(200)
+        .with_body(format!("\"{base}/seafhttp/files/tok/a.txt\""))
+        .create();
+    let Err(error) = open_reader(&mock_client(&server, Some("tkn")), "r1", "/a.txt") else {
+        panic!("a dropped connection should fail the download");
+    };
+    assert_link_left_out(&error.to_string(), &base);
+}
