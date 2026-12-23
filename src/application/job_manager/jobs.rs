@@ -107,7 +107,13 @@ struct FolderRules {
 
 impl FolderRules {
     /// One flag per component of `path`: whether the folder holding it tells names apart by case.
-    fn exact_components(&mut self, fs: &Arc<dyn FileSystem>, path: &Path) -> Vec<bool> {
+    /// Once `cancel` is set, no further folder is asked, and one not known yet counts as `false`.
+    fn exact_components(
+        &mut self,
+        fs: &Arc<dyn FileSystem>,
+        path: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Vec<bool> {
         let at = self
             .known
             .iter()
@@ -125,10 +131,11 @@ impl FolderRules {
                 let exact = match component {
                     std::path::Component::Normal(_) if !dir.as_os_str().is_empty() => {
                         *known.entry(dir.clone()).or_insert_with(|| {
-                            matches!(
-                                fs.name_equivalence_in(&dir, &[]),
-                                crate::domain::file_system::NameEquivalence::Exact
-                            )
+                            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                && matches!(
+                                    fs.name_equivalence_in(&dir, &[]),
+                                    crate::domain::file_system::NameEquivalence::Exact
+                                )
                         })
                     }
                     _ => false,
@@ -243,12 +250,14 @@ impl TransferUndoAccumulator {
     /// (`Box` and `box`) can tell two rows apart as well as the name itself can.
     fn note_unarrived(&mut self, rows: &super::UnfinishedRows) {
         let mut rules = FolderRules::default();
+        // Also a canceled job records what did not arrive.
+        let never = std::sync::atomic::AtomicBool::new(false);
         self.unarrived = rows
             .unarrived()
             .into_iter()
             .chain(std::mem::take(&mut self.missing))
             .map(|(fs, path)| super::UnarrivedItem {
-                exact_components: rules.exact_components(&fs.0, &path),
+                exact_components: rules.exact_components(&fs.0, &path, &never),
                 fs,
                 path,
             })
@@ -3993,12 +4002,16 @@ impl FileJob for RestoreAllItemsJob {
 /// Turns the probed-absent sources into [`UnarrivedItem`](super::UnarrivedItem)s, with the case
 /// rule of every folder on each path, asked here like
 /// [`note_unarrived`](TransferUndoAccumulator::note_unarrived) (#3461, #3465). Called before the
-/// transfer: a move takes the folders away (#3467).
-fn gone_items(gone: Vec<(super::SourceFs, PathBuf)>) -> Vec<super::UnarrivedItem> {
+/// transfer: a move takes the folders away (#3467). A canceled job transfers nothing and drops the
+/// result, so no further folder is asked then.
+fn gone_items(
+    gone: Vec<(super::SourceFs, PathBuf)>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<super::UnarrivedItem> {
     let mut rules = FolderRules::default();
     gone.into_iter()
         .map(|(fs, path)| super::UnarrivedItem {
-            exact_components: rules.exact_components(&fs.0, &path),
+            exact_components: rules.exact_components(&fs.0, &path, cancel),
             fs,
             path,
         })
@@ -4079,7 +4092,7 @@ fn probe_gone_sources<'a>(
             }
         }
         // The rules of the folders are asked for as well, so this can take long too.
-        gone_items(gone)
+        gone_items(gone, cancel)
     })
 }
 
@@ -11383,10 +11396,10 @@ mod copy_probe_owner_tests {
             product("/d/shared", &[], false),
         ];
         let arrived = |path: &str| {
-            let gone = gone_items(vec![(
-                super::super::SourceFs(from.clone()),
-                PathBuf::from(path),
-            )]);
+            let gone = gone_items(
+                vec![(super::super::SourceFs(from.clone()), PathBuf::from(path))],
+                &AtomicBool::new(false),
+            );
             let found = gone_after_transfer(
                 gone,
                 &products,
@@ -11595,6 +11608,65 @@ mod copy_probe_owner_tests {
             false
         });
         assert!(reports.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    /// Canceled before the transfer, only the lookup in flight is waited for: the rules of the folders
+    /// are not asked for after it (PR #3491 review). Fails when: the folders are asked in spite of a
+    /// cancellation during the question, or the pass over the folders does not stop midway.
+    #[test]
+    fn the_rules_of_the_folders_are_not_asked_after_a_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Finds nothing. The job is canceled during the lookup of a file, or of the first folder.
+        struct Canceling {
+            cancel: Arc<AtomicBool>,
+            at_file: bool,
+            folders: AtomicUsize,
+        }
+        impl FileSystem for Canceling {
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &mut dyn crate::domain::file_system::ListingSink,
+                _: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                self.cancel.fetch_or(self.at_file, Ordering::Relaxed);
+                false
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(Vec::new())
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                Err(AppError::PathNotFound(path.display().to_string()))
+            }
+            fn name_equivalence_in(
+                &self,
+                _: &Path,
+                _: &[&str],
+            ) -> crate::domain::file_system::NameEquivalence {
+                self.folders.fetch_add(1, Ordering::Relaxed);
+                self.cancel.store(true, Ordering::Relaxed);
+                crate::domain::file_system::NameEquivalence::Exact
+            }
+        }
+        for (at_file, asked) in [(true, 0), (false, 1)] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let canceling = Arc::new(Canceling {
+                cancel: cancel.clone(),
+                at_file,
+                folders: AtomicUsize::new(0),
+            });
+            let fs: Arc<dyn FileSystem> = canceling.clone();
+            probe_gone_sources(
+                &[probe("/F", "/F/a/gone"), probe("/F", "/F/b/gone")],
+                std::iter::once((Path::new("/F"), &fs)),
+                &cancel,
+                &|_| {},
+            );
+            assert_eq!(canceling.folders.load(Ordering::Relaxed), asked);
+        }
     }
 
     /// A job that is already canceled asks nothing.

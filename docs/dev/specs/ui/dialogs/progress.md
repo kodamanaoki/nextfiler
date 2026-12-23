@@ -342,7 +342,7 @@ with `ByteProgressScope::Verify`. The reason for separating it from `Job` is so 
 When the cancel button is pressed, the following is done.
 
 1. Send `AppMessage::FileOpCancel { job_id }` to the parent window by `post_app_message` (`PostMessageW`)
-2. Change the file name text to the i18n string `progress-dialog-cancelling`
+2. Change the file name text to the i18n string `progress-dialog-cancelling`. A progress report that arrives later no longer changes this text
 3. `FileOperationController::handle_file_op_cancel(JobId)` (`file_operation_controller/operations.rs`) calls `JobManager::request_cancel(JobId)` and sets `true` on the cancel token of that job
 4. The background thread checks the token and aborts the processing
 

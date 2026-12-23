@@ -429,6 +429,17 @@ struct LiveHandles {
     item_text: HWND,
     operation_label: HWND,
     rate_text: HWND,
+    canceling: bool,
+}
+
+impl LiveHandles {
+    /// Shows the name of the current item, unless the user has canceled: a report that was queued
+    /// before the job learned of it must not replace "Canceling..." (#3484).
+    fn show_item(&self, info: &ProgressInfo) {
+        if !self.canceling {
+            set_item_text(self.item_text, &info.current_item_name);
+        }
+    }
 }
 
 // ── Single-file dialog ───────────────────────────────────────────────────────
@@ -453,6 +464,8 @@ struct SingleFileDialogState {
     /// so no number of `is_null()` checks reveals the death of the window, and the guard is passed
     /// through.
     destroyed: bool,
+    /// Whether the user canceled in this dialog, for [`LiveHandles::show_item`].
+    canceling: bool,
 }
 
 impl DialogHandler for SingleFileDialogState {
@@ -490,6 +503,7 @@ impl DialogHandler for SingleFileDialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
+            self.canceling = true;
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
         handle_finish_action_command(window, self.parent, id, code);
@@ -507,6 +521,7 @@ impl DialogHandler for SingleFileDialogState {
     ///
     /// [`close`]: SingleFileProgressDialog::close
     fn on_close(&mut self, _window: HWND) -> LRESULT {
+        self.canceling = true;
         handle_cancel_click(self.item_text, self.parent, self.job_id);
         LRESULT(0)
     }
@@ -714,6 +729,7 @@ impl SingleFileProgressDialog {
             operation: operation.to_string(),
             dpi,
             destroyed: false,
+            canceling: false,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -757,6 +773,7 @@ impl SingleFileProgressDialog {
             item_text: state.item_text,
             operation_label: state.operation_label,
             rate_text: state.rate_text,
+            canceling: state.canceling,
         })
     }
 
@@ -768,7 +785,7 @@ impl SingleFileProgressDialog {
             return;
         }
         update_bytes_bar(h.bytes_bar, info);
-        set_item_text(h.item_text, &info.current_item_name);
+        h.show_item(info);
     }
 
     pub fn set_operation_label(&self, text: &str) {
@@ -854,6 +871,8 @@ struct MultiFileDialogState {
     /// Whether the window has received `WM_DESTROY`. The meaning is the same as
     /// [`SingleFileDialogState::destroyed`].
     destroyed: bool,
+    /// The same as [`SingleFileDialogState::canceling`].
+    canceling: bool,
 }
 
 impl DialogHandler for MultiFileDialogState {
@@ -894,6 +913,7 @@ impl DialogHandler for MultiFileDialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
+            self.canceling = true;
             handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
         handle_finish_action_command(window, self.parent, id, code);
@@ -903,6 +923,7 @@ impl DialogHandler for MultiFileDialogState {
     /// Gives X / Alt+F4 the same meaning as "Cancel" (for the same reason as
     /// [`SingleFileDialogState::on_close`], #2037). The window is not destroyed.
     fn on_close(&mut self, _window: HWND) -> LRESULT {
+        self.canceling = true;
         handle_cancel_click(self.item_text, self.parent, self.job_id);
         LRESULT(0)
     }
@@ -1115,6 +1136,7 @@ impl MultiFileProgressDialog {
             operation: operation.to_string(),
             dpi,
             destroyed: false,
+            canceling: false,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -1154,6 +1176,7 @@ impl MultiFileProgressDialog {
             item_text: state.item_text,
             operation_label: state.operation_label,
             rate_text: state.rate_text,
+            canceling: state.canceling,
         })
     }
 
@@ -1166,7 +1189,7 @@ impl MultiFileProgressDialog {
         }
         update_count_bar(h.count_bar, info);
         update_bytes_bar(h.bytes_bar, info);
-        set_item_text(h.item_text, &info.current_item_name);
+        h.show_item(info);
     }
 
     pub fn set_operation_label(&self, text: &str) {
@@ -1572,6 +1595,41 @@ mod tests {
 
         let mut dialog = dialog;
         dialog.close();
+    }
+
+    /// A report that was already queued when the user canceled leaves "Canceling..." standing, for the
+    /// button and for the X, in both dialogs (PR #3491 review). Fails when: one of the four entries
+    /// does not note the cancellation, or a dialog writes the item text in spite of it.
+    #[test]
+    fn a_report_after_the_cancel_keeps_the_canceling_text() {
+        crate::tests::i18n::init_i18n();
+        let _ = take_posted_app_messages();
+        let button = (
+            windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+            Some(WPARAM(CANCEL_BUTTON_ID as usize)),
+        );
+        for (message, wparam) in [button, (WM_CLOSE, None)] {
+            let (mut multi, mut single) = (open_multi(), open_single());
+            let (m, s) = (multi.live().unwrap(), single.live().unwrap());
+            for live in [m, s] {
+                // SAFETY: To a live window that this module created.
+                unsafe {
+                    let _ = SendMessageW(live.window, message, wparam, None);
+                }
+            }
+            multi.set_progress(&progress("late"));
+            single.set_progress(&progress("late"));
+            for live in [m, s] {
+                assert_eq!(
+                    window_text(live.item_text),
+                    crate::fl!("progress-dialog-cancelling"),
+                    "message {message}"
+                );
+            }
+            multi.close();
+            single.close();
+        }
+        let _ = take_posted_app_messages();
     }
 
     /// **`close()`, which closes on completion, only destroys the window and does not post a cancel
