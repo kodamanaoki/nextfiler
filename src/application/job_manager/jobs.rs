@@ -1,5 +1,5 @@
 use super::file_op;
-use super::probe_progress::watched;
+use super::probe_progress::{Question, watched};
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
 use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
@@ -4059,8 +4059,13 @@ fn probe_gone_sources<'a>(
             }
         }
     }
-    let total = groups.iter().map(|(_, paths, _)| paths.len()).sum();
-    watched(total, progress, |answered| {
+    let question = Question {
+        total: groups.iter().map(|(_, paths, _)| paths.len()).sum(),
+        after: false,
+        cancel,
+        progress,
+    };
+    watched(question, |answered| {
         let mut gone = Vec::new();
         for (fs, paths, _) in groups {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4194,7 +4199,12 @@ fn gone_after_transfer(
         }
     }
     let never = std::sync::atomic::AtomicBool::new(false);
-    let total = paths.len();
+    let question = Question {
+        total: paths.len(),
+        after: true,
+        cancel,
+        progress,
+    };
     let (regardless, until_canceled): (Vec<_>, Vec<_>) = asked
         .into_iter()
         .zip(paths)
@@ -4222,7 +4232,7 @@ fn gone_after_transfer(
             })
             .contains(name.to_string_lossy().as_ref())
     };
-    watched(total, progress, |answered| {
+    watched(question, |answered| {
         for (group, cancel) in [(regardless, &never), (until_canceled, cancel)] {
             let (asked, paths): (Vec<_>, Vec<_>) = group.into_iter().unzip();
             let answers = dest_fs.try_exists_each(&paths, Some(cancel), answered);

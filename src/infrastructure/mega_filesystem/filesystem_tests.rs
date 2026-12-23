@@ -237,7 +237,7 @@ fn get_item_and_try_exists() {
 /// from it. Asked about many paths, the gone one is not there; `try_exists` finds the namesake. The
 /// same through search results, which are the source of a move from there. Fails when: a handle is
 /// looked up as a name, an item that is there, the root or a name is not found, or the search file
-/// system does not pass the question on.
+/// system does not pass the question or the count of the answers on (#3484).
 #[test]
 fn try_exists_each_does_not_take_a_namesake_for_a_gone_handle() {
     let mut nodes = tree_nodes();

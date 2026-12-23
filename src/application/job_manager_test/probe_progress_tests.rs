@@ -1,6 +1,6 @@
 //! The progress shown while a job asks which tagged files are gone (#3484).
 
-use super::super::probe_progress::{watched, watched_after};
+use super::super::probe_progress::{Question, watched, watched_after};
 use super::super::{
     BatchRenameJob, CopyJob, DuplicateItem, DuplicateJob, FileJob, JobContext, JobId, MoveJob,
     RenameJob, SourceProbe,
@@ -103,13 +103,20 @@ fn job_of(kind: &str, fs: &Arc<dyn FileSystem>) -> Box<dyn FileJob> {
     }
 }
 
-/// Runs a job of `kind` where each question takes `delay`, and returns its result, its reports and the
-/// calls to the file system. With `cancel`, the job is canceled at the first report of the question.
-fn run(
-    kind: &str,
-    delay: Duration,
-    cancel: bool,
-) -> (Result<(), AppError>, Vec<ProgressInfo>, Vec<CallLog>) {
+/// What [`run`] saw of a job.
+struct Seen {
+    result: Result<(), AppError>,
+    /// Its reports.
+    reports: Vec<ProgressInfo>,
+    /// Its calls to the file system.
+    calls: Vec<CallLog>,
+    /// The items it recorded for the Undo.
+    items: usize,
+}
+
+/// Runs a job of `kind` where each question takes `delay`. With `cancel_at`, it is canceled at the first
+/// report of that question (1 = before it starts, 2 = after it is done).
+fn run(kind: &str, delay: Duration, cancel_at: Option<usize>) -> Seen {
     let mock = MockFileSystem::new(vec![r"C:\d\F", r"C:\dest"])
         .capture_transfer_dests()
         .slow_presence(delay);
@@ -118,10 +125,13 @@ fn run(
     let canceled = AtomicBool::new(false);
     let seen = Mutex::new(Vec::new());
     let progress = |info: ProgressInfo| {
-        if cancel && info.byte_scope == ByteProgressScope::CheckingTags {
+        let mut seen = seen.lock().unwrap();
+        if info.byte_scope == ByteProgressScope::CheckingTags
+            && cancel_at == Some(questions(&seen) + 1)
+        {
             canceled.store(true, Ordering::SeqCst);
         }
-        seen.lock().unwrap().push(info);
+        seen.push(info);
     };
     let ctx = JobContext {
         job_id: JobId::from_raw(0),
@@ -133,8 +143,14 @@ fn run(
         transfer_report: std::cell::RefCell::new(None),
     };
     let result = job_of(kind, &fs).execute(&ctx);
+    let items = ctx.transfer_undo.take().map_or(0, |info| info.items.len());
     drop(ctx);
-    (result, seen.into_inner().unwrap(), mock.get_calls())
+    Seen {
+        result,
+        reports: seen.into_inner().unwrap(),
+        calls: mock.get_calls(),
+        items,
+    }
 }
 
 /// Runs `check` for every kind of job at the same time, since each waits for a slow answer.
@@ -163,31 +179,74 @@ fn questions(seen: &[ProgressInfo]) -> usize {
 #[test]
 fn every_job_reports_a_slow_question_about_tagged_files() {
     for_every_kind(|kind| {
-        let (result, seen, _) = run(kind, Duration::from_millis(1500), false);
-        result.unwrap_or_else(|e| panic!("{kind}: {e:?}"));
-        assert_eq!(questions(&seen), 2, "{kind}: {seen:?}");
-        let first = &seen[0];
+        let seen = run(kind, Duration::from_millis(1500), None);
+        seen.result.unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        let reports = seen.reports;
+        assert_eq!(questions(&reports), 2, "{kind}: {reports:?}");
+        let first = &reports[0];
         assert_eq!(first.byte_scope, ByteProgressScope::CheckingTags, "{kind}");
         assert_eq!((first.processed_items, first.total_items), (0, 1), "{kind}");
+        // The bar is full after the work, and stays so.
+        let last = reports.last().unwrap();
+        assert_eq!((last.processed_items, last.total_items), (1, 1), "{kind}");
     });
 }
 
-/// Canceled at that report, a job carries and renames nothing. Fails when: a job goes on after the
-/// question without looking at the cancellation.
+/// Canceled at the first report, a job carries and renames nothing, and reports no more while it waits
+/// for the answer. Fails when: a job goes on after the question without looking at the cancellation, or
+/// a report would replace the "Canceling..." of the dialog.
 #[test]
 fn a_job_canceled_during_a_slow_question_changes_nothing() {
     for_every_kind(|kind| {
-        let (result, seen, calls) = run(kind, Duration::from_millis(1500), true);
+        let seen = run(kind, Duration::from_millis(1500), Some(1));
         assert!(
-            matches!(result, Err(AppError::OperationCancelled)),
-            "{kind}: {result:?}"
+            matches!(seen.result, Err(AppError::OperationCancelled)),
+            "{kind}: {:?}",
+            seen.result
         );
-        assert_eq!(questions(&seen), 1, "{kind}: {seen:?}");
+        assert_eq!(seen.reports.len(), 1, "{kind}: {:?}", seen.reports);
         assert!(
-            calls.iter().all(|call| matches!(call, CallLog::Exists(_))),
-            "{kind}: {calls:?}"
+            seen.calls
+                .iter()
+                .all(|call| matches!(call, CallLog::Exists(_))),
+            "{kind}: {:?}",
+            seen.calls
         );
     });
+}
+
+/// Canceled at the second question, the work is done and stays: the job succeeds, and its results are
+/// recorded for the Undo. Fails when: a job takes that cancellation for its own.
+#[test]
+fn a_job_canceled_during_the_second_question_keeps_what_it_did() {
+    for_every_kind(|kind| {
+        let seen = run(kind, Duration::from_millis(1500), Some(2));
+        seen.result.unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        assert_eq!(questions(&seen.reports), 1, "{kind}: {:?}", seen.reports);
+        assert_eq!(
+            seen.reports.last().unwrap().byte_scope,
+            ByteProgressScope::CheckingTags,
+            "{kind}"
+        );
+        assert!(
+            seen.calls
+                .iter()
+                .any(|call| !matches!(call, CallLog::Exists(_))),
+            "{kind}: nothing was done"
+        );
+        // A single rename does not invent the destination (#2353).
+        assert_eq!(seen.items, usize::from(kind != "rename"), "{kind}");
+    });
+}
+
+fn question<'a>(total: usize, progress: &'a (dyn Fn(ProgressInfo) + Send + Sync)) -> Question<'a> {
+    static FREE: AtomicBool = AtomicBool::new(false);
+    Question {
+        total,
+        after: false,
+        cancel: &FREE,
+        progress,
+    }
 }
 
 /// A question that is over before the threshold reports nothing. Fails when: the threshold is not
@@ -197,13 +256,16 @@ fn a_quick_question_reports_nothing() {
     let reports = Mutex::new(0);
     let progress = |_: ProgressInfo| *reports.lock().unwrap() += 1;
     let hour = Duration::from_secs(3600);
-    let answer = watched_after(hour, 3, &progress, |_| {
+    let answer = watched_after(hour, question(3, &progress), |_| {
         // Long enough for a report that does not wait for the threshold.
         std::thread::sleep(Duration::from_millis(100));
         7
     });
     assert_eq!(answer, 7);
-    assert_eq!(watched_after(Duration::ZERO, 0, &progress, |_| 7), 7);
+    assert_eq!(
+        watched_after(Duration::ZERO, question(0, &progress), |_| 7),
+        7
+    );
     assert_eq!(*reports.lock().unwrap(), 0);
 }
 
@@ -216,7 +278,7 @@ fn a_slow_question_reports_the_number_of_answers() {
         let _ = sent.send((info.byte_scope, info.processed_items, info.total_items));
     };
     let next = || received.recv_timeout(Duration::from_secs(30)).unwrap();
-    watched_after(Duration::ZERO, 5, &progress, |answered| {
+    watched_after(Duration::ZERO, question(5, &progress), |answered| {
         answered(2);
         answered(1);
         // The first report can be from before the answers.
@@ -231,6 +293,7 @@ fn a_slow_question_reports_the_number_of_answers() {
 /// watching thread is not ended by it and the job hangs.
 #[test]
 fn a_panic_in_the_question_ends_the_watching_thread() {
-    let caught = std::panic::catch_unwind(|| watched(1, &|_| {}, |_| panic!("in the question")));
+    let caught =
+        std::panic::catch_unwind(|| watched(question(1, &|_| {}), |_| panic!("in the question")));
     assert!(caught.is_err());
 }

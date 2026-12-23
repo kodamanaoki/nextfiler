@@ -188,7 +188,8 @@ it is not shown before the confirmation as before.
 batch, with their Undo and Redo) ask which tagged files below their items are gone ([the tag specification](../tags.md)), before they start and again
 after they are done. When one of the two takes longer than 0.5 seconds, the window is shown. `watched` in `job_manager/probe_progress.rs` sends it every
 0.25 seconds from a thread of its own, so it arrives also while a single answer is awaited. Canceling before the start carries and renames nothing; the answer that is
-awaited has to come first. Canceling after the end only stops the question: what was carried or renamed stays. When the question ends, one `Item`
+awaited has to come first. Nothing is sent after a cancellation, so that "Canceling..." stays.
+Canceling after the end stops the question and, for a copy that is verified, the verification that would follow: what was carried or renamed stays. When the question ends, one `Item`
 report takes its text away, so that it does not stay behind an overwrite confirmation; that report is exempt from the throttle of
 `FileOperationWindowsNotifier`.
 
