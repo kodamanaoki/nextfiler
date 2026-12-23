@@ -277,7 +277,11 @@ fn a_slow_question_reports_the_number_of_answers() {
     let progress = move |info: ProgressInfo| {
         let _ = sent.send((info.byte_scope, info.processed_items, info.total_items));
     };
-    let next = || received.recv_timeout(Duration::from_secs(30)).unwrap();
+    let next = || {
+        received
+            .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
+            .unwrap()
+    };
     watched_after(Duration::ZERO, question(5, &progress), |answered| {
         answered(2);
         answered(1);
