@@ -179,6 +179,10 @@ fn url_end(quoted: bool, from_url: &str) -> usize {
 fn shortened(url: &str, found: &Found) -> String {
     let scheme = found.scheme;
     if !found.plain {
+        // Other slashes than `://` can be parsed; an encoded separator cannot.
+        if let Ok(parsed) = url::Url::parse(url) {
+            return host_only(scheme, &parsed);
+        }
         return match encoded_host(&url[found.host_start..]) {
             Some(host) => format!("{scheme}://{host}/{ELLIPSIS}"),
             None => format!("{scheme}://{ELLIPSIS}"),
@@ -336,6 +340,13 @@ mod tests {
                 "https://example.com/…",
             ),
             (" ht\ntps://example.com/EXAMPLE", "https://example.com/…"),
+            (
+                "https:example.com:8443/EXAMPLE",
+                "https://example.com:8443/…",
+            ),
+            ("https:[::1]/EXAMPLE", "https://[::1]/…"),
+            (r"https:\\[::1]:8443\EXAMPLE", "https://[::1]:8443/…"),
+            ("https:EXAMPLE:pw@example.com/a", "https://example.com/…"),
             // Read differently from how they are written.
             ("https://1drv.ms/f/EXAMPLE/../..", "https://1drv.ms/…"),
             (
@@ -349,6 +360,8 @@ mod tests {
         ] {
             assert_eq!(shorten_url(link), expected, "{link}");
             assert!(!shorten_url(link).contains(SECRET));
+            // The line passes the logger too, which must not cut it further.
+            assert_eq!(shorten_urls_in(expected), expected, "{link}");
         }
     }
 
@@ -458,6 +471,10 @@ mod tests {
             (
                 "input: \"https:a.example/EXAMPLE?key=EXAMPLE x\" https:a.example/EXAMPLE",
                 "input: \"https://a.example/…\" https://a.example/…",
+            ),
+            (
+                "at https:a.example:8443/EXAMPLE, https:[::1]/EXAMPLE",
+                "at https://a.example:8443/…, https://[::1]/…",
             ),
             // The bracket of an IPv6 host is not punctuation; the one around the URL is.
             ("open_uri: https://[::1]", "open_uri: https://[::1]"),
