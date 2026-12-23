@@ -164,6 +164,7 @@ src/
 │   ├── jump_list.rs               # The item model of the Jump List and the public abstraction (#799)
 │   ├── link.rs                    # The kinds of link creation (LinkMode / LinkKind), relative path computation, and what an existing link and its named streams tell (LinkInfo, #3373 / #3374)
 │   ├── live_search.rs             # Following watch events in the search result list (#2250)
+│   ├── log_url.rs                 # Shortening the URLs in the log (#3487)
 │   ├── mouse_gesture.rs           # Pure logic of mouse gestures (#1436)
 │   ├── name_matcher.rs            # Matching rules for display names (shared by the instant filter, bulk pattern marking and search terms)
 │   ├── named_presets.rs           # Conventions for named lists of saved entries (shared by batch rename and pattern marks)
@@ -470,7 +471,7 @@ src/
 ├── bin/                            # gen_app_icon / gen_third_party_licenses (generator tools)
 ├── main.rs                         # Entry point
 ├── lib.rs                          # Library crate root
-├── logging.rs                      # Log configuration and initialization, the panic hook (#2998)
+├── logging.rs                      # Log configuration and initialization (URLs are shortened, #3487), the panic hook (#2998)
 ├── application.rs / domain.rs / infrastructure.rs / presentation.rs / tests.rs / utils.rs # Module definitions of each layer
 ```
 
@@ -496,6 +497,7 @@ src/
 | `credential.rs` / `connection_profile.rs` | The credentials `Credential` and the connection profile `ConnectionProfile`, and their persistence traits (`CredentialStore` / `ConnectionProfileStore`) |
 | `connection_provider.rs` | Trait that separates out the protocol-specific points of connection (non-HTTP) file systems (#890) |
 | `shortcut.rs` / `internet_shortcut.rs` | Abstraction of resolving the targets of `.lnk` / `.url`, and the interpretation of `.url` (#1054 / #1055) |
+| `log_url.rs` | Shortening the URLs in a log line, so that a sharing link is not kept in full. Applied to every line by `logging.rs` (#3487) |
 | `office_uri.rs` / `cloud_web_url.rs` | Building Office URIs (`ms-excel:` etc.), and converting a cloud item to a Web URL for the browser (#857 / #858) |
 | `shell_new.rs`        | The model of the shell's "New" templates (#884)                        |
 | `link.rs`             | The kinds of link creation (`LinkMode`, which the user chooses, and `LinkKind`, which is requested of the FS), and the relative path computation for storing symbolic links in relative form (#1342). Also what an existing item tells about its links and named streams (`LinkInfo`, `NamedStreams`) and the trait that reads it (`LinkInfoReader`, #3373) |

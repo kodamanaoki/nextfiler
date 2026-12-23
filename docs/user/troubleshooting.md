@@ -358,6 +358,11 @@ You can always check the latest version on the
 NextFiler writes a log to `logs\nextfiler.log` in the folder that contains `nextfiler.exe`. New
 lines are added at the end, each with the date and time.
 
+Web addresses are shortened in the log, because a sharing link can be enough to open what it points
+to: only the server name is kept (`https://1drv.ms/…`). The address of an ordinary folder or file on
+SharePoint, OneDrive or Dropbox keeps its path. Lines written by version 0.2.1 or earlier still
+contain the whole address.
+
 - **If the app closes because of an internal error** (a panic), the log gets an `[ERROR]` line
   that starts with `panic in thread`. The line contains the error message and where in the
   source code it happened. Attach that line when you report the problem. The call
