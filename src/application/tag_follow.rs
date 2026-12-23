@@ -1026,7 +1026,8 @@ impl<'a> SentPairs<'a> {
 ///
 /// `changes` are those of the item, `planned` is the landing they describe, `previous` is what the
 /// record of a copy noted below it, and `landing_is_to` is false for an Undo. `rows` are those that did
-/// not arrive, under `planned` ([`UnarrivedRows::landed_under_each`]).
+/// not arrive, under `planned` ([`UnarrivedRows::landed_under_each`]); none if all that arrived is
+/// noted (`PartialArrival::paired`).
 pub fn partly_arrived_copies(
     changes: &[TagKeyChange],
     partial: &crate::application::job_manager::PartialArrival,
@@ -1056,8 +1057,6 @@ pub fn partly_arrived_copies(
     {
         return changes.iter().filter_map(as_copy).collect();
     }
-    let no_rows = UnarrivedRows::default();
-    let rows = if partial.paired { &no_rows } else { rows };
     let at_source = NamesAtSource::new(previous);
     let planned_url = boundary_url(planned);
     // A change of a move is looked up by its sending side, so it becomes a copy only afterwards.
@@ -1529,7 +1528,7 @@ impl UnarrivedRows {
     ) -> Vec<Self> {
         let mut landed: Vec<Self> = items.iter().map(|_| Self::default()).collect();
         let mut rows = rows.into_iter().enumerate().peekable();
-        if rows.peek().is_none() {
+        if items.is_empty() || rows.peek().is_none() {
             return landed;
         }
         // By path as well as by location key: the path of a cloud item is a URL (`https://…`,

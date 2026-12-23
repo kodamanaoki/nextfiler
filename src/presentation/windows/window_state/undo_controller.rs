@@ -3621,10 +3621,15 @@ fn partly_arrived_tag_changes(
             Some((src, planned, slice, *partials.get(sent.as_path())?))
         })
         .collect();
-    let landings: Vec<(&Path, &Path)> = partly
+    // Where all that arrived is noted, the rows are not looked at (PR #3496 review).
+    let (dests, landings): (Vec<&Path>, Vec<(&Path, &Path)>) = partly
         .iter()
-        .map(|(_, planned, _, partial)| (partial.src.as_path(), planned.as_path()))
-        .collect();
+        .filter(|(.., partial)| !partial.paired)
+        .map(|(_, planned, _, partial)| {
+            let landing = (partial.src.as_path(), planned.as_path());
+            (partial.dest.as_path(), landing)
+        })
+        .unzip();
     let rows = tag_follow::UnarrivedRows::landed_under_each(
         info.unarrived
             .iter()
@@ -3633,11 +3638,18 @@ fn partly_arrived_tag_changes(
         // One restored in time for this item arrived with it (PR #3472 review).
         |row, item| {
             row.checked_sub(info.unarrived.len())
-                .is_none_or(|gone| gone_sources[gone].is_missing_in(&partly[item].3.dest))
+                .is_none_or(|gone| gone_sources[gone].is_missing_in(dests[item]))
         },
     );
+    let no_rows = tag_follow::UnarrivedRows::default();
+    let mut rows = rows.iter();
     let mut out = Vec::new();
-    for ((src, planned, slice, partial), rows) in partly.iter().copied().zip(&rows) {
+    for (src, planned, slice, partial) in partly {
+        let rows = if partial.paired {
+            &no_rows
+        } else {
+            rows.next().unwrap_or(&no_rows)
+        };
         // A child that the forward move renamed comes back under that name here too (#3451): its
         // pair is not in `partial` unless this transfer renamed it again.
         let carried;
@@ -21988,5 +22000,72 @@ mod tests {
                 "{gone}"
             );
         }
+    }
+
+    /// PR #3496 review: a folder that arrived in part and whose arrivals are all noted is tagged by
+    /// these, so the files gone from the source are not gone through for it. A second one, without the
+    /// notes, still gets its own rows. Fails when: rows are made for a paired item, or the rows of one
+    /// item go to another.
+    #[test]
+    fn a_partly_arrived_folder_with_noted_arrivals_does_not_go_through_the_gone_files() {
+        const COUNT: usize = 50;
+        let folder = |name: &str| {
+            (
+                PathBuf::from("C:\\S").join(name),
+                PathBuf::from("D:\\T").join(name),
+            )
+        };
+        let (noted, plain) = (folder("noted"), folder("plain"));
+        let copied = |dest: &Path, name: &str| TagKeyChange::Copied {
+            to: path_key(&dest.join(name)),
+            tags: Vec::new(),
+        };
+        let partial = |(src, dest): &(PathBuf, PathBuf), paired| {
+            crate::application::job_manager::PartialArrival {
+                fs: crate::application::job_manager::SourceFs(local_fs()),
+                src: src.clone(),
+                dest: dest.clone(),
+                merged: false,
+                paired,
+                descendants: if paired {
+                    vec![crate::application::job_manager::DescendantLanding {
+                        whole: false,
+                        src: src.join("here.txt"),
+                        dest: dest.join("here.txt"),
+                        rel_dir: vec!["noted".to_string()],
+                    }]
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+        let gone: Vec<(PathBuf, bool)> = (0..COUNT)
+            .map(|i| (noted.0.join(format!("{i}.txt")), false))
+            .chain([(plain.0.join("0.txt"), false)])
+            .collect();
+        let mut entry = copy3(
+            vec![
+                copied(&noted.1, "0.txt"),
+                copied(&noted.1, "here.txt"),
+                copied(&plain.1, "0.txt"),
+                copied(&plain.1, "here.txt"),
+            ],
+            Some(vec![2, 2]),
+        );
+        let OperationRecord::Copy { items, .. } = &mut entry.record else {
+            unreachable!()
+        };
+        *items = vec![noted.clone(), plain.clone()];
+        let mut info = renamed_info(0, false);
+        info.partly_arrived = vec![partial(&noted, true), partial(&plain, false)];
+        let info = with_gone(info, &gone);
+        let (compared, applied) = tag_follow::comparisons::during(|| {
+            history_applied_tag_changes(&entry, false, JobEnd::Failed, Some(&info))
+        });
+        assert_eq!(
+            applied,
+            vec![copied(&noted.1, "here.txt"), copied(&plain.1, "here.txt")]
+        );
+        assert!(compared < COUNT, "{compared}");
     }
 }
