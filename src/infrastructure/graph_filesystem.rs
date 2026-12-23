@@ -1646,6 +1646,9 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
                 &mut parent_paths,
                 &sent,
             ))?;
+            // Whatever the outcome, as with listing: a canceled search neither refreshes the token
+            // nor hands the page on (#3488 review).
+            check_cancellation(cancel)?;
             // As with listing, a 401 is refreshed in a synchronous context that does not use
             // block_in_place and retried only once (SharePoint only).
             //
@@ -1658,19 +1661,22 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             // been streamed yet" was once introduced, but it only meant that refresh stopped
             // happening at the moment the token expired in the middle of a long search, so it was
             // excessive.
-            let (items, next) = match page {
+            let page = match page {
                 Err(AppError::Unauthorized) if P::should_refresh_on_unauthorized() => {
                     let token = self.auth_service.force_refresh(&sent)?;
-                    block_on_async(self.search_page_async(
+                    let retried = block_on_async(self.search_page_async(
                         base,
                         needle,
                         next_link.as_deref(),
                         &mut parent_paths,
                         &token,
-                    ))??
+                    ))?;
+                    check_cancellation(cancel)?;
+                    retried
                 }
-                other => other?,
+                other => other,
             };
+            let (items, next) = page?;
 
             if !items.is_empty() {
                 sink.push_batch(items);

@@ -3188,3 +3188,79 @@ fn listing_cancelled_during_a_401_of_the_resolution_does_not_refresh() {
     assert_eq!(fs.get_token().unwrap(), "initial_token", "no refresh");
     site.assert();
 }
+
+/// A cancellation during a request of a search ends it there, whatever the reply: no refresh after a
+/// 401 of the resolution, and no result handed on, of the first attempt or of the retry.
+#[test]
+fn search_cancelled_during_a_request_neither_refreshes_nor_hands_results_on() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const HITS: &str = r#"{"value": [{"name": "a.txt", "size": 1,
+        "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+        "parentReference": {"path": "/drives/drive1/root:/Work"}}]}"#;
+    // (the status of the site for the initial token, whether the site is where it is canceled, the
+    // token held in the end)
+    for (site_status, at_site, token) in [
+        (401, true, "initial_token"),
+        (200, false, "initial_token"),
+        (401, false, "refreshed_token"),
+    ] {
+        let mut server = Server::new();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let [(site, site_body), (drives, drives_body)] = SITE_AND_DRIVES;
+        let pressed = cancel.clone();
+        let _site = server
+            .mock("GET", site)
+            .match_header("authorization", "Bearer initial_token")
+            .with_status(site_status)
+            .with_body_from_request(move |_| {
+                if at_site {
+                    pressed.store(true, Ordering::Relaxed);
+                }
+                site_body.as_bytes().to_vec()
+            })
+            .create();
+        let _site_refreshed = server
+            .mock("GET", site)
+            .match_header("authorization", "Bearer refreshed_token")
+            .with_status(200)
+            .with_body(site_body)
+            .create();
+        let _drives = server
+            .mock("GET", drives)
+            .with_status(200)
+            .with_body(drives_body)
+            .create();
+        let pressed = cancel.clone();
+        let search = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+            )
+            .with_status(200)
+            .with_body_from_request(move |_| {
+                pressed.store(true, Ordering::Relaxed);
+                HITS.as_bytes().to_vec()
+            })
+            .expect(usize::from(!at_site))
+            .create();
+
+        let fs = create_test_fs_refreshable(&server.url());
+        let mut sink = crate::domain::file_system::VecSink::default();
+        let result = fs.search(
+            Path::new("testsite|testdrive|"),
+            &crate::domain::virtual_path::SearchQuery::new("txt"),
+            &mut sink,
+            Some(&cancel),
+        );
+
+        let case = format!("site {site_status}, canceled at the site: {at_site}");
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "{case}: {result:?}"
+        );
+        assert!(sink.items.is_empty(), "{case}");
+        assert_eq!(fs.get_token().unwrap(), token, "{case}");
+        search.assert();
+    }
+}
