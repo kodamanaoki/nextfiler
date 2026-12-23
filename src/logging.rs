@@ -53,7 +53,19 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|v| v)
         .build();
 
-    let logger = CombinedLogger::new(vec![
+    log::set_boxed_logger(build_logger(log_level, config, log_file))?;
+    log::set_max_level(log_level);
+
+    Ok(())
+}
+
+/// The logger of the app, with the log file given by the caller (for the test).
+fn build_logger(
+    log_level: LevelFilter,
+    config: simplelog::Config,
+    log_file: impl std::io::Write + Send + 'static,
+) -> Box<dyn Log> {
+    Box::new(ShortenUrls(CombinedLogger::new(vec![
         TermLogger::new(
             log_level,
             config.clone(),
@@ -61,11 +73,7 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
             simplelog::ColorChoice::Auto,
         ),
         WriteLogger::new(log_level, config, log_file),
-    ]);
-    log::set_boxed_logger(Box::new(ShortenUrls(logger)))?;
-    log::set_max_level(log_level);
-
-    Ok(())
+    ])))
 }
 
 /// Hands every record to the inner logger with its URLs shortened, so that a sharing link does not
@@ -175,45 +183,44 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    /// Keeps what reaches it, as `target level text`.
+    /// A log file in memory.
     #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<String>>>);
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
 
-    impl Log for Recorder {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.level() <= log::Level::Info
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
         }
 
-        fn log(&self, record: &Record<'_>) {
-            self.0.lock().unwrap().push(format!(
-                "{} {} {}",
-                record.target(),
-                record.level(),
-                record.args()
-            ));
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
-
-        fn flush(&self) {}
     }
 
-    /// Fails if the text reaches the inner logger with the link in it, if the target or the level
-    /// is lost, or if a record below the level is passed on.
+    /// Goes through the logger that `init` registers. Fails if a link is written to the log file in
+    /// full, if the level is lost, or if a record below the level is written.
     #[test]
     fn the_logger_writes_the_shortened_text() {
-        let recorder = Recorder::default();
-        let logger = ShortenUrls(recorder.clone());
+        let file = Buffer::default();
+        let logger = build_logger(
+            LevelFilter::Info,
+            simplelog::Config::default(),
+            file.clone(),
+        );
         for level in [log::Level::Warn, log::Level::Debug] {
             logger.log(
                 &Record::builder()
-                    .target("probe")
                     .level(level)
                     .args(format_args!("listing failed: https://1drv.ms/f/EXAMPLE"))
                     .build(),
             );
         }
-        assert_eq!(
-            *recorder.0.lock().unwrap(),
-            ["probe WARN listing failed: https://1drv.ms/…"]
+        let written = String::from_utf8(file.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(written.lines().count(), 1, "{written}");
+        assert!(written.contains("[WARN]"), "{written}");
+        assert!(
+            written.ends_with("listing failed: https://1drv.ms/…\n"),
+            "{written}"
         );
     }
 
@@ -221,9 +228,9 @@ mod tests {
     /// before still runs (the stderr report is not lost).
     ///
     /// Fails if the hook is not installed, drops one of the three, does not chain, or writes a
-    /// sharing link in full (#3487). The panic
-    /// hook is process-global, so the sink keeps only the probe thread's reports: a panic in
-    /// another test of this binary running at the same time does not change the count.
+    /// sharing link in full (#3487). The panic hook is process-global, so the sink keeps only the
+    /// probe thread's reports: a panic in another test of this binary running at the same time does
+    /// not change the count.
     #[test]
     fn panic_hook_reports_message_and_location_then_chains_previous_hook() {
         let chained = Arc::new(AtomicBool::new(false));

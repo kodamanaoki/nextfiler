@@ -360,7 +360,8 @@ lines are added at the end, each with the date and time.
 
 Web addresses are shortened in the log, because a sharing link can be enough to open what it points
 to: only the server name is kept (`https://1drv.ms/…`). The address of an ordinary folder or file on
-SharePoint, OneDrive or Dropbox keeps its path. Lines written by version 0.2.1 or earlier still
+SharePoint, OneDrive or Dropbox keeps its path. If an address contains a space, the part after the
+space can remain, so read the lines before you publish them. Lines written by version 0.2.1 or earlier still
 contain the whole address.
 
 - **If the app closes because of an internal error** (a panic), the log gets an `[ERROR]` line

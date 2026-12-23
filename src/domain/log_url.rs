@@ -7,8 +7,10 @@
 //!
 //! What is kept is the scheme and the host. The path is kept too **only when the form of the URL
 //! shows an ordinary folder or file** of SharePoint, OneDrive or Dropbox ([`is_ordinary_location`]):
-//! opening it needs a sign-in, and it tells which folder failed. The query is always dropped. An
-//! unknown form is treated as a sharing link.
+//! opening it needs a sign-in, and it tells which folder failed. The query is always dropped. On
+//! those hosts a path is ordinary unless it has a mark of a link or cannot be read with certainty (a
+//! library of a root site can have any name, so the ordinary paths cannot be listed); every other
+//! host is always cut to its name.
 //!
 //! Only `http` and `https` are looked at. The other locations (`gdrive://`, `sftp://`, …) are not
 //! links that open by themselves.
@@ -23,7 +25,20 @@ const ELLIPSIS: &str = "…";
 /// The prefix of an Office URI (`ms-excel:ofe|u|https://…`) is kept. A value without an `http(s)`
 /// URL, such as a Windows path, is returned as it is.
 pub fn shorten_url(url: &str) -> Cow<'_, str> {
-    match find_url(url) {
+    let found = find_url(url);
+    if let Some(found) = &found
+        && found.start == 0
+    {
+        return Cow::Owned(shortened(url, found));
+    }
+    // A spelling that a browser takes for a web address although it has no `://` at its head
+    // (`https:host/…`, white space before or inside the scheme).
+    if let Ok(parsed) = url::Url::parse(url)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        return Cow::Owned(host_only(parsed.scheme(), &parsed));
+    }
+    match found {
         None => Cow::Borrowed(url),
         Some(found) => Cow::Owned(format!(
             "{}{}",
@@ -40,7 +55,8 @@ pub fn shorten_url(url: &str) -> Cow<'_, str> {
 /// matter. **Without quotes, what follows a space inside a URL is left in the text.**
 ///
 /// A percent-encoded URL (`https%3A%2F%2F…`, the start folder of a search) and one with the
-/// slashes escaped (`https:\/\/…`, JSON) are found too.
+/// slashes escaped (`https:\/\/…`, JSON) are found too, and so are the spellings with other slashes
+/// that a browser accepts (`https:\\host`, `https:/host`).
 pub fn shorten_urls_in(text: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut rest = text;
@@ -86,19 +102,31 @@ fn find_url(text: &str) -> Option<Found> {
         };
         let colon = separator_len(&from[scheme_len..], b':', b"3a")?;
         let slashes = scheme_len + colon;
-        let first = separator_len(&from[slashes..], b'/', b"2f")?;
-        let second = separator_len(&from[slashes + first..], b'/', b"2f")?;
-        Some(Found {
+        let mut host_start = slashes;
+        let mut count = 0;
+        while let Some(len) = slash_len(&from[host_start..]) {
+            host_start += len;
+            count += 1;
+        }
+        let host_follows = from
+            .get(host_start)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[');
+        (count >= 2 || (count == 1 && host_follows)).then_some(Found {
             start,
             scheme,
-            host_start: slashes + first + second,
-            plain: colon + first + second == 3,
+            host_start,
+            plain: from[scheme_len..host_start] == *b"://",
         })
     })
 }
 
-/// The length of `symbol` at the head of `bytes`: as it is, after backslashes, or percent-encoded
-/// any number of times (`%3A`, `%253A`).
+/// The length of a slash or a backslash at the head of `bytes`, percent-encoded or not.
+fn slash_len(bytes: &[u8]) -> Option<usize> {
+    separator_len(bytes, b'/', b"2f").or_else(|| separator_len(bytes, b'\\', b"5c"))
+}
+
+/// The length of `symbol` at the head of `bytes`: as it is, or percent-encoded any number of
+/// times (`%3A`, `%253A`).
 fn separator_len(bytes: &[u8], symbol: u8, hex: &[u8]) -> Option<usize> {
     if bytes.first() == Some(&b'%') {
         let mut at = 1;
@@ -107,8 +135,7 @@ fn separator_len(bytes: &[u8], symbol: u8, hex: &[u8]) -> Option<usize> {
         }
         return starts_with_ignore_case(&bytes[at..], hex).then_some(at + hex.len());
     }
-    let escapes = bytes.iter().take_while(|b| **b == b'\\').count();
-    (bytes.get(escapes) == Some(&symbol)).then_some(escapes + 1)
+    (bytes.first() == Some(&symbol)).then_some(1)
 }
 
 fn starts_with_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {
@@ -136,18 +163,24 @@ fn shortened(url: &str, found: &Found) -> String {
     let Ok(parsed) = url::Url::parse(url) else {
         return format!("{scheme}://{ELLIPSIS}");
     };
-    let Some(host) = parsed.host_str() else {
-        return format!("{scheme}://{ELLIPSIS}");
-    };
     let has_credentials = !parsed.username().is_empty() || parsed.password().is_some();
     if !has_credentials {
         let without_query = url.split(['?', '#']).next().unwrap_or(url);
-        let is_host_only = parsed.path() == "/";
-        if (is_host_only && without_query.len() == url.len()) || is_ordinary_location(&parsed) {
+        // The text itself is judged, not the parsed path: parsing resolves `..`.
+        let path = without_query[found.host_start..]
+            .split_once(['/', '\\'])
+            .map_or("", |(_, path)| path);
+        let nothing_dropped = path.is_empty() && without_query.len() == url.len();
+        if nothing_dropped || is_ordinary_location(&parsed, path) {
             return without_query.to_string();
         }
     }
-    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    host_only(scheme, &parsed)
+}
+
+fn host_only(scheme: &str, url: &url::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     format!("{scheme}://{host}{port}/{ELLIPSIS}")
 }
 
@@ -158,32 +191,37 @@ fn encoded_host(from_host: &str) -> Option<&str> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
         .unwrap_or(from_host.len());
     let (host, after) = from_host.split_at(len);
-    let ends_here = after.is_empty()
-        || after.starts_with(['?', '#'])
-        || separator_len(after.as_bytes(), b'/', b"2f").is_some();
+    let ends_here =
+        after.is_empty() || after.starts_with(['?', '#']) || slash_len(after.as_bytes()).is_some();
     (!host.is_empty() && ends_here).then_some(host)
 }
 
 /// Whether the form of the URL shows an ordinary folder or file of SharePoint, OneDrive or Dropbox,
-/// which only a signed-in user can open. When in doubt, `false`.
+/// which only a signed-in user can open. When in doubt, `false`. `path` is the path as it is
+/// written, without the first slash.
 ///
 /// A sharing link of SharePoint and OneDrive has a segment such as `:f:`, and `:` cannot be part of
 /// a name there. `_api` and `_layouts` are entrances of the server, and `u!…` / `s!…` are encoded
-/// sharing links. Dropbox has its folders only under `/home`.
-fn is_ordinary_location(url: &url::Url) -> bool {
+/// sharing links. A segment that is still encoded after decoding, `.` / `..` and control characters
+/// make a path that is read differently from how it is written. Dropbox has its folders only under
+/// `/home`.
+fn is_ordinary_location(url: &url::Url, path: &str) -> bool {
     if url.scheme() != "https" || url.port().is_some() {
         return false;
     }
-    let (Some(host), Some(segments)) = (url.host_str(), url.path_segments()) else {
+    let Some(host) = url.host_str() else {
         return false;
     };
-    let segments: Vec<Cow<'_, str>> = segments
+    let segments: Vec<Cow<'_, str>> = path
+        .split(['/', '\\'])
         .map(|s| urlencoding::decode(s).unwrap_or(Cow::Borrowed(":")))
         .collect();
     let is_doubtful = segments.iter().any(|s| {
         let s = s.to_ascii_lowercase();
         s.contains(':')
-            || matches!(s.as_str(), "_api" | "_layouts" | "_vti_bin")
+            || s.contains(char::is_control)
+            || has_percent_escape(&s)
+            || matches!(s.as_str(), "." | ".." | "_api" | "_layouts" | "_vti_bin")
             || s.starts_with("u!")
             || s.starts_with("s!")
     });
@@ -195,6 +233,12 @@ fn is_ordinary_location(url: &url::Url) -> bool {
         "onedrive.live.com" => true,
         _ => host.ends_with(".sharepoint.com"),
     }
+}
+
+fn has_percent_escape(s: &str) -> bool {
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -259,6 +303,25 @@ mod tests {
             ("http://127.0.0.1:8080/EXAMPLE", "http://127.0.0.1:8080/…"),
             ("https://example.com?key=EXAMPLE", "https://example.com/…"),
             ("https://example.com/a b EXAMPLE", "https://example.com/…"),
+            // Spellings that a browser accepts as well.
+            (r"https:\\example.com\EXAMPLE", "https://example.com/…"),
+            ("https:/example.com/EXAMPLE", "https://example.com/…"),
+            ("https:///example.com/EXAMPLE", "https://example.com/…"),
+            (
+                "https:example.com/EXAMPLE?u=https://a.example/",
+                "https://example.com/…",
+            ),
+            (" ht\ntps://example.com/EXAMPLE", "https://example.com/…"),
+            // Read differently from how they are written.
+            ("https://1drv.ms/f/EXAMPLE/../..", "https://1drv.ms/…"),
+            (
+                "https://contoso.sharepoint.com/:f:/s/EXAMPLE/../../../sites/a",
+                "https://contoso.sharepoint.com/…",
+            ),
+            (
+                "https://contoso.sharepoint.com/%253Af%253A/s/Team/EXAMPLE",
+                "https://contoso.sharepoint.com/…",
+            ),
         ] {
             assert_eq!(shorten_url(link), expected, "{link}");
             assert!(!shorten_url(link).contains(SECRET));
@@ -362,6 +425,10 @@ mod tests {
             (
                 "GET https://graph.microsoft.com/v1.0/search(q='EXAMPLE')?$top=1",
                 "GET https://graph.microsoft.com/…",
+            ),
+            (
+                r"open https:\\a.example\EXAMPLE or https:/a.example/EXAMPLE",
+                "open https://a.example/… or https://a.example/…",
             ),
             // One token with two links: the first one swallows the second.
             (
