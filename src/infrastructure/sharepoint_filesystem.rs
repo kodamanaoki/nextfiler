@@ -91,11 +91,13 @@ impl GraphProvider for SharePointProvider {
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
+        token: Option<&str>,
     ) -> Result<Self::Ctx, AppError> {
         let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
         // The drive_id is resolved with the cache inside the provider
         // (`fs.provider.drive_id_cache`).
-        let drive_id = sharing::resolve_drive_id_cached(fs, &site_url, &drive_id_or_name).await?;
+        let drive_id =
+            sharing::resolve_drive_id_cached(fs, &site_url, &drive_id_or_name, token).await?;
         Ok(SharePointCtx {
             site_url,
             drive_id_or_name,

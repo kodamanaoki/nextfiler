@@ -33,9 +33,10 @@ fn encode_sharing_url(url: &str) -> String {
     format!("u!{}", encoded)
 }
 
-/// Sends one GET of the sharing link listing. A 401 becomes [`AppError::Unauthorized`], on which the
-/// caller refreshes the access token and lists again, as for an ordinary folder (#3482).
-async fn get_shared(
+/// Sends one GET of the sharing link listing or of the site/drive resolution. A 401 becomes
+/// [`AppError::Unauthorized`], on which the access token is refreshed and the requests are sent again
+/// (#3482, #3488).
+async fn get_checked(
     fs: &SharePointFileSystem,
     url: &str,
     token: &str,
@@ -74,7 +75,7 @@ pub(crate) async fn list_sharing_url_async(
     }
 
     let item_url = format!("{}/shares/{}/driveItem", fs.base_url, share_id);
-    let shared_item: SharedItem = get_shared(fs, &item_url, token, "driveItem")
+    let shared_item: SharedItem = get_checked(fs, &item_url, token, "driveItem")
         .await?
         .json()
         .await
@@ -114,7 +115,7 @@ pub(crate) async fn list_sharing_url_async(
     ));
     while let Some(url) = next_url.take() {
         check_cancellation(cancel)?;
-        let json: GraphResponse<GraphItem> = get_shared(fs, &url, token, "children")
+        let json: GraphResponse<GraphItem> = get_checked(fs, &url, token, "children")
             .await?
             .json()
             .await
@@ -190,10 +191,17 @@ pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
 
 /// Resolves the drive_id from site_url + library_name/drive_id (with the cache inside the
 /// provider).
+///
+/// `token` is the access token of a caller that refreshes and retries after a 401 itself (the listing
+/// and the search): the requests carry it, and [`AppError::Unauthorized`] is handed back. With
+/// `None`, a 401 is refreshed and the resolution sent again once here (#3488), so that an operation
+/// without a retry does not ask for a new sign-in before a refresh was tried. Only these two GETs
+/// are repeated, never the operation itself.
 pub(crate) async fn resolve_drive_id_cached(
     fs: &SharePointFileSystem,
     site_url: &str,
     drive_id_or_name: &str,
+    token: Option<&str>,
 ) -> Result<String, AppError> {
     // If it looks like an ID (a form like b!xxx, or a UUID form), return it as is
     if drive_id_or_name.contains('!')
@@ -219,8 +227,23 @@ pub(crate) async fn resolve_drive_id_cached(
         }
     }
 
-    let site_id = resolve_site_id(fs, site_url).await?;
-    let drive_id = resolve_drive_id(fs, &site_id, drive_id_or_name).await?;
+    let resolve = async |token: &str| {
+        let site_id = resolve_site_id(fs, site_url, token).await?;
+        resolve_drive_id(fs, &site_id, drive_id_or_name, token).await
+    };
+    let drive_id = match token {
+        Some(token) => resolve(token).await?,
+        None => {
+            let sent = fs.get_token()?;
+            match resolve(&sent).await {
+                Err(AppError::Unauthorized) => {
+                    let token = fs.auth_service.force_refresh(&sent)?;
+                    resolve(&token).await?
+                }
+                other => other?,
+            }
+        }
+    };
 
     // Cache store
     {
@@ -237,22 +260,15 @@ pub(crate) async fn resolve_drive_id_cached(
 }
 
 /// Resolves the site_id from site_url (host/sites/name)
-async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<String, AppError> {
-    let token = fs.get_token()?;
+async fn resolve_site_id(
+    fs: &SharePointFileSystem,
+    site_url: &str,
+    token: &str,
+) -> Result<String, AppError> {
     let url = format!("{}/sites/{}", fs.base_url, site_url.replacen('/', ":/", 1));
 
-    let response = fs
-        .client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
-    let response =
-        graph_api_utils::check_graph_response(response, "resolve site", AppError::SharePointError)
-            .await?;
-
-    let json: serde_json::Value = response
+    let json: serde_json::Value = get_checked(fs, &url, token, "resolve site")
+        .await?
         .json()
         .await
         .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
@@ -270,21 +286,14 @@ async fn resolve_drive_id(
     fs: &SharePointFileSystem,
     site_id: &str,
     library_name: &str,
+    token: &str,
 ) -> Result<String, AppError> {
     use super::models::GraphDrive;
 
-    let token = fs.get_token()?;
     let url = format!("{}/sites/{}/drives", fs.base_url, site_id);
 
-    let response = fs
-        .client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
-
-    let json: GraphResponse<GraphDrive> = response
+    let json: GraphResponse<GraphDrive> = get_checked(fs, &url, token, "list drives")
+        .await?
         .json()
         .await
         .map_err(|e| AppError::SharePointError(error_text(&e).into()))?;
