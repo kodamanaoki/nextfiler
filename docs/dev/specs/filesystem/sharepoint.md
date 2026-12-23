@@ -168,16 +168,18 @@ the shared foundation `GraphFileSystem<P>` has only provider-independent fields)
 ```text
 1. parse_sharepoint_url_parts(url) → (site_url, library_name, item_segments)
    (At the FS boundary, parse_drive_path turns item_segments into an item_path joined with `/` by join_sharepoint_item_path)
-2. sharing::resolve_drive_id_cached(fs, site_url, library_name)
+2. sharing::resolve_drive_id_cached(fs, site_url, library_name, token)
    └── On a cache hit, return it as it is
    └── On a cache miss:
-       a. resolve_site_id(site_url) → site_id
+       a. resolve_site_id(site_url, token) → site_id
           GET /sites/{host}:/{serverRelativePath}
-       b. resolve_drive_id(site_id, library_name) → drive_id
+       b. resolve_drive_id(site_id, library_name, token) → drive_id
           GET /sites/{siteId}/drives  (matched by drive.name or the end of drive.webUrl)
        c. Save to drive_id_cache
 3. Graph API call: /drives/{drive_id}/root:/{item_path}:/children
 ```
+
+**A 401 for either request** (#3488): the listing and the search hand their access token to the resolution (`resolve_context_with`), so the 401 reaches their own retry as `Unauthorized`: one refresh, and the listing or the page of the search is sent again. The other operations have no retry, so `resolve_drive_id_cached` itself refreshes and sends the resolution again once; the operation then reads the refreshed token. A second 401 ends as `Unauthorized` (sign in again). Only the resolution is repeated: a 401 for the request of such an operation itself is still shown as the server's reply. Any other refusal (403, 5xx) of the two requests is shown as the server's reply too.
 
 **Matching logic of `resolve_drive_id`**: The drive-name match is judged after percent-decoding. If the drive name does not match, it falls back to matching on whether the end of `webUrl` matches `/{library_name}`.
 

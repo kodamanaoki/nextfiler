@@ -2772,3 +2772,394 @@ fn a_failed_sharing_link_listing_does_not_put_the_link_in_the_error() {
     assert!(!text.contains(&base), "{text}");
     assert!(text.contains("connection closed"), "{text}");
 }
+
+// -----------------------------------------------------------------------
+// A refusal while the site and the drive are resolved (#3488)
+// -----------------------------------------------------------------------
+
+const SITE_AND_DRIVES: [(&str, &str); 2] = [
+    ("/sites/testsite", r#"{"id": "site1"}"#),
+    (
+        "/sites/site1/drives",
+        r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#,
+    ),
+];
+
+const ONE_FILE: &str =
+    r#"{"value":[{"name":"a.txt","size":1,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}"#;
+
+/// The requests that resolve the library: the one at `refused_at` answers the initial token with a
+/// 401, and everything answers the refreshed one. Each is expected exactly as often as one refresh
+/// and one retry of the resolution send it.
+fn resolution_refused_once(server: &mut Server, refused_at: usize) -> Vec<mockito::Mock> {
+    let mut mocks = Vec::new();
+    for (index, (path, body)) in SITE_AND_DRIVES.into_iter().enumerate() {
+        let refused = index == refused_at;
+        mocks.push(
+            server
+                .mock("GET", path)
+                .match_header("authorization", "Bearer initial_token")
+                .with_status(if refused { 401 } else { 200 })
+                .with_body(if refused { "Unauthorized" } else { body })
+                .expect(usize::from(index <= refused_at))
+                .create(),
+        );
+        mocks.push(
+            server
+                .mock("GET", path)
+                .match_header("authorization", "Bearer refreshed_token")
+                .with_status(200)
+                .with_body(body)
+                .expect(1)
+                .create(),
+        );
+    }
+    mocks
+}
+
+/// The request at `refused_at` answers every token with a 401 and is expected twice: once with the
+/// initial token and once with the refreshed one.
+fn resolution_always_refused(server: &mut Server, refused_at: usize) -> Vec<mockito::Mock> {
+    SITE_AND_DRIVES
+        .into_iter()
+        .enumerate()
+        .map(|(index, (path, body))| {
+            let refused = index == refused_at;
+            server
+                .mock("GET", path)
+                .with_status(if refused { 401 } else { 200 })
+                .with_body(if refused { "Unauthorized" } else { body })
+                .expect(if index <= refused_at { 2 } else { 0 })
+                .create()
+        })
+        .collect()
+}
+
+/// A request of the operation itself, sent once and with the refreshed token.
+fn sent_once_refreshed(server: &mut Server, method: &str, path: &str, body: &str) -> mockito::Mock {
+    server
+        .mock(method, path)
+        .match_header("authorization", "Bearer refreshed_token")
+        .with_status(200)
+        .with_body(body)
+        .expect(1)
+        .create()
+}
+
+fn search_txt(fs: &SharePointFileSystem) -> Result<Vec<FileItem>, AppError> {
+    let mut sink = crate::domain::file_system::VecSink::default();
+    fs.search(
+        Path::new("testsite|testdrive|"),
+        &crate::domain::virtual_path::SearchQuery::new("txt"),
+        &mut sink,
+        None,
+    )?;
+    Ok(sink.items)
+}
+
+#[test]
+fn listing_refreshes_after_a_401_while_the_library_is_resolved() {
+    for refused_at in 0..2 {
+        let mut server = Server::new();
+        let mut mocks = resolution_refused_once(&mut server, refused_at);
+        mocks.push(sent_once_refreshed(
+            &mut server,
+            "GET",
+            "/drives/drive1/root:/folder:/children",
+            ONE_FILE,
+        ));
+
+        let fs = create_test_fs_refreshable(&server.url());
+        let items = collect_directory(&fs, Path::new("testsite|testdrive|folder"))
+            .unwrap_or_else(|e| panic!("refused at {refused_at}: {e:?}"));
+
+        assert_eq!(names(&items), ["..", "a.txt"], "{refused_at}");
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+}
+
+#[test]
+fn search_refreshes_after_a_401_while_the_library_is_resolved() {
+    for refused_at in 0..2 {
+        let mut server = Server::new();
+        let mut mocks = resolution_refused_once(&mut server, refused_at);
+        mocks.push(
+            server
+                .mock(
+                    "GET",
+                    mockito::Matcher::Regex(r"^/drives/drive1/root/search".to_string()),
+                )
+                .match_header("authorization", "Bearer refreshed_token")
+                .with_status(200)
+                .with_body(
+                    r#"{"value": [{"name": "a.txt", "size": 1,
+                        "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+                        "parentReference": {"path": "/drives/drive1/root:/Work"}}]}"#,
+                )
+                .expect(1)
+                .create(),
+        );
+
+        let items = search_txt(&create_test_fs_refreshable(&server.url()))
+            .unwrap_or_else(|e| panic!("refused at {refused_at}: {e:?}"));
+
+        assert_eq!(names(&items), ["a.txt"], "{refused_at}");
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+}
+
+/// The other operations have no retry of their own: the resolution refreshes and is sent again, and
+/// the operation then carries the refreshed token. A deletion reads its token before the first
+/// item, so it has to read it again.
+#[test]
+fn other_operations_refresh_after_a_401_while_the_library_is_resolved() {
+    const FILE: &str = "/drives/drive1/root:/folder/file.txt";
+    let path = PathBuf::from("testsite|testdrive|folder/file.txt");
+    for refused_at in 0..2 {
+        let mut server = Server::new();
+        let mut mocks = resolution_refused_once(&mut server, refused_at);
+        mocks.push(sent_once_refreshed(&mut server, "PATCH", FILE, "{}"));
+        create_test_fs_refreshable(&server.url())
+            .rename(&path, "renamed.txt", None)
+            .unwrap_or_else(|e| panic!("rename, refused at {refused_at}: {e:?}"));
+        for mock in mocks {
+            mock.assert();
+        }
+
+        let mut server = Server::new();
+        let mut mocks = resolution_refused_once(&mut server, refused_at);
+        mocks.push(
+            server
+                .mock("GET", FILE)
+                .match_query(mockito::Matcher::Any)
+                .match_header("authorization", "Bearer refreshed_token")
+                .with_status(200)
+                .with_body(r#"{"id": "item1", "name": "file.txt"}"#)
+                .expect(1)
+                .create(),
+        );
+        mocks.push(sent_once_refreshed(&mut server, "DELETE", FILE, ""));
+        create_test_fs_refreshable(&server.url())
+            .delete_items_partial(std::slice::from_ref(&path), None, None, None, None)
+            .1
+            .unwrap_or_else(|e| panic!("delete, refused at {refused_at}: {e:?}"));
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+}
+
+/// The restore of a deletion reads its token before the first item too.
+#[test]
+fn restore_refreshes_after_a_401_while_the_library_is_resolved() {
+    let mut server = Server::new();
+    let mut mocks = resolution_refused_once(&mut server, 0);
+    // The item is already back at its place, so nothing else is requested.
+    mocks.push(
+        server
+            .mock("GET", "/drives/drive1/root:/folder/file.txt")
+            .match_query(mockito::Matcher::Any)
+            .match_header("authorization", "Bearer refreshed_token")
+            .with_status(200)
+            .with_body(r#"{"id": "item1"}"#)
+            .expect(1)
+            .create(),
+    );
+
+    let (outcome, result) = create_test_fs_refreshable(&server.url()).restore_trashed(
+        &[crate::domain::file_system::TrashedItem {
+            src: PathBuf::from("testsite|testdrive|folder/file.txt"),
+            trash: PathBuf::from("item1|parent1|folder/file.txt"),
+        }],
+        None,
+        None,
+        None,
+    );
+
+    result.unwrap();
+    assert_eq!(outcome.restored.len(), 1);
+    for mock in mocks {
+        mock.assert();
+    }
+}
+
+/// A second 401 ends the operation as [`AppError::Unauthorized`]: no third attempt, and the
+/// operation itself is not sent (the server has no reply for it).
+#[test]
+fn a_second_401_while_the_library_is_resolved_is_not_retried() {
+    type Operation = fn(&SharePointFileSystem) -> Result<(), AppError>;
+    let operations: [(&str, Operation); 4] = [
+        ("list", |fs| {
+            collect_directory(fs, Path::new("testsite|testdrive|folder")).map(|_| ())
+        }),
+        ("search", |fs| search_txt(fs).map(|_| ())),
+        ("get", |fs| {
+            fs.get_item(Path::new("testsite|testdrive|folder"))
+                .map(|_| ())
+        }),
+        ("rename", |fs| {
+            fs.rename(Path::new("testsite|testdrive|folder"), "renamed", None)
+        }),
+    ];
+    for (name, run) in operations {
+        for refused_at in 0..2 {
+            let mut server = Server::new();
+            let mocks = resolution_always_refused(&mut server, refused_at);
+
+            let result = run(&create_test_fs_refreshable(&server.url()));
+
+            assert!(
+                matches!(result, Err(AppError::Unauthorized)),
+                "{name}, refused at {refused_at}: {result:?}"
+            );
+            for mock in mocks {
+                mock.assert();
+            }
+        }
+    }
+}
+
+/// Any other refusal shows the server's reply and does not refresh.
+#[test]
+fn a_403_for_the_drives_shows_the_reply_of_the_server() {
+    let mut server = Server::new();
+    let _site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(403)
+        .with_body(r#"{"error": {"code": "accessDenied"}}"#)
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs_refreshable(&server.url());
+    let error = collect_directory(&fs, Path::new("testsite|testdrive|folder")).unwrap_err();
+
+    assert!(matches!(error, AppError::SharePointError(_)), "{error:?}");
+    assert!(error.to_string().contains("accessDenied"), "{error}");
+    assert_eq!(fs.get_token().unwrap(), "initial_token", "no refresh");
+    drives.assert();
+}
+
+/// An `AuthService` whose sign-ins hand out `tokens` in order, none of which can be renewed. The
+/// first one is signed in.
+fn auth_service_signing_in_as(
+    tokens: &'static [&'static str],
+) -> std::sync::Arc<crate::application::auth_service::AuthService> {
+    use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, RefreshError};
+    use crate::tests::mocks::cloud_auth_mock::{StaticTokenProvider, auth_service_with_provider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct InOrder(&'static [&'static str], AtomicUsize);
+    impl AuthTokenProvider for InOrder {
+        fn login(&self, config: &AuthConfig, parent: Option<isize>) -> Result<AuthToken, AppError> {
+            let token = self.0[self.1.fetch_add(1, Ordering::SeqCst)];
+            StaticTokenProvider::new(token).login(config, parent)
+        }
+        fn refresh(&self, config: &AuthConfig, token: &str) -> Result<AuthToken, RefreshError> {
+            StaticTokenProvider::new("unused").refresh(config, token)
+        }
+    }
+    auth_service_with_provider(
+        std::sync::Arc::new(InOrder(tokens, AtomicUsize::new(0))),
+        ServiceType::SharePoint,
+    )
+}
+
+/// A new sign-in that lands while the refused request is on its way stays: `force_refresh` is told
+/// the token the request carried, not the one held by then (the rule of #3187).
+#[test]
+fn a_sign_in_during_the_401_of_the_resolution_is_kept() {
+    type Operation = fn(&SharePointFileSystem) -> Result<(), AppError>;
+    let operations: [(&str, Operation); 2] = [
+        ("list", |fs| {
+            collect_directory(fs, Path::new("testsite|testdrive|")).map(|_| ())
+        }),
+        ("get", |fs| {
+            fs.get_item(Path::new("testsite|testdrive|")).map(|_| ())
+        }),
+    ];
+    for (name, run) in operations {
+        let mut server = Server::new();
+        // Neither token can be renewed: a refusal of the held one would drop the session.
+        let auth = auth_service_signing_in_as(&["first_token", "second_token"]);
+        let signing_in = std::sync::Arc::clone(&auth);
+        let refused = server
+            .mock("GET", "/sites/testsite")
+            .match_header("authorization", "Bearer first_token")
+            .with_status(401)
+            .with_body_from_request(move |_| {
+                signing_in.start_login(None).unwrap();
+                b"Unauthorized".to_vec()
+            })
+            .expect(1)
+            .create();
+        let _resolved = SITE_AND_DRIVES.map(|(path, body)| {
+            server
+                .mock("GET", path)
+                .match_header("authorization", "Bearer second_token")
+                .with_status(200)
+                .with_body(body)
+                .create()
+        });
+        let _children = server
+            .mock("GET", "/drives/drive1/root/children")
+            .with_status(200)
+            .with_body(ONE_FILE)
+            .create();
+        let _item = server
+            .mock("GET", "/drives/drive1/root")
+            .with_status(200)
+            .with_body(
+                r#"{"name":"root","size":0,"folder":{},"lastModifiedDateTime":"2026-01-01T00:00:00Z"}"#,
+            )
+            .create();
+
+        let fs =
+            SharePointFileSystem::new(std::sync::Arc::clone(&auth)).with_base_url(&server.url());
+        run(&fs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+
+        assert_eq!(auth.get_access_token().unwrap(), "second_token", "{name}");
+        refused.assert();
+    }
+}
+
+/// A cancellation during the 401 of the resolution ends the listing there.
+#[test]
+fn listing_cancelled_during_a_401_of_the_resolution_does_not_refresh() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut server = Server::new();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let pressed = cancel.clone();
+    let site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(401)
+        .with_body_from_request(move |_| {
+            pressed.store(true, Ordering::Relaxed);
+            b"Unauthorized".to_vec()
+        })
+        .expect(1)
+        .create();
+
+    let fs = create_test_fs_refreshable(&server.url());
+    let result = fs.list_directory(
+        Path::new("testsite|testdrive|folder"),
+        &mut crate::domain::file_system::VecSink::default(),
+        Some(&cancel),
+    );
+
+    assert!(
+        matches!(result, Err(AppError::OperationCancelled)),
+        "{result:?}"
+    );
+    assert_eq!(fs.get_token().unwrap(), "initial_token", "no refresh");
+    site.assert();
+}

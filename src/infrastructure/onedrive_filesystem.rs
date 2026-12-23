@@ -630,6 +630,7 @@ impl GraphProvider for OneDriveProvider {
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
+        _token: Option<&str>,
     ) -> Result<Self::Ctx, AppError> {
         let (url_prefix, item_path) = parse_onedrive_path_impl(path);
 

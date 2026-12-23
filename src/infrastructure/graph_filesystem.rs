@@ -122,12 +122,18 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// It takes `&self` so that it can refer to the provider's settings (the kind of OneDrive,
     /// the drive cache of SharePoint, etc.).
     ///
-    /// **Only [`Self::resolve_context`] may call it.** Calling it directly would skip the gate of
-    /// [`reject_name_containing_a_separator`].
+    /// **Only [`Self::resolve_context_with`] may call it.** Calling it directly would skip the gate
+    /// of [`reject_name_containing_a_separator`].
+    ///
+    /// `token` is the access token of a caller that refreshes and retries after a 401 itself: the
+    /// requests of the resolution must carry it, and a 401 for them must come back as
+    /// [`AppError::Unauthorized`]. With `None` a provider that refreshes on a 401 does so here, once
+    /// (#3488). It is not used where [`Self::should_refresh_on_unauthorized`] is `false`.
     fn resolve_context_impl(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
+        token: Option<&str>,
     ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send;
 
     /// Resolves the context from a path (**the single entry point that every verb goes
@@ -139,15 +145,32 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
     /// it were copied to each of them, the rest would be left behind as soon as one was fixed
     /// (#1753 / #1794).
     ///
+    /// The resolution may refresh the access token, so **read the token of the operation after
+    /// it**: one read before may be the one that was refused. The listing and the search, which
+    /// retry a 401 themselves, use [`Self::resolve_context_with`] instead.
+    ///
     /// **Do not override it.**
     fn resolve_context(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
     ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send {
+        self.resolve_context_with(fs, path, None)
+    }
+
+    /// [`Self::resolve_context`] with the access token of a caller that retries a 401 itself, so
+    /// that the token it reports to `force_refresh` is the one that was refused (#3187, #3488).
+    ///
+    /// **Do not override it.**
+    fn resolve_context_with(
+        &self,
+        fs: &GraphFileSystem<Self>,
+        path: &Path,
+        token: Option<&str>,
+    ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send {
         async move {
             reject_name_containing_a_separator::<Self>(path)?;
-            self.resolve_context_impl(fs, path).await
+            self.resolve_context_impl(fs, path, token).await
         }
     }
 
@@ -481,7 +504,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             return P::list_sharing_url(self, url_str.as_ref(), token, cancel).await;
         }
 
-        let ctx = self.provider.resolve_context(self, path).await?;
+        let ctx = self
+            .provider
+            .resolve_context_with(self, path, Some(token))
+            .await?;
         let item_path = P::item_path(&ctx).to_string();
         let content_root = P::content_root(self, &ctx);
 
@@ -611,7 +637,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         // The context is looked up again for every page. OneDrive is equivalent to a synchronous
         // parse and SharePoint has the drive cached, so re-resolving once per page is practically
         // free.
-        let ctx = self.provider.resolve_context(self, path).await?;
+        let ctx = self
+            .provider
+            .resolve_context_with(self, path, Some(token))
+            .await?;
         let item_path = P::item_path(&ctx).to_string();
         let content_root = P::content_root(self, &ctx);
 
@@ -1802,13 +1831,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// one item that increased to the key. A failure of the recycleBin (beta) or an ambiguity of
     /// matching falls to no key (`Ok(None)`) and is not mixed into the success or failure of the
     /// deletion.
-    async fn delete_one_item(
-        &self,
-        token: &str,
-        path: &Path,
-        keyed: bool,
-    ) -> Result<Option<PathBuf>, AppError> {
+    async fn delete_one_item(&self, path: &Path, keyed: bool) -> Result<Option<PathBuf>, AppError> {
         let ctx = self.provider.resolve_context(self, path).await?;
+        // After the resolution, which may have refreshed it (#3488).
+        let token = &self.get_token()?;
         let content_root = P::content_root(self, &ctx);
         let url = item_url(&content_root, P::item_path(&ctx));
         let site_bin = keyed && self.provider.restores_via_site_recycle_bin();
@@ -2170,7 +2196,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     /// The check uses the item_path at the time of deletion that was left in the key
     /// ([`TRASH_KEY_SEP`]). Even if the original path is of the `items/{id}` form, the original
     /// parent and the name are known, and the check need not be skipped.
-    async fn untrash_item(&self, token: &str, src: &Path, key: &Path) -> Result<(), AppError> {
+    async fn untrash_item(&self, src: &Path, key: &Path) -> Result<(), AppError> {
         let TrashKey {
             id,
             parent_id,
@@ -2196,6 +2222,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 (P::content_root(self, &ctx), P::item_path(&ctx).to_string())
             }
         };
+        // After the resolution, which may have refreshed it (#3488).
+        let token = &self.get_token()?;
 
         // 1. Whether a live item exists at the original location.
         match self
@@ -2517,13 +2545,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             let mut deleted: Vec<PathBuf> = Vec::new();
             let mut keys: Vec<Option<PathBuf>> = Vec::new();
             let result = async {
-                let token = self.get_token()?;
                 let total = paths.len();
                 for (i, path) in paths.iter().enumerate() {
                     if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
                         return Err(AppError::OperationCancelled);
                     }
-                    let key = self.delete_one_item(&token, path, keyed).await?;
+                    let key = self.delete_one_item(path, keyed).await?;
                     deleted.push(path.clone());
                     keys.push(key);
                     notify_progress(
@@ -2605,7 +2632,6 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         cancellation_token: Option<&AtomicBool>,
     ) -> (TrashRestoreOutcome, Result<(), AppError>) {
         let run = async {
-            let token = self.get_token()?;
             let total = items.len();
             let mut outcome = TrashRestoreOutcome::default();
             let mut first_err: Option<AppError> = None;
@@ -2614,7 +2640,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     first_err.get_or_insert(AppError::OperationCancelled);
                     break;
                 }
-                match self.untrash_item(&token, &item.src, &item.trash).await {
+                match self.untrash_item(&item.src, &item.trash).await {
                     Ok(()) => outcome.restored.push(item.trash.clone()),
                     Err(e @ AppError::PathNotFound(_)) => {
                         outcome.gone.push(item.trash.clone());

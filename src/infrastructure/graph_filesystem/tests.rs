@@ -55,6 +55,7 @@ impl GraphProvider for TestProvider {
         &self,
         _fs: &GraphFileSystem<Self>,
         path: &Path,
+        _token: Option<&str>,
     ) -> Result<Self::Ctx, AppError> {
         Ok(path.to_string_lossy().into_owned())
     }
@@ -1109,7 +1110,7 @@ fn the_gate_sits_on_the_only_entry_that_yields_a_ctx() {
     );
 
     let ungated = crate::infrastructure::async_utils::block_on_async(
-        fs.provider.resolve_context_impl(&fs, path),
+        fs.provider.resolve_context_impl(&fs, path, None),
     );
     assert!(
         matches!(ungated, Ok(Ok(_))),
