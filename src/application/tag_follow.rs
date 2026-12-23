@@ -1448,7 +1448,8 @@ impl UnarrivedRow {
 }
 
 /// How many rows, items and keys were compared one by one on this thread, for the tests that hold
-/// the work to a linear amount without a clock (#3492).
+/// the work to a linear amount without a clock (#3492): a row with a key, an item with a row, and a key
+/// with an item. Lookups elsewhere are not counted.
 #[cfg(test)]
 pub(crate) mod comparisons {
     thread_local! {
@@ -1531,9 +1532,13 @@ impl UnarrivedRows {
         if rows.peek().is_none() {
             return landed;
         }
+        // By path as well as by location key: the path of a cloud item is a URL (`https://…`,
+        // `gdrive://…`), and put together again from its components it is no longer one.
+        let mut by_path: HashMap<&Path, Vec<usize>> = HashMap::new();
         let mut by_location: HashMap<String, Vec<usize>> = HashMap::new();
         let mut depths = HashSet::new();
         for (n, (src, _)) in items.iter().enumerate() {
+            by_path.entry(src).or_default().push(n);
             by_location
                 .entry(location_match_key(&boundary_url(src)))
                 .or_default()
@@ -1548,19 +1553,26 @@ impl UnarrivedRows {
                 if !depths.contains(&depth) {
                     continue;
                 }
-                let Some(owners) = by_location.get(&location_match_key(&boundary_url(&top))) else {
-                    continue;
-                };
-                for &n in owners {
+                let same_path = by_path.get(top.as_path()).into_iter().flatten();
+                let same_location = by_location
+                    .get(&location_match_key(&boundary_url(&top)))
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&n| {
+                        #[cfg(test)]
+                        comparisons::count();
+                        let src = items[n].0;
+                        top != src
+                            && src.components().count() == depth
+                            && spelled_like(&top, src, &item.exact_components)
+                    });
+                for &n in same_path.chain(same_location) {
                     #[cfg(test)]
                     comparisons::count();
-                    let (src, dest) = items[n];
-                    let is_under = top == src
-                        || (src.components().count() == depth
-                            && spelled_like(&top, src, &item.exact_components));
-                    if !is_under || !applies(row, n) {
+                    if !applies(row, n) {
                         continue;
                     }
+                    let dest = items[n].1;
                     let path = dest
                         .components()
                         .chain(item.path.components().skip(depth))
@@ -2992,7 +3004,7 @@ impl AssignedKeys {
         Self(keys)
     }
 
-    /// The keys at or under `top` (the same as [`is_key_at_or_under`]). `top` itself is apart from
+    /// The keys at or under `top` (the same as `is_key_at_or_under`). `top` itself is apart from
     /// those under it: `top-2` and `top.txt` sort between them.
     fn under(&self, top: &str) -> impl Iterator<Item = &String> {
         let own = self.0.binary_search_by(|key| key.as_str().cmp(top)).ok();
@@ -6901,6 +6913,10 @@ mod tests {
             r"\\wsl.localhost\U\S\F\A.txt",
             "/S/F/A.txt",
             "/S/F/a.txt",
+            "https://contoso.sharepoint.com/sites/s/Docs/F/A.txt",
+            "https://www.dropbox.com/home/F/a.txt",
+            "gdrive://folder/a.txt",
+            "gdrive://folder",
         ];
         paths
             .iter()
@@ -7017,12 +7033,19 @@ mod tests {
             (r"C:\Other", r"D:\T\F"),
             ("/S/F", r"D:\T\F"),
             ("/S/F", "/T/F"),
+            // The path of a cloud item is a URL. Put together again from its components it is no longer
+            // one, so it is the same path with another location key.
+            ("https://contoso.sharepoint.com/sites/s/Docs/F", r"D:\T\F"),
+            ("https://www.dropbox.com/home/F", r"D:\T\F"),
+            ("gdrive://folder", r"D:\T\F"),
         ]
         .map(|(src, dest)| (Path::new(src), Path::new(dest)))
         .into();
+        let mut owned = vec![0; items.len()];
         for (n, row) in rows.iter().enumerate() {
             let landed = UnarrivedRows::landed_under_each([row], &items, |_, _| true);
-            for (item, found) in items.iter().zip(&landed) {
+            for ((item, found), owned) in items.iter().zip(&landed).zip(&mut owned) {
+                *owned += usize::from(!found.is_empty());
                 let want = landed_one_by_one(std::slice::from_ref(row), *item);
                 assert_eq!(found.is_empty(), want.is_empty(), "{row:?} {item:?}");
                 for key in &keys {
@@ -7034,6 +7057,9 @@ mod tests {
             assert_eq!(only[1].is_empty(), landed[1].is_empty(), "{row:?}");
             assert!(only[0].is_empty() && only[2..].iter().all(UnarrivedRows::is_empty));
         }
+        // Every item but `C:\Other` has a row, so none is compared without being looked up.
+        let without: Vec<usize> = (0..items.len()).filter(|&i| owned[i] == 0).collect();
+        assert_eq!(without, [5]);
     }
 
     /// #3492: the sorted keys give the keys at or under an item. Fails when: a neighbor that sorts
@@ -7089,7 +7115,7 @@ mod tests {
         let rename = TagFollowPlan::Rename {
             path: folder.0.into(),
             key: folder.1.clone(),
-            new_name: "F".to_string() + "2",
+            new_name: "F2".to_string(),
         };
         let mut rename_info = folder_info.clone();
         rename_info.items[0].1 = r"C:\S\F2".into();

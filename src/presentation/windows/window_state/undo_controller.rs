@@ -21934,4 +21934,59 @@ mod tests {
             step(record, false);
         }
     }
+
+    /// #3492 (self-review): the path of a cloud item is a URL (`https://…`, `gdrive://…`), which is no
+    /// longer one after it is put together from its components. The Redo of a copy from there leaves out
+    /// a gone file all the same, also one that the record notes under another name. Fails when: the item
+    /// that a row is under is looked up by its URL only.
+    #[test]
+    fn a_copy_redo_from_a_cloud_skips_files_gone_from_the_source() {
+        let dest = PathBuf::from("D:\\T\\F");
+        let copied = |name: &str| TagKeyChange::Copied {
+            to: path_key(&dest.join(name)),
+            tags: Vec::new(),
+        };
+        for (src, gone) in [
+            (
+                "https://contoso.sharepoint.com/sites/s/Docs/F",
+                "https://contoso.sharepoint.com/sites/s/Docs/F/x.txt",
+            ),
+            (
+                "https://www.dropbox.com/home/F",
+                "https://www.dropbox.com/home/F/x.txt",
+            ),
+            ("gdrive://folder", "gdrive://file"),
+        ] {
+            let src = PathBuf::from(src);
+            let mut entry = copy3(vec![copied("x.txt"), copied("y.txt")], Some(vec![2]));
+            let OperationRecord::Copy {
+                items,
+                descendant_landings,
+                ..
+            } = &mut entry.record
+            else {
+                unreachable!()
+            };
+            *items = vec![(src.clone(), dest.clone())];
+            if src.starts_with("gdrive://") {
+                descendant_landings.insert(
+                    src.clone(),
+                    vec![crate::application::job_manager::DescendantLanding {
+                        whole: false,
+                        src: gone.into(),
+                        dest: dest.join("x.txt"),
+                        rel_dir: vec!["F".to_string()],
+                    }],
+                );
+            }
+            let mut info = renamed_info(0, true);
+            info.items = vec![(src, dest.clone())];
+            let info = with_gone(info, &[(gone.into(), true)]);
+            assert_eq!(
+                history_applied_tag_changes(&entry, false, true, Some(&info)),
+                vec![copied("y.txt")],
+                "{gone}"
+            );
+        }
+    }
 }
