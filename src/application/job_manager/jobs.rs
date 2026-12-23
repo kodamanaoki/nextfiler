@@ -11531,6 +11531,72 @@ mod copy_probe_owner_tests {
         assert!(found[0].arrived_in.is_empty());
     }
 
+    /// What comes with the two questions is reported as well when it drags on (#3484): asking for the
+    /// rule of the folders of a gone file, and judging whether a path is asked about after a
+    /// cancellation, which follows its links. Fails when: one of them is left out of the watched part.
+    #[test]
+    fn the_work_around_the_questions_is_watched_too() {
+        /// Finds nothing, and takes long to tell the rule of a folder.
+        struct SlowRules;
+        impl FileSystem for SlowRules {
+            fn list_directory(
+                &self,
+                _: &Path,
+                _: &mut dyn crate::domain::file_system::ListingSink,
+                _: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                Ok(())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                false
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(Vec::new())
+            }
+            fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+                Err(AppError::PathNotFound(path.display().to_string()))
+            }
+            fn name_equivalence_in(
+                &self,
+                _: &Path,
+                _: &[&str],
+            ) -> crate::domain::file_system::NameEquivalence {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                crate::domain::file_system::NameEquivalence::Exact
+            }
+        }
+        let reports = std::sync::atomic::AtomicUsize::new(0);
+        let progress = |info: ProgressInfo| {
+            if info.byte_scope == ByteProgressScope::CheckingTags {
+                reports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let free = AtomicBool::new(false);
+        let fs: Arc<dyn FileSystem> = Arc::new(SlowRules);
+        let item = Path::new("/F");
+        let gone = probe_gone_sources(
+            &[probe("/F", "/F/gone")],
+            std::iter::once((item, &fs)),
+            &free,
+            &progress,
+        );
+        assert_eq!(gone.len(), 1);
+        assert!(reports.swap(0, std::sync::atomic::Ordering::Relaxed) > 0);
+
+        let products = [Product {
+            fs: fs.as_ref(),
+            src: item,
+            dest: Path::new("/G"),
+            noted: &[],
+            all_noted: false,
+        }];
+        gone_after_transfer(gone, &products, fs.as_ref(), &free, &progress, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            false
+        });
+        assert!(reports.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
     /// A job that is already canceled asks nothing.
     /// Fails when the cancellation is not looked at before asking.
     #[test]
