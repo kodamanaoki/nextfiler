@@ -56,17 +56,15 @@ pub fn shorten_url(url: &str) -> Cow<'_, str> {
 ///
 /// A percent-encoded URL (`https%3A%2F%2F…`, the start folder of a search) and one with the
 /// slashes escaped (`https:\/\/…`, JSON) are found too, and so are the spellings with other slashes
-/// that a browser accepts (`https:\\host`, `https:/host`).
+/// that a browser accepts (`https:\\host`, `https:/host`, `https:host.example`). Without any slash
+/// the host has to contain a dot, so that a text such as `http:error` is left alone.
 pub fn shorten_urls_in(text: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut rest = text;
     while let Some(found) = find_url(rest) {
         let (before, from_url) = rest.split_at(found.start);
         let end = url_end(before.ends_with('"'), from_url);
-        // Punctuation of the sentence (`{url}: {error}`, `({url})`) is not part of the URL.
-        let url = from_url[..end].trim_end_matches([':', ',', ';', '.', ')', ']', '}', '\'', '\\']);
-        // Never cut into what `find_url` matched (`https://` alone).
-        let url = &from_url[..url.len().max(found.host_start)];
+        let url = without_punctuation(&from_url[..end], &found);
         out.push_str(before);
         out.push_str(&shortened(url, &found));
         rest = &from_url[url.len()..];
@@ -108,16 +106,42 @@ fn find_url(text: &str) -> Option<Found> {
             host_start += len;
             count += 1;
         }
-        let host_follows = from
-            .get(host_start)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[');
-        (count >= 2 || (count == 1 && host_follows)).then_some(Found {
+        (count >= 2 || host_follows(&from[host_start..], count == 0)).then_some(Found {
             start,
             scheme,
             host_start,
             plain: from[scheme_len..host_start] == *b"://",
         })
     })
+}
+
+/// Whether what follows `https:` or `https:/` looks like a host. `needs_dot` asks for a dot in a name.
+fn host_follows(from_host: &[u8], needs_dot: bool) -> bool {
+    let end = from_host
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || b"/\\?#\"<>".contains(b))
+        .unwrap_or(from_host.len());
+    let host = &from_host[..end];
+    match host.first() {
+        Some(b'[') => host.contains(&b':'),
+        Some(b) if b.is_ascii_alphanumeric() || *b == b'%' || !b.is_ascii() => {
+            !needs_dot || host.contains(&b'.')
+        }
+        _ => false,
+    }
+}
+
+/// `url` without the punctuation of the sentence around it (`{url}: {error}`, `({url})`). It never
+/// cuts into what [`find_url`] matched (`https://` alone) or into an IPv6 host (`https://[::1]`).
+fn without_punctuation<'a>(url: &'a str, found: &Found) -> &'a str {
+    let trimmed = url.trim_end_matches([':', ',', ';', '.', ')', ']', '}', '\'', '\\']);
+    let from_host = &url[found.host_start..];
+    let host_end = if from_host.starts_with('[') {
+        from_host.find(']').map_or(0, |at| at + 1)
+    } else {
+        0
+    };
+    &url[..trimmed.len().max(found.host_start + host_end)]
 }
 
 /// The length of a slash or a backslash at the head of `bytes`, percent-encoded or not.
@@ -393,6 +417,7 @@ mod tests {
             "gdrive://root/abc",
             "sftp://user@host/https",
             "the HTTP status is 404: http:/ and https",
+            "http:error at http::Error, HTTP: a.b",
             "日本語 %3A%2F%2F",
             "",
         ] {
@@ -429,6 +454,16 @@ mod tests {
             (
                 r"open https:\\a.example\EXAMPLE or https:/a.example/EXAMPLE",
                 "open https://a.example/… or https://a.example/…",
+            ),
+            (
+                "input: \"https:a.example/EXAMPLE?key=EXAMPLE x\" https:a.example/EXAMPLE",
+                "input: \"https://a.example/…\" https://a.example/…",
+            ),
+            // The bracket of an IPv6 host is not punctuation; the one around the URL is.
+            ("open_uri: https://[::1]", "open_uri: https://[::1]"),
+            (
+                "[https://[::1]], (https://[::]): https://[::1]/EXAMPLE]",
+                "[https://[::1]], (https://[::]): https://[::1]/…]",
             ),
             // One token with two links: the first one swallows the second.
             (
