@@ -4018,7 +4018,7 @@ fn probe_gone_sources<'a>(
     owners: impl Iterator<Item = (&'a Path, &'a Arc<dyn FileSystem>)>,
     cancel: &std::sync::atomic::AtomicBool,
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
-) -> Vec<(super::SourceFs, PathBuf)> {
+) -> Vec<super::UnarrivedItem> {
     if probes.is_empty() {
         return Vec::new();
     }
@@ -4078,7 +4078,8 @@ fn probe_gone_sources<'a>(
                 }
             }
         }
-        gone
+        // The rules of the folders are asked for as well, so this can take long too.
+        gone_items(gone)
     })
 }
 
@@ -4100,7 +4101,7 @@ fn gone_before<'a>(
     {
         return Err(AppError::OperationCancelled);
     }
-    Ok(gone_items(gone))
+    Ok(gone)
 }
 
 /// One item of the results, as [`gone_after_transfer`] looks below it.
@@ -4205,10 +4206,6 @@ fn gone_after_transfer(
         cancel,
         progress,
     };
-    let (regardless, until_canceled): (Vec<_>, Vec<_>) = asked
-        .into_iter()
-        .zip(paths)
-        .partition(|(_, path)| asked_after_cancel(path));
     // The names in each folder that was looked at; empty if it could not be read.
     let mut names = HashMap::<PathBuf, HashSet<String>>::new();
     // Whether the destination itself spells `path` so. The file system that is asked for `BACK.txt` can
@@ -4233,6 +4230,11 @@ fn gone_after_transfer(
             .contains(name.to_string_lossy().as_ref())
     };
     watched(question, |answered| {
+        // Judging the paths follows their links, which can take long too.
+        let (regardless, until_canceled): (Vec<_>, Vec<_>) = asked
+            .into_iter()
+            .zip(paths)
+            .partition(|(_, path)| asked_after_cancel(path));
         for (group, cancel) in [(regardless, &never), (until_canceled, cancel)] {
             let (asked, paths): (Vec<_>, Vec<_>) = group.into_iter().unzip();
             let answers = dest_fs.try_exists_each(&paths, Some(cancel), answered);
@@ -5917,7 +5919,7 @@ impl FileJob for DuplicateJob {
             })
             .collect();
         let gone_sources = gone_after_transfer(
-            gone_items(gone),
+            gone,
             &products,
             self.fs.as_ref(),
             ctx.cancellation_token,
@@ -11281,7 +11283,7 @@ mod copy_probe_owner_tests {
         }
     }
 
-    fn gone_of(job: &CopyJob, cancel: &AtomicBool) -> Vec<(super::super::SourceFs, PathBuf)> {
+    fn gone_of(job: &CopyJob, cancel: &AtomicBool) -> Vec<super::super::UnarrivedItem> {
         let owners = job.items.iter().map(|o| (o.path.as_path(), &o.fs));
         probe_gone_sources(&job.probe_sources, owners, cancel, &|_| {})
     }
@@ -11311,7 +11313,7 @@ mod copy_probe_owner_tests {
         );
         let cancel = AtomicBool::new(false);
         let gone = gone_of(&job, &cancel);
-        let paths: Vec<PathBuf> = gone.into_iter().map(|(_, p)| p).collect();
+        let paths: Vec<PathBuf> = gone.into_iter().map(|item| item.path).collect();
         assert_eq!(paths, vec![PathBuf::from("idgone")]);
     }
 
@@ -11330,7 +11332,7 @@ mod copy_probe_owner_tests {
         let gone = gone_of(&job, &AtomicBool::new(false));
         assert_eq!(gone.len(), 1);
         assert!(crate::domain::file_system::is_same_filesystem(
-            gone[0].0.0.as_ref(),
+            gone[0].fs.0.as_ref(),
             lacks.as_ref()
         ));
     }
