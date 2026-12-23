@@ -78,6 +78,8 @@ mod parallel_lane_tests;
 mod partial_arrival_tests;
 #[path = "job_manager_test/per_item_fs_tests.rs"]
 mod per_item_fs_tests;
+#[path = "job_manager_test/probe_progress_tests.rs"]
+mod probe_progress_tests;
 #[path = "job_manager_test/refactor_unit_tests.rs"]
 mod refactor_unit_tests;
 #[path = "job_manager_test/rename_tag_tests.rs"]

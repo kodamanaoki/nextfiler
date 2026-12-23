@@ -1542,9 +1542,9 @@ pub(super) fn list_children(
 /// If the expansion continues beyond this time, start notifying "collecting" (#2577). So that no
 /// progress dialog is shown for an expansion that finishes in an instant (in a transfer where the
 /// overwrite confirmation comes first, a dialog does not cut in before it).
-const SLOW_COLLECT: std::time::Duration = std::time::Duration::from_millis(500);
+pub(super) const SLOW_COLLECT: std::time::Duration = std::time::Duration::from_millis(500);
 /// The shortest interval at which "collecting" is sent. So as not to fill the message queue.
-const COLLECT_TICK: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const COLLECT_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Sends [`ByteProgressScope::Collecting`] progress only for an expansion that drags on (#2577).
 ///

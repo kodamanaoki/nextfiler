@@ -265,12 +265,19 @@ fn asks_by_handle(fs: &dyn FileSystem) {
         "/".into(),
         "/DIRA0001/b.txt".into(),
     ];
-    let answers = fs.try_exists_each(&paths, None);
+    let counted = std::cell::Cell::new(0);
+    let count = |n: usize| counted.set(counted.get() + n);
+    let answers = fs.try_exists_each(&paths, None, &count);
+    assert_eq!(
+        counted.get(),
+        paths.len(),
+        "the answers are counted (#3484)"
+    );
     let answers: Vec<bool> = answers.into_iter().map(Result::unwrap).collect();
     assert_eq!(answers, [false, true, false, true, true]);
 
     let canceled = AtomicBool::new(true);
-    let answers = fs.try_exists_each(&paths, Some(&canceled));
+    let answers = fs.try_exists_each(&paths, Some(&canceled), &|_| {});
     assert_eq!(answers.len(), paths.len());
     assert!(
         answers
@@ -291,7 +298,7 @@ fn try_exists_surfaces_communication_failure() {
         .create();
     let fs = MegaFileSystem::new(client_for(&server), "me@example.com".to_string());
     assert!(fs.try_exists(Path::new("/FILE0001")).is_err());
-    assert!(fs.try_exists_each(&["/FILE0001".into()], None)[0].is_err());
+    assert!(fs.try_exists_each(&["/FILE0001".into()], None, &|_| {})[0].is_err());
     assert!(
         !fs.exists(Path::new("/FILE0001")),
         "`exists` folds to false as the compatibility form"

@@ -1440,6 +1440,7 @@ impl FileSystem for SearchFileSystem {
         &self,
         paths: &[PathBuf],
         cancel: Option<&AtomicBool>,
+        answered: &dyn Fn(usize),
     ) -> Vec<Result<bool, AppError>> {
         let paths: Vec<PathBuf> = paths
             .iter()
@@ -1448,7 +1449,7 @@ impl FileSystem for SearchFileSystem {
                 false => path.clone(),
             })
             .collect();
-        self.base_fs.try_exists_each(&paths, cancel)
+        self.base_fs.try_exists_each(&paths, cancel, answered)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {

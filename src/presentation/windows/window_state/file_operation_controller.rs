@@ -1201,8 +1201,14 @@ impl FileOperationController {
         // The `total_items` at this point is "the count found so far", not the final count, so the
         // multi-item variant is chosen so as not to pin it to the single-file window (the case of
         // 1 item).
-        let collecting =
-            info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting;
+        //
+        // The question about tagged files (`CheckingTags`, #3484) is treated in the same way: its
+        // `total_items` is the number of those files, not of the items.
+        let collecting = matches!(
+            info.byte_scope,
+            crate::domain::file_system::ByteProgressScope::Collecting
+                | crate::domain::file_system::ByteProgressScope::CheckingTags
+        );
         if !state.ui.progress_dialogs.contains_key(&job_id) && (info.total_items > 0 || collecting)
         {
             let op = Self::build_operation_label(state, job_id);
@@ -1288,7 +1294,8 @@ impl FileOperationController {
         // visible during the overwrite confirmation that comes after the expansion (the same
         // appearance as a conflict midway through a transfer). It is sent only when the
         // collection exceeds 0.5 seconds, so an expansion that finishes instantly does not appear
-        // ahead of the confirmation, as before.
+        // ahead of the confirmation, as before. The same holds for the question about tagged files
+        // (`CheckingTags`, #3484).
         if (info.processed_items > 0 || info.total_bytes > 0 || collecting) && !entry.shown {
             entry.dialog.reveal();
             entry.shown = true;
@@ -1321,6 +1328,13 @@ impl FileOperationController {
         }
         if info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting {
             return crate::fl!("progress-collecting-items", found = info.total_items);
+        }
+        if info.byte_scope == crate::domain::file_system::ByteProgressScope::CheckingTags {
+            return crate::fl!(
+                "progress-checking-tags",
+                done = info.processed_items,
+                total = info.total_items
+            );
         }
         estimator
             .observe(now, info)
@@ -1583,6 +1597,45 @@ mod tests {
                 "found={found}: the multi-file one is chosen ({totals:?})"
             );
         }
+    }
+
+    /// The question about tagged files (#3484) shows the dialog like a collection, also before the
+    /// first answer, and the report that ends it clears the text and leaves the dialog open.
+    ///
+    /// Fails when: the dialog is not created or not shown, the single-file window is chosen, or the
+    /// text or its numbers are missing or stay.
+    #[test]
+    fn checking_tags_progress_shows_the_dialog() {
+        use crate::domain::file_system::ByteProgressScope;
+        crate::tests::i18n::init_i18n();
+        let window = HWND(std::ptr::null_mut());
+        let (mut state, dialog, _fs) = setup_test_state();
+        let job = crate::application::job_manager::JobId::from_raw(1);
+        let mut checking = progress_payload(job, 1, 0);
+        checking.info.byte_scope = ByteProgressScope::CheckingTags;
+        FileOperationController::handle_file_op_progress(&mut state, window, checking);
+        assert!(state.ui.progress_dialogs[&job].shown);
+        assert_eq!(*dialog.progress_created_totals.lock().unwrap(), [2]);
+        FileOperationController::handle_file_op_progress(
+            &mut state,
+            window,
+            progress_payload(job, 1, 0),
+        );
+        assert!(state.ui.progress_dialogs[&job].shown);
+
+        let mut estimator = crate::application::transfer_rate::TransferRateEstimator::default();
+        let mut line = |scope| {
+            let mut info = progress_info(120, 0, 0, scope);
+            info.processed_items = 3;
+            FileOperationController::rate_line(&mut estimator, std::time::Instant::now(), &info)
+        };
+        let text = line(ByteProgressScope::CheckingTags);
+        assert_eq!(
+            text,
+            crate::fl!("progress-checking-tags", done = 3, total = 120)
+        );
+        assert!(text.contains('3') && text.contains("120"), "{text}");
+        assert_eq!(line(ByteProgressScope::Item), "");
     }
 
     #[test]

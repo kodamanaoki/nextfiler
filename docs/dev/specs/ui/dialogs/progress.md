@@ -18,7 +18,8 @@ The switching is done by `DialogService::create_progress_dialog(parent, total_it
 `total_items == 0` is the initialization notification of `IFileOperation` and is ignored before a window is created (§4), so a dialog is never actually
 created with 0. When the collection of the targets drags on and the window is shown at `ByteProgressScope::Collecting` (§6-1),
 `total_items` is "the number found so far", not the final number, so to avoid a window fixed to a single item
-it is passed as `total_items.max(2)` to make it choose the dialog for multiple files.
+it is passed as `total_items.max(2)` to make it choose the dialog for multiple files. The same holds for `CheckingTags` (#3484), where it is the number
+of tagged files.
 
 ### One per job (#2021)
 
@@ -164,8 +165,8 @@ The range of a progress bar is set with `PBM_SETRANGE32`.
 ## 4. Display timing
 
 The dialog is not shown right after the window is created, but `FileOperationController` calls `reveal()` and shows it at **the first progress after the actual processing has started**
-(`processed_items > 0`, the file size became known and `total_bytes > 0`, or the collection of the targets dragged on and
-`ByteProgressScope::Collecting` arrived).
+(`processed_items > 0`, the file size became known and `total_bytes > 0`, or the collection of the targets or the question about
+tagged files dragged on and `ByteProgressScope::Collecting` / `CheckingTags` arrived).
 
 ```
 handle_file_op_progress()
@@ -182,6 +183,14 @@ and is ignored, and a window is created only when `total_items > 0 || collecting
 **During collection (`Collecting`, #2577) is an exception, and it is shown even before the overwrite confirmation.** `Collecting` is sent only when the collection of the targets, such as extraction reading the metadata one by one,
 exceeds 0.5 seconds. Without it, nothing would be visible with the processed count at 0, and the user would be made to wait with no means of canceling. As a trade-off, a window that has been shown stays shown during the overwrite confirmation that comes after the collection (the same appearance as when a conflict happens midway through a transfer). For an extraction that ends in an instant,
 it is not shown before the confirmation as before.
+
+**The question about tagged files (`CheckingTags`, #3484) is treated in the same way.** A copy, a move, a duplicate and a rename (single and
+batch, with their Undo and Redo) ask which tagged files below their items are gone ([the tag specification](../tags.md)), before they start and again
+after they are done. When one of the two takes longer than 0.5 seconds, the window is shown. `watched` in `job_manager/probe_progress.rs` sends it every
+0.25 seconds from a thread of its own, so it arrives also while a single answer is awaited. Canceling before the start carries and renames nothing; the answer that is
+awaited has to come first. Canceling after the end only stops the question: what was carried or renamed stays. When the question ends, one `Item`
+report takes its text away, so that it does not stay behind an overwrite confirmation; that report is exempt from the throttle of
+`FileOperationWindowsNotifier`.
 
 ---
 
@@ -240,6 +249,7 @@ whether the rate and remaining time can be shown is decided by this.
 | `Ratio` | A substitute scale that is not bytes (the percentage of a Graph server-side copy) | Not shown | Not shown |
 | `Calculating` | Calculating the total (the byte values are 0) | Not shown (shows "Calculating size..." instead) | Not shown |
 | `Collecting` | In the middle of collecting what to carry (descent, expansion of masks, #2577). The byte values are 0, and `total_items` is the number found so far | Not shown (shows `progress-collecting-items` instead) | Not shown |
+| `CheckingTags` | Asking which tagged files are gone (#3484). The byte values are 0, `total_items` is the number of files to ask about, and `processed_items` that of the answers so far (an archive answers all at once, so it stays 0) | Not shown (shows `progress-checking-tags` instead) | Not shown |
 | `Verify` | The verification stage after a copy (#1387). The total is the whole job in the verification stage, and since both the source and the destination are read, it is twice the sum of the targets | Shown | Shown (the same as `Job`) |
 
 The estimation is done by [`TransferRateEstimator`](../../../../../src/application/transfer_rate.rs), which calculates the rate as a moving average from the samples that fall within the latest 3-second window
@@ -397,6 +407,7 @@ The "Japanese (gloss)" column gives an English rendering of the value in `assets
 | `duration-seconds` | about {$seconds} seconds | about {$seconds} sec |
 | `progress-calculating-size` | "Calculating size..." | Calculating size... |
 | `progress-collecting-items` | "Collecting the targets…" ({ $found } items) | Collecting items... ({ $found } found) |
+| `progress-checking-tags` | "Checking the files with tags…" ({ $done } / { $total } items) | Checking tagged files... ({ $done } of { $total }) |
 | `progress-operation-verifying` | { $operation } ("verifying") | { $operation } (verifying) |
 | `finish-action-label` | "When done:" | When done: |
 | `finish-action-none` | "Do nothing" | Do nothing |

@@ -1246,7 +1246,16 @@ mod tests {
     fn file_progress_text_fits_every_catalog() {
         use crate::presentation::dialogs::layout_constants::{
             assert_combo_item_fits_in_every_catalog, assert_label_fits_in_every_catalog,
+            assert_label_with_samples_fits_in_every_catalog,
         };
+
+        // The text in the row of the speed while tagged files are asked about (#3484).
+        assert_label_with_samples_fits_in_every_catalog(
+            "progress-checking-tags",
+            &[("done", "999"), ("total", "999")],
+            DIALOG_WIDTH - DIALOG_MARGIN_X - MARGIN_RIGHT,
+            RATE_TEXT_H,
+        );
 
         assert_label_fits_in_every_catalog(
             "finish-action-label",

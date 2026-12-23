@@ -1,4 +1,5 @@
 use super::file_op;
+use super::probe_progress::watched;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget, hash_stream};
 use crate::application::file_signature::SignatureVerifier;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
@@ -260,7 +261,7 @@ impl TransferUndoAccumulator {
         &mut self,
         gone: Vec<super::UnarrivedItem>,
         dest_fs: &dyn FileSystem,
-        cancel: &std::sync::atomic::AtomicBool,
+        ctx: &JobContext,
         asked_after_cancel: impl Fn(&std::path::Path) -> bool,
     ) {
         if gone.is_empty() {
@@ -295,8 +296,14 @@ impl TransferUndoAccumulator {
             noted: &partial.descendants,
             all_noted: partial.merged || partial.paired,
         }));
-        self.gone_sources =
-            gone_after_transfer(gone, &products, dest_fs, cancel, asked_after_cancel);
+        self.gone_sources = gone_after_transfer(
+            gone,
+            &products,
+            dest_fs,
+            ctx.cancellation_token,
+            ctx.progress,
+            asked_after_cancel,
+        );
     }
 
     /// Takes in the intermediate folders under the destination that were confirmed or created
@@ -4004,11 +4011,13 @@ fn gone_items(gone: Vec<(super::SourceFs, PathBuf)>) -> Vec<super::UnarrivedItem
 /// probe whose item has no owner is ignored. Where the same path is sent from two connections at once,
 /// both are asked, and each answers for its own item. The paths of one file system are asked in one
 /// `try_exists_each` call, each once. Only `Ok(false)` counts: an error is "unknown" and is left out,
-/// so that a tag is kept rather than dropped. Stops asking when the job is canceled.
+/// so that a tag is kept rather than dropped. Stops asking when the job is canceled. A question that
+/// drags on is reported ([`watched`], #3484).
 fn probe_gone_sources<'a>(
     probes: &[super::SourceProbe],
     owners: impl Iterator<Item = (&'a Path, &'a Arc<dyn FileSystem>)>,
     cancel: &std::sync::atomic::AtomicBool,
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
 ) -> Vec<(super::SourceFs, PathBuf)> {
     if probes.is_empty() {
         return Vec::new();
@@ -4050,19 +4059,43 @@ fn probe_gone_sources<'a>(
             }
         }
     }
-    let mut gone = Vec::new();
-    for (fs, paths, _) in groups {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let answers = fs.try_exists_each(&paths, Some(cancel));
-        for (path, answer) in paths.into_iter().zip(answers) {
-            if matches!(answer, Ok(false)) {
-                gone.push((super::SourceFs(fs.clone()), path));
+    let total = groups.iter().map(|(_, paths, _)| paths.len()).sum();
+    watched(total, progress, |answered| {
+        let mut gone = Vec::new();
+        for (fs, paths, _) in groups {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let answers = fs.try_exists_each(&paths, Some(cancel), answered);
+            for (path, answer) in paths.into_iter().zip(answers) {
+                if matches!(answer, Ok(false)) {
+                    gone.push((super::SourceFs(fs.clone()), path));
+                }
             }
         }
+        gone
+    })
+}
+
+/// Asks, before anything is transferred or renamed, which of `probes` are certainly absent
+/// ([`probe_gone_sources`]). If the job is canceled meanwhile, nothing is carried or renamed: what was
+/// not asked about would count as present, and its tag would go to a place without a file.
+fn gone_before<'a>(
+    probes: &[super::SourceProbe],
+    owners: impl Iterator<Item = (&'a Path, &'a Arc<dyn FileSystem>)>,
+    ctx: &JobContext,
+) -> Result<Vec<super::UnarrivedItem>, AppError> {
+    if probes.is_empty() {
+        return Ok(Vec::new());
     }
-    gone
+    let gone = probe_gone_sources(probes, owners, ctx.cancellation_token, ctx.progress);
+    if ctx
+        .cancellation_token
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(AppError::OperationCancelled);
+    }
+    Ok(gone_items(gone))
 }
 
 /// One item of the results, as [`gone_after_transfer`] looks below it.
@@ -4086,12 +4119,14 @@ struct Product<'a> {
 /// is asked by the names below it; where the folder of the source tells names apart by case, the listing
 /// of the product must spell the name the same, or it is another file. Only `Ok(true)` counts: what was absent
 /// before the transfer stays gone when the answer is an error, as after a cancellation. A path for which
-/// `asked_after_cancel` holds is asked about also then.
+/// `asked_after_cancel` holds is asked about also then. A question that drags on is reported as before
+/// the transfer (#3484).
 fn gone_after_transfer(
     gone: Vec<super::UnarrivedItem>,
     products: &[Product<'_>],
     dest_fs: &dyn FileSystem,
     cancel: &std::sync::atomic::AtomicBool,
+    progress: &(dyn Fn(ProgressInfo) + Send + Sync),
     asked_after_cancel: impl Fn(&Path) -> bool,
 ) -> Vec<super::GoneSource> {
     use std::collections::{HashMap, HashSet};
@@ -4159,6 +4194,7 @@ fn gone_after_transfer(
         }
     }
     let never = std::sync::atomic::AtomicBool::new(false);
+    let total = paths.len();
     let (regardless, until_canceled): (Vec<_>, Vec<_>) = asked
         .into_iter()
         .zip(paths)
@@ -4186,23 +4222,26 @@ fn gone_after_transfer(
             })
             .contains(name.to_string_lossy().as_ref())
     };
-    for (group, cancel) in [(regardless, &never), (until_canceled, cancel)] {
-        let (asked, paths): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-        let answers = dest_fs.try_exists_each(&paths, Some(cancel));
-        for (((number, at, depth), path), answer) in asked.into_iter().zip(&paths).zip(answers) {
-            let source = &mut out[number];
-            // The last `depth` names, those below the landing, from the last one up.
-            let exact_below = source.item.exact_components.iter().rev().take(depth);
-            let is_it = matches!(answer, Ok(true))
-                && path
-                    .ancestors()
-                    .zip(exact_below)
-                    .all(|(at, exact)| !exact || is_spelled(at, cancel));
-            if is_it {
-                source.arrived_in.push(products[at].dest.to_path_buf());
+    watched(total, progress, |answered| {
+        for (group, cancel) in [(regardless, &never), (until_canceled, cancel)] {
+            let (asked, paths): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+            let answers = dest_fs.try_exists_each(&paths, Some(cancel), answered);
+            for (((number, at, depth), path), answer) in asked.into_iter().zip(&paths).zip(answers)
+            {
+                let source = &mut out[number];
+                // The last `depth` names, those below the landing, from the last one up.
+                let exact_below = source.item.exact_components.iter().rev().take(depth);
+                let is_it = matches!(answer, Ok(true))
+                    && path
+                        .ancestors()
+                        .zip(exact_below)
+                        .all(|(at, exact)| !exact || is_spelled(at, cancel));
+                if is_it {
+                    source.arrived_in.push(products[at].dest.to_path_buf());
+                }
             }
         }
-    }
+    });
     out
 }
 
@@ -4226,26 +4265,15 @@ fn on_local_disk(fs: &dyn FileSystem) -> impl Fn(&Path) -> bool {
 }
 
 /// Asks, before the rename of `targets`, which of `probes` are certainly absent (#3476), as a move
-/// does. If the job is canceled meanwhile, nothing is renamed: what was not asked about would count
-/// as present, and its tag would be moved to a name without a file.
+/// does ([`gone_before`]).
 fn gone_before_rename<'a>(
     probes: &[super::SourceProbe],
     targets: impl IntoIterator<Item = &'a PathBuf>,
     fs: &Arc<dyn FileSystem>,
     ctx: &JobContext,
 ) -> Result<Vec<super::UnarrivedItem>, AppError> {
-    if probes.is_empty() {
-        return Ok(Vec::new());
-    }
     let owners = targets.into_iter().map(|target| (target.as_path(), fs));
-    let gone = gone_items(probe_gone_sources(probes, owners, ctx.cancellation_token));
-    if ctx
-        .cancellation_token
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Err(AppError::OperationCancelled);
-    }
-    Ok(gone)
+    gone_before(probes, owners, ctx)
 }
 
 /// An item that a job renamed, for [`gone_after_rename`].
@@ -4344,6 +4372,7 @@ fn gone_after_rename(
         &products,
         fs.as_ref(),
         ctx.cancellation_token,
+        ctx.progress,
         on_local_disk(fs.as_ref()),
     )
 }
@@ -4376,27 +4405,6 @@ pub struct CopyJob {
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
     /// Whether to re-read and compare the source and destination after copying (#1387).
     pub verify: bool,
-}
-
-impl CopyJob {
-    /// Asks, before the transfer, which of [`probe_sources`](Self::probe_sources) are certainly
-    /// absent (#3461). The file system asked is that of the item the probe names (not found by
-    /// path prefix: a flat-ID source such as Google Drive has children whose path does not start
-    /// with the parent's). The paths of one file system are asked in one `try_exists_each` call.
-    /// Only `Ok(false)` counts: an error is "unknown" and is left out, so that a tag is kept
-    /// rather than dropped. Stops asking when the job is canceled.
-    fn probe_gone_sources(
-        &self,
-        cancel: &std::sync::atomic::AtomicBool,
-    ) -> Vec<(super::SourceFs, PathBuf)> {
-        probe_gone_sources(
-            &self.probe_sources,
-            self.items
-                .iter()
-                .map(|owner| (owner.path.as_path(), &owner.fs)),
-            cancel,
-        )
-    }
 }
 
 impl FileJob for CopyJob {
@@ -4485,7 +4493,13 @@ impl FileJob for CopyJob {
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         undo.note_settled(&settled);
-        let gone = gone_items(self.probe_gone_sources(ctx.cancellation_token));
+        let gone = gone_before(
+            &self.probe_sources,
+            self.items
+                .iter()
+                .map(|owner| (owner.path.as_path(), &owner.fs)),
+            ctx,
+        )?;
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -4801,9 +4815,7 @@ impl FileJob for CopyJob {
 
         undo.note_unarrived(&unfinished);
         undo.name_partial_landings(self.dest_fs.as_ref());
-        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx.cancellation_token, |_| {
-            false
-        });
+        undo.note_gone_sources(gone, self.dest_fs.as_ref(), ctx, |_| false);
         undo.finish(&conflict, ctx);
         // The post-copy verification (#1387). Done **after the transfer**, on what could be
         // carried. Even if the transfer failed midway, the files that could be written are
@@ -5313,13 +5325,13 @@ impl FileJob for MoveJob {
         let mut undo = TransferUndoAccumulator::new();
         undo.note_descended(placements);
         undo.note_settled(&settled);
-        let gone = gone_items(probe_gone_sources(
+        let gone = gone_before(
             &self.probe_sources,
             self.items
                 .iter()
                 .map(|owner| (owner.path.as_path(), &owner.fs)),
-            ctx.cancellation_token,
-        ));
+            ctx,
+        )?;
         let mut groups = group_transfer_items(&items);
         if conflict.tracks_own_items() && items.len() + ensure_dirs.len() > 1 {
             groups =
@@ -5660,7 +5672,7 @@ impl FileJob for MoveJob {
         undo.note_gone_sources(
             gone,
             self.dest_fs.as_ref(),
-            ctx.cancellation_token,
+            ctx,
             on_local_disk(self.dest_fs.as_ref()),
         );
         undo.finish(&conflict, ctx);
@@ -5799,6 +5811,7 @@ impl FileJob for DuplicateJob {
                 .iter()
                 .map(|owner| (owner.source.as_path(), &self.fs)),
             ctx.cancellation_token,
+            ctx.progress,
         );
         let mut created: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
@@ -5898,6 +5911,7 @@ impl FileJob for DuplicateJob {
             &products,
             self.fs.as_ref(),
             ctx.cancellation_token,
+            ctx.progress,
             |_| false,
         );
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
@@ -11257,6 +11271,11 @@ mod copy_probe_owner_tests {
         }
     }
 
+    fn gone_of(job: &CopyJob, cancel: &AtomicBool) -> Vec<(super::super::SourceFs, PathBuf)> {
+        let owners = job.items.iter().map(|o| (o.path.as_path(), &o.fs));
+        probe_gone_sources(&job.probe_sources, owners, cancel, &|_| {})
+    }
+
     fn probe(item: &str, path: &str) -> super::super::SourceProbe {
         super::super::SourceProbe {
             item: PathBuf::from(item),
@@ -11281,7 +11300,7 @@ mod copy_probe_owner_tests {
             ],
         );
         let cancel = AtomicBool::new(false);
-        let gone = job.probe_gone_sources(&cancel);
+        let gone = gone_of(&job, &cancel);
         let paths: Vec<PathBuf> = gone.into_iter().map(|(_, p)| p).collect();
         assert_eq!(paths, vec![PathBuf::from("idgone")]);
     }
@@ -11298,7 +11317,7 @@ mod copy_probe_owner_tests {
             vec![source("/home/F", &has), source("/home/F", &lacks)],
             vec![ask.clone(), ask],
         );
-        let gone = job.probe_gone_sources(&AtomicBool::new(false));
+        let gone = gone_of(&job, &AtomicBool::new(false));
         assert_eq!(gone.len(), 1);
         assert!(crate::domain::file_system::is_same_filesystem(
             gone[0].0.0.as_ref(),
@@ -11356,8 +11375,14 @@ mod copy_probe_owner_tests {
                 super::super::SourceFs(from.clone()),
                 PathBuf::from(path),
             )]);
-            let found =
-                gone_after_transfer(gone, &products, &to, &AtomicBool::new(false), |_| false);
+            let found = gone_after_transfer(
+                gone,
+                &products,
+                &to,
+                &AtomicBool::new(false),
+                &|_| {},
+                |_| false,
+            );
             assert_eq!(found.len(), 1);
             let mut at = found[0].arrived_in.clone();
             at.sort();
@@ -11409,8 +11434,14 @@ mod copy_probe_owner_tests {
                 exact_components: vec![exact; path.components().count()],
                 path,
             }];
-            let found =
-                gone_after_transfer(gone, &products, &to, &AtomicBool::new(false), |_| false);
+            let found = gone_after_transfer(
+                gone,
+                &products,
+                &to,
+                &AtomicBool::new(false),
+                &|_| {},
+                |_| false,
+            );
             !found[0].arrived_in.is_empty()
         };
         assert!(!arrived("/s/F/BACK.txt", true));
@@ -11480,7 +11511,7 @@ mod copy_probe_owner_tests {
             exact_components: vec![true; path.components().count()],
             path,
         }];
-        let found = gone_after_transfer(gone, &products, &to, &to.cancel, |_| false);
+        let found = gone_after_transfer(gone, &products, &to, &to.cancel, &|_| {}, |_| false);
         assert_eq!(
             *to.listed.lock().unwrap(),
             vec![(PathBuf::from("/d/F~1"), true)]
@@ -11498,6 +11529,6 @@ mod copy_probe_owner_tests {
             vec![probe("idfolder", "idgone")],
         );
         let cancel = AtomicBool::new(true);
-        assert!(job.probe_gone_sources(&cancel).is_empty());
+        assert!(gone_of(&job, &cancel).is_empty());
     }
 }

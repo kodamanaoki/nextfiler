@@ -76,6 +76,8 @@ pub struct MockFileSystem {
     /// has no registration, so it is `false` = the same answer as the production `exists`, which
     /// folds an `Err`.
     pub unknown_presence: Arc<Mutex<Vec<PathBuf>>>,
+    /// How long each `try_exists` takes (#3484). Zero unless set.
+    pub presence_delay: std::time::Duration,
     /// Whether `delete_items` captures and returns the paths inside the Recycle Bin (#563 /
     /// #1757). Defaults to `false` = capture is unsupported (the cloud equivalent) and it
     /// returns an empty Vec. With `true`, it makes and returns a `$Recycle.Bin`-style path per
@@ -588,6 +590,7 @@ impl MockFileSystem {
             untrashable_paths: Arc::new(Mutex::new(Vec::new())),
             too_large_names: Arc::new(Mutex::new(Vec::new())),
             unknown_presence: Arc::new(Mutex::new(Vec::new())),
+            presence_delay: Default::default(),
             trash_capture: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
             rename_owners: Arc::new(Mutex::new(Vec::new())),
@@ -782,6 +785,12 @@ impl MockFileSystem {
     /// `Err(AppError::Io(os error 59))`. A knob for imitating a momentary NAS drop.
     pub fn presence_unknown(self, paths: Vec<&str>) -> Self {
         *self.unknown_presence.lock().unwrap() = paths.iter().map(PathBuf::from).collect();
+        self
+    }
+
+    /// Makes each `try_exists` take this long, as on a slow server (#3484).
+    pub fn slow_presence(mut self, delay: std::time::Duration) -> Self {
+        self.presence_delay = delay;
         self
     }
 
@@ -1230,6 +1239,7 @@ impl FileSystem for MockFileSystem {
 
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         self.record_exists(path);
+        std::thread::sleep(self.presence_delay);
         let normalized_p = crate::domain::virtual_path::normalize_path_buf(path);
         if self
             .unknown_presence
