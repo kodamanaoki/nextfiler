@@ -64,10 +64,6 @@ pub(crate) async fn list_sharing_url_async(
     token: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<FileItem>, AppError> {
-    log::debug!(
-        "[SharePoint::list_sharing_url_async] sharing_url: {:?}",
-        sharing_url
-    );
     let share_id = encode_sharing_url(sharing_url);
 
     // Fetch the metadata (webUrl) of the shared item
@@ -87,10 +83,6 @@ pub(crate) async fn list_sharing_url_async(
     let folder_web_url = shared_item.web_url.ok_or_else(|| {
         AppError::SharePointError(ErrorDetail::key("error-detail-cloud-no-web-url"))
     })?;
-    log::debug!(
-        "[SharePoint::list_sharing_url_async] folder_web_url: {:?}",
-        folder_web_url
-    );
 
     // Save sharing link → resolved URL in the cache (used by go_up through BackSpace)
     if let Ok(mut cache) = fs.sharing_url_cache.write() {
@@ -163,7 +155,6 @@ pub(crate) async fn list_sharing_url_async(
 /// Old form (backward compatible): site_url|drive_id|item_path separated by pipes
 pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
     let path_str = path.to_string_lossy();
-    log::debug!("[SharePoint::parse_drive_path] input path: {:?}", path_str);
 
     // A SharePoint URL in the https:// form
     if path_str.starts_with("https://")
@@ -179,12 +170,6 @@ pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
         // a name containing `/` at the entry point of `resolve_context`. By the time we get here,
         // no segment contains `/`, i.e. the joining is injective.
         let item_path = VirtualPath::join_sharepoint_item_path(&item_segments);
-        log::debug!(
-            "[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}",
-            site_url,
-            library,
-            item_path
-        );
         return (site_url, library, item_path);
     }
 

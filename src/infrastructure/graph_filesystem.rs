@@ -624,7 +624,6 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             ),
         };
 
-        log::debug!("[{}::search] GET {}", P::SERVICE_NAME, url);
         let response = self
             .client
             .get(&url)

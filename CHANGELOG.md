@@ -21,6 +21,10 @@ not listed.
   transfers works without signing in. They name the cause instead, such as a timeout or a refused
   connection. MEGA already left the address out and is not changed, and neither are the entries
   already in the operation log (#3486).
+- The log (`logs\nextfiler.log`) no longer contains sharing links in full. Of a web address, only
+  the server name is written; the address of an ordinary folder or file on SharePoint, OneDrive or
+  Dropbox keeps its path, without the query. Lines that are already in the log are not changed
+  (#3487).
 
 ## [0.2.1] - 2026-12-05
 

@@ -22,7 +22,7 @@ use windows::core::PCWSTR;
 /// this returns [`AppError::ExternalOpenFailed`] with the scheme name attached. The caller must
 /// notify with a toast and must not leave it unresponsive.
 pub fn open_uri(uri: &str, window: Option<isize>) -> Result<(), AppError> {
-    log::info!("open_uri: {uri}");
+    log::info!("{}", log_line(uri));
 
     let uri_wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
     let hwnd = window.map(|w| HWND(w as *mut _));
@@ -46,6 +46,12 @@ pub fn open_uri(uri: &str, window: Option<isize>) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The line of [`open_uri`] in the log. The URI may be a sharing link (the target of a `.url` file),
+/// so it is shortened here, where its whole extent is known, spaces included (#3487).
+fn log_line(uri: &str) -> String {
+    format!("open_uri: {}", crate::domain::log_url::shorten_url(uri))
+}
+
 /// Extracts the scheme name (`ms-excel` / `https`, etc.) from a URI for error display.
 /// If the scheme cannot be determined, returns the whole URI (to avoid an empty display).
 fn scheme_of(uri: &str) -> String {
@@ -58,6 +64,19 @@ fn scheme_of(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fails when the log line quotes the URI as it is, or keeps what follows a space in it.
+    #[test]
+    fn the_log_line_of_open_uri_is_shortened() {
+        assert_eq!(
+            log_line("https://drive.google.com/file/d/EXAMPLE/view?key=a EXAMPLE"),
+            "open_uri: https://drive.google.com/…"
+        );
+        assert_eq!(
+            log_line("ms-excel:ofe|u|https://contoso.sharepoint.com/:x:/s/Team/EXAMPLE"),
+            "open_uri: ms-excel:ofe|u|https://contoso.sharepoint.com/…"
+        );
+    }
 
     #[test]
     fn scheme_of_extracts_scheme() {

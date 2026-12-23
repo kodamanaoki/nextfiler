@@ -35,6 +35,7 @@ pub mod item_metadata;
 pub mod jump_list;
 pub mod link;
 pub mod live_search;
+pub mod log_url;
 pub mod mouse_gesture;
 pub mod name_matcher;
 pub mod named_presets;

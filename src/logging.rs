@@ -1,4 +1,5 @@
-use log::LevelFilter;
+use log::{LevelFilter, Log, Metadata, Record};
+use nextfiler::domain::log_url::shorten_urls_in;
 use simplelog::{CombinedLogger, TermLogger, TerminalMode, WriteLogger};
 use std::fs::File;
 use std::panic::PanicHookInfo;
@@ -11,6 +12,8 @@ use std::panic::PanicHookInfo;
 /// handed its standard handles over (`cargo run`, the `run-nextfiler` driver, a redirect). Started
 /// from Explorer or a shortcut the terminal half writes nowhere, and the log file is the only
 /// record — which is why panics are written there too ([`install_panic_hook`]).
+///
+/// The URLs in every line are shortened on the way out ([`ShortenUrls`], #3487).
 pub fn init() -> Result<(), Box<dyn std::error::Error>> {
     let log_dir = nextfiler::infrastructure::app_paths::log_dir();
     if !log_dir.exists() {
@@ -50,7 +53,19 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|v| v)
         .build();
 
-    CombinedLogger::init(vec![
+    log::set_boxed_logger(build_logger(log_level, config, log_file))?;
+    log::set_max_level(log_level);
+
+    Ok(())
+}
+
+/// The logger of the app, with the log file given by the caller (for the test).
+fn build_logger(
+    log_level: LevelFilter,
+    config: simplelog::Config,
+    log_file: impl std::io::Write + Send + 'static,
+) -> Box<dyn Log> {
+    Box::new(ShortenUrls(CombinedLogger::new(vec![
         TermLogger::new(
             log_level,
             config.clone(),
@@ -58,9 +73,40 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
             simplelog::ColorChoice::Auto,
         ),
         WriteLogger::new(log_level, config, log_file),
-    ])?;
+    ])))
+}
 
-    Ok(())
+/// Hands every record to the inner logger with its URLs shortened, so that a sharing link does not
+/// stay in the log (#3487).
+///
+/// It is done here and not in each line, because the text of an error can contain a link and
+/// hundreds of lines write an error.
+struct ShortenUrls<L>(L);
+
+impl<L: Log> Log for ShortenUrls<L> {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let text = record.args().to_string();
+        self.0.log(
+            &Record::builder()
+                .metadata(record.metadata().clone())
+                .args(format_args!("{}", shorten_urls_in(&text)))
+                .module_path(record.module_path())
+                .file(record.file())
+                .line(record.line())
+                .build(),
+        );
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
 }
 
 /// Records every panic in the log before the default report goes to stderr (#2998).
@@ -69,11 +115,12 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
 /// ends the app leaves no trace. Panics that are caught and survived (`catch_unwind` around a job,
 /// a preview handler, a rename) are recorded the same way.
 ///
-/// The record does **not** go through the `log` facade: simplelog formats a record while holding
-/// its logger's mutex, so a panic raised inside a log argument's `Display` would make the hook
-/// lock that mutex again on the same thread (a hang instead of a crash), and once the mutex is
-/// poisoned every later panic would panic inside the hook (an abort). The hook opens the log file
-/// itself and also sends the report to the debugger output, which needs no file at all.
+/// The record does **not** go through the `log` facade: simplelog writes a record while holding
+/// its logger's mutex, so a panic raised in there would make the hook lock that mutex again on the
+/// same thread (a hang instead of a crash), and once the mutex is poisoned every later panic would
+/// panic inside the hook (an abort). The hook opens the log file itself and also sends the report
+/// to the debugger output, which needs no file at all. The URLs in the report are shortened as in
+/// the other lines (#3487).
 pub fn install_panic_hook() {
     install_panic_hook_with(|report| {
         use std::io::Write;
@@ -105,7 +152,7 @@ fn timestamp() -> String {
 fn install_panic_hook_with(sink: impl Fn(&str) + Send + Sync + 'static) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        sink(&panic_report(info));
+        sink(&shorten_urls_in(&panic_report(info)));
         previous(info);
     }));
 }
@@ -136,12 +183,54 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    /// A log file in memory.
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Goes through the logger that `init` registers. Fails if a link is written to the log file in
+    /// full, if the level is lost, or if a record below the level is written.
+    #[test]
+    fn the_logger_writes_the_shortened_text() {
+        let file = Buffer::default();
+        let logger = build_logger(
+            LevelFilter::Info,
+            simplelog::Config::default(),
+            file.clone(),
+        );
+        for level in [log::Level::Warn, log::Level::Debug] {
+            logger.log(
+                &Record::builder()
+                    .level(level)
+                    .args(format_args!("listing failed: https://1drv.ms/f/EXAMPLE"))
+                    .build(),
+            );
+        }
+        let written = String::from_utf8(file.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(written.lines().count(), 1, "{written}");
+        assert!(written.contains("[WARN]"), "{written}");
+        assert!(
+            written.ends_with("listing failed: https://1drv.ms/…\n"),
+            "{written}"
+        );
+    }
+
     /// The report carries the message, the location and the thread, and the hook installed
     /// before still runs (the stderr report is not lost).
     ///
-    /// Fails if the hook is not installed, drops one of the three, or does not chain. The panic
-    /// hook is process-global, so the sink keeps only the probe thread's reports: a panic in
-    /// another test of this binary running at the same time does not change the count.
+    /// Fails if the hook is not installed, drops one of the three, does not chain, or writes a
+    /// sharing link in full (#3487). The panic hook is process-global, so the sink keeps only the
+    /// probe thread's reports: a panic in another test of this binary running at the same time does
+    /// not change the count.
     #[test]
     fn panic_hook_reports_message_and_location_then_chains_previous_hook() {
         let chained = Arc::new(AtomicBool::new(false));
@@ -160,7 +249,7 @@ mod tests {
 
         let result = std::thread::Builder::new()
             .name("panic-probe-2998".to_string())
-            .spawn(|| panic!("boom {}", 2998))
+            .spawn(|| panic!("boom {} https://1drv.ms/f/EXAMPLE", 2998))
             .unwrap()
             .join();
         // Restore the default hook for the rest of the process.
@@ -172,6 +261,10 @@ mod tests {
         let report = &reports[0];
         assert!(report.contains("boom 2998"), "message missing: {report}");
         assert!(report.contains("logging.rs:"), "location missing: {report}");
+        assert!(
+            report.contains("https://1drv.ms/…") && !report.contains("f/EXAMPLE"),
+            "the link is not shortened: {report}"
+        );
         assert!(
             report.contains("'panic-probe-2998'"),
             "thread missing: {report}"
