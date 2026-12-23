@@ -197,7 +197,12 @@ fn a_quick_question_reports_nothing() {
     let reports = Mutex::new(0);
     let progress = |_: ProgressInfo| *reports.lock().unwrap() += 1;
     let hour = Duration::from_secs(3600);
-    assert_eq!(watched_after(hour, 3, &progress, |_| 7), 7);
+    let answer = watched_after(hour, 3, &progress, |_| {
+        // Long enough for a report that does not wait for the threshold.
+        std::thread::sleep(Duration::from_millis(100));
+        7
+    });
+    assert_eq!(answer, 7);
     assert_eq!(watched_after(Duration::ZERO, 0, &progress, |_| 7), 7);
     assert_eq!(*reports.lock().unwrap(), 0);
 }
@@ -214,7 +219,9 @@ fn a_slow_question_reports_the_number_of_answers() {
     watched_after(Duration::ZERO, 5, &progress, |answered| {
         answered(2);
         answered(1);
-        while next() != (ByteProgressScope::CheckingTags, 3, 5) {}
+        // The first report can be from before the answers.
+        let counted = (0..20).any(|_| next() == (ByteProgressScope::CheckingTags, 3, 5));
+        assert!(counted, "no report has the three answers");
     });
     let last = received.try_iter().last();
     assert_eq!(last, Some((ByteProgressScope::Item, 0, 5)));
