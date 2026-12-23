@@ -284,6 +284,10 @@ pub enum ByteProgressScope {
     /// uses it to show the progress dialog — with the processed count staying at 0 the dialog would
     /// not appear, and the means of canceling would not be visible either.
     Collecting,
+    /// Asking which tagged files are gone, before or after a transfer or a rename (#3484). The byte
+    /// values are 0; `total_items` is the number of files to ask about and `processed_items` that of
+    /// the answers so far. Like [`Collecting`](Self::Collecting) it is sent only when it takes long.
+    CheckingTags,
     /// The verification phase after a copy (#1387). The byte values are the total / processed
     /// amount of the whole job **of the verification phase** (twice the sum of the target files,
     /// since both the source and the destination are read), and like [`Job`](Self::Job) the
@@ -1182,10 +1186,15 @@ pub trait FileSystem: Send + Sync {
     /// single lookup is expensive (an archive: every lookup scans it) overrides this to answer
     /// all of them from one pass. So does one whose `try_exists` also reads an ID as a name (MEGA):
     /// the paths here are those of items that were there, and only the item itself counts (#3471).
+    ///
+    /// `answered` is called with the number of paths answered since the last call, for the progress of
+    /// a slow question (#3484). What is left out by a cancellation is not counted, and a file system
+    /// that answers all of them at once calls it once at the end.
     fn try_exists_each(
         &self,
         paths: &[PathBuf],
         cancel: Option<&AtomicBool>,
+        answered: &dyn Fn(usize),
     ) -> Vec<Result<bool, AppError>> {
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
@@ -1193,6 +1202,7 @@ pub trait FileSystem: Send + Sync {
                 out.push(Err(AppError::OperationCancelled));
             } else {
                 out.push(self.try_exists(p));
+                answered(1);
             }
         }
         out
@@ -5208,21 +5218,25 @@ mod tests {
 
     /// The default `try_exists_each` keeps one answer per path and fills the rest with
     /// `OperationCancelled` once canceled. Fails when the length differs from `paths`, or when
-    /// the paths after the cancellation are still asked.
+    /// the paths after the cancellation are still asked, or when the answers are not counted (#3484).
     #[test]
     fn try_exists_each_default_answers_every_path_and_honors_cancel() {
         let fs = crate::tests::mocks::MockFileSystem::new(vec!["a"]);
         let paths = [PathBuf::from("a"), PathBuf::from("b")];
         let free = AtomicBool::new(false);
-        let got = fs.try_exists_each(&paths, Some(&free));
+        let counted = std::cell::RefCell::new(Vec::new());
+        let count = |n: usize| counted.borrow_mut().push(n);
+        let got = fs.try_exists_each(&paths, Some(&free), &count);
         assert!(matches!(got.as_slice(), [Ok(true), Ok(false)]));
+        assert_eq!(*counted.borrow(), [1, 1], "each answer is counted");
 
         let canceled = AtomicBool::new(true);
-        let got = fs.try_exists_each(&paths, Some(&canceled));
+        let got = fs.try_exists_each(&paths, Some(&canceled), &count);
         assert_eq!(got.len(), 2);
         assert!(
             got.iter()
                 .all(|r| matches!(r, Err(AppError::OperationCancelled)))
         );
+        assert_eq!(counted.borrow().len(), 2, "a path left out is not counted");
     }
 }

@@ -238,6 +238,7 @@ impl FileSystem for ArchiveFileSystem {
         &self,
         paths: &[PathBuf],
         cancel: Option<&AtomicBool>,
+        answered: &dyn Fn(usize),
     ) -> Vec<Result<bool, AppError>> {
         let mut out: Vec<Option<Result<bool, AppError>>> = Vec::with_capacity(paths.len());
         let mut asked_at = Vec::new();
@@ -252,10 +253,18 @@ impl FileSystem for ArchiveFileSystem {
                 asked.push(PathBuf::from(key));
             }
         }
+        // One scan answers all of them, so there is no count in between.
+        answered(paths.len() - asked.len());
         if !asked.is_empty() {
             let answers = self
                 .provider
                 .exists_each(&self.archive_path, &asked, cancel);
+            answered(
+                answers
+                    .iter()
+                    .filter(|a| !matches!(a, Err(AppError::OperationCancelled)))
+                    .count(),
+            );
             for (i, answer) in asked_at.into_iter().zip(answers) {
                 out[i] = Some(answer);
             }
@@ -1982,7 +1991,7 @@ mod tests {
 
         let ordering = std::sync::atomic::Ordering::Relaxed;
         let got: Vec<bool> = fs
-            .try_exists_each(&paths, None)
+            .try_exists_each(&paths, None, &|_| {})
             .into_iter()
             .map(|r| r.unwrap())
             .collect();
@@ -2050,7 +2059,10 @@ mod tests {
             PathBuf::from(""),
             PathBuf::from("b.txt"),
         ];
-        let got = fs.try_exists_each(&paths, None);
+        let counted = std::cell::Cell::new(0);
+        let count = |n: usize| counted.set(counted.get() + n);
+        let got = fs.try_exists_each(&paths, None, &count);
+        assert_eq!(counted.get(), 3, "the answers are counted (#3484)");
         assert_eq!(got.len(), 3);
         assert!(matches!(got[0], Ok(false)));
         assert!(matches!(got[1], Ok(true)));

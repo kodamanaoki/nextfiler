@@ -1314,6 +1314,7 @@ impl FileSystem for MegaFileSystem {
         &self,
         paths: &[PathBuf],
         cancel: Option<&AtomicBool>,
+        answered: &dyn Fn(usize),
     ) -> Vec<Result<bool, AppError>> {
         paths
             .iter()
@@ -1321,7 +1322,9 @@ impl FileSystem for MegaFileSystem {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(AppError::OperationCancelled);
                 }
-                self.with_tree(|tree| Ok(path::is_there(tree, path)))
+                let answer = self.with_tree(|tree| Ok(path::is_there(tree, path)));
+                answered(1);
+                answer
             })
             .collect()
     }

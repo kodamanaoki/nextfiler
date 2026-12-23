@@ -185,7 +185,8 @@ fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
         ByteProgressScope::Item => info.total_items <= 1,
         ByteProgressScope::Ratio
         | ByteProgressScope::Calculating
-        | ByteProgressScope::Collecting => false,
+        | ByteProgressScope::Collecting
+        | ByteProgressScope::CheckingTags => false,
     };
     known.then(|| info.total_bytes.saturating_sub(info.processed_bytes))
 }

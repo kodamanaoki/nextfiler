@@ -91,7 +91,7 @@ src/
 │   ├── job_manager.rs             # Managing file operation jobs (JobManager)
 │   ├── job_manager/               # jobs (FileJob implementation per operation) / scheduler (Exclusive key reservation) /
 │   │                              #   checksum_jobs / text_convert_jobs / image_rotate_jobs / diff_fetch / edit_write_back /
-│   │                              #   flatten_descend / same_name / transfer_timestamps
+│   │                              #   flatten_descend / same_name / transfer_timestamps / probe_progress
 │   ├── job_manager_test/          # Tests of JobManager (cross-FS, conflict resolution, etc.)
 │   ├── jump_list.rs               # Building the two categories shown in the Jump List (#799)
 │   ├── launch_rules.rs            # The table of "which file name is opened with which prefix" (#1384 / #1358 / #1919)

@@ -490,6 +490,7 @@ impl FileSystem for TagAggregateFileSystem {
         &self,
         paths: &[PathBuf],
         cancel: Option<&AtomicBool>,
+        answered: &dyn Fn(usize),
     ) -> Vec<Result<bool, AppError>> {
         paths
             .iter()
@@ -498,10 +499,12 @@ impl FileSystem for TagAggregateFileSystem {
                     return Err(AppError::OperationCancelled);
                 }
                 if self.is_own_location(path) {
-                    return self.try_exists(path);
+                    let answer = self.try_exists(path);
+                    answered(1);
+                    return answer;
                 }
-                let (fs, target) = self.delegate(path)?;
-                fs.try_exists_each(&[target], cancel)
+                let (fs, target) = self.delegate(path).inspect_err(|_| answered(1))?;
+                fs.try_exists_each(&[target], cancel, answered)
                     .pop()
                     .unwrap_or(Err(AppError::OperationCancelled))
             })
@@ -716,7 +719,9 @@ mod tests {
             &self,
             paths: &[PathBuf],
             _cancel: Option<&AtomicBool>,
+            answered: &dyn Fn(usize),
         ) -> Vec<Result<bool, AppError>> {
+            answered(paths.len());
             let mut probed = self.probed.lock().unwrap();
             probed.extend(paths.iter().map(|p| format!("each {}", p.display())));
             paths.iter().map(|p| Ok(self.exists(p))).collect()
@@ -1207,7 +1212,10 @@ mod tests {
             PathBuf::from(r"archive:///C:/a.zip!/dir/x.txt"),
         ];
 
-        let answers = fs.try_exists_each(&paths, None);
+        let counted = std::cell::Cell::new(0);
+        let count = |n: usize| counted.set(counted.get() + n);
+        let answers = fs.try_exists_each(&paths, None, &count);
+        assert_eq!(counted.get(), 2, "the answers of the delegate are counted");
         assert!(
             matches!(answers.as_slice(), [Ok(false), Ok(true)]),
             "{answers:?}"
@@ -1217,7 +1225,7 @@ mod tests {
             [r"each dir\missing.txt", r"each dir\x.txt"],
             "the delegate's own batch method is asked"
         );
-        let answers = fs.try_exists_each(&paths, Some(&AtomicBool::new(true)));
+        let answers = fs.try_exists_each(&paths, Some(&AtomicBool::new(true)), &|_| {});
         assert!(matches!(
             answers.as_slice(),
             [

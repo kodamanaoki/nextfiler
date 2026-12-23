@@ -890,6 +890,10 @@ kept as `a~1.txt` (a folder too). The job notes those pairs of source and landin
 pair. The Undo of such a move brings the file back under its new name, so the tag follows it there, and
 the Redo carries it back the same way.
 
+**A question that takes long is shown** (#3484). When asking about the tagged files takes more than 0.5 seconds, before or
+after the transfer or the rename, the progress dialog appears with the number of answers. If the job is canceled while it asks before the
+start, nothing is carried or renamed. Details are in [the progress dialog](dialogs/progress.md).
+
 ### Handling per operation
 
 | Operation | Follow | Reason |

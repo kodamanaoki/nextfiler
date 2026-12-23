@@ -8,7 +8,7 @@ use crate::application::job_manager::{
     TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
-use crate::domain::file_system::ProgressInfo;
+use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -51,8 +51,16 @@ pub struct CompletePayload {
 /// non-`Send` field produces a diagnostic there.
 pub struct FileOperationWindowsNotifier {
     hwnd: AtomicIsize,
-    /// Holds each job's last send time, for throttling progress notifications.
-    last_update_time: std::sync::Mutex<HashMap<JobId, std::time::Instant>>,
+    /// Holds each job's last send time and kind, for throttling progress notifications.
+    last_update_time: std::sync::Mutex<HashMap<JobId, (std::time::Instant, ByteProgressScope)>>,
+}
+
+/// Whether a progress report is sent `elapsed` after the last one of its job. The one that ends the
+/// question about tagged files (#3484) always is: nothing may follow it for a long time, for example
+/// behind an overwrite confirmation, and the text of the question would stay.
+fn is_due(elapsed: std::time::Duration, last: ByteProgressScope, now: ByteProgressScope) -> bool {
+    elapsed >= std::time::Duration::from_millis(100)
+        || (last == ByteProgressScope::CheckingTags && now != last)
 }
 
 impl FileOperationWindowsNotifier {
@@ -79,12 +87,12 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
                 last_map.remove(&job_id);
             } else {
                 let now = std::time::Instant::now();
-                if let Some(time) = last_map.get(&job_id)
-                    && now.duration_since(*time) < std::time::Duration::from_millis(100)
+                if let Some((time, scope)) = last_map.get(&job_id)
+                    && !is_due(now.duration_since(*time), *scope, info.byte_scope)
                 {
                     return;
                 }
-                last_map.insert(job_id, now);
+                last_map.insert(job_id, (now, info.byte_scope));
             }
         }
 
@@ -280,5 +288,24 @@ impl TreeExpansionNotifier for FileOperationWindowsNotifier {
             HWND(hwnd_val as *mut _),
             AppMessage::TreeExpandComplete(completion),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Fails when: the report that ends the question about tagged files is throttled (its text would
+    /// stay behind an overwrite confirmation), or the other reports no longer are.
+    #[test]
+    fn the_end_of_the_tag_question_is_not_throttled() {
+        use ByteProgressScope::{CheckingTags, Item, Job};
+        let soon = Duration::from_millis(10);
+        assert!(is_due(soon, CheckingTags, Item));
+        assert!(!is_due(soon, CheckingTags, CheckingTags));
+        assert!(!is_due(soon, Item, CheckingTags));
+        assert!(!is_due(soon, Job, Job));
+        assert!(is_due(Duration::from_millis(100), Job, Job));
     }
 }

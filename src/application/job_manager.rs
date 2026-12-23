@@ -22,6 +22,7 @@ mod edit_write_back;
 mod flatten_descend;
 mod image_rotate_jobs;
 mod jobs;
+mod probe_progress;
 pub(crate) use jobs::create_dirs_entry_key;
 mod same_name;
 mod scheduler;
