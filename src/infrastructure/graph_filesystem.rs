@@ -136,14 +136,8 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
         token: Option<&str>,
     ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send;
 
-    /// Resolves the context from a path (**the single entry point that every verb goes
-    /// through**).
-    ///
-    /// It passes through the gate of [`reject_name_containing_a_separator`] and then delegates to
-    /// [`Self::resolve_context_impl`]. The gate is placed here because there are 17 routes that
-    /// obtain a `Ctx` — list / get / rename / delete / copy / move / upload / download — and if
-    /// it were copied to each of them, the rest would be left behind as soon as one was fixed
-    /// (#1753 / #1794).
+    /// Resolves the context from a path: [`Self::resolve_context_with`], which holds the gate,
+    /// without a token.
     ///
     /// The resolution may refresh the access token, so **read the token of the operation after
     /// it**: one read before may be the one that was refused. The listing and the search, which
@@ -160,6 +154,13 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
 
     /// [`Self::resolve_context`] with the access token of a caller that retries a 401 itself, so
     /// that the token it reports to `force_refresh` is the one that was refused (#3187, #3488).
+    ///
+    /// **Every verb goes through here**, directly or by [`Self::resolve_context`]. It passes through
+    /// the gate of [`reject_name_containing_a_separator`] and then delegates to
+    /// [`Self::resolve_context_impl`]. The gate is placed here because there are 17 routes that
+    /// obtain a `Ctx` — list / get / rename / delete / copy / move / upload / download — and if
+    /// it were copied to each of them, the rest would be left behind as soon as one was fixed
+    /// (#1753 / #1794).
     ///
     /// **Do not override it.**
     fn resolve_context_with(
@@ -2622,7 +2623,8 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     }
 
     /// Restores each item with [`untrash_item`](GraphFileSystem::untrash_item). Even on a
-    /// failure it continues with the rest and returns the first failure. The results are
+    /// failure it continues with the rest and returns the first failure (except when the sign-in is
+    /// refused for good, [`AppError::Unauthorized`], where it stops). The results are
     /// accumulated by key, and `PathNotFound` (not in the trash either) is `gone` (#2713).
     fn restore_trashed(
         &self,
@@ -2645,6 +2647,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     Err(e @ AppError::PathNotFound(_)) => {
                         outcome.gone.push(item.trash.clone());
                         first_err.get_or_insert(e);
+                    }
+                    // Refused again after a refresh: every other item would refresh the token and be
+                    // refused as well (#3488).
+                    Err(e @ AppError::Unauthorized) => {
+                        first_err.get_or_insert(e);
+                        break;
                     }
                     Err(e) => {
                         first_err.get_or_insert(e);

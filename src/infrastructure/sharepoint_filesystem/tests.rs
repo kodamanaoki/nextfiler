@@ -2913,8 +2913,8 @@ fn search_refreshes_after_a_401_while_the_library_is_resolved() {
 }
 
 /// The other operations have no retry of their own: the resolution refreshes and is sent again, and
-/// the operation then carries the refreshed token. A deletion reads its token before the first
-/// item, so it has to read it again.
+/// the operation then carries the refreshed token. For a deletion this needs the token to be read
+/// after the resolution of each item: one read before the first item is the refused one.
 #[test]
 fn other_operations_refresh_after_a_401_while_the_library_is_resolved() {
     const FILE: &str = "/drives/drive1/root:/folder/file.txt";
@@ -2953,7 +2953,7 @@ fn other_operations_refresh_after_a_401_while_the_library_is_resolved() {
     }
 }
 
-/// The restore of a deletion reads its token before the first item too.
+/// The restore of a deletion reads its token after the resolution of each item too.
 #[test]
 fn restore_refreshes_after_a_401_while_the_library_is_resolved() {
     let mut server = Server::new();
@@ -2982,6 +2982,31 @@ fn restore_refreshes_after_a_401_while_the_library_is_resolved() {
 
     result.unwrap();
     assert_eq!(outcome.restored.len(), 1);
+    for mock in mocks {
+        mock.assert();
+    }
+}
+
+/// A second 401 stops the restore: the items after it would each refresh the token for nothing.
+#[test]
+fn a_second_401_while_the_library_is_resolved_stops_the_restore() {
+    let mut server = Server::new();
+    // Twice for the first item, never for the second.
+    let mocks = resolution_always_refused(&mut server, 0);
+    let item = |name: &str| crate::domain::file_system::TrashedItem {
+        src: PathBuf::from(format!("testsite|testdrive|folder/{name}")),
+        trash: PathBuf::from(format!("{name}|parent1|folder/{name}")),
+    };
+
+    let (outcome, result) = create_test_fs_refreshable(&server.url()).restore_trashed(
+        &[item("a.txt"), item("b.txt")],
+        None,
+        None,
+        None,
+    );
+
+    assert!(matches!(result, Err(AppError::Unauthorized)), "{result:?}");
+    assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
     for mock in mocks {
         mock.assert();
     }

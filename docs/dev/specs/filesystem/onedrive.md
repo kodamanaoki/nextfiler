@@ -60,8 +60,8 @@ Main types:
 | `GraphWriter` | `graph_filesystem/writer.rs` | The `Write` implementation of the upload (it contains `GraphUploadMode::SimplePut` / `UploadSession`). Shared with SharePoint |
 | `CloudStreamingReader` | `cloud_primitives.rs` | The streaming `Read` implementation of the download (shared by the cloud FSs). Created by `spawn_streaming_download()` |
 
-The provider-specific points split out into the `GraphProvider` trait are `resolve_context_impl` (`resolve_context` is the only
-entry that goes through the gate, and is not overridden) / `item_path` / `content_root` / `build_result_path` /
+The provider-specific points split out into the `GraphProvider` trait are `resolve_context_impl` (called only through
+`resolve_context` / `resolve_context_with`, which go through the gate and are not overridden) / `item_path` / `content_root` / `build_result_path` /
 `dest_parent_reference` / `is_sharing_url` / `list_sharing_url` / `should_refresh_on_unauthorized` /
 `make_error` / `SERVICE_NAME`, plus `supports_conflict_behavior` / `document_url` /
 `browser_url`, which have default implementations (the definition of `GraphProvider` is the authority for the full list).
