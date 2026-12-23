@@ -3608,20 +3608,43 @@ fn partly_arrived_tag_changes(
         OperationRecord::Copy { .. } => info.gone_sources.as_slice(),
         _ => &[],
     };
+    let mut partials = HashMap::new();
+    for partial in &info.partly_arrived {
+        partials.entry(partial.src.as_path()).or_insert(partial);
+    }
     let (_, slices) = item_tag_slices(entry, items.len());
+    let partly: Vec<_> = items
+        .iter()
+        .zip(slices)
+        .filter_map(|((src, dest), slice)| {
+            let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
+            Some((src, planned, slice, *partials.get(sent.as_path())?))
+        })
+        .collect();
+    let landings: Vec<(&Path, &Path)> = partly
+        .iter()
+        .map(|(_, planned, _, partial)| (partial.src.as_path(), planned.as_path()))
+        .collect();
+    let rows = tag_follow::UnarrivedRows::landed_under_each(
+        info.unarrived
+            .iter()
+            .chain(gone_sources.iter().map(|gone| &gone.item)),
+        &landings,
+        // One restored in time for this item arrived with it (PR #3472 review).
+        |row, item| {
+            row.checked_sub(info.unarrived.len())
+                .is_none_or(|gone| gone_sources[gone].is_missing_in(&partly[item].3.dest))
+        },
+    );
     let mut out = Vec::new();
-    for ((src, dest), slice) in items.iter().zip(slices) {
-        let (sent, planned) = if undo { (dest, src) } else { (src, dest) };
-        let Some(partial) = info.partly_arrived.iter().find(|p| p.src == *sent) else {
-            continue;
-        };
+    for ((src, planned, slice, partial), rows) in partly.iter().copied().zip(&rows) {
         // A child that the forward move renamed comes back under that name here too (#3451): its
         // pair is not in `partial` unless this transfer renamed it again.
         let carried;
         let slice = if matches!(entry.record, OperationRecord::Move { .. }) {
             carried = tag_follow::carried_names_below(
                 slice,
-                &[(sent.as_path(), planned.as_path())],
+                &[(partial.src.as_path(), planned.as_path())],
                 info.renamed_below.values().flatten(),
                 !undo,
                 &info.exact_sent_dirs,
@@ -3636,13 +3659,7 @@ fn partly_arrived_tag_changes(
             planned,
             descendant_landings.get(src).map_or(&[], Vec::as_slice),
             !undo,
-            // One restored in time for this item arrived with it (PR #3472 review).
-            info.unarrived.iter().chain(
-                gone_sources
-                    .iter()
-                    .filter(|gone| gone.is_missing_in(&partial.dest))
-                    .map(|gone| &gone.item),
-            ),
+            rows,
             &info.exact_sent_dirs,
         ));
     }
@@ -3685,14 +3702,19 @@ fn without_unarrived_copies(entry: &HistoryEntry, info: &TransferUndoInfo) -> Hi
     // spelled by the landing the record holds for them.
     let gone = gone_at_recorded_landings(info, items, descendant_landings);
     let actual = actual_index(info);
-    let rows: Vec<tag_follow::UnarrivedRows> = items
+    let landings: Vec<(&Path, &Path)> = items
         .iter()
-        .map(|(src, dest)| {
-            // One restored in time for this item arrived with it (PR #3472 review).
-            let gone = missing_in(info, &gone, actual.get(src.as_path()).copied());
-            tag_follow::UnarrivedRows::landed_under(info.unarrived.iter().chain(gone), src, dest)
-        })
+        .map(|(src, dest)| (src.as_path(), dest.as_path()))
         .collect();
+    let rows = tag_follow::UnarrivedRows::landed_under_each(
+        info.unarrived.iter().chain(&gone),
+        &landings,
+        // One restored in time for this item arrived with it (PR #3472 review).
+        |row, item| {
+            row.checked_sub(info.unarrived.len())
+                .is_none_or(|gone| is_gone_from(info, gone, actual.get(landings[item].0).copied()))
+        },
+    );
     let (spans_ok, slices) = item_tag_slices(entry, items.len());
     let mut narrowed = entry.clone();
     if !spans_ok {
@@ -3753,22 +3775,15 @@ fn only_noted_arrivals(
     }
 }
 
-/// Those of `gone` (one for each of [`TransferUndoInfo::gone_sources`], in the same order) that the item
-/// of the results that landed at `dest` does not hold; all of them for an item that has no result.
-fn missing_in<'a>(
-    info: &'a TransferUndoInfo,
-    gone: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
-    dest: Option<&'a PathBuf>,
-) -> impl Iterator<Item = &'a crate::application::job_manager::UnarrivedItem> {
-    gone.into_iter()
-        .zip(&info.gone_sources)
-        .filter(move |(_, source)| dest.is_none_or(|dest| source.is_missing_in(dest)))
-        .map(|(item, _)| item)
+/// Whether the item of the results that landed at `dest` does not hold the gone source number `gone`
+/// ([`TransferUndoInfo::gone_sources`]); always for an item that has no result.
+fn is_gone_from(info: &TransferUndoInfo, gone: usize, dest: Option<&PathBuf>) -> bool {
+    dest.is_none_or(|dest| info.gone_sources[gone].is_missing_in(dest))
 }
 
 /// The sources found gone ([`TransferUndoInfo::gone_sources`], #3461), each at or below a child that
 /// the record notes under another name (`descendant_landings`, #3451) rewritten so that
-/// [`tag_follow::UnarrivedRows::landed_under`], which only swaps the item's source for its
+/// [`tag_follow::UnarrivedRows::landed_under_each`], which only swaps the item's source for its
 /// destination, arrives at that landing (`src\a.txt` noted at `dest\a~1.txt` becomes
 /// `src\a~1.txt`). The others are kept as they are. This is the reverse of how
 /// [`redo_probe_sources`] turned the landing back into the source.
@@ -3777,32 +3792,46 @@ fn gone_at_recorded_landings(
     items: &[(PathBuf, PathBuf)],
     descendant_landings: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
 ) -> Vec<crate::application::job_manager::UnarrivedItem> {
+    // The noted landings by source, with the number of their item: a search through all of them for
+    // each gone file would hold up the UI thread (#3492).
+    let mut noted: HashMap<&Path, Vec<_>> = HashMap::new();
+    for (n, (src, dest)) in items.iter().enumerate() {
+        for landing in descendant_landings.get(src).into_iter().flatten() {
+            noted
+                .entry(landing.src.as_path())
+                .or_default()
+                .push((n, src, dest, landing));
+        }
+    }
     info.gone_sources
         .iter()
         .map(|gone| &gone.item)
         .map(|gone| {
-            let respelled = items.iter().find_map(|(src, dest)| {
-                descendant_landings
-                    .get(src)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|landing| {
-                        let rest = gone.path.strip_prefix(&landing.src).ok()?;
-                        let below = landing.dest.strip_prefix(dest).ok()?;
-                        // `join("")` would add a separator, so an empty rest is not joined.
-                        let at: PathBuf = src
-                            .join(below)
-                            .components()
-                            .chain(rest.components())
-                            .collect();
-                        Some((landing.src.components().count(), at))
-                    })
-                    .max_by_key(|(depth, _)| *depth)
-                    .map(|(_, path)| path)
-            });
+            // The first item that has one, and there the deepest, which is the first of `ancestors`.
+            let mut respelled: Option<(usize, PathBuf)> = None;
+            for above in gone.path.ancestors() {
+                for (n, src, dest, landing) in noted.get(above).into_iter().flatten().rev() {
+                    if respelled.as_ref().is_some_and(|(first, _)| first <= n) {
+                        continue;
+                    }
+                    let (Ok(rest), Ok(below)) = (
+                        gone.path.strip_prefix(&landing.src),
+                        landing.dest.strip_prefix(dest),
+                    ) else {
+                        continue;
+                    };
+                    // `join("")` would add a separator, so an empty rest is not joined.
+                    let at = src
+                        .join(below)
+                        .components()
+                        .chain(rest.components())
+                        .collect();
+                    respelled = Some((*n, at));
+                }
+            }
             match respelled {
                 // The landing is a name of its own, so it is matched as spelled.
-                Some(path) => crate::application::job_manager::UnarrivedItem {
+                Some((_, path)) => crate::application::job_manager::UnarrivedItem {
                     exact_components: vec![true; path.components().count()],
                     fs: gone.fs.clone(),
                     path,
@@ -3813,23 +3842,32 @@ fn gone_at_recorded_landings(
         .collect()
 }
 
-/// The index of the item of a duplicate whose created item is at or above the key `key`, as the
-/// record spells it (components compared exactly; the deepest such item wins). `None` when no
-/// item's created item is a prefix of the key.
-fn duplicate_owner(items: &[DuplicateRecordItem], key: &str) -> Option<usize> {
-    let at = VirtualPath::from_string(key).fs_boundary_path();
-    items
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| at.starts_with(&i.created))
-        .max_by_key(|(_, i)| i.created.components().count())
-        .map(|(n, _)| n)
+/// The items of a duplicate by their created items, as the record spells them. A search through the
+/// items for each tag change would hold up the UI thread (#3492).
+struct DuplicateOwners<'a>(HashMap<&'a Path, usize>);
+
+impl<'a> DuplicateOwners<'a> {
+    fn new(items: &'a [DuplicateRecordItem]) -> Self {
+        Self(
+            items
+                .iter()
+                .enumerate()
+                .map(|(n, i)| (i.created.as_path(), n))
+                .collect(),
+        )
+    }
+
+    /// The index of the item whose created item is at or above the path `at` (components compared
+    /// exactly; the deepest such item wins). `None` when no item's created item is a prefix of it.
+    fn of(&self, at: &Path) -> Option<usize> {
+        at.ancestors().find_map(|above| self.0.get(above).copied())
+    }
 }
 
 /// `entry`, the record of a duplicate, without the tag changes of the files that were already gone
 /// from the source when its Redo ran (`TransferUndoInfo::gone_sources`, #3465). The item created
 /// anew holds nothing of that name, so the tag would go to a key with no file. Each gone source is
-/// carried over to the item's created item (`UnarrivedRows::landed_under`), and matched by the case
+/// carried over to the item's created item (`UnarrivedRows::landed_under_each`), and matched by the case
 /// rule the job noted for it.
 ///
 /// Only what is applied now is narrowed. The record on the stack keeps the changes, so that the
@@ -3842,14 +3880,16 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
         return entry.clone();
     }
     let actual = duplicate_actuals(items.iter().map(|i| &i.item), &info.items);
-    let rows: Vec<tag_follow::UnarrivedRows> = items
+    let landings: Vec<(&Path, &Path)> = items
         .iter()
-        .zip(actual)
-        .map(|(i, at)| {
-            let gone = missing_in(info, info.gone_sources.iter().map(|g| &g.item), at);
-            tag_follow::UnarrivedRows::landed_under(gone, &i.item.source, &i.created)
-        })
+        .map(|i| (i.item.source.as_path(), i.created.as_path()))
         .collect();
+    let rows = tag_follow::UnarrivedRows::landed_under_each(
+        info.gone_sources.iter().map(|gone| &gone.item),
+        &landings,
+        |gone, item| is_gone_from(info, gone, actual[item]),
+    );
+    let owners = DuplicateOwners::new(items);
     // Each change is matched only against the rows of the item whose created item the record
     // spells at its head (PR #3470 review): `covers_copy` folds case below the destination, so
     // `A\F~1\x.txt` gone would otherwise take the tag of `a\F~1\x.txt`, another product of the
@@ -3858,7 +3898,9 @@ fn without_gone_duplicates(entry: &HistoryEntry, info: &TransferUndoInfo) -> His
     let mut narrowed = entry.clone();
     narrowed.tag_changes.retain(|c| {
         let owner = match c {
-            TagKeyChange::Copied { to, .. } => duplicate_owner(items, to),
+            TagKeyChange::Copied { to, .. } => {
+                owners.of(&VirtualPath::from_string(to).fs_boundary_path())
+            }
             _ => None,
         };
         match owner {
@@ -5135,6 +5177,7 @@ fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
     if crate::application::job_manager::keys_go_by_identity(fs.as_ref()) {
         return Vec::new();
     }
+    let owners = DuplicateOwners::new(items);
     let mut probes = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for change in &entry.tag_changes {
@@ -5142,7 +5185,7 @@ fn redo_duplicate_probe_sources(entry: &HistoryEntry) -> Vec<SourceProbe> {
             continue;
         };
         let at = VirtualPath::from_string(to).fs_boundary_path();
-        let probe = duplicate_owner(items, to).and_then(|n| {
+        let probe = owners.of(&at).and_then(|n| {
             let i = &items[n];
             let rest = at.strip_prefix(&i.created).ok()?;
             (!rest.as_os_str().is_empty()).then(|| SourceProbe {
@@ -21815,6 +21858,80 @@ mod tests {
                 assert_eq!(names, &vec!["a~1.txt".to_string()]);
             }
             _ => panic!("expected it to stay a Delete"),
+        }
+    }
+
+    /// #3492: the Undo of a move, and the Redo of a move, a copy and a duplicate, of 300 folders with
+    /// one tagged file each, half of them gone. Fails when: the rows are gone through once for each
+    /// item, or every change is compared with every row.
+    #[test]
+    fn history_steps_with_many_gone_files_compare_a_linear_number_of_times() {
+        const COUNT: usize = 300;
+        let items: Vec<(PathBuf, PathBuf)> = (0..COUNT)
+            .map(|i| (format!("C:\\S\\d{i}").into(), format!("D:\\T\\d{i}").into()))
+            .collect();
+        let back = items.iter().map(|(s, d)| (d.clone(), s.clone())).collect();
+        let step = |record: &OperationRecord, undo: bool| {
+            let moves = matches!(record, OperationRecord::Move { .. });
+            let mut info = renamed_info(0, true);
+            info.items = if undo {
+                Vec::clone(&back)
+            } else {
+                items.clone()
+            };
+            let gone: Vec<(PathBuf, bool)> = info.items[..COUNT / 2]
+                .iter()
+                .map(|(sent, _)| (sent.join("x.txt"), false))
+                .collect();
+            let entry = HistoryEntry {
+                meta: EntryMeta::default(),
+                record: record.clone(),
+                tag_changes: items
+                    .iter()
+                    .map(|(src, dest)| {
+                        let to = path_key(&dest.join("x.txt"));
+                        let tags = Vec::new();
+                        match moves {
+                            true => TagKeyChange::Moved {
+                                from: path_key(&src.join("x.txt")),
+                                to,
+                                tags,
+                            },
+                            false => TagKeyChange::Copied { to, tags },
+                        }
+                    })
+                    .collect(),
+                tag_spans: Some(vec![1; COUNT]),
+            };
+            let info = with_gone(info, &gone);
+            let (compared, applied) = tag_follow::comparisons::during(|| {
+                history_applied_tag_changes(&entry, undo, true, Some(&info))
+            });
+            assert_eq!(applied, entry.tag_changes[COUNT / 2..]);
+            assert!(compared <= 4 * COUNT, "{compared}");
+        };
+        let mut moved = move3(Vec::new(), None).record;
+        let mut copied = copy3(Vec::new(), None).record;
+        for record in [&mut moved, &mut copied] {
+            let (OperationRecord::Move { items: of, .. } | OperationRecord::Copy { items: of, .. }) =
+                record
+            else {
+                unreachable!()
+            };
+            of.clone_from(&items);
+        }
+        let duplicated = OperationRecord::Duplicate {
+            fs: local_fs(),
+            items: items
+                .iter()
+                .map(|(src, dest)| {
+                    dup_record_item(&src.to_string_lossy(), "d", &dest.to_string_lossy())
+                })
+                .collect(),
+        };
+        step(&moved, true);
+        for record in [&moved, &copied, &duplicated] {
+            step(record, false);
         }
     }
 }
