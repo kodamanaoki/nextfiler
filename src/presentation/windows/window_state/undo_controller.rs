@@ -1007,21 +1007,23 @@ fn build_duplicate_record(
 /// does not try the rest of that `source`, so the results are contiguous from the head of the
 /// item list. Three places look it up: the settlement of the forward run, the split of a redo, and
 /// the re-pointing of the landings of a redo.
+///
+/// The results are gone through once, by source, and not once for each item (PR #3499 review).
 fn duplicate_actuals<'a, 'i>(
     items: impl IntoIterator<Item = &'i crate::application::job_manager::DuplicateItem>,
     created: &'a [(PathBuf, PathBuf)],
 ) -> Vec<Option<&'a PathBuf>> {
-    let mut used = vec![false; created.len()];
+    let results = created.iter().inspect(|_| {
+        #[cfg(test)]
+        tag_follow::comparisons::count();
+    });
+    let mut by_source: HashMap<&Path, std::collections::VecDeque<&PathBuf>> = HashMap::new();
+    for (source, at) in results {
+        by_source.entry(source).or_default().push_back(at);
+    }
     items
         .into_iter()
-        .map(|item| {
-            let hit = created
-                .iter()
-                .enumerate()
-                .position(|(i, (source, _))| !used[i] && *source == item.source)?;
-            used[hit] = true;
-            Some(&created[hit].1)
-        })
+        .map(|item| by_source.get_mut(item.source.as_path())?.pop_front())
         .collect()
 }
 
@@ -22267,6 +22269,8 @@ mod tests {
                 step(&format!("copy {label}"), &entry, false, &info, want);
             }
 
+            // The twins are a numbered series: all copies of one source.
+            let source = |i: usize| at("C:\\S", if twins { 0 } else { i });
             let copied = |top: PathBuf| copied_at(&top.join("x.txt"));
             let entry = HistoryEntry {
                 meta: EntryMeta::default(),
@@ -22274,9 +22278,10 @@ mod tests {
                     fs: local_fs(),
                     items: items
                         .iter()
-                        .map(|(src, dest)| {
+                        .enumerate()
+                        .map(|(i, (_, dest))| {
                             let mut item = dup_record_item(
-                                &src.to_string_lossy(),
+                                &source(i).to_string_lossy(),
                                 "d",
                                 &dest.to_string_lossy(),
                             );
@@ -22290,9 +22295,7 @@ mod tests {
                 tag_spans: Some(vec![1; COUNT]),
             };
             let mut info = renamed_info(0, true);
-            info.items = (0..COUNT)
-                .map(|i| (at("C:\\S", i), other("D:\\T", i)))
-                .collect();
+            info.items = (0..COUNT).map(|i| (source(i), other("D:\\T", i))).collect();
             let want: Vec<_> = (0..COUNT).map(|i| copied(other("D:\\T", i))).collect();
             step(
                 &format!("duplicate twins={twins}"),

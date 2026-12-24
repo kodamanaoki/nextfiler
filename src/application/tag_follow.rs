@@ -1606,15 +1606,15 @@ impl UnarrivedRow {
 /// the work to a linear amount without a clock (#3492): a row with a key, an item with a row, and a key
 /// with an item. Each walk up the ancestors of a key ([`key_and_ancestors`]) and each pair put into
 /// [`SentPairs`] count too, so a search that does one of these for every item is seen (#3495). So does
-/// each key tried against a landing ([`rebase_identity_key`], [`relanded_flat_id_key`], #3497). Lookups
-/// elsewhere are not counted.
+/// each key tried against a landing ([`rebase_identity_key`], [`relanded_flat_id_key`], #3497), and each
+/// result of a duplicate that is looked at (`undo_controller`). Lookups elsewhere are not counted.
 #[cfg(test)]
 pub(crate) mod comparisons {
     thread_local! {
         static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    pub(super) fn count() {
+    pub(crate) fn count() {
         COUNT.set(COUNT.get() + 1);
     }
 
