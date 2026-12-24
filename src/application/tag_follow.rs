@@ -79,7 +79,7 @@ use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesys
 use crate::domain::fs_boundary_path::boundary_name;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{VirtualPath, location_match_key, same_location};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1139,51 +1139,66 @@ pub fn landed_moves(
     arrived_changes(changes, &item, side, exact_dirs)
 }
 
-/// The items of a move's record as `(sending top, planned landing top)`, looked up by the sending top:
-/// a record can hold thousands of items and as many tag changes, and this runs on the UI thread (#3495).
-struct ItemTops<'a> {
-    items: Vec<ItemTop<'a>>,
-    /// By path as well as by location key: the path of an item on a server (`/home/F`) has no URL of
-    /// its own, and a key can spell a name in another case.
-    by_path: HashMap<&'a Path, Vec<usize>>,
-    by_location: HashMap<String, Vec<usize>>,
+/// The tops of the items of a move's record on one side, each by its path and by its location key: the
+/// path of an item on a server (`/home/F`) has no URL of its own, and a key can spell a name in another
+/// case.
+#[derive(Default)]
+struct TopPlaces<'a> {
+    by_path: HashMap<&'a Path, usize>,
+    by_location: HashMap<String, usize>,
 }
 
-struct ItemTop<'a> {
-    planned: &'a Path,
-    /// The `location_match_key` of `planned`.
-    planned_location: String,
+/// One of [`TopPlaces`], as the number of the first item there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TopPlace {
+    Path(usize),
+    Location(usize),
 }
 
-impl ItemTop<'_> {
-    /// How many bytes of `land` are the planned landing; `None` if the key is not at or below it.
-    fn landing_part(&self, land: &str) -> Option<usize> {
-        key_and_ancestors(land)
-            .find(|a| {
-                VirtualPath::from_string(a).fs_boundary_path() == self.planned
-                    || location_match_key(a) == self.planned_location
-            })
-            .map(str::len)
+impl<'a> TopPlaces<'a> {
+    /// The two places of `top`, the top of the item `n`.
+    fn insert(&mut self, top: &'a Path, n: usize) -> [TopPlace; 2] {
+        let location = location_match_key(&boundary_url(top));
+        [
+            TopPlace::Path(*self.by_path.entry(top).or_insert(n)),
+            TopPlace::Location(*self.by_location.entry(location).or_insert(n)),
+        ]
     }
+
+    /// The places that `key` is at.
+    fn at(&self, key: &str) -> impl Iterator<Item = TopPlace> + Clone {
+        let path = VirtualPath::from_string(key).fs_boundary_path();
+        let by_path = self.by_path.get(path.as_path()).copied();
+        let by_location = self.by_location.get(&location_match_key(key)).copied();
+        by_path
+            .map(TopPlace::Path)
+            .into_iter()
+            .chain(by_location.map(TopPlace::Location))
+    }
+}
+
+/// The items of a move's record as `(sending top, planned landing top)`, looked up by both tops
+/// together: a record can hold thousands of items and as many tag changes, and this runs on the UI
+/// thread (#3495). Looked up by one of them, all items whose names differ only in case would be
+/// candidates for each change (PR #3498 review).
+#[derive(Default)]
+struct ItemTops<'a> {
+    sent: TopPlaces<'a>,
+    planned: TopPlaces<'a>,
+    /// The first item of the record with these two places.
+    first: HashMap<(TopPlace, TopPlace), usize>,
 }
 
 impl<'a> ItemTops<'a> {
     fn new(items: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> Self {
-        let mut tops = Self {
-            items: Vec::new(),
-            by_path: HashMap::new(),
-            by_location: HashMap::new(),
-        };
+        let mut tops = Self::default();
         for (n, (sent, planned)) in items.into_iter().enumerate() {
-            tops.by_path.entry(sent).or_default().push(n);
-            tops.by_location
-                .entry(location_match_key(&boundary_url(sent)))
-                .or_default()
-                .push(n);
-            tops.items.push(ItemTop {
-                planned,
-                planned_location: location_match_key(&boundary_url(planned)),
-            });
+            let planned = tops.planned.insert(planned, n);
+            for sent in tops.sent.insert(sent, n) {
+                for planned in planned {
+                    tops.first.entry((sent, planned)).or_insert(n);
+                }
+            }
         }
         tops
     }
@@ -1191,22 +1206,22 @@ impl<'a> ItemTops<'a> {
     /// The first item of the record that is above both keys of a change at the same depth, as the
     /// bytes of `land` that are its landing, and that depth.
     fn above(&self, sent: &str, land: &str) -> Option<(usize, usize)> {
-        // Each item with the longest part of the key that is its top.
-        let mut above: BTreeMap<usize, usize> = BTreeMap::new();
-        for a in key_and_ancestors(sent) {
-            let at = VirtualPath::from_string(a).fs_boundary_path();
-            let same_path = self.by_path.get(at.as_path());
-            let same_location = self.by_location.get(&location_match_key(a));
-            for &n in same_path.into_iter().chain(same_location).flatten() {
-                above.entry(n).or_insert(a.len());
-            }
-        }
-        above.into_iter().find_map(|(n, sent_part)| {
-            let land_part = self.items[n].landing_part(land)?;
-            let depth = sent[sent_part..].matches('/').count();
-            (depth > 0 && land[land_part..].matches('/').count() == depth)
-                .then_some((land_part, depth))
-        })
+        key_and_ancestors(sent)
+            .zip(key_and_ancestors(land))
+            .enumerate()
+            .skip(1)
+            .filter_map(|(depth, (sent, land))| {
+                let planned = self.planned.at(land);
+                let item = self
+                    .sent
+                    .at(sent)
+                    .flat_map(|sent| planned.clone().map(move |planned| (sent, planned)))
+                    .filter_map(|places| self.first.get(&places))
+                    .min()?;
+                Some((item, land.len(), depth))
+            })
+            .min()
+            .map(|(_, land_part, depth)| (land_part, depth))
     }
 }
 
@@ -6620,10 +6635,14 @@ mod tests {
             ("/S/f", r"D:\T\F"),
             ("https://contoso.sharepoint.com/sites/s/Docs/F", r"D:\T\F"),
             (r"C:\S\F", "https://www.dropbox.com/home/F"),
+            (r"C:\", "/"),
+            ("/", r"D:\"),
         ]
         .map(|(sent, planned)| (Path::new(sent), Path::new(planned)))
         .into();
         let mut keys: Vec<String> = [
+            r"C:\a.txt",
+            r"D:\a.txt",
             r"C:\S\F",
             r"C:\S\F\a.txt",
             r"c:\s\f\A.txt",
@@ -6646,7 +6665,9 @@ mod tests {
         ]
         .map(url)
         .into();
-        keys.extend(["S/F/a.txt", "S/f/a.txt", "T/F/a.txt"].map(|p| format!("sftp://u@h/{p}")));
+        keys.extend(
+            ["S/F/a.txt", "S/f/a.txt", "T/F/a.txt", "a.txt"].map(|p| format!("sftp://u@h/{p}")),
+        );
 
         let mut found = vec![0; items.len()];
         for (i, first) in items.iter().enumerate() {

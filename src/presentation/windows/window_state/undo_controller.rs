@@ -22066,6 +22066,70 @@ mod tests {
         assert!(compared < COUNT, "{compared}");
     }
 
+    /// PR #3498 review: the Undo and the Redo of a move of 256 folders whose names differ only in case,
+    /// from one folder that tells them apart into another one, or each into a folder of its own. Fails
+    /// when: all items with the same location key are gone through for each change.
+    #[test]
+    fn history_steps_of_a_move_of_case_twins_compare_a_linear_number_of_times() {
+        const COUNT: usize = 256;
+        let twin = |i: usize| -> String {
+            ('a'..='h')
+                .enumerate()
+                .map(|(bit, c)| {
+                    if i >> bit & 1 == 1 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        for apart in [false, true] {
+            let items: Vec<(PathBuf, PathBuf)> = (0..COUNT)
+                .map(|i| {
+                    let dest = if apart { format!("d{i}") } else { twin(i) };
+                    (
+                        Path::new("C:\\S").join(twin(i)),
+                        Path::new("D:\\T").join(dest),
+                    )
+                })
+                .collect();
+            let mut entry = HistoryEntry {
+                meta: EntryMeta::default(),
+                tag_changes: items
+                    .iter()
+                    .map(|(src, dest)| TagKeyChange::Moved {
+                        from: path_key(&src.join("x.txt")),
+                        to: path_key(&dest.join("x.txt")),
+                        tags: Vec::new(),
+                    })
+                    .collect(),
+                tag_spans: Some(vec![1; COUNT]),
+                ..move3(Vec::new(), None)
+            };
+            let OperationRecord::Move { items: of, .. } = &mut entry.record else {
+                unreachable!()
+            };
+            of.clone_from(&items);
+            for undo in [false, true] {
+                let mut info = renamed_info(0, true);
+                info.items = items
+                    .iter()
+                    .cloned()
+                    .map(|(src, dest)| if undo { (dest, src) } else { (src, dest) })
+                    .collect();
+                let (compared, applied) = tag_follow::comparisons::during(|| {
+                    history_applied_tag_changes(&entry, undo, true, Some(&info))
+                });
+                assert_eq!(applied, entry.tag_changes);
+                assert!(
+                    compared <= 10 * COUNT,
+                    "apart={apart} undo={undo} {compared}"
+                );
+            }
+        }
+    }
+
     /// #3495: the Undo and the Redo of a move of 300 folders with one tagged file each, which all
     /// arrive, or arrive in part with the file under another name. Fails when: every change is compared
     /// with every item, or the renamed files are gone through once for each item.
