@@ -6617,8 +6617,8 @@ mod tests {
     /// #3495: the item found by lookup is the one that going through all items finds: the first of the
     /// record, also where one is below another and where two differ only in case, by the path of a
     /// server or a cloud as well as by the location. Fails when: one of the two indexes is left out,
-    /// the nearest item is taken instead of the first, or an item whose landing does not match hides
-    /// the next one.
+    /// the nearest item or a later case twin is taken instead of the first, or an item whose landing
+    /// does not match hides the next one.
     #[test]
     fn item_tops_answer_as_a_comparison_with_each_item() {
         let items: Vec<(&Path, &Path)> = [
@@ -6692,6 +6692,16 @@ mod tests {
         let depth = |items| ItemTops::new(items).above(&sent, &land).map(|(_, d)| d);
         assert_eq!(depth(both), Some(2));
         assert_eq!(depth([both[1], both[0]]), Some(1));
+        // Of two case twins with one below the first between them, none spelled like the keys, the first.
+        let twins = [
+            (Path::new(r"C:\Top"), Path::new(r"D:\Top")),
+            (Path::new(r"C:\Top\F"), Path::new(r"D:\Top\F")),
+            (Path::new(r"C:\tOP"), Path::new(r"D:\tOP")),
+        ];
+        let (sent, land) = (url(r"C:\TOP\F\a.txt"), url(r"D:\TOP\F\a.txt"));
+        let found_first = ItemTops::new(twins).above(&sent, &land);
+        assert_eq!(found_first, above_one_by_one(&twins, &sent, &land));
+        assert_eq!(found_first.map(|(_, d)| d), Some(2));
         assert!(found.iter().all(|&n| n > 0), "{found:?}");
     }
 
