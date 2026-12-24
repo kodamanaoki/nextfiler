@@ -22203,4 +22203,213 @@ mod tests {
             assert_eq!(step(&part, JobEnd::Failed), want, "undo={undo}");
         }
     }
+
+    /// #3497: the Undo and the Redo of a move, a batch rename and the Redo of a copy, of 256 items with
+    /// one tag change each that all land elsewhere: under another name, also where the names differ only
+    /// in case and where the spans of the changes are lost, or with another ID or handle in a cloud.
+    /// Fails when: every change is compared with every landing.
+    #[test]
+    fn history_steps_that_land_elsewhere_compare_a_linear_number_of_times() {
+        use crate::application::batch_rename::RenamedEntry;
+        use crate::application::job_manager::DescendantLanding;
+        const COUNT: usize = 256;
+        let twin = |i: usize| -> String {
+            ('a'..='h')
+                .enumerate()
+                .map(|(bit, c)| match i >> bit & 1 {
+                    1 => c.to_ascii_uppercase(),
+                    _ => c,
+                })
+                .collect()
+        };
+        let key = |text: &str| {
+            crate::domain::virtual_path::VirtualPath::from_string(text).to_canonical_url()
+        };
+        let moved = |from: String, to: String| TagKeyChange::Moved {
+            from,
+            to,
+            tags: Vec::new(),
+        };
+        let step =
+            |label: &str, entry: &HistoryEntry, undo: bool, info: &TransferUndoInfo, want| {
+                let (compared, applied) = tag_follow::comparisons::during(|| {
+                    history_applied_tag_changes(entry, undo, true, Some(info))
+                });
+                assert_eq!(applied, want, "{label}");
+                assert!(compared <= 16 * COUNT, "{label}: {compared}");
+            };
+        let move_of = |items: &[(PathBuf, PathBuf)], changes: &[TagKeyChange], spans| {
+            let mut entry = move3(changes.to_vec(), spans);
+            let OperationRecord::Move { items: of, .. } = &mut entry.record else {
+                unreachable!()
+            };
+            *of = items.to_vec();
+            entry
+        };
+
+        for twins in [false, true] {
+            let name = |i: usize| if twins { twin(i) } else { format!("d{i}") };
+            let at = |parent: &str, i: usize| Path::new(parent).join(name(i));
+            let other = |parent: &str, i: usize| Path::new(parent).join(format!("{} (2)", name(i)));
+            let file = |top: PathBuf| path_key(&top.join("x.txt"));
+            let items: Vec<(PathBuf, PathBuf)> = (0..COUNT)
+                .map(|i| (at("C:\\S", i), at("D:\\T", i)))
+                .collect();
+            let changes: Vec<TagKeyChange> = items
+                .iter()
+                .map(|(src, dest)| moved(file(src.clone()), file(dest.clone())))
+                .collect();
+            for spans in [Some(vec![1; COUNT]), None] {
+                let label = format!("twins={twins} spans={}", spans.is_some());
+                let entry = move_of(&items, &changes, spans.clone());
+                let mut info = renamed_info(0, true);
+                info.items = (0..COUNT)
+                    .map(|i| (at("D:\\T", i), other("C:\\S", i)))
+                    .collect();
+                let want: Vec<_> = (0..COUNT)
+                    .map(|i| moved(file(other("C:\\S", i)), file(at("D:\\T", i))))
+                    .collect();
+                step(&format!("undo {label}"), &entry, true, &info, want);
+                info.items = (0..COUNT)
+                    .map(|i| (at("C:\\S", i), other("D:\\T", i)))
+                    .collect();
+                let want: Vec<_> = (0..COUNT)
+                    .map(|i| moved(file(at("C:\\S", i)), file(other("D:\\T", i))))
+                    .collect();
+                step(&format!("redo {label}"), &entry, false, &info, want);
+
+                let copied = |top: PathBuf| copied_at(&top.join("x.txt"));
+                let mut entry = copy3(
+                    items.iter().map(|(_, dest)| copied(dest.clone())).collect(),
+                    spans,
+                );
+                let OperationRecord::Copy { items: of, .. } = &mut entry.record else {
+                    unreachable!()
+                };
+                of.clone_from(&items);
+                let want: Vec<_> = (0..COUNT).map(|i| copied(other("D:\\T", i))).collect();
+                step(&format!("copy {label}"), &entry, false, &info, want);
+            }
+
+            let renamed = |i: usize| format!("new {}", name(i));
+            let in_d = |name: &str| Path::new("C:\\d").join(name);
+            let entry = HistoryEntry {
+                meta: EntryMeta::default(),
+                record: OperationRecord::BatchRename {
+                    fs: local_fs(),
+                    undo: BatchRenameUndo {
+                        entries: (0..COUNT)
+                            .map(|i| RenamedEntry {
+                                old_path: in_d(&name(i)),
+                                old_name: name(i),
+                                new_path: in_d(&renamed(i)),
+                                new_name: renamed(i),
+                            })
+                            .collect(),
+                    },
+                },
+                tag_changes: (0..COUNT)
+                    .map(|i| moved(file(in_d(&name(i))), file(in_d(&renamed(i)))))
+                    .collect(),
+                tag_spans: Some(vec![1; COUNT]),
+            };
+            let mut info = renamed_info(0, true);
+            info.items = (0..COUNT)
+                .map(|i| (in_d(&renamed(i)), other("C:\\d", i)))
+                .collect();
+            let want: Vec<_> = (0..COUNT)
+                .map(|i| moved(file(other("C:\\d", i)), file(in_d(&renamed(i)))))
+                .collect();
+            step(
+                &format!("rename undo twins={twins}"),
+                &entry,
+                true,
+                &info,
+                want,
+            );
+            let landed = |i: usize| in_d(&format!("{} (2)", renamed(i)));
+            info.items = (0..COUNT).map(|i| (in_d(&name(i)), landed(i))).collect();
+            let want: Vec<_> = (0..COUNT)
+                .map(|i| moved(file(in_d(&name(i))), file(landed(i))))
+                .collect();
+            step(
+                &format!("rename redo twins={twins}"),
+                &entry,
+                false,
+                &info,
+                want,
+            );
+        }
+
+        // Back to a cloud that goes by IDs: the files are the items, and the folders that the move
+        // removed are made again.
+        let local = |i: usize| PathBuf::from(format!("D:\\T\\f{i}.txt"));
+        for scheme in ["gdrive", "box", "pcloud"] {
+            let id = |n: usize| format!("{scheme}://{n}");
+            let items: Vec<(PathBuf, PathBuf)> = (0..COUNT)
+                .map(|i| (id(1000 + i).into(), local(i)))
+                .collect();
+            let forgotten = |n: usize| TagKeyChange::Forgotten {
+                key: key(&id(n)),
+                tags: Vec::new(),
+            };
+            let steps = |file: usize, folder: usize| -> Vec<TagKeyChange> {
+                (0..COUNT)
+                    .map(|i| moved(key(&id(file + i)), path_key(&local(i))))
+                    .chain((0..COUNT).map(|i| forgotten(folder + i)))
+                    .collect()
+            };
+            let mut entry = move_of(&items, &steps(1000, 3000), None);
+            let OperationRecord::Move { removed_dirs, .. } = &mut entry.record else {
+                unreachable!()
+            };
+            let rel_dir = |i: usize| vec![format!("d{i}")];
+            *removed_dirs = (0..COUNT)
+                .map(|i| RemovedDir {
+                    path: id(3000 + i).into(),
+                    rel_dir: rel_dir(i),
+                })
+                .collect();
+            let mut info = renamed_info(0, true);
+            info.items = (0..COUNT)
+                .map(|i| (local(i), format!("{}", 2000 + i).into()))
+                .collect();
+            info.ensured_dirs = (0..COUNT)
+                .map(|i| (rel_dir(i), format!("{}", 4000 + i).into()))
+                .collect();
+            step(scheme, &entry, true, &info, steps(2000, 4000));
+        }
+
+        // Back to MEGA: one folder with the tagged files below it, all with new handles.
+        let handle = |top: &str, i: usize| format!("/{top}/F{i:07}");
+        let tagged = |top: &str| -> Vec<TagKeyChange> {
+            (0..COUNT)
+                .map(|i| {
+                    let at = key(&format!("mega://u@example.com{}", handle(top, i)));
+                    moved(
+                        at,
+                        path_key(&Path::new("D:\\T\\F").join(format!("f{i}.txt"))),
+                    )
+                })
+                .collect()
+        };
+        let folder = PathBuf::from("D:\\T\\F");
+        let entry = move_of(
+            &[("/DIRA0001".into(), folder.clone())],
+            &tagged("DIRA0001"),
+            Some(vec![COUNT]),
+        );
+        let mut info = renamed_info(0, true);
+        info.items = vec![(folder.clone(), "/DIRB0001".into())];
+        let below = (0..COUNT)
+            .map(|i| DescendantLanding {
+                whole: false,
+                src: folder.join(format!("f{i}.txt")),
+                dest: handle("DIRB0001", i).into(),
+                rel_dir: vec!["F".to_string()],
+            })
+            .collect();
+        info.descendant_items.insert(folder, below);
+        step("mega", &entry, true, &info, tagged("DIRB0001"));
+    }
 }
