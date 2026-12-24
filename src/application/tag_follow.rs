@@ -986,18 +986,22 @@ struct SentPairs<'a> {
 
 impl<'a> SentPairs<'a> {
     fn new(
-        arrived: &'a [crate::application::job_manager::DescendantLanding],
+        arrived: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
         exact_dirs: &'a HashSet<PathBuf>,
     ) -> Self {
+        let mut by_path = HashMap::new();
         let mut by_folded = HashMap::<_, Vec<_>>::new();
         for child in arrived {
+            #[cfg(test)]
+            comparisons::count();
+            by_path.insert(child.src.as_path(), child);
             by_folded
                 .entry(location_match_key(&boundary_url(&child.src)))
                 .or_default()
                 .push(child);
         }
         Self {
-            by_path: arrived.iter().map(|c| (c.src.as_path(), c)).collect(),
+            by_path,
             by_folded,
             exact_dirs,
         }
@@ -1135,9 +1139,95 @@ pub fn landed_moves(
     arrived_changes(changes, &item, side, exact_dirs)
 }
 
-/// The changes of a move's record for its Undo / Redo, with the names below each item on the landing
-/// side made those that the transfer carries (#3451). One change for each of `changes`, in the same
-/// order.
+/// The tops of the items of a move's record on one side, each by its path and by its location key: the
+/// path of an item on a server (`/home/F`) has no URL of its own, and a key can spell a name in another
+/// case.
+#[derive(Default)]
+struct TopPlaces<'a> {
+    by_path: HashMap<&'a Path, usize>,
+    by_location: HashMap<String, usize>,
+}
+
+/// One of [`TopPlaces`], as the number of the first item there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TopPlace {
+    Path(usize),
+    Location(usize),
+}
+
+impl<'a> TopPlaces<'a> {
+    /// The two places of `top`, the top of the item `n`.
+    fn insert(&mut self, top: &'a Path, n: usize) -> [TopPlace; 2] {
+        let location = location_match_key(&boundary_url(top));
+        [
+            TopPlace::Path(*self.by_path.entry(top).or_insert(n)),
+            TopPlace::Location(*self.by_location.entry(location).or_insert(n)),
+        ]
+    }
+
+    /// The places that `key` is at.
+    fn at(&self, key: &str) -> impl Iterator<Item = TopPlace> + Clone {
+        let path = VirtualPath::from_string(key).fs_boundary_path();
+        let by_path = self.by_path.get(path.as_path()).copied();
+        let by_location = self.by_location.get(&location_match_key(key)).copied();
+        by_path
+            .map(TopPlace::Path)
+            .into_iter()
+            .chain(by_location.map(TopPlace::Location))
+    }
+}
+
+/// The items of a move's record as `(sending top, planned landing top)`, looked up by both tops
+/// together: a record can hold thousands of items and as many tag changes, and this runs on the UI
+/// thread (#3495). Looked up by one of them, all items whose names differ only in case would be
+/// candidates for each change (PR #3498 review).
+#[derive(Default)]
+struct ItemTops<'a> {
+    sent: TopPlaces<'a>,
+    planned: TopPlaces<'a>,
+    /// The first item of the record with these two places.
+    first: HashMap<(TopPlace, TopPlace), usize>,
+}
+
+impl<'a> ItemTops<'a> {
+    fn new(items: impl IntoIterator<Item = (&'a Path, &'a Path)>) -> Self {
+        let mut tops = Self::default();
+        for (n, (sent, planned)) in items.into_iter().enumerate() {
+            let planned = tops.planned.insert(planned, n);
+            for sent in tops.sent.insert(sent, n) {
+                for planned in planned {
+                    tops.first.entry((sent, planned)).or_insert(n);
+                }
+            }
+        }
+        tops
+    }
+
+    /// The first item of the record that is above both keys of a change at the same depth, as the
+    /// bytes of `land` that are its landing, and that depth.
+    fn above(&self, sent: &str, land: &str) -> Option<(usize, usize)> {
+        key_and_ancestors(sent)
+            .zip(key_and_ancestors(land))
+            .enumerate()
+            .skip(1)
+            .filter_map(|(depth, (sent, land))| {
+                let mut sent = self.sent.at(sent).peekable();
+                // Most folders above a change are no item, and reading a key takes the most time here.
+                sent.peek()?;
+                let planned = self.planned.at(land);
+                let item = sent
+                    .flat_map(|sent| planned.clone().map(move |planned| (sent, planned)))
+                    .filter_map(|places| self.first.get(&places))
+                    .min()?;
+                Some((item, land.len(), depth))
+            })
+            .min()
+            .map(|(_, land_part, depth)| (land_part, depth))
+    }
+}
+
+/// Gives the changes of a move's record, for its Undo / Redo, the names below each item that the
+/// transfer carries (#3451).
 ///
 /// A transfer carries what is below an item under the names it has on the sending side. Those can
 /// differ from the names on the landing side of a change: the forward move gave a child another name
@@ -1146,73 +1236,75 @@ pub fn landed_moves(
 /// the tag goes to `sftp/F/a~1.txt`, not to an `a.txt` that is not there. Where this transfer itself
 /// gave a child another name, its pair (`renamed`, `TransferUndoInfo::renamed_below`) tells it.
 ///
-/// `items` are `(sending top, planned landing top)` of the record's items. Only a `Moved` change below
-/// one of them is touched, and only where both keys name things by their names (not an ID or a handle)
-/// and the names differ beyond case: a key can keep the user's spelling of a name. The top itself is
-/// left to [`retarget_move_landings`], which re-points the prefix.
-pub fn carried_names_below<'a>(
-    changes: &[TagKeyChange],
-    items: &[(&Path, &Path)],
-    renamed: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
-    landing_is_to: bool,
-    exact_dirs: &HashSet<PathBuf>,
-) -> Vec<TagKeyChange> {
-    let side = if landing_is_to {
-        LandingSide::MovedTo
-    } else {
-        LandingSide::MovedFrom
-    };
-    let renamed: Vec<_> = renamed.into_iter().cloned().collect();
-    let by_sent = SentPairs::new(&renamed, exact_dirs);
-    let by_name =
-        |key: &str| !is_flat_id_key(key) && !names_by_identity(&VirtualPath::from_string(key));
-    // The ancestor of `key` (or itself) that is `top`.
-    let top_of = |key: &'_ str, top: &Path| {
-        let url = boundary_url(top);
-        key_and_ancestors(key)
-            .find(|a| {
-                VirtualPath::from_string(a).fs_boundary_path() == top || same_location(a, &url)
+/// Built once for a completion, also where the items are asked about one by one.
+pub struct CarriedNames<'a> {
+    side: LandingSide,
+    by_sent: SentPairs<'a>,
+}
+
+impl<'a> CarriedNames<'a> {
+    pub fn new(
+        renamed: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
+        landing_is_to: bool,
+        exact_dirs: &'a HashSet<PathBuf>,
+    ) -> Self {
+        Self {
+            side: if landing_is_to {
+                LandingSide::MovedTo
+            } else {
+                LandingSide::MovedFrom
+            },
+            by_sent: SentPairs::new(renamed, exact_dirs),
+        }
+    }
+
+    /// `changes` with the names below each item on the landing side made those that are carried. One
+    /// change for each of `changes`, in the same order.
+    ///
+    /// `items` are `(sending top, planned landing top)` of the record's items. Only a `Moved` change
+    /// below one of them is touched, and only where both keys name things by their names (not an ID or
+    /// a handle) and the names differ beyond case: a key can keep the user's spelling of a name. The
+    /// top itself is left to [`retarget_move_landings`], which re-points the prefix.
+    pub fn below<'i>(
+        &self,
+        changes: &[TagKeyChange],
+        items: impl IntoIterator<Item = (&'i Path, &'i Path)>,
+    ) -> Vec<TagKeyChange> {
+        let tops = ItemTops::new(items);
+        changes
+            .iter()
+            .map(|change| {
+                self.renamed(change, &tops)
+                    .unwrap_or_else(|| change.clone())
             })
-            .map(str::len)
-    };
-    changes
-        .iter()
-        .map(|change| {
-            let (Some(sent), Some(land)) = (side.sent_key(change), side.key(change)) else {
-                return change.clone();
-            };
-            if !by_name(sent) || !by_name(land) {
-                return change.clone();
-            }
-            let below = items.iter().find_map(|(sent_top, planned)| {
-                let (s, l) = (top_of(sent, sent_top)?, top_of(land, planned)?);
-                let depth = sent[s..].matches('/').count();
-                (depth > 0 && land[l..].matches('/').count() == depth).then_some((l, depth))
-            });
-            let Some((at, depth)) = below else {
-                return change.clone();
-            };
-            let names = match by_sent.get(sent) {
-                Some(child) if child.rel_dir.len() == depth => names_of(&child.dest, depth),
-                _ => last_names(sent, depth),
-            };
-            let folded = |names: &[String]| -> Vec<String> {
-                names.iter().map(|n| n.to_lowercase()).collect()
-            };
-            if folded(&names) == folded(&last_names(land, depth)) {
-                return change.clone();
-            }
-            let rebuilt = names
-                .iter()
-                .try_fold(VirtualPath::from_string(&land[..at]), |at, name| {
-                    at.join(name)
-                });
-            match rebuilt {
-                Some(rebuilt) => side.rebase(change, |_| rebuilt.to_canonical_url()),
-                None => change.clone(),
-            }
-        })
-        .collect()
+            .collect()
+    }
+
+    /// `change` with the carried names; `None` if it stays as it is.
+    fn renamed(&self, change: &TagKeyChange, tops: &ItemTops) -> Option<TagKeyChange> {
+        let (sent, land) = (self.side.sent_key(change)?, self.side.key(change)?);
+        let by_name =
+            |key: &str| !is_flat_id_key(key) && !names_by_identity(&VirtualPath::from_string(key));
+        if !by_name(sent) || !by_name(land) {
+            return None;
+        }
+        let (at, depth) = tops.above(sent, land)?;
+        let names = match self.by_sent.get(sent) {
+            Some(child) if child.rel_dir.len() == depth => names_of(&child.dest, depth),
+            _ => last_names(sent, depth),
+        };
+        let folded =
+            |names: &[String]| -> Vec<String> { names.iter().map(|n| n.to_lowercase()).collect() };
+        if folded(&names) == folded(&last_names(land, depth)) {
+            return None;
+        }
+        let rebuilt = names
+            .iter()
+            .try_fold(VirtualPath::from_string(&land[..at]), |at, name| {
+                at.join(name)
+            })?;
+        Some(self.side.rebase(change, |_| rebuilt.to_canonical_url()))
+    }
 }
 
 /// The changes of an item that went back to a place whose keys are IDs or handles, with the new keys of
@@ -1448,7 +1540,9 @@ impl UnarrivedRow {
 
 /// How many rows, items and keys were compared one by one on this thread, for the tests that hold
 /// the work to a linear amount without a clock (#3492): a row with a key, an item with a row, and a key
-/// with an item. Lookups elsewhere are not counted.
+/// with an item. Each walk up the ancestors of a key ([`key_and_ancestors`]) and each pair put into
+/// [`SentPairs`] count too, so a search that does one of these for every item is seen (#3495). Lookups
+/// elsewhere are not counted.
 #[cfg(test)]
 pub(crate) mod comparisons {
     thread_local! {
@@ -1817,6 +1911,8 @@ fn rebase_landing_side(
 /// a form that strings segments with `/`, so prefixes cut at the separator are the ancestors (a
 /// scheme part such as `file:` comes out extra, but is dropped by the caller's matching).
 fn key_and_ancestors(key: &str) -> impl Iterator<Item = &str> {
+    #[cfg(test)]
+    comparisons::count();
     std::iter::once(key).chain(key.rmatch_indices('/').map(move |(i, _)| &key[..i]))
 }
 
@@ -6460,7 +6556,7 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\F\A.txt")), vec![red]);
     }
 
-    /// #3451: [`carried_names_below`] rewrites only a change below an item whose names differ beyond
+    /// #3451: [`CarriedNames::below`] rewrites only a change below an item whose names differ beyond
     /// case. A key that keeps the user's spelling (`file.txt` for `File.txt`), a key of an ID or of
     /// handles (MEGA, below a top that matches), the
     /// item itself, a copy and a change below no item stay as they are. Fails when: any of them is
@@ -6492,10 +6588,122 @@ mod tests {
             (Path::new(r"D:\out\F"), Path::new(r"C:\S\F")),
             (Path::new(r"D:\out\F"), mega_top.as_path()),
         ];
-        let out = carried_names_below(&changes, &items, [], false, &HashSet::new());
+        let out = CarriedNames::new([], false, &HashSet::new()).below(&changes, items);
         let mut want = changes.clone();
         want[0] = moved(&url(r"C:\S\F\a~1.txt"), &url(r"D:\out\F\a~1.txt"));
         assert_eq!(out, want);
+    }
+
+    /// The item that [`ItemTops::above`] is to find, by going through all items (before #3495).
+    fn above_one_by_one(
+        items: &[(&Path, &Path)],
+        sent: &str,
+        land: &str,
+    ) -> Option<(usize, usize)> {
+        let top_of = |key: &str, top: &Path| {
+            let url = boundary_url(top);
+            key_and_ancestors(key)
+                .find(|a| {
+                    VirtualPath::from_string(a).fs_boundary_path() == top || same_location(a, &url)
+                })
+                .map(str::len)
+        };
+        items.iter().find_map(|(sent_top, planned)| {
+            let (s, l) = (top_of(sent, sent_top)?, top_of(land, planned)?);
+            let depth = sent[s..].matches('/').count();
+            (depth > 0 && land[l..].matches('/').count() == depth).then_some((l, depth))
+        })
+    }
+
+    /// #3495: the item found by lookup is the one that going through all items finds: the first of the
+    /// record, also where one is below another and where two differ only in case, by the path of a
+    /// server or a cloud as well as by the location. Fails when: one of the two indexes is left out,
+    /// the nearest item or a later case twin is taken instead of the first, or an item whose landing
+    /// does not match hides the next one.
+    #[test]
+    fn item_tops_answer_as_a_comparison_with_each_item() {
+        let items: Vec<(&Path, &Path)> = [
+            (r"C:\S\F", r"D:\T\F"),
+            (r"C:\S\f", r"D:\T\f~1"),
+            (r"C:\S\F", r"D:\T\f~1"),
+            (r"C:\S\F\sub", r"D:\T\F\sub"),
+            (r"C:\S\F\sub", r"D:\T\sub"),
+            (r"C:\S\F\a.txt", r"D:\T\F\a.txt"),
+            (r"C:\S\Ä b", r"D:\T\Ä b"),
+            (r"\\wsl.localhost\U\S\F", "/T/F"),
+            (r"\\wsl.localhost\U\S\f", r"D:\T\F"),
+            ("/S/F", r"D:\T\F"),
+            ("/S/f", r"D:\T\F"),
+            ("https://contoso.sharepoint.com/sites/s/Docs/F", r"D:\T\F"),
+            (r"C:\S\F", "https://www.dropbox.com/home/F"),
+            (r"C:\", "/"),
+            ("/", r"D:\"),
+        ]
+        .map(|(sent, planned)| (Path::new(sent), Path::new(planned)))
+        .into();
+        let mut keys: Vec<String> = [
+            r"C:\a.txt",
+            r"D:\a.txt",
+            r"C:\S\F",
+            r"C:\S\F\a.txt",
+            r"c:\s\f\A.txt",
+            r"C:\S\f\a.txt",
+            r"C:\S\F\sub\x.txt",
+            r"C:\S\F\SUB\deep\x.txt",
+            r"C:\S\ä B\x.txt",
+            r"\\wsl.localhost\U\S\F\a.txt",
+            r"\\wsl.localhost\U\S\f\a.txt",
+            r"D:\T\F",
+            r"D:\T\F\a.txt",
+            r"d:\t\f\a.txt",
+            r"D:\T\F~1\a.txt",
+            r"D:\T\F\sub\x.txt",
+            r"D:\T\sub\x.txt",
+            r"D:\T\F\sub\deep\x.txt",
+            r"D:\T\Ä B\x.txt",
+            "https://contoso.sharepoint.com/sites/s/Docs/F/a.txt",
+            "https://www.dropbox.com/home/F/a.txt",
+        ]
+        .map(url)
+        .into();
+        keys.extend(
+            ["S/F/a.txt", "S/f/a.txt", "T/F/a.txt", "a.txt"].map(|p| format!("sftp://u@h/{p}")),
+        );
+
+        let mut found = vec![0; items.len()];
+        for (i, first) in items.iter().enumerate() {
+            for second in &items {
+                let two = [*first, *second];
+                let tops = ItemTops::new(two);
+                for sent in &keys {
+                    for land in &keys {
+                        let want = above_one_by_one(&two, sent, land);
+                        assert_eq!(tops.above(sent, land), want, "{two:?} {sent} {land}");
+                        found[i] += usize::from(want.is_some());
+                    }
+                }
+            }
+        }
+        // Two items that are both above a pair of keys give another landing each.
+        let both = [
+            (Path::new(r"C:\S"), Path::new(r"D:\T")),
+            (Path::new(r"C:\S\F"), Path::new(r"D:\T\F")),
+        ];
+        let (sent, land) = (url(r"C:\S\F\a.txt"), url(r"D:\T\F\a.txt"));
+        let depth = |items| ItemTops::new(items).above(&sent, &land).map(|(_, d)| d);
+        assert_eq!(depth(both), Some(2));
+        assert_eq!(depth([both[1], both[0]]), Some(1));
+        // Of two case twins with one below the first between them, none spelled like the keys, the first.
+        let twins = [
+            (Path::new(r"C:\Top"), Path::new(r"D:\Top")),
+            (Path::new(r"C:\Top\F"), Path::new(r"D:\Top\F")),
+            (Path::new(r"C:\tOP"), Path::new(r"D:\tOP")),
+        ];
+        let (sent, land) = (url(r"C:\TOP\F\a.txt"), url(r"D:\TOP\F\a.txt"));
+        let found_first = ItemTops::new(twins).above(&sent, &land);
+        assert_eq!(found_first, above_one_by_one(&twins, &sent, &land));
+        assert_eq!(found_first.map(|(_, d)| d), Some(2));
+        assert!(found.iter().all(|&n| n > 0), "{found:?}");
     }
 
     /// #3444: a folder that arrived only in part from Google Drive or into MEGA. The children have keys
