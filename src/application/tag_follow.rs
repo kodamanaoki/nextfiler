@@ -1211,10 +1211,11 @@ impl<'a> ItemTops<'a> {
             .enumerate()
             .skip(1)
             .filter_map(|(depth, (sent, land))| {
+                let mut sent = self.sent.at(sent).peekable();
+                // Most folders above a change are no item, and reading a key takes the most time here.
+                sent.peek()?;
                 let planned = self.planned.at(land);
-                let item = self
-                    .sent
-                    .at(sent)
+                let item = sent
                     .flat_map(|sent| planned.clone().map(move |planned| (sent, planned)))
                     .filter_map(|places| self.first.get(&places))
                     .min()?;
