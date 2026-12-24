@@ -12,11 +12,11 @@ pub use ancestry::ancestor_chain;
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
 pub use item_location::{
-    canonical_url_of, child_location_of, identity_key_of, is_cross_fs_listing, is_key_at_or_under,
-    is_synthetic_listing, item_canonical_url, item_identity_key, location_identity_key,
-    names_by_identity, natively_moved_identity_key, rebase_identity_key, relanded_flat_id_key,
-    relanded_handle_key, renamed_identity_key, row_location_of, scope_witness, search_hit_parent,
-    transferred_identity_key,
+    canonical_url_of, child_location_of, flat_id_scheme, identity_key_of, is_cross_fs_listing,
+    is_key_at_or_under, is_synthetic_listing, item_canonical_url, item_identity_key,
+    location_identity_key, names_by_identity, natively_moved_identity_key, rebase_identity_key,
+    relanded_flat_id_key, relanded_handle_key, renamed_identity_key, row_location_of,
+    scope_witness, search_hit_parent, transferred_identity_key,
 };
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::{AnchorRefusal, PathResolver};

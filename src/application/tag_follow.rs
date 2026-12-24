@@ -71,8 +71,8 @@
 //! grouping (the address of the `Arc`; delegating wrappers are stripped).
 
 use crate::application::navigator::{
-    names_by_identity, natively_moved_identity_key, rebase_identity_key, relanded_flat_id_key,
-    relanded_handle_key, renamed_identity_key, transferred_identity_key,
+    flat_id_scheme, names_by_identity, natively_moved_identity_key, relanded_handle_key,
+    renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
@@ -197,35 +197,63 @@ pub fn retarget_landings(
     renames: &[LandingRename],
     landing_is_to: bool,
 ) -> Vec<TagKeyChange> {
-    let ends = |c: &TagKeyChange| match c {
-        TagKeyChange::Moved { from, to, .. } if landing_is_to => Some((from.clone(), to.clone())),
-        TagKeyChange::Moved { from, to, .. } => Some((to.clone(), from.clone())),
-        _ => None,
-    };
-    // (the apex key of the planned landing, the apex key of the actual landing)
-    let tops: Vec<(String, String)> = renames
-        .iter()
-        .filter(|r| r.planned != r.actual)
-        .filter_map(|r| {
-            changes.iter().filter_map(ends).find_map(|(depart, land)| {
-                let top = key_and_ancestors(&depart).find_map(|dp| {
-                    if renamed_identity_key(dp, &r.depart_name).as_deref() != Some(dp) {
-                        return None;
-                    }
-                    let lp = renamed_identity_key(dp, &r.planned)?;
-                    (rebase_identity_key(&depart, dp, &lp).as_deref() == Some(&*land)).then_some(lp)
-                })?;
-                let actual = renamed_identity_key(&top, &r.actual)?;
-                Some((top, actual))
-            })
-        })
-        .collect();
     let side = if landing_is_to {
         LandingSide::MovedTo
     } else {
         LandingSide::MovedFrom
     };
+    let planned_tops = renamed_tops(changes, renames, side);
+    // (the apex key of the planned landing, the apex key of the actual landing)
+    let tops: Vec<(String, String)> = renames
+        .iter()
+        .filter(|r| r.planned != r.actual)
+        .filter_map(|r| {
+            let top = (*planned_tops.get(&(r.depart_name.clone(), r.planned.clone()))?)?;
+            Some((top.to_string(), renamed_identity_key(top, &r.actual)?))
+        })
+        .collect();
     rebase_landing_side(changes, &tops, side)
+}
+
+/// The apex key of the planned landing for each `(departure name, planned name)` of those of `renames`
+/// that landed elsewhere: from the first change that has one ([`retarget_landings`]). `None` where no
+/// change does.
+///
+/// The changes are gone through once, not once for each item (#3497). Where the two keys of a change
+/// end the same below an ancestor of each, the last names of those two ancestors are the only ones that
+/// the item can have. (The names in a `shell://` location are separated otherwise, but it has no key:
+/// `location_identity_key`.)
+fn renamed_tops<'a>(
+    changes: &'a [TagKeyChange],
+    renames: &[LandingRename],
+    side: LandingSide,
+) -> HashMap<(String, String), Option<&'a str>> {
+    let mut tops: HashMap<(String, String), Option<&str>> = renames
+        .iter()
+        .filter(|r| r.planned != r.actual)
+        .map(|r| ((r.depart_name.clone(), r.planned.clone()), None))
+        .collect();
+    if tops.is_empty() {
+        return tops;
+    }
+    for change in changes {
+        let (Some(depart), Some(land)) = (side.sent_key(change), side.key(change)) else {
+            continue;
+        };
+        for (dp, lp) in key_and_ancestors(depart)
+            .zip(key_and_ancestors(land))
+            .take_while(|(dp, lp)| depart[dp.len()..] == land[lp.len()..])
+        {
+            let names = (last_names(dp, 1).concat(), last_names(lp, 1).concat());
+            if let Some(top @ None) = tops.get_mut(&names)
+                && renamed_identity_key(dp, &names.0).as_deref() == Some(dp)
+                && renamed_identity_key(dp, &names.1).as_deref() == Some(lp)
+            {
+                *top = Some(lp);
+            }
+        }
+    }
+    tops
 }
 
 /// The planned landing and the actual landing of one moved item (#2499). Both are FS boundary
@@ -299,21 +327,43 @@ pub fn retarget_move_landings(
 /// revive the old key as a leftover (PR#2793 review P2). For path types the path is the same even
 /// when recreated, so it matches no landing and does not change. Anything other than `Forgotten` is
 /// not touched.
+///
+/// The folders are looked up by their path before removal (#3497). No two have the same one: a folder is
+/// removed once.
 pub fn retarget_removed_folders(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
 ) -> Vec<TagKeyChange> {
+    let mut by_planned: HashMap<&Path, usize> = HashMap::new();
+    for (n, l) in landings.iter().enumerate() {
+        by_planned.entry(l.planned.as_path()).or_insert(n);
+    }
+    let relanded = |key: &str| {
+        let old = VirtualPath::from_string(key);
+        let at = old.fs_boundary_path();
+        // The recorded path of a flat ID is the bare ID or has the scheme before it.
+        let with_scheme = flat_id_scheme(&old)
+            .map(|scheme| PathBuf::from(format!("{scheme}{}", at.to_string_lossy())));
+        [Some(at), with_scheme]
+            .into_iter()
+            .flatten()
+            .filter_map(|at| by_planned.get(at.as_path()).copied())
+            .filter_map(|n| {
+                let l = &landings[n];
+                let new = relanded_flat_id_key(key, &l.planned, &l.actual)
+                    .or_else(|| relanded_handle_key(key, &l.planned, &l.actual))?;
+                Some((n, new))
+            })
+            .min()
+            .map(|(_, new)| new)
+    };
     changes
         .iter()
         .map(|change| {
             let TagKeyChange::Forgotten { key, tags } = change else {
                 return change.clone();
             };
-            let relanded = landings.iter().find_map(|l| {
-                relanded_flat_id_key(key, &l.planned, &l.actual)
-                    .or_else(|| relanded_handle_key(key, &l.planned, &l.actual))
-            });
-            match relanded {
+            match relanded(key) {
                 Some(key) => TagKeyChange::Forgotten {
                     key,
                     tags: tags.clone(),
@@ -492,20 +542,25 @@ pub fn relanded_renamed_copy_descendants(
             previous.get(*src).unwrap_or(&none),
             current.get(*src).unwrap_or(&none),
         );
+        // By source, because all of thousands of children can have been renamed (#3497).
+        let by_src = |pairs: &[crate::application::job_manager::DescendantLanding]| {
+            let mut dests = HashMap::new();
+            for c in pairs {
+                dests.entry(c.src.clone()).or_insert_with(|| c.dest.clone());
+            }
+            dests
+        };
+        let (dests_before, dests_now) = (by_src(before), by_src(now));
         // Where a child landed in one run: its pair, else its own names below the top.
         let landing =
-            |pairs: &[crate::application::job_manager::DescendantLanding],
+            |dests: &HashMap<PathBuf, PathBuf>,
              top: &Path,
              child: &crate::application::job_manager::DescendantLanding| {
-                pairs
-                    .iter()
-                    .find(|c| c.src == child.src)
-                    .map(|c| c.dest.clone())
-                    .unwrap_or_else(|| {
-                        names_of(&child.src, child.rel_dir.len())
-                            .iter()
-                            .fold(top.to_path_buf(), |at, name| at.join(name))
-                    })
+                dests.get(&child.src).cloned().unwrap_or_else(|| {
+                    names_of(&child.src, child.rel_dir.len())
+                        .iter()
+                        .fold(top.to_path_buf(), |at, name| at.join(name))
+                })
             };
         let mut seen = HashSet::new();
         for child in before.iter().chain(now) {
@@ -513,10 +568,10 @@ pub fn relanded_renamed_copy_descendants(
                 continue;
             }
             let (old, new) = (
-                landing(before, before_top, child),
-                landing(now, now_top, child),
+                landing(&dests_before, before_top, child),
+                landing(&dests_now, now_top, child),
             );
-            let guessed = !before.iter().any(|c| c.src == child.src);
+            let guessed = !dests_before.contains_key(&child.src);
             if old != new && (!guessed || recorded.contains(&old)) {
                 out.push(MoveLanding {
                     planned: old,
@@ -543,6 +598,15 @@ pub fn retarget_copy_landings(
 ) -> Vec<TagKeyChange> {
     let side = LandingSide::Copied;
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
+}
+
+/// The changes of a duplicate whose Redo created the items at other places: `tops` are `(planned key,
+/// actual key)` of those. No created item is in another one, so the longest top is the only one.
+pub fn retarget_duplicates(
+    changes: &[TagKeyChange],
+    tops: &[(String, String)],
+) -> Vec<TagKeyChange> {
+    rebase_landing_side(changes, tops, LandingSide::Copied)
 }
 
 /// The changes of a copy whose Redo landed the items at `tops` and what arrived below them at `below`
@@ -1541,15 +1605,16 @@ impl UnarrivedRow {
 /// How many rows, items and keys were compared one by one on this thread, for the tests that hold
 /// the work to a linear amount without a clock (#3492): a row with a key, an item with a row, and a key
 /// with an item. Each walk up the ancestors of a key ([`key_and_ancestors`]) and each pair put into
-/// [`SentPairs`] count too, so a search that does one of these for every item is seen (#3495). Lookups
-/// elsewhere are not counted.
+/// [`SentPairs`] count too, so a search that does one of these for every item is seen (#3495). So does
+/// each key tried against a landing ([`rebase_identity_key`], [`relanded_flat_id_key`], #3497), and each
+/// result of a duplicate that is looked at (`undo_controller`). Lookups elsewhere are not counted.
 #[cfg(test)]
 pub(crate) mod comparisons {
     thread_local! {
         static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    pub(super) fn count() {
+    pub(crate) fn count() {
         COUNT.set(COUNT.get() + 1);
     }
 
@@ -1792,71 +1857,163 @@ impl LandingSide {
     }
 }
 
+/// The landing-side keys of a list of changes that name an item by its ID or handle, looked up by the
+/// planned landing of an item (#3497). The first change with a key counts.
+struct IdentityKeys<'a> {
+    /// The flat-ID keys by scheme and ID, with the number of the change.
+    flat: HashMap<&'static str, HashMap<String, (usize, &'a str)>>,
+    /// The MEGA keys and their ancestors by boundary path.
+    handles: HashMap<PathBuf, &'a str>,
+}
+
+impl<'a> IdentityKeys<'a> {
+    fn new(changes: &'a [TagKeyChange], side: LandingSide) -> Self {
+        let mut flat: HashMap<_, HashMap<_, _>> = HashMap::new();
+        for (n, key) in changes.iter().filter_map(|c| side.key(c)).enumerate() {
+            let at = VirtualPath::from_string(key);
+            if let Some(scheme) = flat_id_scheme(&at) {
+                let id = at.fs_boundary_path().to_string_lossy().into_owned();
+                flat.entry(scheme)
+                    .or_default()
+                    .entry(id)
+                    .or_insert((n, key.as_str()));
+            }
+        }
+        let mut handles = HashMap::new();
+        for key in distinct_ancestors(changes, side) {
+            let at = VirtualPath::from_string(key);
+            if names_by_identity(&at) {
+                handles.entry(at.fs_boundary_path()).or_insert(key);
+            }
+        }
+        Self { flat, handles }
+    }
+
+    /// The keys of the planned and the actual landing of an item that was recreated under another ID or
+    /// handle; `None` if no key is that of the planned one.
+    fn relanded(&self, l: &MoveLanding) -> Option<(String, String)> {
+        // A landing recreated in a flat-ID cloud (#2508). The key is the item's own ID, so the old ID's
+        // key itself is the apex, and it is re-pointed to the key of the new ID in the results. Neither
+        // the comparison of parents nor the construction from a name works (the boundary form is the ID
+        // alone). A bare ID does not tell the service, so each is asked.
+        let planned = l.planned.to_string_lossy();
+        let flat = self
+            .flat
+            .iter()
+            .filter_map(|(scheme, ids)| {
+                let &(n, key) = ids.get(planned.strip_prefix(scheme).unwrap_or(&planned))?;
+                let actual = relanded_flat_id_key(key, &l.planned, &l.actual)?;
+                Some((n, key, actual))
+            })
+            .min();
+        if let Some((_, key, actual)) = flat {
+            return Some((key.to_string(), actual));
+        }
+        // A landing recreated in MEGA (#2764). The key is a chain of handles, and even if the apex is
+        // untagged, the old handle's key is found from the ancestors of a key under it and re-pointed
+        // to the key of the new handle in the results. For what is under it, its own landing
+        // (`descendant_flat_landings`) wins by the longest match. What is under it that has no own
+        // landing of its own becomes a prefix replacement of the apex, and since the children are also
+        // recreated, it stays a key that does not exist (leaving it at the old key is also a leftover,
+        // and there is no material to fix). It does not proceed to the name's rename branch (a rename in
+        // MEGA does not change the key).
+        let key = *self.handles.get(&l.planned)?;
+        let actual = relanded_handle_key(key, &l.planned, &l.actual)?;
+        Some((key.to_string(), actual))
+    }
+}
+
+/// The landing-side keys of a list of changes and their ancestors, looked up by the planned landing of
+/// an item (#3497). The first change with a key counts, and of its ancestors the longest.
+struct NamedKeys<'a> {
+    by_path: HashMap<PathBuf, &'a str>,
+    by_location: HashMap<String, &'a str>,
+}
+
+impl<'a> NamedKeys<'a> {
+    fn new(changes: &'a [TagKeyChange], side: LandingSide) -> Self {
+        let mut by_path = HashMap::new();
+        let mut by_location = HashMap::new();
+        for key in distinct_ancestors(changes, side) {
+            by_path
+                .entry(VirtualPath::from_string(key).fs_boundary_path())
+                .or_insert(key);
+            by_location.entry(location_match_key(key)).or_insert(key);
+        }
+        Self {
+            by_path,
+            by_location,
+        }
+    }
+
+    /// The key of `planned`. A record that landed under another name becomes the entity's spelling on
+    /// rebuild (`rebuild_move_landings`), but the key stays as the user's spelling from the previous
+    /// re-pointing. So a physical path is matched with case folded, but only when no key is spelled like
+    /// the plan: `a.txt` and `A.txt` can be two items (#3401).
+    fn at(&self, planned: &Path) -> Option<&'a str> {
+        self.by_path
+            .get(planned)
+            .or_else(|| {
+                self.by_location
+                    .get(&location_match_key(&boundary_url(planned)))
+            })
+            .copied()
+    }
+}
+
+/// The landing-side keys of `changes` with the ancestors of each ([`key_and_ancestors`]), in this order,
+/// every one only the first time.
+fn distinct_ancestors(changes: &[TagKeyChange], side: LandingSide) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    changes
+        .iter()
+        .filter_map(|c| side.key(c))
+        // The ancestors of one that was there before were there too.
+        .flat_map(|key| {
+            key_and_ancestors(key)
+                .take_while(|a| seen.insert(*a))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// `(the apex key of the planned landing, the apex key of the actual landing)` of items whose
 /// landing differed from the plan (#2499 / #2514).
+///
+/// This runs on the UI thread, and all of thousands of items can have landed elsewhere, so the changes
+/// are not gone through for each of them (#3497).
 fn landing_tops(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
     side: LandingSide,
 ) -> Vec<(String, String)> {
-    landings
-        .iter()
-        .filter(|l| l.planned != l.actual)
+    let mut elsewhere = landings.iter().filter(|l| l.planned != l.actual).peekable();
+    if elsewhere.peek().is_none() {
+        return Vec::new();
+    }
+    let by_identity = IdentityKeys::new(changes, side);
+    let all_named = std::cell::OnceCell::new();
+    elsewhere
         .filter_map(|l| {
-            // A landing recreated in a flat-ID cloud (#2508). The key is the item's own ID, so the
-            // old ID's key itself is the apex, and it is re-pointed to the key of the new ID in the
-            // results. Neither the comparison of parents nor the construction from a name works
-            // (the boundary form is the ID alone).
-            let flat = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
-                let actual = relanded_flat_id_key(key, &l.planned, &l.actual)?;
-                Some((key.clone(), actual))
-            });
-            if flat.is_some() {
-                return flat;
-            }
-            // A landing recreated in MEGA (#2764). The key is a chain of handles, and even if the
-            // apex is untagged, the old handle's key is found from the ancestors of a key under it
-            // and re-pointed to the key of the new handle in the results. For what is under it, its
-            // own landing (`descendant_flat_landings`) wins by the longest match. What is under it
-            // that has no own landing of its own becomes a prefix replacement of the apex, and
-            // since the children are also recreated, it stays a key that does not exist (leaving it
-            // at the old key is also a leftover, and there is no material to fix). It does not
-            // proceed to the name's rename branch (a rename in MEGA does not change the key).
-            let mega = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
-                key_and_ancestors(key).find_map(|a| {
-                    let actual = relanded_handle_key(a, &l.planned, &l.actual)?;
-                    Some((a.to_string(), actual))
-                })
-            });
-            if mega.is_some() {
-                return mega;
+            let relanded = by_identity.relanded(l);
+            if relanded.is_some() {
+                return relanded;
             }
             if !same_parent(&l.planned, &l.actual) {
                 return None;
             }
             let name = l.actual.file_name()?.to_string_lossy().into_owned();
-            // A record that landed under another name becomes the entity's spelling on rebuild
-            // (`rebuild_move_landings`), but the key stays as the user's spelling from the previous
-            // re-pointing. A physical path is matched with case folded, but only when no key is
-            // spelled like the plan, and only among the item's own changes: `a.txt` and `A.txt` can
-            // be two items (#3401).
-            let own = l
-                .change_range
-                .clone()
-                .and_then(|range| changes.get(range))
-                .unwrap_or(changes);
-            let find_top = |is_top: &dyn Fn(&str) -> bool| {
-                own.iter().filter_map(|c| side.key(c)).find_map(|key| {
-                    key_and_ancestors(key)
-                        .find(|a| is_top(a))
-                        .map(str::to_string)
-                })
-            };
-            let planned_url = boundary_url(&l.planned);
-            let top = find_top(&|a| VirtualPath::from_string(a).fs_boundary_path() == l.planned)
-                .or_else(|| find_top(&|a| same_location(a, &planned_url)))?;
-            let actual = renamed_identity_key(&top, &name)?;
-            Some((top, actual))
+            // Only among the item's own changes where they are known: those of an `A.txt` beside an
+            // untagged `a.txt` are not its (#3401).
+            let own = l.change_range.clone().and_then(|range| changes.get(range));
+            let top = match own {
+                Some(own) => NamedKeys::new(own, side).at(&l.planned),
+                None => all_named
+                    .get_or_init(|| NamedKeys::new(changes, side))
+                    .at(&l.planned),
+            }?;
+            let actual = renamed_identity_key(top, &name)?;
+            Some((top.to_string(), actual))
         })
         .collect()
 }
@@ -1892,19 +2049,31 @@ fn rebase_landing_side(
     // Of those that matched, pick the one with the longest planned apex key (the one that came
     // first for the same length). For MEGA (#2764), the keys under it are under the apex's key, so
     // the landing of what is under it (its own new handle, not `…/<new apex>/<old child>`) must not
-    // lose to the apex's prefix replacement.
+    // lose to the apex's prefix replacement. The ancestors of a key come longest first (#3497).
+    let mut by_planned: HashMap<&str, &str> = HashMap::new();
+    for (planned, actual) in tops {
+        by_planned.entry(planned).or_insert(actual);
+    }
     let retarget = |key: &String| {
-        let mut best: Option<(usize, String)> = None;
-        for (planned, actual) in tops {
-            if let Some(new_key) = rebase_identity_key(key, planned, actual)
-                && best.as_ref().is_none_or(|(len, _)| planned.len() > *len)
-            {
-                best = Some((planned.len(), new_key));
-            }
-        }
-        best.map(|(_, k)| k).unwrap_or_else(|| key.clone())
+        key_and_ancestors(key)
+            .find_map(|at| rebase_identity_key(key, at, by_planned.get(at)?))
+            .unwrap_or_else(|| key.clone())
     };
     changes.iter().map(|c| side.rebase(c, retarget)).collect()
+}
+
+/// [`navigator::rebase_identity_key`](crate::application::navigator::rebase_identity_key), counted.
+fn rebase_identity_key(key: &str, ancestor: &str, new_ancestor: &str) -> Option<String> {
+    #[cfg(test)]
+    comparisons::count();
+    crate::application::navigator::rebase_identity_key(key, ancestor, new_ancestor)
+}
+
+/// [`navigator::relanded_flat_id_key`](crate::application::navigator::relanded_flat_id_key), counted.
+fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
+    #[cfg(test)]
+    comparisons::count();
+    crate::application::navigator::relanded_flat_id_key(old_key, planned, actual)
 }
 
 /// `key` itself, and its ancestor keys cut at the `/` separator (longest first). A canonical URL is
@@ -3081,10 +3250,7 @@ fn descended_source_key(
 /// Whether `key` is the key of a flat-ID cloud (Google Drive / Box / pCloud). The key is the item's
 /// own ID, and the key of a child is not under the parent's key.
 fn is_flat_id_key(key: &str) -> bool {
-    matches!(
-        VirtualPath::from_string(key),
-        VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
-    )
+    flat_id_scheme(&VirtualPath::from_string(key)).is_some()
 }
 
 /// All the keys of the assignment table, sorted, so that those of one item are found without going
@@ -3130,8 +3296,6 @@ fn subtree_changes<'a>(
     }
     keys.into_iter()
         .filter_map(|key| {
-            #[cfg(test)]
-            comparisons::count();
             let dest = rebase_identity_key(key, from, to)?;
             let tags = store.assigned_ids(key);
             if tags.is_empty() {
@@ -7355,6 +7519,345 @@ mod tests {
                 comparisons::during(|| plan.resolve(&store, true, Some(info)));
             assert_eq!(changes.len(), followed);
             assert!(compared <= 4 * COUNT, "{compared}");
+        }
+    }
+
+    /// The search of [`landing_tops`] as it was before #3497: every change for every landing.
+    fn landing_tops_by_scan(
+        changes: &[TagKeyChange],
+        landings: &[MoveLanding],
+        side: LandingSide,
+    ) -> Vec<(String, String)> {
+        let keys = |of: &[TagKeyChange]| -> Vec<String> {
+            of.iter().filter_map(|c| side.key(c)).cloned().collect()
+        };
+        let find = |keys: &[String], hit: &dyn Fn(&str) -> Option<String>| {
+            keys.iter()
+                .find_map(|key| key_and_ancestors(key).find_map(|a| Some((a.to_string(), hit(a)?))))
+        };
+        let all = keys(changes);
+        landings
+            .iter()
+            .filter(|l| l.planned != l.actual)
+            .filter_map(|l| {
+                let flat = all.iter().find_map(|key| {
+                    let new = relanded_flat_id_key(key, &l.planned, &l.actual)?;
+                    Some((key.clone(), new))
+                });
+                let relanded =
+                    flat.or_else(|| find(&all, &|a| relanded_handle_key(a, &l.planned, &l.actual)));
+                if relanded.is_some() {
+                    return relanded;
+                }
+                if !same_parent(&l.planned, &l.actual) {
+                    return None;
+                }
+                let name = l.actual.file_name()?.to_string_lossy().into_owned();
+                let own = l.change_range.clone().and_then(|r| changes.get(r));
+                let own = keys(own.unwrap_or(changes));
+                let is_top = |hit: bool| hit.then(String::new);
+                let (top, _) = find(&own, &|a| {
+                    is_top(VirtualPath::from_string(a).fs_boundary_path() == l.planned)
+                })
+                .or_else(|| {
+                    find(&own, &|a| {
+                        is_top(same_location(a, &boundary_url(&l.planned)))
+                    })
+                })?;
+                let actual = renamed_identity_key(&top, &name)?;
+                Some((top, actual))
+            })
+            .collect()
+    }
+
+    /// The re-pointing of [`rebase_landing_side`] as it was before #3497: every top for every change.
+    fn rebase_by_scan(
+        changes: &[TagKeyChange],
+        tops: &[(String, String)],
+        side: LandingSide,
+    ) -> Vec<TagKeyChange> {
+        let retarget = |key: &String| {
+            let mut best: Option<(usize, String)> = None;
+            for (planned, actual) in tops {
+                if let Some(new_key) = rebase_identity_key(key, planned, actual)
+                    && best.as_ref().is_none_or(|(len, _)| planned.len() > *len)
+                {
+                    best = Some((planned.len(), new_key));
+                }
+            }
+            best.map_or_else(|| key.clone(), |(_, k)| k)
+        };
+        changes.iter().map(|c| side.rebase(c, retarget)).collect()
+    }
+
+    /// The search of [`retarget_landings`] as it was before #3497: every change for every rename.
+    fn retarget_landings_by_scan(
+        changes: &[TagKeyChange],
+        renames: &[LandingRename],
+        side: LandingSide,
+    ) -> Vec<TagKeyChange> {
+        let tops: Vec<(String, String)> = renames
+            .iter()
+            .filter(|r| r.planned != r.actual)
+            .filter_map(|r| {
+                changes.iter().find_map(|c| {
+                    let (depart, land) = (side.sent_key(c)?, side.key(c)?);
+                    let top = key_and_ancestors(depart).find_map(|dp| {
+                        if renamed_identity_key(dp, &r.depart_name).as_deref() != Some(dp) {
+                            return None;
+                        }
+                        let lp = renamed_identity_key(dp, &r.planned)?;
+                        (rebase_identity_key(depart, dp, &lp).as_ref() == Some(land)).then_some(lp)
+                    })?;
+                    let actual = renamed_identity_key(&top, &r.actual)?;
+                    Some((top, actual))
+                })
+            })
+            .collect();
+        rebase_by_scan(changes, &tops, side)
+    }
+
+    /// Keys of every shape that a landing can have: of names, IDs and handles, nested, differing in case
+    /// only, and with the same boundary path on two servers or accounts.
+    fn landing_keys() -> Vec<String> {
+        [
+            url(r"C:\s\A\b\f.txt"),
+            url(r"C:\s\a\b\f.txt"),
+            url(r"C:\s\a"),
+            url(r"c:\S\a\b\g.txt"),
+            url(r"C:\s\a\a\f.txt"),
+            url(r"C:\s\Ä b%.txt"),
+            url(r"C:\s\ä b%.txt"),
+            url(r"\\srv\share\d\a.txt"),
+            url(r"\\SRV\Share\d\a.txt"),
+            url(r"\\wsl.localhost\U\d\a.txt"),
+            url(r"\\wsl.localhost\U\d\A.txt"),
+            "archive:///C:/s/z.zip!/d/a.txt".to_string(),
+            "archive:///C:/S/z.zip!/d/A.txt".to_string(),
+            "sftp://u@host-a:22/home/d/a.txt".to_string(),
+            "sftp://u@host-b:22/home/d/a.txt".to_string(),
+            "https://contoso.sharepoint.com/sites/s/Docs/d/a.txt".to_string(),
+            "https://www.dropbox.com/home/d/a%20b.txt".to_string(),
+            "https://onedrive.live.com/d/a.txt".to_string(),
+            "gdrive://11".to_string(),
+            "pcloud://11".to_string(),
+            "box://11".to_string(),
+            "box://22".to_string(),
+            "mega://u@example.com/DIRA0001/SUBA0001/FILE0001".to_string(),
+            "mega://u@example.com/DIRA0001".to_string(),
+            "mega://v@example.com/DIRA0001/FILE0002".to_string(),
+        ]
+        .into()
+    }
+
+    /// #3497: looking the changes up gives the same keys as going through all of them for each landing,
+    /// for one landing and for all together, in both orders. Fails when: a kind of key is not in the
+    /// lookup, another change than the first or another ancestor than the longest is taken, or the item's
+    /// own changes are not kept to.
+    #[test]
+    fn landings_are_looked_up_as_by_going_through_all_changes() {
+        let keys = landing_keys();
+        let count = keys.len();
+        let mut landings = Vec::new();
+        let mut seen = HashSet::new();
+        for (n, key) in keys.iter().enumerate() {
+            for a in key_and_ancestors(key) {
+                let at = VirtualPath::from_string(a);
+                let planned = at.fs_boundary_path();
+                let mut spelled = vec![planned.clone()];
+                spelled.extend(flat_id_scheme(&at).map(|_| PathBuf::from(at.to_canonical_url())));
+                spelled.push(planned.to_string_lossy().to_uppercase().into());
+                for planned in spelled {
+                    // The item's own changes count for a name only.
+                    let mut push = |actual: PathBuf, change_range| {
+                        let landing = MoveLanding {
+                            planned: planned.clone(),
+                            actual,
+                            change_range,
+                        };
+                        if seen.insert(format!("{landing:?}")) {
+                            landings.push(landing);
+                        }
+                    };
+                    for actual in ["99", "box://99", "/DIRB0001/NEWF0001"] {
+                        push(actual.into(), None);
+                    }
+                    for range in [None, Some(n..n + 1), Some(0..n), Some(0..count + 9)] {
+                        push(planned.with_file_name("n (2)"), range);
+                    }
+                }
+            }
+        }
+        let mut reversed = landings.clone();
+        reversed.reverse();
+        let elsewhere = url(r"Z:\x");
+        // Of two keys with the same boundary path, only the first is found: each is the first once.
+        let mut found = HashSet::new();
+        for (backward, side) in [
+            (false, LandingSide::MovedTo),
+            (true, LandingSide::MovedFrom),
+        ] {
+            let mut keys = keys.clone();
+            if backward {
+                keys.reverse();
+            }
+            let changes: Vec<TagKeyChange> = keys
+                .iter()
+                .map(|key| match side {
+                    LandingSide::MovedTo => TagKeyChange::Moved {
+                        from: elsewhere.clone(),
+                        to: key.clone(),
+                        tags: Vec::new(),
+                    },
+                    LandingSide::MovedFrom => TagKeyChange::Moved {
+                        from: key.clone(),
+                        to: elsewhere.clone(),
+                        tags: Vec::new(),
+                    },
+                    LandingSide::Copied => unreachable!(),
+                })
+                .collect();
+            for landings in landings
+                .iter()
+                .map(std::slice::from_ref)
+                .chain([landings.as_slice(), reversed.as_slice()])
+            {
+                let tops = landing_tops(&changes, landings, side);
+                if landings.len() == 1 {
+                    assert_eq!(
+                        tops,
+                        landing_tops_by_scan(&changes, landings, side),
+                        "{landings:?}"
+                    );
+                    found.extend(tops.iter().map(|(planned, _)| planned.clone()));
+                }
+                assert_eq!(
+                    rebase_landing_side(&changes, &tops, side),
+                    rebase_by_scan(&changes, &tops, side),
+                    "{landings:?}"
+                );
+            }
+        }
+        for key in &keys {
+            assert!(found.contains(key), "no landing for {key}");
+        }
+    }
+
+    /// #3497: the same for the Undo and the Redo of renames, of an item itself and of a folder above a
+    /// tagged file. Fails when: the item of a rename is looked up by the names of another place, or a
+    /// name that is encoded in the key is not found.
+    #[test]
+    fn renames_are_looked_up_as_by_going_through_all_changes() {
+        let mut changes = Vec::new();
+        let mut names = HashSet::new();
+        for key in landing_keys() {
+            for (n, a) in key_and_ancestors(&key).enumerate() {
+                let name = format!("n {n}%ä");
+                let Some(to) = renamed_identity_key(a, &name)
+                    .and_then(|new| rebase_identity_key(&key, a, &new))
+                else {
+                    continue;
+                };
+                names.insert((last_names(a, 1).concat(), name));
+                changes.push(TagKeyChange::Moved {
+                    from: key.clone(),
+                    to,
+                    tags: Vec::new(),
+                });
+            }
+        }
+        let mut renames: Vec<LandingRename> = names
+            .iter()
+            .flat_map(|(old, new)| {
+                [
+                    landing(old, new, "x (2)"),
+                    landing(old, new, new),
+                    landing(new, old, "x (2)"),
+                    landing(&old.to_uppercase(), new, "x (3)"),
+                ]
+            })
+            .collect();
+        renames.sort_by(|a, b| (&a.depart_name, &a.planned).cmp(&(&b.depart_name, &b.planned)));
+        let mut backward = changes.clone();
+        backward.reverse();
+        for changes in [changes, backward] {
+            for (side, landing_is_to) in [
+                (LandingSide::MovedTo, true),
+                (LandingSide::MovedFrom, false),
+            ] {
+                let mut repointed = HashSet::new();
+                for renames in renames
+                    .iter()
+                    .map(std::slice::from_ref)
+                    .chain([renames.as_slice()])
+                {
+                    let got = retarget_landings(&changes, renames, landing_is_to);
+                    assert_eq!(
+                        got,
+                        retarget_landings_by_scan(&changes, renames, side),
+                        "{renames:?}"
+                    );
+                    if let [only] = renames
+                        && got != changes
+                    {
+                        repointed.extend([only.depart_name.clone(), only.planned.clone()]);
+                    }
+                }
+                for name in ["f.txt", "a", "d", "Ä b%.txt", "a b.txt", "A.txt"] {
+                    assert!(repointed.contains(name), "{name}: {repointed:?}");
+                }
+            }
+        }
+    }
+
+    /// #3497: the same for the folders that the Undo of a move made again. Fails when: a planned path is
+    /// looked up in one of its two forms only (a bare ID, or with the scheme).
+    #[test]
+    fn removed_folders_are_looked_up_as_by_going_through_all_of_them() {
+        let forgotten: Vec<TagKeyChange> = landing_keys()
+            .into_iter()
+            .map(|key| TagKeyChange::Forgotten {
+                key,
+                tags: Vec::new(),
+            })
+            .collect();
+        let landings = [
+            move_landing("gdrive://11", "91"),
+            move_landing("11", "92"),
+            move_landing("box://22", "box://93"),
+            move_landing("/DIRA0001", "/DIRB0001"),
+            move_landing("/DIRA0001/FILE0002", "/DIRB0001/no handle"),
+            move_landing(r"C:\s\a", r"C:\s\a (2)"),
+        ];
+        let by_scan = |landings: &[MoveLanding]| -> Vec<String> {
+            landing_keys()
+                .into_iter()
+                .map(|key| {
+                    landings
+                        .iter()
+                        .find_map(|l| {
+                            relanded_flat_id_key(&key, &l.planned, &l.actual)
+                                .or_else(|| relanded_handle_key(&key, &l.planned, &l.actual))
+                        })
+                        .unwrap_or(key)
+                })
+                .collect()
+        };
+        let mut backward = landings.to_vec();
+        backward.reverse();
+        for landings in [landings.to_vec(), backward] {
+            let got: Vec<String> = retarget_removed_folders(&forgotten, &landings)
+                .iter()
+                .map(|c| LandingSide::Copied.key(c).unwrap().clone())
+                .collect();
+            assert_eq!(got, by_scan(&landings));
+            assert_eq!(
+                got.iter()
+                    .zip(landing_keys())
+                    .filter(|(a, b)| *a != b)
+                    .count(),
+                5
+            );
         }
     }
 }

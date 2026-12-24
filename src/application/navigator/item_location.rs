@@ -509,6 +509,17 @@ pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     Some(old.parent()?.join(new_name)?.to_canonical_url())
 }
 
+/// The URL scheme (`gdrive://`) of a location in a flat-ID cloud (Google Drive / Box / pCloud), where
+/// the key of an item is its own ID. `None` elsewhere.
+pub fn flat_id_scheme(location: &VirtualPath) -> Option<&'static str> {
+    match location {
+        VirtualPath::GoogleDrive { .. } => Some("gdrive://"),
+        VirtualPath::Box { .. } => Some("box://"),
+        VirtualPath::PCloud { .. } => Some("pcloud://"),
+        _ => None,
+    }
+}
+
 /// The identity key of an item that **was recreated** and landed in a flat-ID cloud (Google Drive /
 /// Box) (#2508). `None` if `old_key` is not the old key of that item.
 ///
@@ -522,12 +533,7 @@ pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
 /// empty or contains a separator (it is not an ID), `None`.
 pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
-    let scheme = match old {
-        VirtualPath::GoogleDrive { .. } => "gdrive://",
-        VirtualPath::Box { .. } => "box://",
-        VirtualPath::PCloud { .. } => "pcloud://",
-        _ => return None,
-    };
+    let scheme = flat_id_scheme(&old)?;
     let id_of = |p: &Path| {
         let s = p.to_string_lossy().into_owned();
         s.strip_prefix(scheme).map(str::to_string).unwrap_or(s)
