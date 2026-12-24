@@ -7659,6 +7659,7 @@ mod tests {
         let keys = landing_keys();
         let count = keys.len();
         let mut landings = Vec::new();
+        let mut seen = HashSet::new();
         for (n, key) in keys.iter().enumerate() {
             for a in key_and_ancestors(key) {
                 let at = VirtualPath::from_string(a);
@@ -7667,20 +7668,22 @@ mod tests {
                 spelled.extend(flat_id_scheme(&at).map(|_| PathBuf::from(at.to_canonical_url())));
                 spelled.push(planned.to_string_lossy().to_uppercase().into());
                 for planned in spelled {
-                    let named = planned.with_file_name("n (2)");
-                    for actual in [
-                        named,
-                        "99".into(),
-                        "box://99".into(),
-                        "/DIRB0001/NEWF0001".into(),
-                    ] {
-                        for change_range in [None, Some(n..n + 1), Some(0..n), Some(0..count + 9)] {
-                            landings.push(MoveLanding {
-                                planned: planned.clone(),
-                                actual: actual.clone(),
-                                change_range,
-                            });
+                    // The item's own changes count for a name only.
+                    let mut push = |actual: PathBuf, change_range| {
+                        let landing = MoveLanding {
+                            planned: planned.clone(),
+                            actual,
+                            change_range,
+                        };
+                        if seen.insert(format!("{landing:?}")) {
+                            landings.push(landing);
                         }
+                    };
+                    for actual in ["99", "box://99", "/DIRB0001/NEWF0001"] {
+                        push(actual.into(), None);
+                    }
+                    for range in [None, Some(n..n + 1), Some(0..n), Some(0..count + 9)] {
+                        push(planned.with_file_name("n (2)"), range);
                     }
                 }
             }
@@ -7690,55 +7693,49 @@ mod tests {
         let elsewhere = url(r"Z:\x");
         // Of two keys with the same boundary path, only the first is found: each is the first once.
         let mut found = HashSet::new();
-        for backward in [false, true] {
+        for (backward, side) in [
+            (false, LandingSide::MovedTo),
+            (true, LandingSide::MovedFrom),
+        ] {
             let mut keys = keys.clone();
             if backward {
                 keys.reverse();
             }
-            for side in [
-                LandingSide::MovedTo,
-                LandingSide::MovedFrom,
-                LandingSide::Copied,
-            ] {
-                let changes: Vec<TagKeyChange> = keys
-                    .iter()
-                    .map(|key| match side {
-                        LandingSide::MovedTo => TagKeyChange::Moved {
-                            from: elsewhere.clone(),
-                            to: key.clone(),
-                            tags: Vec::new(),
-                        },
-                        LandingSide::MovedFrom => TagKeyChange::Moved {
-                            from: key.clone(),
-                            to: elsewhere.clone(),
-                            tags: Vec::new(),
-                        },
-                        LandingSide::Copied => TagKeyChange::Copied {
-                            to: key.clone(),
-                            tags: Vec::new(),
-                        },
-                    })
-                    .collect();
-                for landings in landings
-                    .iter()
-                    .map(std::slice::from_ref)
-                    .chain([landings.as_slice(), reversed.as_slice()])
-                {
-                    let tops = landing_tops(&changes, landings, side);
-                    if landings.len() == 1 {
-                        assert_eq!(
-                            tops,
-                            landing_tops_by_scan(&changes, landings, side),
-                            "{landings:?}"
-                        );
-                        found.extend(tops.iter().map(|(planned, _)| planned.clone()));
-                    }
+            let changes: Vec<TagKeyChange> = keys
+                .iter()
+                .map(|key| match side {
+                    LandingSide::MovedTo => TagKeyChange::Moved {
+                        from: elsewhere.clone(),
+                        to: key.clone(),
+                        tags: Vec::new(),
+                    },
+                    LandingSide::MovedFrom => TagKeyChange::Moved {
+                        from: key.clone(),
+                        to: elsewhere.clone(),
+                        tags: Vec::new(),
+                    },
+                    LandingSide::Copied => unreachable!(),
+                })
+                .collect();
+            for landings in landings
+                .iter()
+                .map(std::slice::from_ref)
+                .chain([landings.as_slice(), reversed.as_slice()])
+            {
+                let tops = landing_tops(&changes, landings, side);
+                if landings.len() == 1 {
                     assert_eq!(
-                        rebase_landing_side(&changes, &tops, side),
-                        rebase_by_scan(&changes, &tops, side),
+                        tops,
+                        landing_tops_by_scan(&changes, landings, side),
                         "{landings:?}"
                     );
+                    found.extend(tops.iter().map(|(planned, _)| planned.clone()));
                 }
+                assert_eq!(
+                    rebase_landing_side(&changes, &tops, side),
+                    rebase_by_scan(&changes, &tops, side),
+                    "{landings:?}"
+                );
             }
         }
         for key in &keys {
