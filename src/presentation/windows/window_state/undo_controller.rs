@@ -2538,31 +2538,7 @@ fn retarget_duplicate_landings(
     items: &[DuplicateRecordItem],
     info: &TransferUndoInfo,
 ) -> Vec<TagKeyChange> {
-    let tops = duplicate_landing_tops(items, info);
-    if tops.is_empty() {
-        return changes.to_vec();
-    }
-    let rebase = |key: &String| {
-        tops.iter()
-            .find_map(|(planned, actual)| {
-                crate::application::navigator::rebase_identity_key(key, planned, actual)
-            })
-            .unwrap_or_else(|| key.clone())
-    };
-    changes
-        .iter()
-        .map(|c| match c {
-            TagKeyChange::Copied { to, tags } => TagKeyChange::Copied {
-                to: rebase(to),
-                tags: tags.clone(),
-            },
-            TagKeyChange::Forgotten { key, tags } => TagKeyChange::Forgotten {
-                key: rebase(key),
-                tags: tags.clone(),
-            },
-            moved @ TagKeyChange::Moved { .. } => moved.clone(),
-        })
-        .collect()
+    tag_follow::retarget_duplicates(changes, &duplicate_landing_tops(items, info))
 }
 
 /// An index that looks up the `(old path, new path)` pairs of the results by old path. A linear
@@ -22204,10 +22180,10 @@ mod tests {
         }
     }
 
-    /// #3497: the Undo and the Redo of a move, a batch rename and the Redo of a copy, of 256 items with
-    /// one tag change each that all land elsewhere: under another name, also where the names differ only
-    /// in case and where the spans of the changes are lost, or with another ID or handle in a cloud.
-    /// Fails when: every change is compared with every landing.
+    /// #3497: the Undo and the Redo of a move and a batch rename, and the Redo of a copy and a
+    /// duplicate, of 256 items with one tag change each that all land elsewhere: under another name,
+    /// also where the names differ only in case and where the spans of the changes are lost, or with
+    /// another ID or handle in a cloud. Fails when: every change is compared with every landing.
     #[test]
     fn history_steps_that_land_elsewhere_compare_a_linear_number_of_times() {
         use crate::application::batch_rename::RenamedEntry;
@@ -22290,6 +22266,41 @@ mod tests {
                 let want: Vec<_> = (0..COUNT).map(|i| copied(other("D:\\T", i))).collect();
                 step(&format!("copy {label}"), &entry, false, &info, want);
             }
+
+            let copied = |top: PathBuf| copied_at(&top.join("x.txt"));
+            let entry = HistoryEntry {
+                meta: EntryMeta::default(),
+                record: OperationRecord::Duplicate {
+                    fs: local_fs(),
+                    items: items
+                        .iter()
+                        .map(|(src, dest)| {
+                            let mut item = dup_record_item(
+                                &src.to_string_lossy(),
+                                "d",
+                                &dest.to_string_lossy(),
+                            );
+                            item.item.dest_dir =
+                                crate::domain::virtual_path::VirtualPath::Physical("D:\\T".into());
+                            item
+                        })
+                        .collect(),
+                },
+                tag_changes: items.iter().map(|(_, dest)| copied(dest.clone())).collect(),
+                tag_spans: Some(vec![1; COUNT]),
+            };
+            let mut info = renamed_info(0, true);
+            info.items = (0..COUNT)
+                .map(|i| (at("C:\\S", i), other("D:\\T", i)))
+                .collect();
+            let want: Vec<_> = (0..COUNT).map(|i| copied(other("D:\\T", i))).collect();
+            step(
+                &format!("duplicate twins={twins}"),
+                &entry,
+                false,
+                &info,
+                want,
+            );
 
             let renamed = |i: usize| format!("new {}", name(i));
             let in_d = |name: &str| Path::new("C:\\d").join(name);

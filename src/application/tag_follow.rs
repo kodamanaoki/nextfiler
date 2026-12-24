@@ -221,7 +221,8 @@ pub fn retarget_landings(
 ///
 /// The changes are gone through once, not once for each item (#3497). Where the two keys of a change
 /// end the same below an ancestor of each, the last names of those two ancestors are the only ones that
-/// the item can have.
+/// the item can have. (The names in a `shell://` location are separated otherwise, but it has no key:
+/// `location_identity_key`.)
 fn renamed_tops<'a>(
     changes: &'a [TagKeyChange],
     renames: &[LandingRename],
@@ -327,7 +328,8 @@ pub fn retarget_move_landings(
 /// when recreated, so it matches no landing and does not change. Anything other than `Forgotten` is
 /// not touched.
 ///
-/// The folders are looked up by their path before removal, which each of them has for itself (#3497).
+/// The folders are looked up by their path before removal (#3497). No two have the same one: a folder is
+/// removed once.
 pub fn retarget_removed_folders(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -540,20 +542,25 @@ pub fn relanded_renamed_copy_descendants(
             previous.get(*src).unwrap_or(&none),
             current.get(*src).unwrap_or(&none),
         );
+        // By source, because all of thousands of children can have been renamed (#3497).
+        let by_src = |pairs: &[crate::application::job_manager::DescendantLanding]| {
+            let mut dests = HashMap::new();
+            for c in pairs {
+                dests.entry(c.src.clone()).or_insert_with(|| c.dest.clone());
+            }
+            dests
+        };
+        let (dests_before, dests_now) = (by_src(before), by_src(now));
         // Where a child landed in one run: its pair, else its own names below the top.
         let landing =
-            |pairs: &[crate::application::job_manager::DescendantLanding],
+            |dests: &HashMap<PathBuf, PathBuf>,
              top: &Path,
              child: &crate::application::job_manager::DescendantLanding| {
-                pairs
-                    .iter()
-                    .find(|c| c.src == child.src)
-                    .map(|c| c.dest.clone())
-                    .unwrap_or_else(|| {
-                        names_of(&child.src, child.rel_dir.len())
-                            .iter()
-                            .fold(top.to_path_buf(), |at, name| at.join(name))
-                    })
+                dests.get(&child.src).cloned().unwrap_or_else(|| {
+                    names_of(&child.src, child.rel_dir.len())
+                        .iter()
+                        .fold(top.to_path_buf(), |at, name| at.join(name))
+                })
             };
         let mut seen = HashSet::new();
         for child in before.iter().chain(now) {
@@ -561,10 +568,10 @@ pub fn relanded_renamed_copy_descendants(
                 continue;
             }
             let (old, new) = (
-                landing(before, before_top, child),
-                landing(now, now_top, child),
+                landing(&dests_before, before_top, child),
+                landing(&dests_now, now_top, child),
             );
-            let guessed = !before.iter().any(|c| c.src == child.src);
+            let guessed = !dests_before.contains_key(&child.src);
             if old != new && (!guessed || recorded.contains(&old)) {
                 out.push(MoveLanding {
                     planned: old,
@@ -591,6 +598,15 @@ pub fn retarget_copy_landings(
 ) -> Vec<TagKeyChange> {
     let side = LandingSide::Copied;
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
+}
+
+/// The changes of a duplicate whose Redo created the items at other places: `tops` are `(planned key,
+/// actual key)` of those. No created item is in another one, so the longest top is the only one.
+pub fn retarget_duplicates(
+    changes: &[TagKeyChange],
+    tops: &[(String, String)],
+) -> Vec<TagKeyChange> {
+    rebase_landing_side(changes, tops, LandingSide::Copied)
 }
 
 /// The changes of a copy whose Redo landed the items at `tops` and what arrived below them at `below`
