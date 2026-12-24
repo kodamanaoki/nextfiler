@@ -2315,23 +2315,19 @@ fn retargeted_history_tag_changes(
         // The names below each item that this transfer carried, which can differ from the record
         // where the forward move gave a child another name (#3451). The landings of the tops below
         // then re-point the prefix as before.
-        let tops: Vec<(&Path, &Path)> = items
-            .iter()
-            .map(|(src, dest)| {
-                if undo {
-                    (dest.as_path(), src.as_path())
-                } else {
-                    (src.as_path(), dest.as_path())
-                }
-            })
-            .collect();
-        let carried = tag_follow::carried_names_below(
-            &entry.tag_changes,
-            &tops,
+        let tops = items.iter().map(|(src, dest)| {
+            if undo {
+                (dest.as_path(), src.as_path())
+            } else {
+                (src.as_path(), dest.as_path())
+            }
+        });
+        let carried = tag_follow::CarriedNames::new(
             info.renamed_below.values().flatten(),
             !undo,
             &info.exact_sent_dirs,
-        );
+        )
+        .below(&entry.tag_changes, tops);
         let mut landings: Vec<tag_follow::MoveLanding> = items
             .iter()
             .zip(item_tag_ranges(entry, items.len()))
@@ -3643,6 +3639,13 @@ fn partly_arrived_tag_changes(
     );
     let no_rows = tag_follow::UnarrivedRows::default();
     let mut rows = rows.iter();
+    let names = matches!(entry.record, OperationRecord::Move { .. }).then(|| {
+        tag_follow::CarriedNames::new(
+            info.renamed_below.values().flatten(),
+            !undo,
+            &info.exact_sent_dirs,
+        )
+    });
     let mut out = Vec::new();
     for (src, planned, slice, partial) in partly {
         let rows = if partial.paired {
@@ -3653,14 +3656,8 @@ fn partly_arrived_tag_changes(
         // A child that the forward move renamed comes back under that name here too (#3451): its
         // pair is not in `partial` unless this transfer renamed it again.
         let carried;
-        let slice = if matches!(entry.record, OperationRecord::Move { .. }) {
-            carried = tag_follow::carried_names_below(
-                slice,
-                &[(partial.src.as_path(), planned.as_path())],
-                info.renamed_below.values().flatten(),
-                !undo,
-                &info.exact_sent_dirs,
-            );
+        let slice = if let Some(names) = &names {
+            carried = names.below(slice, [(partial.src.as_path(), planned.as_path())]);
             carried.as_slice()
         } else {
             slice
@@ -22067,5 +22064,79 @@ mod tests {
             vec![copied(&noted.1, "here.txt"), copied(&plain.1, "here.txt")]
         );
         assert!(compared < COUNT, "{compared}");
+    }
+
+    /// #3495: the Undo and the Redo of a move of 300 folders with one tagged file each, which all
+    /// arrive, or arrive in part with the file under another name. Fails when: every change is compared
+    /// with every item, or the renamed files are gone through once for each item.
+    #[test]
+    fn history_steps_of_a_move_of_many_items_compare_a_linear_number_of_times() {
+        use crate::application::job_manager::{DescendantLanding, PartialArrival, SourceFs};
+        const COUNT: usize = 300;
+        let items: Vec<(PathBuf, PathBuf)> = (0..COUNT)
+            .map(|i| (format!("C:\\S\\d{i}").into(), format!("D:\\T\\d{i}").into()))
+            .collect();
+        let mut entry = HistoryEntry {
+            meta: EntryMeta::default(),
+            tag_changes: items
+                .iter()
+                .map(|(src, dest)| TagKeyChange::Moved {
+                    from: path_key(&src.join("x.txt")),
+                    to: path_key(&dest.join("x.txt")),
+                    tags: Vec::new(),
+                })
+                .collect(),
+            tag_spans: Some(vec![1; COUNT]),
+            ..move3(Vec::new(), None)
+        };
+        let OperationRecord::Move { items: of, .. } = &mut entry.record else {
+            unreachable!()
+        };
+        of.clone_from(&items);
+        for undo in [false, true] {
+            let carried: Vec<(PathBuf, PathBuf)> = items
+                .iter()
+                .cloned()
+                .map(|(src, dest)| if undo { (dest, src) } else { (src, dest) })
+                .collect();
+            let step = |info: &TransferUndoInfo, end: JobEnd| {
+                let (compared, applied) = tag_follow::comparisons::during(|| {
+                    history_applied_tag_changes(&entry, undo, end, Some(info))
+                });
+                assert!(compared <= 10 * COUNT, "undo={undo} {end:?} {compared}");
+                applied
+            };
+
+            let mut whole = renamed_info(0, true);
+            whole.items = carried.clone();
+            assert_eq!(step(&whole, JobEnd::Success), entry.tag_changes);
+
+            let mut part = renamed_info(0, false);
+            for (sent, arrival) in &carried {
+                part.partly_arrived.push(PartialArrival {
+                    fs: SourceFs(local_fs()),
+                    src: sent.clone(),
+                    dest: arrival.clone(),
+                    merged: false,
+                    paired: false,
+                    descendants: Vec::new(),
+                });
+                let renamed = DescendantLanding {
+                    whole: false,
+                    src: sent.join("x.txt"),
+                    dest: arrival.join("x~1.txt"),
+                    rel_dir: vec!["d".to_string()],
+                };
+                part.renamed_below.insert(sent.clone(), vec![renamed]);
+            }
+            let want: Vec<TagKeyChange> = carried
+                .iter()
+                .map(|(_, arrival)| {
+                    let copied = copied_at(&arrival.join("x~1.txt"));
+                    if undo { copied.revert() } else { copied }
+                })
+                .collect();
+            assert_eq!(step(&part, JobEnd::Failed), want, "undo={undo}");
+        }
     }
 }

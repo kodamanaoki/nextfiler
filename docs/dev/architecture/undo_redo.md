@@ -809,7 +809,7 @@ Moves the record according to success or failure for each `JobHistoryContext` of
   (`TransferUndoInfo::renamed_below`; all the pairs go to `descendant_items` only where one end is ID-based, `job_manager::records_descendants`). A first copy or move
   reads them like the pairs of `partly_arrived` (`has_renamed`), and the record of a copy keeps them in `descendant_landings` (`TransferUndoInfo::landings_below`).
   - The Undo of a move brings such a child back under the name it has, not the one of the source, while the record holds `sftp/F/a.txt` ⇄ `C:\new\F\a~1.txt`.
-    `tag_follow::carried_names_below` makes the names below each item on the landing side those of the sending side (or of the pair this transfer reported) before
+    `tag_follow::CarriedNames` makes the names below each item on the landing side those of the sending side (or of the pair this transfer reported) before
     the tops are re-pointed, where both keys go by names and the names differ beyond case. The record pushed to the other stack holds the result, so the Redo
     carries it back as it is.
 - **The Undo / Redo of a move is split four ways: the items that could be carried, the items that landed on existing items, the items that were descended into and expanded, and the rest**
