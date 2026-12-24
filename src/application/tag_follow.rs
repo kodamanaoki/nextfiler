@@ -71,8 +71,8 @@
 //! grouping (the address of the `Arc`; delegating wrappers are stripped).
 
 use crate::application::navigator::{
-    is_key_at_or_under, names_by_identity, natively_moved_identity_key, rebase_identity_key,
-    relanded_flat_id_key, relanded_handle_key, renamed_identity_key, transferred_identity_key,
+    names_by_identity, natively_moved_identity_key, rebase_identity_key, relanded_flat_id_key,
+    relanded_handle_key, renamed_identity_key, transferred_identity_key,
 };
 use crate::application::tag_manager::TagManager;
 use crate::domain::file_system::{DescendedPlacement, FileSystem, is_same_filesystem};
@@ -940,7 +940,7 @@ enum Arrival {
     Missing,
 }
 
-/// Looks `change` up in `rows` ([`UnarrivedRows::landed_under`]) by its names at the source, because the
+/// Looks `change` up in `rows` ([`UnarrivedRows::landed_under_each`]) by its names at the source, because the
 /// rows name the items of the source (#3475).
 fn arrival_by_rows(
     change: &TagKeyChange,
@@ -1025,15 +1025,16 @@ impl<'a> SentPairs<'a> {
 /// move keeps the whole sending side then.
 ///
 /// `changes` are those of the item, `planned` is the landing they describe, `previous` is what the
-/// record of a copy noted below it, and `landing_is_to` is false for an Undo. `unarrived` are the rows
-/// that did not arrive, by their paths at the source.
-pub fn partly_arrived_copies<'a>(
+/// record of a copy noted below it, and `landing_is_to` is false for an Undo. `rows` are those that did
+/// not arrive, under `planned` ([`UnarrivedRows::landed_under_each`]); none if all that arrived is
+/// noted (`PartialArrival::paired`).
+pub fn partly_arrived_copies(
     changes: &[TagKeyChange],
     partial: &crate::application::job_manager::PartialArrival,
     planned: &Path,
     previous: &[crate::application::job_manager::DescendantLanding],
     landing_is_to: bool,
-    unarrived: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
+    rows: &UnarrivedRows,
     exact_dirs: &HashSet<PathBuf>,
 ) -> Vec<TagKeyChange> {
     let side = if landing_is_to {
@@ -1056,10 +1057,6 @@ pub fn partly_arrived_copies<'a>(
     {
         return changes.iter().filter_map(as_copy).collect();
     }
-    let rows = match partial.paired {
-        true => UnarrivedRows::default(),
-        false => UnarrivedRows::landed_under(unarrived, &partial.src, planned),
-    };
     let at_source = NamesAtSource::new(previous);
     let planned_url = boundary_url(planned);
     // A change of a move is looked up by its sending side, so it becomes a copy only afterwards.
@@ -1068,7 +1065,7 @@ pub fn partly_arrived_copies<'a>(
         let Some(copy) = as_copy(change) else {
             continue;
         };
-        match arrival_by_rows(&copy, planned, &planned_url, &at_source, &rows) {
+        match arrival_by_rows(&copy, planned, &planned_url, &at_source, rows) {
             Arrival::Missing => {}
             Arrival::OnlyTheOther => of_the_other.push(copy),
             Arrival::Arrived if matches!(change, TagKeyChange::Moved { .. }) => {
@@ -1422,10 +1419,52 @@ fn respelled(key: &str, top: &Path, arrived: &[String]) -> Option<String> {
 /// tells names apart by case (`UnarrivedItem::exact_components`), the component it holds must also
 /// be spelled the same: there `A.txt` and `a.txt` (or `Box\f.txt` and `box\f.txt`) are two items,
 /// and skipping one must not hold back the other's tags.
+///
+/// The rows are looked up by hash, not one by one: thousands of files can be gone, and this runs on
+/// the UI thread for every key (#3492).
 #[derive(Default)]
 pub struct UnarrivedRows {
-    /// `(boundary path, location_match_key of its canonical URL, per-component exactness)`.
-    rows: Vec<(PathBuf, String, Vec<bool>)>,
+    /// The boundary path of every row.
+    paths: HashSet<PathBuf>,
+    /// The rows by the `location_match_key` of their canonical URL. Those of one key can differ in
+    /// case, so each is compared.
+    by_location: HashMap<String, Vec<UnarrivedRow>>,
+}
+
+struct UnarrivedRow {
+    path: PathBuf,
+    /// Per component of `path` (`UnarrivedItem::exact_components`).
+    exact: Vec<bool>,
+}
+
+impl UnarrivedRow {
+    /// Whether `at`, a path with the same location key, is this row.
+    fn is_at(&self, at: &Path) -> bool {
+        #[cfg(test)]
+        comparisons::count();
+        spelled_like(at, &self.path, &self.exact)
+    }
+}
+
+/// How many rows, items and keys were compared one by one on this thread, for the tests that hold
+/// the work to a linear amount without a clock (#3492): a row with a key, an item with a row, and a key
+/// with an item. Lookups elsewhere are not counted.
+#[cfg(test)]
+pub(crate) mod comparisons {
+    thread_local! {
+        static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
+    }
+
+    /// The comparisons that `run` makes, and its result.
+    pub(crate) fn during<T>(run: impl FnOnce() -> T) -> (usize, T) {
+        let before = COUNT.get();
+        let result = run();
+        (COUNT.get() - before, result)
+    }
 }
 
 /// One flag per component of `path`: whether the folder holding it is in `exact_dirs`, the folders
@@ -1457,63 +1496,101 @@ impl UnarrivedRows {
     pub fn new<'a>(
         items: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
     ) -> Self {
-        Self {
-            rows: items
-                .into_iter()
-                .map(|u| {
-                    (
-                        u.path.clone(),
-                        location_match_key(&boundary_url(&u.path)),
-                        u.exact_components.clone(),
-                    )
-                })
-                .collect(),
+        let mut rows = Self::default();
+        for item in items {
+            rows.insert(item.path.clone(), item.exact_components.clone());
         }
+        rows
     }
 
-    /// The rows at or under `src`, as the places they would have had under `dest` (#3429).
+    fn insert(&mut self, path: PathBuf, exact: Vec<bool>) {
+        self.paths.insert(path.clone());
+        self.by_location
+            .entry(location_match_key(&boundary_url(&path)))
+            .or_default()
+            .push(UnarrivedRow { path, exact });
+    }
+
+    /// For each `(src, dest)` of `items`, the rows at or under `src`, as the places they would have
+    /// had under `dest` (#3429).
     ///
     /// The change of a copy (`Copied`) holds only the arriving side, so the rows, which are on the
-    /// sending side, are carried over by the item `(src, dest)` of the record that they are under.
-    /// Only the part below the item is common to both paths: there the exactness of the components is
-    /// kept, and above it case is folded.
-    pub fn landed_under<'a>(
-        items: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
-        src: &Path,
-        dest: &Path,
-    ) -> Self {
-        let depth = src.components().count();
-        let src_url = boundary_url(src);
-        Self {
-            rows: items
-                .into_iter()
-                .filter_map(|u| {
-                    let top: PathBuf = u.path.components().take(depth).collect();
-                    let is_under = top == src
-                        || (top.components().count() == depth
-                            && same_location(&boundary_url(&top), &src_url)
-                            && spelled_like(&top, src, &u.exact_components));
-                    if !is_under {
-                        return None;
+    /// sending side, are carried over by the item of the record that they are under. Only the part
+    /// below the item is common to both paths: there the exactness of the components is kept, and
+    /// above it case is folded.
+    ///
+    /// `applies` takes the numbers of a row and of an item that it is under, and tells whether the row
+    /// counts for that item. The rows are gone through once, not once for each item (#3492).
+    pub fn landed_under_each<'a>(
+        rows: impl IntoIterator<Item = &'a crate::application::job_manager::UnarrivedItem>,
+        items: &[(&Path, &Path)],
+        applies: impl Fn(usize, usize) -> bool,
+    ) -> Vec<Self> {
+        let mut landed: Vec<Self> = items.iter().map(|_| Self::default()).collect();
+        let mut rows = rows.into_iter().enumerate().peekable();
+        if items.is_empty() || rows.peek().is_none() {
+            return landed;
+        }
+        // By path as well as by location key: the path of a cloud item is a URL (`https://…`,
+        // `gdrive://…`), and put together again from its components it is no longer one.
+        let mut by_path: HashMap<&Path, Vec<usize>> = HashMap::new();
+        let mut by_location: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut depths = HashSet::new();
+        for (n, (src, _)) in items.iter().enumerate() {
+            by_path.entry(src).or_default().push(n);
+            by_location
+                .entry(location_match_key(&boundary_url(src)))
+                .or_default()
+                .push(n);
+            depths.insert(src.components().count());
+        }
+        for (row, item) in rows {
+            let mut top = PathBuf::new();
+            for (at, component) in item.path.components().enumerate() {
+                top.push(component);
+                let depth = at + 1;
+                if !depths.contains(&depth) {
+                    continue;
+                }
+                let same_path = by_path.get(top.as_path()).into_iter().flatten();
+                let same_location = by_location
+                    .get(&location_match_key(&boundary_url(&top)))
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&n| {
+                        #[cfg(test)]
+                        comparisons::count();
+                        let src = items[n].0;
+                        top != src
+                            && src.components().count() == depth
+                            && spelled_like(&top, src, &item.exact_components)
+                    });
+                for &n in same_path.chain(same_location) {
+                    #[cfg(test)]
+                    comparisons::count();
+                    if !applies(row, n) {
+                        continue;
                     }
-                    let at: PathBuf = dest
+                    let dest = items[n].1;
+                    let path = dest
                         .components()
-                        .chain(u.path.components().skip(depth))
+                        .chain(item.path.components().skip(depth))
                         .collect();
                     let mut exact = vec![false; dest.components().count()];
-                    exact.extend(u.exact_components.iter().skip(depth));
-                    Some((at.clone(), location_match_key(&boundary_url(&at)), exact))
-                })
-                .collect(),
+                    exact.extend(item.exact_components.iter().skip(depth));
+                    landed[n].insert(path, exact);
+                }
+            }
         }
+        landed
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.paths.is_empty()
     }
 
     /// Whether the landing of the copied tags of `change` is at or under one of the rows
-    /// ([`landed_under`](Self::landed_under)).
+    /// ([`landed_under_each`](Self::landed_under_each)).
     pub fn covers_copy(&self, change: &TagKeyChange) -> bool {
         LandingSide::Copied
             .key(change)
@@ -1522,13 +1599,14 @@ impl UnarrivedRows {
 
     /// Whether `key` is at or under one of the rows.
     fn covers(&self, key: &str) -> bool {
-        !self.rows.is_empty()
+        !self.is_empty()
             && key_and_ancestors(key).any(|a| {
                 let at = VirtualPath::from_string(a).fs_boundary_path();
-                let location = location_match_key(a);
-                self.rows.iter().any(|(path, matched, exact)| {
-                    at == *path || (location == *matched && spelled_like(&at, path, exact))
-                })
+                self.paths.contains(&at)
+                    || self
+                        .by_location
+                        .get(&location_match_key(a))
+                        .is_some_and(|rows| rows.iter().any(|row| row.is_at(&at)))
             })
     }
 
@@ -1545,7 +1623,7 @@ impl UnarrivedRows {
         changes: Vec<TagKeyChange>,
         sending_is_to: bool,
     ) -> Vec<TagKeyChange> {
-        if self.rows.is_empty() {
+        if self.is_empty() {
             return changes;
         }
         let side = if sending_is_to {
@@ -2105,7 +2183,7 @@ impl TagFollowPlan {
     ) -> (Vec<TagKeyChange>, Option<Vec<(PathBuf, usize)>>) {
         match self {
             Self::BatchRename { sources } => {
-                let keys = store.assigned_keys();
+                let keys = AssignedKeys::of(store);
                 let (changes, spans) = batch_rename_changes(store, &keys, sources, info);
                 (changes, Some(spans))
             }
@@ -2188,7 +2266,7 @@ impl TagFollowPlan {
         };
         // The scan of the assignment table is once per operation. Looking up again per item would
         // be the number of items × the number of assignments.
-        let keys = store.assigned_keys();
+        let keys = AssignedKeys::of(store);
         arrived_item_changes(
             store,
             &keys,
@@ -2240,7 +2318,7 @@ impl TagFollowPlan {
         }
         // The scan of the assignment table is once per operation. Looking up again per item would
         // be the number of items × the number of assignments.
-        let keys = store.assigned_keys();
+        let keys = AssignedKeys::of(store);
         match self {
             Self::Transfer { .. } => self.resolve_transfer(store, info).0,
             Self::Duplicate { sources, dest_dirs } => {
@@ -2275,7 +2353,7 @@ impl TagFollowPlan {
                 let Some(to) = renamed_identity_key(key, new_name) else {
                     return Vec::new();
                 };
-                let changes = subtree_changes(store, &keys, key, &to, true);
+                let changes = subtree_changes(store, keys.under(key), key, &to, true);
                 match info {
                     Some(info) => never_carried(info).drop_changes(changes, false),
                     None => changes,
@@ -2333,7 +2411,7 @@ pub fn never_carried(info: &crate::application::job_manager::TransferUndoInfo) -
 /// items not in `sources`, etc. The files that were gone before the rename are left out (#3476).
 fn batch_rename_changes(
     store: &TagManager,
-    keys: &[String],
+    keys: &AssignedKeys,
     sources: &HashMap<PathBuf, String>,
     info: Option<&crate::application::job_manager::TransferUndoInfo>,
 ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
@@ -2347,7 +2425,7 @@ fn batch_rename_changes(
             // The key encodes the name itself, so an encoded one must be decoded first (#3483).
             && let Some(to) = renamed_identity_key(from, &boundary_name(new))
         {
-            let moved = subtree_changes(store, keys, from, &to, true);
+            let moved = subtree_changes(store, keys.under(from), from, &to, true);
             changes.extend(gone.drop_changes(moved, false));
         }
         spans.push((old.clone(), changes.len() - before));
@@ -2405,7 +2483,7 @@ struct ArrivedItem<'a> {
 #[allow(clippy::too_many_arguments)]
 fn arrived_item_changes<'a>(
     store: &TagManager,
-    keys: &[String],
+    keys: &AssignedKeys,
     info: &crate::application::job_manager::TransferUndoInfo,
     entries: &[ArrivedItem<'_>],
     sources: &TagSourceKeys,
@@ -2496,7 +2574,7 @@ fn arrived_item_changes<'a>(
         let from_by_identity =
             names_by_identity(&VirtualPath::from_string(&from)) && !names_by_identity(dest_dir);
         let mut changes = if from_by_identity {
-            subtree_changes(store, std::slice::from_ref(&from), &from, &to, item_is_move)
+            subtree_changes(store, [&from], &from, &to, item_is_move)
         } else {
             // The items under this one that did not arrive keep their tags (#3403): a folder
             // merged into an existing one is reported as one carried item even when the user
@@ -2515,20 +2593,10 @@ fn arrived_item_changes<'a>(
                     })
                     .map(|(_, row)| row),
             );
-            match skipped.is_empty() {
-                true => subtree_changes(store, keys, &from, &to, item_is_move),
-                false => {
-                    let kept: Vec<String> = keys
-                        .iter()
-                        .filter(|key| {
-                            is_key_at_or_under(key, &from)
-                                && !skipped.iter().any(|rows| rows.covers(key))
-                        })
-                        .cloned()
-                        .collect();
-                    subtree_changes(store, &kept, &from, &to, item_is_move)
-                }
-            }
+            let arrived = keys
+                .under(&from)
+                .filter(|key| !skipped.iter().any(|rows| rows.covers(key)));
+            subtree_changes(store, arrived, &from, &to, item_is_move)
         };
         // With a flat-ID source, the keys of children are not under `from`, and the prefix above
         // does not pick them up (#2531). The key is built per child from the landings of the
@@ -2923,14 +2991,40 @@ fn is_flat_id_key(key: &str) -> bool {
     )
 }
 
+/// All the keys of the assignment table, sorted, so that those of one item are found without going
+/// through the others: 10,000 items and 10,000 keys would be 100,000,000 comparisons on the UI thread
+/// (#3492).
+struct AssignedKeys(Vec<String>);
+
+impl AssignedKeys {
+    fn of(store: &TagManager) -> Self {
+        let mut keys = store.assigned_keys();
+        keys.sort_unstable();
+        Self(keys)
+    }
+
+    /// The keys at or under `top` (the same as `is_key_at_or_under`). `top` itself is apart from
+    /// those under it: `top-2` and `top.txt` sort between them.
+    fn under(&self, top: &str) -> impl Iterator<Item = &String> {
+        let own = self.0.binary_search_by(|key| key.as_str().cmp(top)).ok();
+        let below = format!("{top}/");
+        let start = self.0.partition_point(|key| *key < below);
+        own.map(|at| &self.0[at]).into_iter().chain(
+            self.0[start..]
+                .iter()
+                .take_while(move |key| key.starts_with(&below)),
+        )
+    }
+}
+
 /// Builds the changes that move (`is_move`) / copy the assignments of `from` and what is under it
 /// to under `to`.
 ///
-/// `keys` are all the keys of the assignment table (taken only once per operation). Empty if
-/// neither `from` nor what is under it has assignments.
-fn subtree_changes(
+/// `keys` are those at or under `from` ([`AssignedKeys::under`]). Empty if neither `from` nor what is
+/// under it has assignments.
+fn subtree_changes<'a>(
     store: &TagManager,
-    keys: &[String],
+    keys: impl IntoIterator<Item = &'a String>,
     from: &str,
     to: &str,
     is_move: bool,
@@ -2938,9 +3032,10 @@ fn subtree_changes(
     if from == to {
         return Vec::new(); // A transfer to the same place (the name does not change either). There is nothing to move.
     }
-    keys.iter()
-        .filter(|key| is_key_at_or_under(key, from))
+    keys.into_iter()
         .filter_map(|key| {
+            #[cfg(test)]
+            comparisons::count();
             let dest = rebase_identity_key(key, from, to)?;
             let tags = store.assigned_ids(key);
             if tags.is_empty() {
@@ -2960,9 +3055,8 @@ fn subtree_changes(
 }
 
 /// Builds the changes that drop the assignments of `target` and what is under it.
-fn forget_subtree(store: &TagManager, keys: &[String], target: &str) -> Vec<TagKeyChange> {
-    keys.iter()
-        .filter(|key| is_key_at_or_under(key, target))
+fn forget_subtree(store: &TagManager, keys: &AssignedKeys, target: &str) -> Vec<TagKeyChange> {
+    keys.under(target)
         .filter_map(|key| {
             let tags = store.assigned_ids(key);
             (!tags.is_empty()).then(|| TagKeyChange::Forgotten {
@@ -6803,5 +6897,256 @@ mod tests {
             relanded_copy_descendants(&previous, &current),
             vec![move_landing("/P/OLD1", "/P/NEW1")]
         );
+    }
+
+    /// Rows and keys that differ in case, depth, spelling and file system, with each kind of exactness.
+    fn case_twin_rows(
+        fs: &Arc<dyn FileSystem>,
+    ) -> Vec<crate::application::job_manager::UnarrivedItem> {
+        let paths = [
+            r"C:\S\F\A.txt",
+            r"C:\S\F\a.txt",
+            r"C:\S\f\sub",
+            r"C:\S\F\Ä b.txt",
+            r"C:\S\F",
+            r"\\wsl.localhost\U\S\F\A.txt",
+            "/S/F/A.txt",
+            "/S/F/a.txt",
+            "https://contoso.sharepoint.com/sites/s/Docs/F/A.txt",
+            "https://www.dropbox.com/home/F/a.txt",
+            "gdrive://folder/a.txt",
+            "gdrive://folder",
+        ];
+        paths
+            .iter()
+            .flat_map(|path| {
+                let count = Path::new(path).components().count();
+                [0, 1, 2, count].map(|exact| {
+                    let mut item = unarrived_item(fs, path, false);
+                    for flag in item.exact_components.iter_mut().rev().take(exact) {
+                        *flag = true;
+                    }
+                    item
+                })
+            })
+            .collect()
+    }
+
+    fn case_twin_keys() -> Vec<String> {
+        let mut keys: Vec<String> = [
+            r"C:\S\F",
+            r"c:\s\f",
+            r"C:\S\F\A.txt",
+            r"C:\S\F\a.txt",
+            r"C:\S\f\A.txt",
+            r"C:\S\F\sub\deep\x.txt",
+            r"C:\S\F\SUB\x.txt",
+            r"C:\S\F\sub2",
+            r"C:\S\F\ä B.txt",
+            r"\\wsl.localhost\U\S\F\a.txt",
+            r"\\wsl.localhost\U\S\F\A.txt",
+            r"D:\T\F\A.txt",
+            r"D:\T\F\a.txt",
+            r"D:\T\F\SUB\x.txt",
+            r"D:\t\f\sub\x.txt",
+        ]
+        .map(url)
+        .into();
+        keys.extend(["A.txt", "a.txt", "sub/x"].map(|name| format!("sftp://u@h/S/F/{name}")));
+        keys
+    }
+
+    /// What `UnarrivedRows::covers` answered when it compared a key with each row (before #3492).
+    fn covered_one_by_one(rows: &[(PathBuf, Vec<bool>)], key: &str) -> bool {
+        key_and_ancestors(key).any(|a| {
+            let at = VirtualPath::from_string(a).fs_boundary_path();
+            rows.iter().any(|(path, exact)| {
+                at == *path
+                    || (location_match_key(a) == location_match_key(&boundary_url(path))
+                        && spelled_like(&at, path, exact))
+            })
+        })
+    }
+
+    /// The rows of one item as they were found by going through all of them (before #3492).
+    fn landed_one_by_one(
+        rows: &[crate::application::job_manager::UnarrivedItem],
+        (src, dest): (&Path, &Path),
+    ) -> Vec<(PathBuf, Vec<bool>)> {
+        let depth = src.components().count();
+        rows.iter()
+            .filter(|u| {
+                let top: PathBuf = u.path.components().take(depth).collect();
+                top == src
+                    || (top.components().count() == depth
+                        && same_location(&boundary_url(&top), &boundary_url(src))
+                        && spelled_like(&top, src, &u.exact_components))
+            })
+            .map(|u| {
+                let mut exact = vec![false; dest.components().count()];
+                exact.extend(u.exact_components.iter().skip(depth));
+                let below = u.path.components().skip(depth);
+                (dest.components().chain(below).collect(), exact)
+            })
+            .collect()
+    }
+
+    /// #3492: the rows found by hash are those that a comparison with every row finds. Fails when: one
+    /// of the rows with the same location key is left out, the exactness of a component is lost, or a
+    /// path that only its spelling matches is not found.
+    #[test]
+    fn unarrived_rows_answer_as_a_comparison_with_each_row() {
+        let rows = case_twin_rows(&mock_fs());
+        let keys = case_twin_keys();
+        let plain = |u: &crate::application::job_manager::UnarrivedItem| {
+            (u.path.clone(), u.exact_components.clone())
+        };
+        let mut covered = 0;
+        for (i, first) in rows.iter().enumerate() {
+            for second in &rows[i..] {
+                let found = UnarrivedRows::new([first, second]);
+                for key in &keys {
+                    let want = covered_one_by_one(&[plain(first), plain(second)], key);
+                    assert_eq!(found.covers(key), want, "{first:?} {second:?} {key}");
+                    covered += usize::from(want);
+                }
+            }
+        }
+        assert!(covered > 0);
+    }
+
+    /// #3492: each item gets the rows that going through all of them for it finds, also where one item
+    /// is below another and where two differ only in case. Fails when: a row goes to one item only, or
+    /// `applies` is asked with the wrong numbers.
+    #[test]
+    fn landed_rows_answer_as_a_comparison_with_each_item() {
+        let rows = case_twin_rows(&mock_fs());
+        let mut keys = case_twin_keys();
+        keys.push("sftp://u@h/T/F/a.txt".to_string());
+        let items: Vec<(&Path, &Path)> = [
+            (r"C:\S", r"D:\T"),
+            (r"C:\S\F", r"D:\T\F"),
+            (r"C:\S\f", r"D:\T\F"),
+            (r"C:\S\F\sub", r"D:\T\F\sub"),
+            (r"C:\S\F\a.txt", r"D:\T\F\a.txt"),
+            (r"C:\Other", r"D:\T\F"),
+            ("/S/F", r"D:\T\F"),
+            ("/S/F", "/T/F"),
+            // The path of a cloud item is a URL. Put together again from its components it is no longer
+            // one, so it is the same path with another location key.
+            ("https://contoso.sharepoint.com/sites/s/Docs/F", r"D:\T\F"),
+            ("https://www.dropbox.com/home/F", r"D:\T\F"),
+            ("gdrive://folder", r"D:\T\F"),
+        ]
+        .map(|(src, dest)| (Path::new(src), Path::new(dest)))
+        .into();
+        let mut owned = vec![0; items.len()];
+        for (n, row) in rows.iter().enumerate() {
+            let landed = UnarrivedRows::landed_under_each([row], &items, |_, _| true);
+            for ((item, found), owned) in items.iter().zip(&landed).zip(&mut owned) {
+                *owned += usize::from(!found.is_empty());
+                let want = landed_one_by_one(std::slice::from_ref(row), *item);
+                assert_eq!(found.is_empty(), want.is_empty(), "{row:?} {item:?}");
+                for key in &keys {
+                    let want = covered_one_by_one(&want, key);
+                    assert_eq!(found.covers(key), want, "{row:?} {item:?} {key}");
+                }
+            }
+            let only = UnarrivedRows::landed_under_each(&rows, &items, |r, i| (r, i) == (n, 1));
+            assert_eq!(only[1].is_empty(), landed[1].is_empty(), "{row:?}");
+            assert!(only[0].is_empty() && only[2..].iter().all(UnarrivedRows::is_empty));
+        }
+        // Every item but `C:\Other` has a row, so none is compared without being looked up.
+        let without: Vec<usize> = (0..items.len()).filter(|&i| owned[i] == 0).collect();
+        assert_eq!(without, [5]);
+    }
+
+    /// #3492: the sorted keys give the keys at or under an item. Fails when: a neighbor that sorts
+    /// between the item and what is under it (`F-2`, `F.txt`) is taken in, or hides what is under it.
+    #[test]
+    fn assigned_keys_under_an_item_are_found_in_the_sorted_list() {
+        use crate::application::navigator::is_key_at_or_under;
+        let all = [
+            "file:///C:/S",
+            "file:///C:/S/F",
+            "file:///C:/S/F-2",
+            "file:///C:/S/F-2/x.txt",
+            "file:///C:/S/F.txt",
+            "file:///C:/S/F/a.txt",
+            "file:///C:/S/F/sub/b.txt",
+            "file:///C:/S/F0",
+            "file:///C:/S/f/a.txt",
+        ];
+        let (store, ..) = store_with(&all);
+        let keys = AssignedKeys::of(&store);
+        for top in all
+            .into_iter()
+            .chain(["file:///C:/S/F/sub", "file:///C:", "x"])
+        {
+            let found: Vec<&str> = keys.under(top).map(String::as_str).collect();
+            let want: Vec<&str> = all
+                .into_iter()
+                .filter(|key| is_key_at_or_under(key, top))
+                .collect();
+            assert_eq!(found, want, "{top}");
+        }
+    }
+
+    /// #3492 (the reproduction of the Issue): a folder with 400 tagged files is renamed or copied, and
+    /// half of them are gone; and 400 items are copied one by one. Fails when: a key is compared with
+    /// every gone file again, or every key is looked at for each item.
+    #[test]
+    fn following_many_tags_compares_a_linear_number_of_times() {
+        const COUNT: usize = 400;
+        let fs = mock_fs();
+        let paths: Vec<String> = (0..COUNT).map(|i| format!(r"C:\S\F\f{i}.txt")).collect();
+        let keys: Vec<String> = paths.iter().map(|p| url(p)).collect();
+        let (store, ..) = store_with(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        let folder = (r"C:\S\F", url(r"C:\S\F"));
+        let mut folder_info = transfer_info(&fs, folder.0, r"D:\out\F");
+        folder_info.gone_sources = paths[..COUNT / 2]
+            .iter()
+            .map(|p| crate::application::job_manager::GoneSource {
+                item: unarrived_item(&fs, p, false),
+                arrived_in: Vec::new(),
+            })
+            .collect();
+        let rename = TagFollowPlan::Rename {
+            path: folder.0.into(),
+            key: folder.1.clone(),
+            new_name: "F2".to_string(),
+        };
+        let mut rename_info = folder_info.clone();
+        rename_info.items[0].1 = r"C:\S\F2".into();
+        let each: Vec<(&str, &str)> = paths
+            .iter()
+            .zip(&keys)
+            .map(|(p, k)| (p.as_str(), k.as_str()))
+            .collect();
+        let each_info = info(
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.into(), format!(r"D:\out\f{i}.txt").into()))
+                .collect(),
+            vec![SourceFs(fs.clone()); COUNT],
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
+        for (plan, info, followed) in [
+            (rename, &rename_info, COUNT / 2),
+            (
+                transfer(&fs, false, r"D:\out", &[(folder.0, &folder.1)]),
+                &folder_info,
+                COUNT / 2,
+            ),
+            (transfer(&fs, false, r"D:\out", &each), &each_info, COUNT),
+        ] {
+            let (compared, changes) =
+                comparisons::during(|| plan.resolve(&store, true, Some(info)));
+            assert_eq!(changes.len(), followed);
+            assert!(compared <= 4 * COUNT, "{compared}");
+        }
     }
 }
