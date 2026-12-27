@@ -65,7 +65,7 @@ The rows marked #3501 were added on 2026-12-27; the rest was not audited again t
 | `chrono` 0.4.45 | RUSTSEC-2026-0543 | unmaintained | — | Accepted: `delharc` and `hadris` require it; the migration waits for them (#3126) |
 | `basic-toml` 0.1.10 (via `i18n-config`) | RUSTSEC-2026-0374 | unmaintained | Build time only: the proc-macros `i18n-embed-fl` and `i18n-embed-impl` read our own `i18n.toml` through it. Not linked into the executable | Accepted |
 
-No yanked crate (`serde` 1.0.229 was yanked later and is updated to 1.0.230, #3501).
+No yanked crate (`serde`, `serde_core` and `serde_derive` 1.0.229 were yanked later; updated to 1.0.230, #3501).
 
 ### Bans and sources
 
