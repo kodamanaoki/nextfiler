@@ -33,12 +33,14 @@ It can be hidden from the "Status Bar" item of the "View > Layout" menu, from th
 ```rust
 pub struct StatusBar {
     handle: HWND,
+    colors: SharedColors, // Rc<Cell<Option<StatusBarColors>>>
 }
 ```
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `handle` | `HWND` | The `STATUSCLASSNAMEW` control handle |
+| `colors` | `SharedColors` | The colors of the dark theme, shared with the subclass that draws the bar. `None` (light, high contrast) = the common control draws itself ([theme.md §5.3](theme.md#53-menu-bar-and-status-bar-3504)) |
 
 ---
 

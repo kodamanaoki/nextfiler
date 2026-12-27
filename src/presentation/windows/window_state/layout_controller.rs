@@ -180,6 +180,15 @@ impl LayoutController {
             state.ui.theme_state.theme.colors().accent,
         );
 
+        // The menu bar (#3504). The OS keeps it light whatever `set_preferred_app_mode` was told
+        // above, so in the dark theme it is drawn by us.
+        if !window.0.is_null() {
+            crate::presentation::windows::main_window::menu_bar::apply_theme(
+                window,
+                &state.ui.theme_state.theme,
+            );
+        }
+
         // Apply dark mode and Mica to the main window's frame (DWM). To let Mica show through the
         // band (#822), the frame is extended by the height of the header band. Whether the
         // extension succeeded (= whether Mica is enabled) is kept and used to switch the band
@@ -297,6 +306,7 @@ impl LayoutController {
         if let Some(sb) = &state.ui.ui_components.status_bar {
             let hwnd = sb.get_handle();
             state.ui.theme_state.theme.apply_dark_mode_to_window(hwnd);
+            sb.apply_theme(&state.ui.theme_state.theme);
             unsafe {
                 let _ = SendMessageW(
                     hwnd,

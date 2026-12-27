@@ -218,6 +218,9 @@ As a result, the address bar (COMBOBOX), the status bar and the menus are drawn 
 - `SetWindowTheme(DarkMode_*)` (`apply_dark_mode_to_window` / `AddressBarOperation::apply_field_theme`)
 - `SetPreferredAppMode` (`LayoutController` passes `FORCE_LIGHT` during high contrast)
 
+The self-drawing of the menu bar and the status bar (§5.3) is suppressed in the same way: it runs only
+while `Theme::is_dark()` is true.
+
 The dialogs (#903) have no branch dedicated to high contrast. The light branch of `DialogPalette` is
 a copy of `GetSysColor` itself, and in high contrast its return value is the correct color scheme.
 All that `dialog_theme` needs is 2 points:
@@ -484,7 +487,7 @@ The main stages that `apply_theme_all` (`window_state/layout_controller.rs`) per
 6. Destroy the 3 existing fonts and regenerate them with `create_font()` (body) / `create_system_menu_font()` (menu) /
    `create_text_font(TextStyle::Caption)` (auxiliary information)
 7. Apply the colors and fonts to each control (ListView / TabControl / TreeView / StatusBar / AddressBar / Breadcrumb /
-   Toolbar / DriveBar). To the self-drawn ones (tab, breadcrumb, command bar + DriveBar) the DPI is also passed together, and to the breadcrumb and command bar placed on the header band the effective value of Mica
+   Toolbar / DriveBar) and to the menu bar (§5.3). To the self-drawn ones (tab, breadcrumb, command bar + DriveBar) the DPI is also passed together, and to the breadcrumb and command bar placed on the header band the effective value of Mica
    (`header_mica_effective()`. `false` while the Omnibar is being edited, #833) is distributed
 8. To the self-drawn ones that hold a separate `HWND` (toast #1108 / preview host #1109), distribute the colors.
    The invalidation of the parent client area does not propagate to child windows, so the receiving side invalidates itself.
@@ -503,6 +506,22 @@ Besides these, the same function also does the following (following the order in
 
 With this, the theme of the whole app switches without a restart. **Startup, applying the settings, system setting changes
 (light/dark, accent, high contrast) and DPI changes all pass through this single point.**
+
+### 5.3 Menu bar and status bar (#3504)
+
+`SetPreferredAppMode(FORCE_DARK)` darkens the drop-down menus, but **not the menu bar**, and the common control of the
+status bar has no dark theme. Left to the OS, both stay light under `mode = "dark"` (measured on Windows 11 build 26300 with
+Windows in light mode: `#FFFFFF` and `#F0F0F0`). So in the dark theme the app draws both, with the tokens the other bars use.
+In light and in high contrast the OS draws them.
+
+| Bar | How | Colors |
+| --- | --- | --- |
+| Menu bar (`main_window/menu_bar.rs`) | Answers the undocumented `WM_UAHDRAWMENU` (0x91) / `WM_UAHDRAWMENUITEM` (0x92), and paints over the 1px line below the bar after `WM_NCPAINT` / `WM_NCACTIVATE` | Surface `solid_background_base`, hot `subtle_fill_secondary`, open `subtle_fill_tertiary`, text `text_primary` (inactive window `text_secondary`, disabled `text_disabled`) |
+| Status bar (`components/status_bar.rs`) | A subclass handles `WM_PAINT` / `WM_ERASEBKGND` / `WM_PRINTCLIENT` | Surface `solid_background_base`, text `text_primary`, top edge and part divider `divider_stroke_default` |
+
+- The menu bar lies on the frame, so it is drawn through `GlassBuffer` with alpha 255. With a plain `FillRect` the Mica is
+  added to the color (`#202020` came out as `#404040`).
+- The size grip of the status bar is not drawn in the dark theme. Resizing by the corner still works.
 
 ---
 

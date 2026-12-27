@@ -9,6 +9,11 @@ not listed.
 
 ## [Unreleased]
 
+### Fixed
+
+- The menu bar and the status bar are dark in the dark theme. They stayed light when Windows itself
+  used the light mode (#3504).
+
 ## [0.2.2] - 2026-12-27
 
 ### Added
