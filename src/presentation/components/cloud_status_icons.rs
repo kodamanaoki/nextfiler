@@ -1,6 +1,8 @@
 use std::mem;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, FillRect, GetSysColorBrush, InvalidateRect};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, CreateSolidBrush, DeleteObject, FillRect, GetSysColorBrush, InvalidateRect,
+};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, SB_GETRECT, TOOLTIP_FLAGS, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW,
     TTM_SETTOOLINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
@@ -169,15 +171,24 @@ impl CloudStatusIcons {
         }
     }
 
-    /// Called from the WM_DRAWITEM handler.
+    /// Called from the WM_DRAWITEM handler. `background` is the surface of the status bar when it
+    /// draws itself ([`StatusBar::background`]); `None` = the system color.
+    ///
+    /// [`StatusBar::background`]: super::status_bar::StatusBar::background
     ///
     /// # Safety
     ///
     /// `dis` must point to a valid `DRAWITEMSTRUCT` for the lifetime of this call.
-    pub unsafe fn draw(&self, dis: *const DRAWITEMSTRUCT) {
+    pub unsafe fn draw(&self, dis: *const DRAWITEMSTRUCT, background: Option<COLORREF>) {
         unsafe {
             let dis = &*dis;
-            FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
+            if let Some(color) = background {
+                let brush = CreateSolidBrush(color);
+                FillRect(dis.hDC, &dis.rcItem, brush);
+                let _ = DeleteObject(brush.into());
+            } else {
+                FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
+            }
 
             for i in 0..ICON_COUNT {
                 if self.connected[i]
@@ -392,3 +403,38 @@ fn build_tooltip_text(
 const _: DI_FLAGS = DI_FLAGS(0);
 #[allow(dead_code)]
 const _: TOOLTIP_FLAGS = TOOLTIP_FLAGS(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The icon part takes the surface of a status bar that draws itself; otherwise it stays in the
+    /// system color.
+    #[test]
+    fn the_background_follows_the_status_bar() {
+        use crate::presentation::glass_buffer::GlassBuffer;
+        use windows::Win32::Graphics::Gdi::{GetSysColor, HDC};
+        let icons = CloudStatusIcons::detached_for_test([false; ICON_COUNT]);
+        // The first three bytes of a pixel are B, G, R.
+        let bgr = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        let system = unsafe { GetSysColor(COLOR_BTNFACE) };
+        for (background, expected) in [(Some(COLORREF(0x0010_2030)), 0x0010_2030), (None, system)] {
+            unsafe {
+                let buffer = GlassBuffer::begin(HDC::default(), 10, 10).expect("DIB");
+                let item = DRAWITEMSTRUCT {
+                    hDC: buffer.hdc(),
+                    rcItem: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 10,
+                        bottom: 10,
+                    },
+                    ..Default::default()
+                };
+                icons.draw(&item, background);
+                let pixel = buffer.pixel_for_test(5, 5);
+                buffer.commit(HDC::default());
+                assert_eq!((pixel.0, pixel.1, pixel.2), bgr(expected));
+            }
+        }
+    }
+}

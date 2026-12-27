@@ -851,6 +851,7 @@ each operation goes through, and how it handles the Recycle Bin, elevation and p
 | `input.rs`        | Handling mouse and keyboard input events     |
 | `layout.rs`       | Window layout handling                       |
 | `lifecycle.rs`    | Managing the initialization and shutdown lifecycle of the window |
+| `menu_bar.rs`     | Drawing the menu bar in the dark theme (#3504) |
 | `placement.rs`    | Bringing the window position back from off-screen (#1419) |
 
 ##### window_state/ submodules

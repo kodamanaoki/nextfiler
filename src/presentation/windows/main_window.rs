@@ -3,6 +3,7 @@ pub mod app_messages;
 pub mod input;
 pub mod layout;
 pub mod lifecycle;
+pub mod menu_bar;
 pub mod placement;
 
 use crate::application::auth_service::AuthService;
@@ -432,6 +433,11 @@ impl MainWindow {
                 return res;
             }
 
+            // 0b. The menu bar in the dark theme (#3504). It does not touch the state.
+            if let Some(res) = menu_bar::handle(hwnd, msg, wparam, lparam) {
+                return res;
+            }
+
             // 1. Lifecycle messages
             if let Some(res) = lifecycle::handle(hwnd, msg, wparam, lparam, state_ptr) {
                 res
@@ -454,18 +460,14 @@ impl MainWindow {
                             // Identify the status bar by hwndItem, not by CtlType.
                             // The Common Control status bar sends CtlType=0, so it does not
                             // match ODT_STATUS(5).
-                            let is_status_bar = !dis.is_null()
-                                && state
-                                    .ui
-                                    .ui_components
-                                    .status_bar
-                                    .as_ref()
-                                    .map(|sb| sb.get_handle() == (*dis).hwndItem)
-                                    .unwrap_or(false);
-                            if is_status_bar
+                            let status_bar =
+                                state.ui.ui_components.status_bar.as_ref().filter(|sb| {
+                                    !dis.is_null() && sb.get_handle() == (*dis).hwndItem
+                                });
+                            if let Some(sb) = status_bar
                                 && let Some(icons) = &state.ui.ui_components.cloud_status_icons
                             {
-                                icons.draw(dis);
+                                icons.draw(dis, sb.background());
                                 return LRESULT(1);
                             }
                         }
