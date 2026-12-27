@@ -403,3 +403,38 @@ fn build_tooltip_text(
 const _: DI_FLAGS = DI_FLAGS(0);
 #[allow(dead_code)]
 const _: TOOLTIP_FLAGS = TOOLTIP_FLAGS(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The icon part takes the surface of a status bar that draws itself; otherwise it stays in the
+    /// system color.
+    #[test]
+    fn the_background_follows_the_status_bar() {
+        use crate::presentation::glass_buffer::GlassBuffer;
+        use windows::Win32::Graphics::Gdi::{GetSysColor, HDC};
+        let icons = CloudStatusIcons::detached_for_test([false; ICON_COUNT]);
+        // The first three bytes of a pixel are B, G, R.
+        let bgr = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        let system = unsafe { GetSysColor(COLOR_BTNFACE) };
+        for (background, expected) in [(Some(COLORREF(0x0010_2030)), 0x0010_2030), (None, system)] {
+            unsafe {
+                let buffer = GlassBuffer::begin(HDC::default(), 10, 10).expect("DIB");
+                let item = DRAWITEMSTRUCT {
+                    hDC: buffer.hdc(),
+                    rcItem: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 10,
+                        bottom: 10,
+                    },
+                    ..Default::default()
+                };
+                icons.draw(&item, background);
+                let pixel = buffer.pixel_for_test(5, 5);
+                buffer.commit(HDC::default());
+                assert_eq!((pixel.0, pixel.1, pixel.2), bgr(expected));
+            }
+        }
+    }
+}

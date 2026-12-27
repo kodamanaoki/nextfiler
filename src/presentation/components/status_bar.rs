@@ -151,7 +151,7 @@ impl StatusBar {
             SendMessageW(
                 self.handle,
                 SB_SETTEXTW,
-                Some(WPARAM(part | 0x1000)), // 0x1000 = SBT_OWNERDRAW
+                Some(WPARAM(part | SBT_OWNERDRAW)),
                 Some(LPARAM(0)),
             );
         }
@@ -249,6 +249,8 @@ unsafe fn paint(hwnd: HWND, target: HDC, colors: &StatusBarColors) {
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
         let Some(buffer) = GlassBuffer::begin(target, client.right, client.bottom) else {
+            // Without a buffer, at least the surface keeps its color.
+            fill(target, &client, colors.bg);
             return;
         };
         let hdc = buffer.hdc();
@@ -420,6 +422,31 @@ mod tests {
             assert_eq!(edge, (0x40, 0x40, 0x40, 0xFF));
             assert!(lit > 0, "the text of part 0 is drawn");
             assert_ne!((own.0, own.1, own.2), (0x20, 0x20, 0x20));
+        }
+    }
+
+    /// The bar has its own colors exactly while the app is dark; light (which high contrast also
+    /// reports) returns it to the common control.
+    #[test]
+    fn the_theme_decides_who_draws() {
+        let theme = |mode: &str| {
+            Theme::new(&Some(crate::domain::config::ThemeConfig {
+                mode: mode.to_string(),
+                ..Default::default()
+            }))
+        };
+        unsafe {
+            let (parent, bar) = setup();
+            let dark = theme("dark");
+            bar.apply_theme(&dark);
+            let in_dark = bar.background();
+            bar.apply_theme(&theme("light"));
+            let in_light = bar.background();
+            let _ = DestroyWindow(parent);
+            let expected =
+                (!dark.is_high_contrast()).then_some(dark.colors().solid_background_base);
+            assert_eq!(in_dark, expected);
+            assert_eq!(in_light, None);
         }
     }
 

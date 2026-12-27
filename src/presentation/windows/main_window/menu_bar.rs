@@ -137,12 +137,12 @@ pub unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         match msg {
             WM_UAHDRAWMENU => {
                 let menu = (lparam.0 as *const UahMenu).as_ref()?;
-                paint_opaque(menu.hdc, &bar_rect(hwnd)?, colors.bar_bg, |_, _| {});
+                paint_opaque(menu.hdc, &bar_rect(hwnd)?, colors.bar_bg, |_, _| {})?;
                 Some(LRESULT(1))
             }
             WM_UAHDRAWMENUITEM => {
                 let item = (lparam.0 as *const UahDrawMenuItem).as_ref()?;
-                draw_item(item, &colors);
+                draw_item(item, &colors)?;
                 Some(LRESULT(1))
             }
             _ => {
@@ -160,7 +160,14 @@ pub unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
 /// The menu bar lies on the frame, where the backdrop (Mica) shows through every pixel whose alpha
 /// is not written. A plain `FillRect` on the DC therefore comes out too light (measured: `#202020`
 /// became `#404040`), so everything goes through [`GlassBuffer`].
-unsafe fn paint_opaque(target: HDC, rect: &RECT, color: COLORREF, draw: impl FnOnce(HDC, RECT)) {
+///
+/// Returns whether it drew. `None` (no buffer) lets the OS draw instead.
+unsafe fn paint_opaque(
+    target: HDC,
+    rect: &RECT,
+    color: COLORREF,
+    draw: impl FnOnce(HDC, RECT),
+) -> Option<()> {
     let area = RECT {
         left: 0,
         top: 0,
@@ -168,15 +175,14 @@ unsafe fn paint_opaque(target: HDC, rect: &RECT, color: COLORREF, draw: impl FnO
         bottom: rect.bottom - rect.top,
     };
     unsafe {
-        let Some(buffer) = GlassBuffer::begin(target, area.right, area.bottom) else {
-            return;
-        };
+        let buffer = GlassBuffer::begin(target, area.right, area.bottom)?;
         let brush = CreateSolidBrush(color);
         FillRect(buffer.hdc(), &area, brush);
         let _ = DeleteObject(brush.into());
         draw(buffer.hdc(), area);
         buffer.opacify_round_rect(area, 0);
         buffer.commit_at(target, rect.left, rect.top);
+        Some(())
     }
 }
 
@@ -199,7 +205,7 @@ unsafe fn bar_rect(hwnd: HWND) -> Option<RECT> {
     })
 }
 
-unsafe fn draw_item(item: &UahDrawMenuItem, colors: &MenuBarColors) {
+unsafe fn draw_item(item: &UahDrawMenuItem, colors: &MenuBarColors) -> Option<()> {
     unsafe {
         let state = item.dis.itemState.0;
         let (bg, text_color) = colors.item(state);
@@ -216,7 +222,7 @@ unsafe fn draw_item(item: &UahDrawMenuItem, colors: &MenuBarColors) {
             SetTextColor(hdc, text_color);
             crate::presentation::text_draw::draw_text_wide(hdc, &mut text, &mut rect, format);
             SelectObject(hdc, old_font);
-        });
+        })
     }
 }
 
@@ -267,7 +273,7 @@ unsafe fn cover_bottom_line(hwnd: HWND, color: COLORREF) {
             bottom: client_top,
             ..bar
         };
-        paint_opaque(hdc, &line, color, |_, _| {});
+        let _ = paint_opaque(hdc, &line, color, |_, _| {});
         ReleaseDC(Some(hwnd), hdc);
     }
 }

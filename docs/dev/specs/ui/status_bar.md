@@ -145,6 +145,8 @@ The sign-in state is shared by every window, so a sign-in, a sign-out (the menu 
 | `set_text(text)` | Inherent / trait | Sets the text of part 0 |
 | `set_part_owner_draw(part)` | Inherent | Makes the given part owner-draw (§6) |
 | `get_part_rect(part)` | Inherent | Returns the rectangle (client coordinates) of the given part |
+| `apply_theme(theme)` | Inherent | Takes the colors of the dark theme (`None` in light and high contrast) and redraws |
+| `background()` | Inherent | The surface color while the bar draws itself; `None` = the common control's own. Passed to `CloudStatusIcons::draw` |
 | `apply_font(font)` | Trait only | Applies the font with `WM_SETFONT` |
 
 "Trait" refers to `StatusBarOperation` in `components/specs.rs`.
@@ -165,11 +167,15 @@ The current calls have the following discrepancies.
 MainWindowLayout::layout_status_bar
   └─ sb.set_part_owner_draw(1)          Make Part 1 owner-draw
        ↓ (when the part is redrawn)
+The common control, or `paint` of the subclass in the dark theme (#3504), sends WM_DRAWITEM
+       ↓
 MainWindow::wnd_proc  WM_DRAWITEM
   └─ Is DRAWITEMSTRUCT.hwndItem == status_bar.get_handle()?
-       └─ CloudStatusIcons::draw(dis)   Fill the background + draw the connected icons
+       └─ CloudStatusIcons::draw(dis, sb.background())   Fill the background + draw the connected icons
             → returns LRESULT(1)
 ```
+
+The background is `background()` in the dark theme and `COLOR_BTNFACE` otherwise.
 
 `CtlType` is not used for the discrimination because the common-control status bar sends `CtlType = 0`, which does not match `ODT_STATUS` (5). The comparison is by `hwndItem`.
 
@@ -184,9 +190,12 @@ MainWindow::wnd_proc  WM_DRAWITEM
 | `SB_SETPARTS` | `set_parts` | Sets the number of parts and the right-edge X of each |
 | `SB_SETTEXTW` | `set_part_text` | Sets the text of the given part |
 | `SB_SETTEXTW` + `SBT_OWNERDRAW` | `set_part_owner_draw` | Sets the given part to owner-draw |
-| `SB_GETRECT` | `get_part_rect` (no callers) / the private helper in `cloud_status_icons.rs` | Gets the rectangle of the given part |
+| `SB_GETRECT` | `get_part_rect` (no callers) / the subclass's `paint` / the private helper in `cloud_status_icons.rs` | Gets the rectangle of the given part |
 | `WM_SETFONT` | `apply_font` (no callers) / `LayoutController` | Applies the font |
 | `WM_DRAWITEM` | (received by the parent window) | A request to draw an owner-draw part |
+| `SB_GETPARTS` / `SB_GETTEXTLENGTHW` / `SB_GETTEXTW` / `WM_GETFONT` | the subclass's `paint` | Reads what to draw in the dark theme |
+| `WM_PAINT` / `WM_ERASEBKGND` / `WM_PRINTCLIENT` | (received by the subclass) | Drawing in the dark theme ([theme.md §5.3](theme.md#53-menu-bar-and-status-bar-3504)). Without colors they go to the common control |
+| `WM_NCDESTROY` | (received by the subclass) | Removes the subclass and releases its reference to the colors |
 
 ---
 
