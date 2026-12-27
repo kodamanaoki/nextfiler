@@ -51,16 +51,21 @@ a second view of the same RustSec database and is optional.
 
 ## 2. Results of the audit (2026-11-23, 474 crates in `Cargo.lock`)
 
+The rows marked #3501 were added on 2026-12-27; the rest was not audited again then.
+
 ### RustSec advisories
 
 | Crate | Advisory | Kind | Reached? | Decision |
 | --- | --- | --- | --- | --- |
 | `url` 2.5.8 | RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs | vulnerability | Yes: `may_carry_token` (`google_drive_filesystem/reader.rs`) calls `origin()` on the `downloadUri` of a Google API response. A crash, and only the API endpoint can send such a URL | Fixed: updated to 2.5.9 (#3207) |
 | `heapless` 0.9.3 (via `hadris-common`) | RUSTSEC-2026-0574 … 0582 | unsound (9) | Not analysed; the fix is a lock-only update | Fixed: updated to 0.9.4 (#3207) |
+| `serde_json` 1.0.154 | RUSTSEC-2026-0649, RUSTSEC-2026-0650: `RawValue` from a `Map` skips validation; stack overflow while parsing a `Value` | vulnerability (2) | No: both need the `raw_value` feature, which nothing in the graph turns on | Fixed: updated to 1.0.157 (#3501) |
+| `serde_json` 1.0.154 | RUSTSEC-2026-0659: undefined behavior for a map with `bool` keys | vulnerability | Not from our code: no map in `src/` has `bool` keys. The dependencies were not searched | Fixed: updated to 1.0.157 (#3501) |
+| `p521` 0.14.0 (via `russh`, `ssh-key`) | RUSTSEC-2026-0662: nonce reuse when a prehash of 66 bytes or more is signed | vulnerability | No: `ssh-key` signs with `Signer::try_sign`, the ordinary P-521 / SHA-512 path | Fixed: updated to 0.14.1, with `ecdsa` 0.17.1 (#3501) |
 | `chrono` 0.4.45 | RUSTSEC-2026-0543 | unmaintained | — | Accepted: `delharc` and `hadris` require it; the migration waits for them (#3126) |
 | `basic-toml` 0.1.10 (via `i18n-config`) | RUSTSEC-2026-0374 | unmaintained | Build time only: the proc-macros `i18n-embed-fl` and `i18n-embed-impl` read our own `i18n.toml` through it. Not linked into the executable | Accepted |
 
-No yanked crate.
+No yanked crate (`serde` 1.0.229 was yanked later and is updated to 1.0.230, #3501).
 
 ### Bans and sources
 
