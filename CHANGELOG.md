@@ -25,7 +25,8 @@ not listed.
   file is in use, it arrives as an ordinary file (#3377).
 - A file of 4 GB or more is refused before anything is written when it comes out of a cloud, a
   connection, a phone or an archive and the destination is FAT32. Until now about 4 GB were written
-  before an error about missing disk space, and the partial file could stay (#3375).
+  before an error about missing disk space, and the partial file could stay. The list of what was
+  not carried names this reason for a copy on the PC as well (#3375).
 
 ### Changed
 
@@ -33,6 +34,8 @@ not listed.
   number of lines set in Windows. With the Windows default of 3 lines nothing changes (#3417).
 - "Mark same extension" and "Mark same base name" tell upper and lower case apart in a folder that
   does so itself, such as a WSL folder (#3396).
+- Dependencies are updated, among them serde_json 1.0.157 and p521 0.14.1, which fix published
+  vulnerabilities. No way was found in which NextFiler was affected by them (#3501).
 
 ### Fixed
 
@@ -42,44 +45,46 @@ not listed.
     or both under "Keep both"; the others stay where they were and are listed, and folders of the
     same name are merged where the service allows it (#3388, #3404).
   - With "Overwrite", a folder that meets a file of the same name, or a file that meets a folder, no
-    longer deletes the existing item: both stay and the item is listed (#3409, #3423). In a transfer
-    that WebDAV, Dropbox, Box, Google Drive or pCloud carries out itself, a folder that meets a
-    folder of its name is left and listed as well, because the existing one would be deleted
-    (#3423).
+    longer deletes the existing item: both stay, and the item is listed or, in a transfer that some
+    services carry out themselves, the operation stops there (#3409, #3423). In a transfer that
+    WebDAV, Dropbox, Box, Google Drive or pCloud carries out itself, a folder that meets a folder of
+    its name is left and listed as well, because the existing one would be deleted (#3423).
   - Items skipped in a transfer that a service carries out itself, usually within one account, are
     in the list of what was not carried (#3420).
 - Folders that tell upper and lower case apart, and names that Windows keeps apart
   - Folder sync and folder comparison no longer take two different items for one, which could
-    overwrite or delete the wrong one (#3386, #3391), and a sync between two such folders is no
-    longer refused as the same place (#3397).
+    overwrite or delete the wrong one (#3386, #3391), and a sync between two different folders whose
+    names differ only in case is no longer refused as the same place (#3397).
   - Undo and Redo handle both of two items whose names differ only in case (#3387), a retry keeps
-    the planned name of an item (#3399), and a delete asks for administrator permission only for the
-    item that needs it (#3400).
+    the planned name of an item (#3399), and a delete that needs administrator permission for one of
+    them no longer tries the other one, which is in use, a second time (#3400).
   - Batch rename finds the real name conflicts and reports no false ones (#3386, #3394), and split,
     join and checksum verification use the right file (#3395).
   - Copying marks to the other pane no longer marks a file with another name (#3392).
 - Tags
-  - The tag of a file that was skipped, failed or is gone from the source, for example in the
-    Recycle Bin, no longer goes to another file or to a name without a file when its folder is
-    copied, moved, duplicated or renamed, or when that is undone or redone (#3403, #3461, #3465,
-    #3466, #3467, #3468, #3471, #3475, #3476). If asking a slow server about the tagged files takes
-    a while, the progress is shown (#3484).
+  - The tag of a file that was skipped, failed, got another name or is gone from the source, for
+    example in the Recycle Bin, no longer goes to another file or to a name without a file when its
+    folder is copied, moved, duplicated or renamed, or when that is undone or redone (#3403, #3446,
+    #3461, #3465, #3466, #3467, #3468, #3471, #3475, #3476). If asking a slow server about the
+    tagged files takes a while, the progress is shown (#3484).
   - The files that did arrive get their tags also when their folder was copied only in part, was
     merged into an existing one by a Redo, or when "Keep both" renamed a file inside it (#3429,
-    #3444, #3446, #3449, #3451).
+    #3444, #3449, #3451).
   - Two items whose names differ only in case keep their own tags in Undo and Redo (#3401).
   - The window no longer freezes after the Undo or Redo of thousands of tagged items that arrived
     under other names than before (#3497).
 - Dates
   - A search or filter date with a year out of range, such as `after:26-12-20`, no longer closes the
-    app (#3430), and neither does setting or shifting a timestamp to a time before 1601 UTC, which is
-    refused (#3453).
+    app (#3430), and neither does setting or shifting a timestamp to a time before 1601 UTC, which
+    is refused. A time that daylight saving time skips is refused as well, instead of becoming the
+    current time (#3453).
   - One item with a date out of range no longer makes the listing of an archive, a disc image or a
-    cloud folder fail; it is shown without the date (#3415, #3448). Dates in a tar file are read from
-    its extended headers as well (#3415).
-  - Local files dated before 1970 show their date (#3460). Setting such a date works on the PC,
-    Google Drive and Box, and a date that a ZIP file cannot hold is refused; until now both reported
-    success without setting the date (#3457).
+    cloud folder fail; it is shown without the date (#3415, #3448). Dates in a tar file are read
+    from its extended headers as well (#3415).
+  - Local files dated before 1970 show their date (#3460). Setting such a date works on the PC, and
+    Google Drive and Box are sent the date itself instead of 1970-01-01. A date that a ZIP file
+    cannot hold is refused instead of being stored as 1980-01-01. Until now all of them reported
+    success (#3457).
   - The timestamp dialog no longer shows a date almost a year off for the first hours of 1601 UTC in
     time zones behind UTC (#3462).
   - An Everything search result whose item has just been moved or deleted no longer shows a wrong
@@ -98,17 +103,18 @@ not listed.
     already in the operation log (#3486).
 - The log (`logs\nextfiler.log`) no longer contains sharing links in full. Of a web address, only
   the server name is written; the address of an ordinary folder or file on SharePoint, OneDrive or
-  Dropbox keeps its path, without the query. Lines that are already in the log are not changed
-  (#3487).
+  Dropbox keeps its path, without the query. If an address contains a space, the part after it can
+  remain, so read the lines before you publish them. Lines that are already in the log are not
+  changed (#3487).
 - The Details pane follows a file that another program changes, without moving the cursor (#3384).
 - Search results keep their columns, sort order and view when they are sorted or refreshed, as long
   as the tab shows them (#3411).
-- Small rotations of a high-resolution wheel or a touchpad are no longer lost in the file list, Home,
-  long menus and the image preview (#3385).
+- Small rotations of a high-resolution wheel or a touchpad are no longer lost in the file list, the
+  folder tree, Home, long menus and the image preview (#3385).
 - After items of a cloud or an archive are copied to the clipboard, a program that reads the
   clipboard without OLE no longer makes the window wait for the file list or a download (#3370).
 - Duplicating a file on a WSL share no longer leaves an extra `Zone.Identifier` file under a
-  temporary name (#3389).
+  temporary name, and the duplicate keeps the mark of a file from the Internet (#3389).
 
 ## [0.2.1] - 2026-12-05
 
