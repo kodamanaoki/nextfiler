@@ -20,13 +20,16 @@ not listed.
     keys, and the tags stay visible at the bottom of the pane (#3382).
 - The tooltip of the drive bar shows the file system (NTFS, exFAT, FAT32 and so on) of a local
   drive (#3378).
-- A sparse file stays sparse when it is copied, moved to another drive or duplicated on the PC,
-  instead of taking its full size on the disk. If the destination cannot hold sparse files, or a
-  file is in use, it arrives as an ordinary file (#3377).
-- A file of 4 GB or more is refused before anything is written when it comes out of a cloud, a
-  connection, a phone or an archive and the destination is FAT32. Until now about 4 GB were written
-  before an error about missing disk space, and the partial file could stay. The list of what was
-  not carried names this reason for a copy on the PC as well (#3375).
+- A sparse file is sparse again once it has been copied, moved to another drive or duplicated on the
+  PC, instead of taking its full size on the disk for good. The transfer itself still needs free
+  space for the full size. If the destination cannot hold sparse files, or a file is in use, it
+  arrives as an ordinary file (#3377).
+- A file of 4 GiB (4,294,967,296 bytes) or more is refused before anything is written when it comes
+  out of a cloud, a connection, a phone or an archive and the destination is FAT32, if its size is
+  known beforehand. Until now about 4 GiB were written before an error about missing disk space, and
+  the partial file could stay; that can still happen to a file whose size is not known, such as a
+  Google document that is converted. The list of what was not carried names this reason for a copy
+  on the PC as well (#3375).
 
 ### Changed
 
